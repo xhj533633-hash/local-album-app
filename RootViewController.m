@@ -777,6 +777,9 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 @property (nonatomic, strong) UIImageView *titleIcon;
 @property (nonatomic, strong) UILabel *titleLabel;
 @property (nonatomic, strong) UIButton *titleButton;
+@property (nonatomic, strong) UIVisualEffectView *favGlass;
+@property (nonatomic, strong) UIButton *favButton;
+@property (nonatomic, assign) BOOL favFilter;
 @property (nonatomic, strong) UIVisualEffectView *importGlass;
 @property (nonatomic, strong) UIVisualEffectView *selectGlass;
 @property (nonatomic, strong) UIButton *selectButton;
@@ -924,12 +927,14 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     CGFloat topY = safe.top + 8;
     self.sidebarButtonGlass.frame = CGRectMake(16, topY, 48, 48);
     CGFloat titleX = 76;
-    CGFloat titleMaxX = b.size.width - 128;
+    BOOL favVisible = [self.scope[@"type"] isEqualToString:@"all"];
+    CGFloat titleMaxX = b.size.width - (favVisible ? 184 : 128);
     self.titleIcon.frame = CGRectMake(titleX, topY + 11, 26, 26);
     self.titleLabel.frame = CGRectMake(titleX + 34, topY,
                                        MAX(40, titleMaxX - titleX - 34), 48);
     self.titleButton.frame = CGRectMake(titleX, topY,
                                         MAX(74, titleMaxX - titleX), 48);
+    self.favGlass.frame = CGRectMake(b.size.width - 176, topY, 48, 48);
     self.importGlass.frame = CGRectMake(b.size.width - 120, topY, 48, 48);
     self.selectGlass.frame = CGRectMake(b.size.width - 64, topY, 48, 48);
 
@@ -1001,6 +1006,12 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
                forControlEvents:UIControlEventTouchUpInside];
     [self.view addSubview:self.titleButton];
 
+    // Favorites filter (v2.0): sidebar 收藏夹 row is gone, so the
+    // all-photos top bar carries a heart glass circle instead.
+    self.favGlass = [self glassCircleButton:@"heart"
+                                     action:@selector(favFilterTapped)
+                                      label:@"只看收藏"];
+    self.favButton = self.favGlass.contentView.subviews.firstObject;
     self.importGlass = [self glassCircleButton:@"tray"
                                         action:nil label:@"导入"];
     UIButton *add = self.importGlass.contentView.subviews.firstObject;
@@ -1037,6 +1048,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     NSString *type = self.scope[@"type"];
     if ([type isEqualToString:@"uncategorized"]) return @"未分类";
     if ([type isEqualToString:@"favorites"]) return @"收藏夹";
+    if ([type isEqualToString:@"all"] && self.favFilter) return @"收藏";
     if ([type isEqualToString:@"trash"]) return @"最近删除";
     if ([type isEqualToString:@"album"]) {
         NSDictionary *album = [[LAStore sharedStore] albumWithID:self.scope[@"albumId"]];
@@ -1081,6 +1093,25 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         self.selecting ? @"xmark.circle" : @"checkmark.circle", 20)
                        forState:UIControlStateNormal];
     LAIconButtonSetLabel(self.selectButton, self.selecting ? @"取消选择" : @"选择");
+    BOOL favVisible = [type isEqualToString:@"all"];
+    self.favGlass.hidden = !favVisible;
+    [self.favButton setImage:LASymbolImage(
+        self.favFilter ? @"heart.fill" : @"heart", 20)
+                    forState:UIControlStateNormal];
+    self.favButton.tintColor = self.favFilter
+        ? [UIColor systemRedColor] : [UIColor labelColor];
+    LAIconButtonSetLabel(self.favButton,
+                         self.favFilter ? @"取消收藏筛选" : @"只看收藏");
+    [self.view setNeedsLayout];
+}
+- (void)favFilterTapped {
+    self.favFilter = !self.favFilter;
+    if (self.selecting) [self setSelecting:NO];
+    [self reloadGrid];
+    [self refreshTopBar];
+    // Gentle spring settle so the filtered grid does not hard-cut.
+    self.collection.alpha = 0.35;
+    LAAnimateSpring(0.36, 0.9, 0, ^{ self.collection.alpha = 1; }, nil);
 }
 
 - (void)titleTapped {
@@ -1446,6 +1477,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 }
 
 - (void)switchToScope:(NSDictionary *)scope {
+    self.favFilter = NO; // switching albums leaves the filter
     // Settings 安全·离开私密相册自动锁： leaving a private album
     // for anything that is not a private album locks immediately.
     if ([LAAppSettings sharedSettings].lockOnLeavePrivate &&
@@ -1480,6 +1512,12 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     self.items = [[LAStore sharedStore] itemsForScope:self.scope
                                                 search:search
                                                   sort:self.sortKey];
+    if (self.favFilter && [self.scope[@"type"] isEqualToString:@"all"]) {
+        NSMutableArray *favs = [NSMutableArray array];
+        for (NSDictionary *i in self.items)
+            if ([i[@"favorite"] boolValue]) [favs addObject:i];
+        self.items = favs;
+    }
     // Drop selections that no longer exist in this scope.
     NSMutableSet *valid = [NSMutableSet set];
     for (NSDictionary *i in self.items) [valid addObject:i[@"id"]];
@@ -1494,6 +1532,8 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         NSString *type = self.scope[@"type"];
         if ([type isEqualToString:@"trash"]) {
             self.emptyLabel.text = @"最近删除是空的";
+        } else if (self.favFilter) {
+            self.emptyLabel.text = @"还没有收藏的照片\n打开照片点底部爱心即可收藏";
         } else if (search.length) {
             self.emptyLabel.text = @"没有找到匹配的照片或视频";
         } else {
