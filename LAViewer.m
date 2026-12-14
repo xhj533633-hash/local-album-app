@@ -9,6 +9,36 @@
 #import <CoreLocation/CoreLocation.h>
 #import <objc/runtime.h>
 
+// Media fit rules (v2.20, user-specified):
+// - landscape media: centred on screen (never bottom-anchored)
+// - portrait video at least as tall as 9:16: snapped to the
+//   screen top, full width growing downward
+// - other portrait media: bottom-anchored 11pt above the
+//   chrome stack, full width growing upward
+// - super-long media shrink proportionally to show in full
+// Immersive (avail == bounds) always centres.
+static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
+                             BOOL isVideo) {
+    if (CGRectIsEmpty(avail)) avail = b;
+    BOOL immersive = avail.size.height >= b.size.height - 1;
+    CGFloat fitW = b.size.width;
+    CGFloat fitH = fitW * (CGFloat)(mh / mw);
+    CGFloat spanH = immersive ? b.size.height : CGRectGetMaxY(avail);
+    if (fitH > spanH) {
+        CGFloat k = spanH / fitH;
+        fitW *= k; fitH = spanH;
+    }
+    CGFloat x = (b.size.width - fitW) / 2;
+    CGFloat y;
+    if (immersive || mw > mh)
+        y = (b.size.height - fitH) / 2;          // centred
+    else if (isVideo && mh / mw >= 16.0 / 9.0)
+        y = 0;                                    // top snap
+    else
+        y = CGRectGetMaxY(avail) - fitH;          // bottom anchor
+    return CGRectMake(x, y, fitW, fitH);
+}
+
 #pragma mark - Viewer cell
 
 @interface LAViewerCell : UICollectionViewCell <UIScrollViewDelegate,
@@ -158,25 +188,8 @@
     double mw = [self.item[@"width"] doubleValue];
     double mh = [self.item[@"height"] doubleValue];
     if (b.size.width <= 0 || mw <= 0 || mh <= 0) return;
-    if (CGRectIsEmpty(avail)) avail = b;
-    BOOL immersive = avail.size.height >= b.size.height - 1;
-    // Full screen width, growing upward from the bottom anchor
-    // (chrome stack top - 11pt, measured v2.19 screenshot:
-    // media bottom 775pt, player bar top 786pt on 428x926).
-    // Only super-long media (fit height beyond the anchor-to-top
-    // span) shrink proportionally to show in full.
-    CGFloat fitW = b.size.width;
-    CGFloat fitH = fitW * (CGFloat)(mh / mw);
-    CGFloat spanH = immersive ? b.size.height : CGRectGetMaxY(avail);
-    if (fitH > spanH) {
-        CGFloat k = spanH / fitH;
-        fitW *= k; fitH = spanH;
-    }
-    CGFloat x = (b.size.width - fitW) / 2;
-    CGFloat y = immersive ? (b.size.height - fitH) / 2
-                          : CGRectGetMaxY(avail) - fitH;
-    self.mediaRect = CGRectMake(x, y, fitW, fitH);
-    self.mediaBottomY = y + fitH;
+    self.mediaRect = LAMediaFitRect(b, avail, mw, mh, [self isVideo]);
+    self.mediaBottomY = CGRectGetMaxY(self.mediaRect);
     self.scrollView.transform = CGAffineTransformIdentity;
     if (self.scrollView.zoomScale == 1.0) {
         self.imageView.frame = self.mediaRect;
@@ -886,19 +899,8 @@
     double mw = [item[@"width"] doubleValue];
     double mh = [item[@"height"] doubleValue];
     if (mw <= 0 || mh <= 0) return b;
-    CGRect avail = [self chromeAvailRect];
-    BOOL immersive = avail.size.height >= b.size.height - 1;
-    CGFloat fitW = b.size.width;
-    CGFloat fitH = fitW * (CGFloat)(mh / mw);
-    CGFloat spanH = immersive ? b.size.height : CGRectGetMaxY(avail);
-    if (fitH > spanH) {
-        CGFloat k = spanH / fitH;
-        fitW *= k; fitH = spanH;
-    }
-    CGFloat x = (b.size.width - fitW) / 2;
-    CGFloat y = immersive ? (b.size.height - fitH) / 2
-                          : CGRectGetMaxY(avail) - fitH;
-    return CGRectMake(x, y, fitW, fitH);
+    BOOL isVideo = [item[@"kind"] isEqualToString:@"video"];
+    return LAMediaFitRect(b, [self chromeAvailRect], mw, mh, isVideo);
 }
 - (void)setContentHiddenForTransition:(BOOL)hidden {
     // Chrome (filename/size + bottom controls) is visible from
@@ -1184,7 +1186,7 @@
     // outside keeps the item.
     [self restoreAfterDragWithVelocity:CGPointMake(0, vy)
                                 offset:CGPointMake(0, dy)];
-    [self presentDeleteConfirmForce:YES];
+    [self presentDeleteConfirmCentered:YES];
 }
 - (void)hideSwipeDeleteButton {
     if (self.deleteButtonGlass.hidden) return;
@@ -1575,15 +1577,16 @@
     }
     self.albumBadge.hidden = ![LAAppSettings sharedSettings].showAlbumBadge;
     BOOL isVideo = [item[@"kind"] isEqualToString:@"video"];
+    // Top filename/size per-kind switches (v2.20, default on).
+    self.topBar.hidden = !(isVideo
+        ? [LAAppSettings sharedSettings].showVideoTopInfo
+        : [LAAppSettings sharedSettings].showImageTopInfo);
     BOOL isLive = [LAStore isLiveItem:item];
     BOOL isGIF = [LAStore isGIFItem:item];
-    self.videoBadge.hidden = !(isVideo || isLive || isGIF) || self.chromeHidden;
+    // Video duration capsule removed (v2.20); LIVE/GIF stay.
+    self.videoBadge.hidden = !(isLive || isGIF) || self.chromeHidden;
     if (isLive) [self.liveBadgeButton setTitle:@"◉ LIVE" forState:UIControlStateNormal];
     else if (isGIF) [self.liveBadgeButton setTitle:@"GIF" forState:UIControlStateNormal];
-    else if (isVideo)
-        [self.liveBadgeButton setTitle:[NSString stringWithFormat:@"▶ %@",
-            LAFormatDuration([item[@"duration"] doubleValue])]
-                              forState:UIControlStateNormal];
     BOOL fav = [item[@"favorite"] boolValue];
     [self.favButton setImage:LASymbolImage(fav ? @"heart.fill" : @"heart", 20)
                     forState:UIControlStateNormal];
@@ -1658,8 +1661,7 @@
         self.chromeAnimating = NO;
         NSDictionary *cur = self.currentItem;
         self.videoBadge.hidden = hidden ||
-            !([cur[@"kind"] isEqualToString:@"video"] ||
-              [LAStore isLiveItem:cur] || [LAStore isGIFItem:cur]);
+            !([LAStore isLiveItem:cur] || [LAStore isGIFItem:cur]);
     });
 }
 - (BOOL)prefersStatusBarHidden {
@@ -1849,22 +1851,17 @@
         [self deleteCurrentDirect];
         return;
     }
-    [self presentDeleteConfirmForce:NO];
+    [self presentDeleteConfirmCentered:NO];
 }
-// Confirmation anchored to the bottom-right delete circle:
-// popover card above it, arrow pointing at the key, growing
-// out of it (fig2 fix). Tap outside cancels.
-- (void)presentDeleteConfirmForce:(BOOL)force {
+// Trash-button confirmation anchored to the bottom-right
+// delete circle (popover card, arrow at the key). Swipe-up
+// delete confirmation is a centred system alert (v2.20).
+- (void)presentDeleteConfirmCentered:(BOOL)centered {
     NSDictionary *item = self.currentItem;
     if (!item) return;
-    (void)force;
     BOOL trashed = [item[@"deletedAt"] doubleValue] > 0;
     __weak typeof(self) weakSelf = self;
-    LAPresentAnchoredConfirm(self.deleteButton, self,
-        trashed ? @"永久删除这项？" : @"移到最近删除？",
-        trashed ? @"文件将被永久删除，无法恢复。"
-                : @"可在侧边栏「最近删除」里恢复。",
-        trashed ? @"永久删除" : @"删除", ^{
+    void (^doDelete)(void) = ^{
         LAStore *store = [LAStore sharedStore];
         if (trashed) [store purgeItemIDs:@[item[@"id"]]];
         else [store trashItemIDs:@[item[@"id"]]];
@@ -1881,7 +1878,29 @@
         [weakSelf refreshChrome];
         [weakSelf activateCurrentCell];
         if (!trashed) LAShowToast(weakSelf.view, @"已移到最近删除");
-    });
+    };
+    NSString *title = trashed ? @"永久删除这项？" : @"移到最近删除？";
+    NSString *message = trashed ? @"文件将被永久删除，无法恢复。"
+                                : @"可在侧边栏「最近删除」里恢复。";
+    NSString *confirm = trashed ? @"永久删除" : @"删除";
+    if (centered) {
+        UIAlertController *alert =
+            [UIAlertController alertControllerWithTitle:title
+                                                message:message
+                                         preferredStyle:UIAlertControllerStyleAlert];
+        [alert addAction:[UIAlertAction actionWithTitle:@"取消"
+                                                  style:UIAlertActionStyleCancel
+                                                handler:nil]];
+        [alert addAction:[UIAlertAction actionWithTitle:confirm
+                                                  style:UIAlertActionStyleDestructive
+                                                handler:^(UIAlertAction *a) {
+                                                    doDelete();
+                                                }]];
+        [self presentViewController:alert animated:YES completion:nil];
+    } else {
+        LAPresentAnchoredConfirm(self.deleteButton, self,
+                                 title, message, confirm, doDelete);
+    }
 }
 - (void)saveToPhotos {
     NSDictionary *item = self.currentItem;

@@ -223,6 +223,10 @@
                      detail:@"进大图直接黑底隐藏工具栏，单击恢复"],
             [self switchRow:@"相册徽章" key:@"showAlbumBadge"
                      detail:@"右上角显示所属相册，点按移动"],
+            [self switchRow:@"图片顶部信息" key:@"showImageTopInfo"
+                     detail:@"大图顶部显示文件名与大小"],
+            [self switchRow:@"视频顶部信息" key:@"showVideoTopInfo"
+                     detail:@"视频顶部显示文件名与大小"],
             [self menuRow:@"背景颜色" key:@"viewerBackground" options:@[
                 @[@0, @"白色"], @[@1, @"黑色"], @[@2, @"跟随系统"]]],
             [self switchRow:@"胶片预览条" key:@"showFilmstrip"
