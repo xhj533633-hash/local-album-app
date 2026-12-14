@@ -1901,6 +1901,16 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     scroll.autoresizingMask = UIViewAutoresizingFlexibleWidth |
                               UIViewAutoresizingFlexibleHeight;
     [c addSubview:scroll];
+    // v2.5 row grid, shared by every menu level: checkmark gets
+    // its own column (it used to overlap the icon), icons sit
+    // centred in a fixed-width column so differing symbol widths
+    // never shift the text, text left edge is one line for all
+    // rows, header icon/title use the same columns, and the
+    // right chevron right edge is common.
+    const CGFloat checkX = 12, checkW = 18;
+    const CGFloat iconX = 36, iconW = 26;
+    const CGFloat textX = 74;
+    const CGFloat chevX = panelW - 40; // 24 wide, right edge panelW-16
     CGFloat y = 6;
     if (title) {
         UIButton *header = [[LAFeedbackButton alloc] initWithFrame:CGRectZero];
@@ -1920,16 +1930,16 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         // header's vertical centre (32) — v1.9 fix for the title
         // sitting high next to its icon (figure 3).
         NSString *subtitle = [self menuSubtitleForLevel:level];
-        icon.frame = CGRectMake(24, 18, 28, 28);
+        icon.frame = CGRectMake(iconX, 18, iconW, 28);
         [header addSubview:icon];
         UILabel *t = [[UILabel alloc] initWithFrame:
-            CGRectMake(66, subtitle ? 8 : 17, panelW - 110, subtitle ? 26 : 30)];
+            CGRectMake(textX, subtitle ? 8 : 17, panelW - textX - 44, subtitle ? 26 : 30)];
         t.text = title;
         t.font = [UIFont systemFontOfSize:19 weight:UIFontWeightSemibold];
         t.textColor = [UIColor labelColor];
         [header addSubview:t];
         if (subtitle) {
-            UILabel *st = [[UILabel alloc] initWithFrame:CGRectMake(66, 36, panelW - 110, 20)];
+            UILabel *st = [[UILabel alloc] initWithFrame:CGRectMake(textX, 36, panelW - textX - 44, 20)];
             st.text = subtitle;
             st.font = [UIFont systemFontOfSize:15];
             st.textColor = [UIColor secondaryLabelColor];
@@ -1939,7 +1949,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
             LASymbolImage(@"chevron.down", 14)];
         chev.tintColor = [UIColor secondaryLabelColor];
         chev.contentMode = UIViewContentModeCenter;
-        chev.frame = CGRectMake(panelW - 44, 20, 24, 24);
+        chev.frame = CGRectMake(chevX, 20, 24, 24);
         [header addSubview:chev];
         UIView *line = [[UIView alloc] initWithFrame:
             CGRectMake(24, 70, panelW - 48, 0.5)];
@@ -1973,20 +1983,17 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
                 LASymbolImage(@"checkmark", 15)];
             check.tintColor = [UIColor labelColor];
             check.contentMode = UIViewContentModeCenter;
-            check.frame = CGRectMake(14, (thisRowH - 24) / 2, 24, 24);
+            check.frame = CGRectMake(checkX, (thisRowH - 24) / 2, checkW, 24);
             [row addSubview:check];
         }
-        CGFloat textX = 62;
         if ([item[@"icon"] length]) {
             UIImageView *icon = [[UIImageView alloc] initWithImage:
                 LASymbolImage(item[@"icon"], 18)];
             icon.tintColor = [item[@"key"] isEqualToString:@"albumDelete"]
                 ? [UIColor systemRedColor] : [UIColor labelColor];
             icon.contentMode = UIViewContentModeCenter;
-            icon.frame = CGRectMake(26, (thisRowH - 26) / 2, 26, 26);
+            icon.frame = CGRectMake(iconX, (thisRowH - 26) / 2, iconW, 26);
             [row addSubview:icon];
-        } else {
-            textX = 62; // align with icon rows, check sits left
         }
         BOOL hasSub = [item[@"subtitle"] length] > 0;
         UILabel *label = [[UILabel alloc] initWithFrame:
@@ -2010,7 +2017,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
                 LASymbolImage(@"chevron.right", 13)];
             chev.tintColor = [UIColor tertiaryLabelColor];
             chev.contentMode = UIViewContentModeCenter;
-            chev.frame = CGRectMake(panelW - 40, (thisRowH - 24) / 2, 24, 24);
+            chev.frame = CGRectMake(chevX, (thisRowH - 24) / 2, 24, 24);
             [row addSubview:chev];
         }
         y += thisRowH;
