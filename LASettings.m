@@ -1,8 +1,63 @@
 #import "LASettings.h"
 #import "LAStore.h"
 #import "LAUI.h"
+#import "LAAppSettings.h"
+#import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
+#import <objc/runtime.h>
 
-@interface LASettingsViewController () <UITableViewDataSource, UITableViewDelegate>
+// Settings centre (handoff doc 4.6). Group structure follows the
+// doc: 缩略图 / 查看器 / 侧边栏 / 一般 / 资料库 / 安全 / 数据 /
+// 指南， × top-right closes. Only settings the app can truly honour
+// are present — every switch/menu writes LAAppSettings and takes
+// effect immediately (Root observes the change notification).
+// Unsupported doc items (rating/flags, smart albums, external/system
+// libraries, sync, connected accounts, editor, licence/IAP,
+// Spotlight, keywords) are deliberately absent, not fake switches.
+
+@interface LAGuideViewController : UIViewController
+@end
+@implementation LAGuideViewController
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.title = @"使用指南";
+    self.view.backgroundColor = [UIColor systemBackgroundColor];
+    UITextView *text = [[UITextView alloc] init];
+    text.editable = NO;
+    text.font = LAFont(UIFontTextStyleBody);
+    text.adjustsFontForContentSizeCategory = YES;
+    text.textColor = [UIColor labelColor];
+    text.backgroundColor = [UIColor clearColor];
+    text.textContainerInset = UIEdgeInsetsMake(16, 16, 32, 16);
+    text.translatesAutoresizingMaskIntoConstraints = NO;
+    text.text =
+        @"分享存入\n"
+        @"在系统相册或其他 App 里点分享，选择「本地相册」，再选一个相册（或未分类）即可存入本地图库。存入的是副本，不进系统相册、不上传。也可以在 App 内点右上角导入按钮，从系统相册、文件或剪贴板导入。\n\n"
+        @"相册像文件夹\n"
+        @"一张照片同时只属于一个相册，归类就是移动。侧边栏管理所有照片、未分类、收藏夹、最近删除、本地相册和私密相册；删除普通相册时照片回到未分类，不会被删。\n\n"
+        @"私密相册\n"
+        @"私密相册用密码和 Face ID 保护，不会出现在所有照片和收藏夹里。进后台按「安全」里的自动锁定档位锁定，侧边栏红色锁可手动锁定。伪密码只显示伪空间的私密相册。在设置里隐藏私密分区后，三击侧边栏可以把它呼回来。忘记密码将无法打开私密相册。\n\n"
+        @"手势速查\n"
+        @"• 边缘右滑或点左上角按钮：打开侧边栏，点面板外关闭\n"
+        @"• 双指捏合网格：改列数（2~6 列）\n"
+        @"• 长按照片：进入多选，横向拖动扫选一排\n"
+        @"• 点照片：飞入大图；下滑：跟手关闭\n"
+        @"• 大图单击：沉浸黑底/恢复工具栏；双击：以点击点为中心放大\n"
+        @"• 大图左右滑换图，底部胶片条可拖动选图\n"
+        @"• 点右上相册徽章：打开相册栏，点相册即移动当前照片\n\n"
+        @"备份与数据警告\n"
+        @"本地图库只存在本 App 的容器里。删除 App 会同时删除本地图库的全部数据，无法恢复。重要内容请先在「数据」里备份本地库，或分享/存回系统相册。备份文件不含私密相册密码，恢复是合并导入，不会覆盖或删除现有数据。";
+    [self.view addSubview:text];
+    [NSLayoutConstraint activateConstraints:@[
+        [text.topAnchor constraintEqualToAnchor:self.view.topAnchor],
+        [text.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
+        [text.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
+        [text.bottomAnchor constraintEqualToAnchor:self.view.bottomAnchor],
+    ]];
+}
+@end
+
+@interface LASettingsViewController () <UITableViewDataSource, UITableViewDelegate,
+                                        UIDocumentPickerDelegate>
 @property (nonatomic, strong) UITableView *table;
 @property (nonatomic, strong) NSArray<NSDictionary *> *sections;
 @end
@@ -13,9 +68,15 @@
     [super viewDidLoad];
     self.view.backgroundColor = [UIColor systemGroupedBackgroundColor];
     self.title = @"设置";
+    // Doc 4.6.3: × top-right returns to the main interface.
+    UIButton *close = LAIconButton(@"xmark.circle.fill",
+                                   [UIColor secondaryLabelColor]);
+    LAIconButtonSetLabel(close, @"关闭设置");
+    close.frame = CGRectMake(0, 0, 44, 44);
+    [close addTarget:self action:@selector(doneTapped)
+    forControlEvents:UIControlEventTouchUpInside];
     self.navigationItem.rightBarButtonItem =
-        [[UIBarButtonItem alloc] initWithTitle:@"完成" style:UIBarButtonItemStyleDone
-                                        target:self action:@selector(doneTapped)];
+        [[UIBarButtonItem alloc] initWithCustomView:close];
     self.table = [[UITableView alloc] initWithFrame:CGRectZero
                                               style:UITableViewStyleInsetGrouped];
     self.table.dataSource = self;
@@ -43,9 +104,29 @@
     [self dismissViewControllerAnimated:YES completion:nil];
 }
 
+// Row helpers. switch/menu rows bind to LAAppSettings by KVC key.
+- (NSDictionary *)switchRow:(NSString *)title key:(NSString *)key
+                     detail:(NSString *)detail {
+    return @{@"title": title, @"detail": detail ?: @"",
+             @"type": @"switch", @"key": key};
+}
+- (NSDictionary *)menuRow:(NSString *)title key:(NSString *)key
+                  options:(NSArray<NSArray *> *)options {
+    return @{@"title": title, @"detail": @"", @"type": @"menu",
+             @"key": key, @"options": options};
+}
+- (NSDictionary *)infoRow:(NSString *)title detail:(NSString *)detail {
+    return @{@"title": title, @"detail": detail ?: @"", @"type": @"info"};
+}
+- (NSDictionary *)actionRow:(NSString *)title detail:(NSString *)detail
+                     action:(NSString *)action {
+    return @{@"title": title, @"detail": detail ?: @"",
+             @"type": @"action", @"action": action};
+}
+
 - (void)rebuild {
     LAStore *store = [LAStore sharedStore];
-    NSUInteger total = store.items.count;
+    NSDictionary *bd = [store storageBreakdown];
     NSString *storage = store.groupAvailable
         ? [NSString stringWithFormat:@"App Group 共享容器（与共享扩展共用）\n%@\n%@",
                                      store.resolvedGroupID ?: @"",
@@ -65,30 +146,93 @@
         provisionDetail = @"描述文件存在，但未授予 application-groups";
     }
     self.sections = @[
-        @{@"title": @"本地图库", @"rows": @[
-            @{@"title": @"存储位置", @"detail": storage, @"action": @""},
-            @{@"title": @"实际 App Group",
-              @"detail": store.resolvedGroupID ?: @"未解析到（共享容器不可用）",
-              @"action": @""},
-            @{@"title": @"ALTAppGroups", @"detail": altDetail, @"action": @""},
-            @{@"title": @"描述文件权限", @"detail": provisionDetail, @"action": @""},
-            @{@"title": @"照片与视频", @"detail": [NSString stringWithFormat:@"%lu 项", (unsigned long)total], @"action": @""},
-            @{@"title": @"占用空间", @"detail": LAFormatBytes([store totalMediaBytes]), @"action": @""},
-        ], @"footer": @"所有照片和视频只存在本 App 的本地图库里，不进系统相册。删除 App 会同时删除本地图库的全部数据，无法恢复，请先把重要内容分享或存回系统相册。"},
-        @{@"title": @"私密相册", @"rows": @[
-            @{@"title": @"Face ID 解锁", @"detail": @"", @"action": @"faceID"},
-            @{@"title": store.hasPassword ? @"修改密码" : @"设置密码", @"detail": @"", @"action": @"password"},
-            @{@"title": store.hasDecoyPassword ? @"修改伪密码" : @"设置伪密码",
-              @"detail": @"伪密码只显示伪空间的私密相册", @"action": @"decoy"},
-            @{@"title": @"立即锁定", @"detail": @"", @"action": @"lock"},
-        ], @"footer": @"进后台会自动锁定。忘记密码将无法打开私密相册。"},
-        @{@"title": @"关于", @"rows": @[
-            @{@"title": @"版本",
-              @"detail": [NSBundle mainBundle].infoDictionary[@"CFBundleShortVersionString"] ?: @"",
-              @"action": @""},
+        @{@"title": @"缩略图", @"rows": @[
+            [self menuRow:@"默认列数" key:@"columns" options:@[
+                @[@2, @"2 列"], @[@3, @"3 列"], @[@4, @"4 列"],
+                @[@5, @"5 列"], @[@6, @"6 列"]]],
+            [self menuRow:@"间距" key:@"gridSpacing" options:@[
+                @[@0, @"紧"], @[@1, @"中"], @[@2, @"宽"]]],
+            [self menuRow:@"默认排序" key:@"sortKey" options:@[
+                @[@"dateDesc", @"日期（新到旧）"], @[@"dateAsc", @"日期（旧到新）"],
+                @[@"name", @"名称"], @[@"size", @"大小"]]],
+            [self switchRow:@"文件大小角标" key:@"badgeFileSize" detail:nil],
+            [self switchRow:@"视频时长角标" key:@"badgeDuration" detail:nil],
+            [self switchRow:@"收藏角标" key:@"badgeFavorite" detail:nil],
+        ], @"footer": @"在网格上双指捏合也能改列数，会同步回这里。"},
+        @{@"title": @"查看器", @"rows": @[
+            [self menuRow:@"胶片预览条尺寸" key:@"filmstripSize" options:@[
+                @[@0, @"默认"], @[@1, @"大"], @[@2, @"超大"]]],
+            [self switchRow:@"下滑关闭" key:@"swipeDownDismiss" detail:nil],
+            [self switchRow:@"双击缩放" key:@"doubleTapZoom"
+                     detail:@"关则双击不放大"],
+            [self switchRow:@"打开默认沉浸" key:@"defaultImmersive"
+                     detail:@"进大图直接黑底隐藏工具栏，单击恢复"],
+            [self switchRow:@"相册徽章" key:@"showAlbumBadge"
+                     detail:@"右上角显示所属相册，点按移动"],
+        ]},
+        @{@"title": @"侧边栏", @"rows": @[
+            [self switchRow:@"显示本地相册分区" key:@"showLocalSection" detail:nil],
+            [self switchRow:@"显示私密相册分区" key:@"showPrivateSection"
+                     detail:@"隐藏后三击侧边栏可呼回"],
+            [self switchRow:@"显示文件夹" key:@"showFolders"
+                     detail:@"关则文件夹里的相册直接平铺显示"],
+        ]},
+        @{@"title": @"一般", @"rows": @[
+            [self menuRow:@"外观" key:@"appearance" options:@[
+                @[@0, @"跟随系统"], @[@1, @"浅色"], @[@2, @"深色"]]],
+            [self menuRow:@"启动目的地" key:@"launchDestination" options:@[
+                @[@0, @"所有照片"], @[@1, @"上次打开的相册"]]],
+            [self menuRow:@"新建相册位置" key:@"newAlbumPosition" options:@[
+                @[@0, @"列表末尾"], @[@1, @"列表顶部"]]],
+            [self switchRow:@"删除前确认" key:@"confirmDelete"
+                     detail:@"关则直接移到最近删除；永久删除始终确认"],
+        ]},
+        @{@"title": @"资料库", @"rows": @[
+            [self switchRow:@"显示最近删除" key:@"showTrash"
+                     detail:@"关则侧边栏不显示入口，数据仍保留"],
+            [self infoRow:@"照片与视频"
+                   detail:[NSString stringWithFormat:@"%lu 项（照片 %lu · 视频 %lu）",
+                       (unsigned long)store.items.count,
+                       (unsigned long)[bd[@"photos"] unsignedLongValue],
+                       (unsigned long)[bd[@"videos"] unsignedLongValue]]],
+            [self infoRow:@"本地库占用"
+                   detail:LAFormatBytes([store totalMediaBytes])],
+        ]},
+        @{@"title": @"安全", @"rows": @[
+            [self switchRow:@"Face ID 解锁" key:@"faceID" detail:nil],
+            [self actionRow:store.hasPassword ? @"修改密码" : @"设置密码"
+                     detail:nil action:@"password"],
+            [self actionRow:store.hasDecoyPassword ? @"修改伪密码" : @"设置伪密码"
+                     detail:@"伪密码只显示伪空间的私密相册" action:@"decoy"],
+            [self menuRow:@"自动锁定" key:@"autoLock" options:@[
+                @[@0, @"进后台立即"], @[@1, @"1 分钟后"],
+                @[@2, @"5 分钟后"], @[@3, @"不自动锁"]]],
+            [self switchRow:@"离开私密相册自动锁" key:@"lockOnLeavePrivate" detail:nil],
+            [self actionRow:@"立即锁定" detail:nil action:@"lock"],
+        ], @"footer": @"忘记密码将无法打开私密相册。"},
+        @{@"title": @"数据", @"rows": @[
+            [self infoRow:@"原图（照片）" detail:LAFormatBytes([bd[@"photoBytes"] longLongValue])],
+            [self infoRow:@"原图（视频）" detail:LAFormatBytes([bd[@"videoBytes"] longLongValue])],
+            [self infoRow:@"缩略图缓存" detail:LAFormatBytes([bd[@"thumbBytes"] longLongValue])],
+            [self actionRow:@"备份本地库"
+                     detail:@"导出 zip（含元数据与媒体，不含密码）" action:@"backup"],
+            [self actionRow:@"从备份恢复"
+                     detail:@"合并导入，不覆盖、不删除现有数据" action:@"restore"],
+            [self infoRow:@"存储位置" detail:storage],
+            [self infoRow:@"实际 App Group"
+                   detail:store.resolvedGroupID ?: @"未解析到（共享容器不可用）"],
+            [self infoRow:@"ALTAppGroups" detail:altDetail],
+            [self infoRow:@"描述文件权限" detail:provisionDetail],
+        ], @"footer": @"所有照片和视频只存在本 App 的本地图库里，不进系统相册。删除 App 会同时删除本地图库的全部数据，无法恢复，请先备份或把重要内容存回系统相册。"},
+        @{@"title": @"指南", @"rows": @[
+            [self actionRow:@"使用指南" detail:@"分享存入、私密相册、手势速查" action:@"guide"],
+            [self infoRow:@"版本"
+                   detail:[NSBundle mainBundle].infoDictionary[@"CFBundleShortVersionString"] ?: @""],
         ]},
     ];
 }
+
+#pragma mark Table
 
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
     return self.sections.count;
@@ -102,6 +246,15 @@
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
     return self.sections[section][@"footer"];
 }
+
+- (NSString *)menuValueLabel:(NSDictionary *)row {
+    id current = [[LAAppSettings sharedSettings] valueForKey:row[@"key"]];
+    for (NSArray *opt in row[@"options"]) {
+        if ([opt[0] isEqual:current]) return opt[1];
+    }
+    return @"";
+}
+
 - (UITableViewCell *)tableView:(UITableView *)tableView
          cellForRowAtIndexPath:(NSIndexPath *)indexPath {
     UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"set"];
@@ -116,29 +269,81 @@
     cell.accessoryView = nil;
     cell.accessoryType = UITableViewCellAccessoryNone;
     cell.selectionStyle = UITableViewCellSelectionStyleDefault;
-    if ([row[@"action"] isEqualToString:@"faceID"]) {
+    cell.textLabel.textColor = [UIColor labelColor];
+    NSString *type = row[@"type"];
+    if ([type isEqualToString:@"switch"]) {
         UISwitch *sw = [[UISwitch alloc] init];
-        sw.on = [LAStore sharedStore].faceIDEnabled;
-        [sw addTarget:self action:@selector(faceIDToggled:)
+        if ([row[@"key"] isEqualToString:@"faceID"]) {
+            sw.on = [LAStore sharedStore].faceIDEnabled;
+        } else {
+            sw.on = [[[LAAppSettings sharedSettings] valueForKey:row[@"key"]] boolValue];
+        }
+        sw.accessibilityLabel = row[@"title"];
+        objc_setAssociatedObject(sw, "laKey", row[@"key"],
+                                 OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        [sw addTarget:self action:@selector(switchToggled:)
      forControlEvents:UIControlEventValueChanged];
         cell.accessoryView = sw;
         cell.selectionStyle = UITableViewCellSelectionStyleNone;
-    } else if (![row[@"action"] length]) {
+    } else if ([type isEqualToString:@"menu"]) {
+        UILabel *value = [[UILabel alloc] init];
+        value.text = [self menuValueLabel:row];
+        value.font = LAFont(UIFontTextStyleBody);
+        value.adjustsFontForContentSizeCategory = YES;
+        value.textColor = [UIColor secondaryLabelColor];
+        [value sizeToFit];
+        cell.accessoryView = value;
+        cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+    } else if ([type isEqualToString:@"info"]) {
         cell.selectionStyle = UITableViewCellSelectionStyleNone;
-    }
-    if ([row[@"action"] isEqualToString:@"lock"]) {
-        cell.textLabel.textColor = [UIColor systemRedColor];
-    } else {
-        cell.textLabel.textColor = [UIColor labelColor];
+    } else if ([type isEqualToString:@"action"]) {
+        cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+        if ([row[@"action"] isEqualToString:@"lock"]) {
+            cell.textLabel.textColor = [UIColor systemRedColor];
+            cell.accessoryType = UITableViewCellAccessoryNone;
+        }
     }
     return cell;
 }
-- (void)faceIDToggled:(UISwitch *)sw {
-    [LAStore sharedStore].faceIDEnabled = sw.on;
+
+- (void)switchToggled:(UISwitch *)sw {
+    NSString *key = objc_getAssociatedObject(sw, "laKey");
+    if ([key isEqualToString:@"faceID"]) {
+        [LAStore sharedStore].faceIDEnabled = sw.on;
+    } else if (key.length) {
+        [[LAAppSettings sharedSettings] setValue:@(sw.on) forKey:key];
+    }
 }
+
+- (void)showMenuForRow:(NSDictionary *)row {
+    UIAlertController *sheet = [UIAlertController
+        alertControllerWithTitle:row[@"title"] message:nil
+                  preferredStyle:UIAlertControllerStyleActionSheet];
+    id current = [[LAAppSettings sharedSettings] valueForKey:row[@"key"]];
+    __weak typeof(self) weakSelf = self;
+    for (NSArray *opt in row[@"options"]) {
+        NSString *title = [opt[0] isEqual:current]
+            ? [NSString stringWithFormat:@"✓ %@", opt[1]] : opt[1];
+        [sheet addAction:[UIAlertAction actionWithTitle:title
+                                                  style:UIAlertActionStyleDefault
+                                                handler:^(UIAlertAction *a) {
+            [[LAAppSettings sharedSettings] setValue:opt[0] forKey:row[@"key"]];
+            [weakSelf.table reloadData];
+        }]];
+    }
+    [sheet addAction:[UIAlertAction actionWithTitle:@"取消"
+                                              style:UIAlertActionStyleCancel handler:nil]];
+    sheet.popoverPresentationController.sourceView = self.table;
+    [self presentViewController:sheet animated:YES completion:nil];
+}
+
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
     [tableView deselectRowAtIndexPath:indexPath animated:YES];
     NSDictionary *row = self.sections[indexPath.section][@"rows"][indexPath.row];
+    if ([row[@"type"] isEqualToString:@"menu"]) {
+        [self showMenuForRow:row];
+        return;
+    }
     NSString *action = row[@"action"];
     if ([action isEqualToString:@"lock"]) {
         [self dismissViewControllerAnimated:YES completion:^{
@@ -148,7 +353,89 @@
         if (self.onChangePassword) self.onChangePassword();
     } else if ([action isEqualToString:@"decoy"]) {
         if (self.onSetDecoyPassword) self.onSetDecoyPassword();
+    } else if ([action isEqualToString:@"guide"]) {
+        [self.navigationController pushViewController:
+            [[LAGuideViewController alloc] init] animated:YES];
+    } else if ([action isEqualToString:@"backup"]) {
+        [self backupTapped];
+    } else if ([action isEqualToString:@"restore"]) {
+        [self restoreTapped];
     }
+}
+
+#pragma mark Backup / restore
+
+- (void)backupTapped {
+    NSDateFormatter *fmt = [[NSDateFormatter alloc] init];
+    fmt.dateFormat = @"yyyyMMdd-HHmm";
+    NSString *name = [NSString stringWithFormat:@"本地相册备份-%@.zip",
+                      [fmt stringFromDate:[NSDate date]]];
+    NSURL *url = [[NSURL fileURLWithPath:NSTemporaryDirectory()]
+        URLByAppendingPathComponent:name];
+    __weak typeof(self) weakSelf = self;
+    // Zipping a large library can take a while; keep the UI alive.
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSError *error = nil;
+        BOOL ok = [[LAStore sharedStore] exportBackupToURL:url error:&error];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (!ok) {
+                LAShowToast(weakSelf.view,
+                    [NSString stringWithFormat:@"备份失败：%@",
+                     error.localizedDescription ?: @"未知错误"]);
+                return;
+            }
+            UIActivityViewController *share = [[UIActivityViewController alloc]
+                initWithActivityItems:@[url] applicationActivities:nil];
+            share.popoverPresentationController.sourceView = weakSelf.table;
+            [weakSelf presentViewController:share animated:YES completion:nil];
+        });
+    });
+    LAShowToast(self.view, @"正在打包备份…");
+}
+
+- (void)restoreTapped {
+    UIDocumentPickerViewController *picker =
+        [[UIDocumentPickerViewController alloc]
+            initForOpeningContentTypes:@[UTTypeZIP] asCopy:YES];
+    picker.allowsMultipleSelection = NO;
+    picker.delegate = self;
+    [self presentViewController:picker animated:YES completion:nil];
+}
+
+- (void)documentPicker:(UIDocumentPickerViewController *)controller
+    didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
+    NSURL *url = urls.firstObject;
+    if (!url) return;
+    UIAlertController *alert = [UIAlertController
+        alertControllerWithTitle:@"从备份恢复？"
+                         message:@"将把备份里的相册和照片合并导入本地图库。已存在的同 id 记录会跳过，现有数据不会被覆盖或删除。备份不含私密相册密码，私密相册恢复后仍需用当前密码打开。"
+                  preferredStyle:UIAlertControllerStyleAlert];
+    __weak typeof(self) weakSelf = self;
+    [alert addAction:[UIAlertAction actionWithTitle:@"取消"
+                                              style:UIAlertActionStyleCancel handler:nil]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"恢复"
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(UIAlertAction *a) {
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            NSError *error = nil;
+            NSDictionary *result = [[LAStore sharedStore]
+                restoreBackupAtURL:url error:&error];
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (!result) {
+                    LAShowToast(weakSelf.view,
+                        [NSString stringWithFormat:@"恢复失败：%@",
+                         error.localizedDescription ?: @"未知错误"]);
+                    return;
+                }
+                LAShowToast(weakSelf.view,
+                    [NSString stringWithFormat:@"已恢复 %@ 项照片/视频、%@ 个相册（跳过 %@ 项已存在）",
+                     result[@"items"], result[@"albums"], result[@"skipped"]]);
+                [weakSelf rebuild];
+                [weakSelf.table reloadData];
+            });
+        });
+    }]];
+    [self presentViewController:alert animated:YES completion:nil];
 }
 
 @end

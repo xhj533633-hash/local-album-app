@@ -1,4 +1,6 @@
 #import "LAStore.h"
+#import "LAAppSettings.h"
+#import <zlib.h>
 #import <AVFoundation/AVFoundation.h>
 #import <CommonCrypto/CommonDigest.h>
 #import <ImageIO/ImageIO.h>
@@ -377,7 +379,13 @@ static NSDictionary *LAAppGroupDiagnostics(void) {
         @"lastUsedAt": @([[NSDate date] timeIntervalSince1970]),
     } mutableCopy];
     if (folderID) a[@"folderId"] = folderID;
-    [self.mutableAlbums addObject:a];
+    // Settings 一般·新建相册位置： top inserts at the head of the
+    // list (sidebar shows albums in stored order), default appends.
+    if ([LAAppSettings sharedSettings].newAlbumPosition == 1) {
+        [self.mutableAlbums insertObject:a atIndex:0];
+    } else {
+        [self.mutableAlbums addObject:a];
+    }
     [self save];
     return albumID;
 }
@@ -763,6 +771,269 @@ static NSDictionary *LAAppGroupDiagnostics(void) {
         if ([hash isEqualToString:self.security[@"decoyHash"]]) return LAUnlockDecoy;
     }
     return LAUnlockLocked;
+}
+
+
+#pragma mark - Storage breakdown & backup (Settings 数据）
+
+- (NSDictionary *)storageBreakdown {
+    unsigned long long photoBytes = 0, videoBytes = 0;
+    NSUInteger photos = 0, videos = 0;
+    for (NSDictionary *i in self.mutableItems) {
+        if ([i[@"kind"] isEqualToString:@"video"]) {
+            videos++;
+            videoBytes += [i[@"fileSize"] unsignedLongLongValue];
+        } else {
+            photos++;
+            photoBytes += [i[@"fileSize"] unsignedLongLongValue];
+        }
+    }
+    unsigned long long thumbBytes = 0;
+    NSFileManager *fm = [NSFileManager defaultManager];
+    for (NSString *name in [fm contentsOfDirectoryAtPath:self.thumbURL.path
+                                                   error:nil]) {
+        NSDictionary *attrs = [fm attributesOfItemAtPath:
+            [self.thumbURL.path stringByAppendingPathComponent:name] error:nil];
+        thumbBytes += [attrs[NSFileSize] unsignedLongLongValue];
+    }
+    return @{@"photoBytes": @(photoBytes), @"videoBytes": @(videoBytes),
+             @"thumbBytes": @(thumbBytes),
+             @"photos": @(photos), @"videos": @(videos)};
+}
+
+// Minimal ZIP writer/reader (stored entries on write; stored +
+// raw-deflate on read via zlib). No third-party
+// dependency, and backup files stay plain zips the user can inspect.
+static uint32_t LACRC32(NSData *data) {
+    static uint32_t table[256];
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        for (uint32_t n = 0; n < 256; n++) {
+            uint32_t c = n;
+            for (int k = 0; k < 8; k++)
+                c = (c & 1) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
+            table[n] = c;
+        }
+    });
+    uint32_t crc = 0xFFFFFFFFu;
+    const uint8_t *bytes = data.bytes;
+    for (NSUInteger i = 0; i < data.length; i++)
+        crc = table[(crc ^ bytes[i]) & 0xFF] ^ (crc >> 8);
+    return crc ^ 0xFFFFFFFFu;
+}
+static void LAAppend16(NSMutableData *d, uint16_t v) {
+    uint8_t b[2] = {v & 0xFF, (v >> 8) & 0xFF};
+    [d appendBytes:b length:2];
+}
+static void LAAppend32(NSMutableData *d, uint32_t v) {
+    uint8_t b[4] = {v & 0xFF, (v >> 8) & 0xFF, (v >> 16) & 0xFF, (v >> 24) & 0xFF};
+    [d appendBytes:b length:4];
+}
+static uint16_t LARead16(const uint8_t *p) { return p[0] | (p[1] << 8); }
+static uint32_t LARead32(const uint8_t *p) {
+    return p[0] | (p[1] << 8) | (p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+- (BOOL)exportBackupToURL:(NSURL *)url error:(NSError **)error {
+    // Sanitised metadata: albums/folders/items only. The security
+    // section (password hashes) is never exported.
+    NSDictionary *root = @{
+        @"version": @1,
+        @"albums": self.mutableAlbums ?: @[],
+        @"folders": self.mutableFolders ?: @[],
+        @"items": self.mutableItems ?: @[],
+    };
+    NSData *meta = [NSJSONSerialization dataWithJSONObject:root
+                                                   options:NSJSONWritingPrettyPrinted
+                                                     error:error];
+    if (!meta) return NO;
+    NSMutableArray<NSArray *> *entries = [NSMutableArray array]; // name, data
+    [entries addObject:@[@"library.json", meta]];
+    NSFileManager *fm = [NSFileManager defaultManager];
+    for (NSString *sub in @[@"Media", @"Thumbs"]) {
+        NSURL *dir = [self.baseURL URLByAppendingPathComponent:sub isDirectory:YES];
+        for (NSString *name in [fm contentsOfDirectoryAtPath:dir.path error:nil]) {
+            NSData *data = [NSData dataWithContentsOfURL:
+                [dir URLByAppendingPathComponent:name]];
+            if (data) [entries addObject:@[[NSString stringWithFormat:@"%@/%@", sub, name], data]];
+        }
+    }
+    NSMutableData *zip = [NSMutableData data];
+    NSMutableData *central = [NSMutableData data];
+    for (NSArray *entry in entries) {
+        NSData *nameData = [entry[0] dataUsingEncoding:NSUTF8StringEncoding];
+        NSData *data = entry[1];
+        uint32_t crc = LACRC32(data);
+        uint32_t offset = (uint32_t)zip.length;
+        LAAppend32(zip, 0x04034b50); LAAppend16(zip, 20); LAAppend16(zip, 0x0800);
+        LAAppend16(zip, 0); // stored
+        LAAppend16(zip, 0); LAAppend16(zip, 0x21); // time/date (1980-01-01)
+        LAAppend32(zip, crc);
+        LAAppend32(zip, (uint32_t)data.length);
+        LAAppend32(zip, (uint32_t)data.length);
+        LAAppend16(zip, (uint16_t)nameData.length); LAAppend16(zip, 0);
+        [zip appendData:nameData];
+        [zip appendData:data];
+
+        LAAppend32(central, 0x02014b50); LAAppend16(central, 20);
+        LAAppend16(central, 20); LAAppend16(central, 0x0800);
+        LAAppend16(central, 0); LAAppend16(central, 0); LAAppend16(central, 0x21);
+        LAAppend32(central, crc);
+        LAAppend32(central, (uint32_t)data.length);
+        LAAppend32(central, (uint32_t)data.length);
+        LAAppend16(central, (uint16_t)nameData.length);
+        LAAppend16(central, 0); LAAppend16(central, 0); LAAppend16(central, 0);
+        LAAppend16(central, 0); LAAppend32(central, 0);
+        LAAppend32(central, offset);
+        [central appendData:nameData];
+    }
+    uint32_t centralOffset = (uint32_t)zip.length;
+    [zip appendData:central];
+    LAAppend32(zip, 0x06054b50); LAAppend16(zip, 0); LAAppend16(zip, 0);
+    LAAppend16(zip, (uint16_t)entries.count);
+    LAAppend16(zip, (uint16_t)entries.count);
+    LAAppend32(zip, (uint32_t)central.length);
+    LAAppend32(zip, centralOffset);
+    LAAppend16(zip, 0);
+    return [zip writeToURL:url options:NSDataWritingAtomic error:error];
+}
+
+// Parse a zip into name -> data. Only stored/deflate entries;
+// anything else (or a malformed archive) returns nil.
+static NSDictionary<NSString *, NSData *> *LAUnzip(NSData *zip) {
+    if (zip.length < 22) return nil;
+    const uint8_t *bytes = zip.bytes;
+    NSInteger eocd = -1;
+    for (NSInteger i = (NSInteger)zip.length - 22; i >= 0; i--) {
+        if (LARead32(bytes + i) == 0x06054b50) { eocd = i; break; }
+    }
+    if (eocd < 0) return nil;
+    uint16_t count = LARead16(bytes + eocd + 10);
+    uint32_t pos = LARead32(bytes + eocd + 16);
+    NSMutableDictionary *out = [NSMutableDictionary dictionary];
+    for (uint16_t n = 0; n < count; n++) {
+        if (pos + 46 > zip.length || LARead32(bytes + pos) != 0x02014b50)
+            return nil;
+        uint16_t method = LARead16(bytes + pos + 10);
+        uint32_t compSize = LARead32(bytes + pos + 20);
+        uint32_t rawSize = LARead32(bytes + pos + 24);
+        uint16_t nameLen = LARead16(bytes + pos + 28);
+        uint16_t extraLen = LARead16(bytes + pos + 30);
+        uint16_t commentLen = LARead16(bytes + pos + 32);
+        uint32_t localOffset = LARead32(bytes + pos + 42);
+        if (pos + 46 + nameLen > zip.length) return nil;
+        NSString *name = [[NSString alloc]
+            initWithBytes:bytes + pos + 46 length:nameLen
+                 encoding:NSUTF8StringEncoding];
+        pos += 46 + nameLen + extraLen + commentLen;
+        if (!name.length || [name hasSuffix:@"/"]) continue;
+        // Local header: skip its own name/extra to reach the data.
+        if (localOffset + 30 > zip.length ||
+            LARead32(bytes + localOffset) != 0x04034b50) return nil;
+        uint16_t lName = LARead16(bytes + localOffset + 26);
+        uint16_t lExtra = LARead16(bytes + localOffset + 28);
+        uint32_t dataPos = localOffset + 30 + lName + lExtra;
+        if (dataPos + compSize > zip.length) return nil;
+        NSData *raw = nil;
+        if (method == 0) {
+            raw = [NSData dataWithBytes:bytes + dataPos length:compSize];
+        } else if (method == 8) {
+            // Raw deflate via zlib (zip entries carry no zlib header).
+            NSMutableData *buf = [NSMutableData dataWithLength:rawSize];
+            z_stream stream = {0};
+            stream.next_in = (Bytef *)(bytes + dataPos);
+            stream.avail_in = compSize;
+            stream.next_out = buf.mutableBytes;
+            stream.avail_out = rawSize;
+            if (inflateInit2(&stream, -MAX_WBITS) != Z_OK) return nil;
+            int rc = inflate(&stream, Z_FINISH);
+            inflateEnd(&stream);
+            if (rc != Z_STREAM_END || stream.total_out != rawSize) return nil;
+            raw = buf;
+        } else {
+            return nil;
+        }
+        out[name] = raw;
+    }
+    return out;
+}
+
+- (NSDictionary *)restoreBackupAtURL:(NSURL *)url error:(NSError **)error {
+    BOOL scoped = [url startAccessingSecurityScopedResource];
+    NSData *zipData = [NSData dataWithContentsOfURL:url];
+    if (scoped) [url stopAccessingSecurityScopedResource];
+    NSDictionary<NSString *, NSData *> *files = zipData ? LAUnzip(zipData) : nil;
+    NSData *metaData = files[@"library.json"];
+    NSDictionary *root = metaData
+        ? [NSJSONSerialization JSONObjectWithData:metaData options:0 error:nil]
+        : nil;
+    if (![root isKindOfClass:[NSDictionary class]]) {
+        if (error) *error = [NSError errorWithDomain:@"LAStore" code:1
+            userInfo:@{NSLocalizedDescriptionKey: @"不是有效的本地相册备份文件"}];
+        return nil;
+    }
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSUInteger addedAlbums = 0, addedFolders = 0, addedItems = 0, skipped = 0;
+
+    NSMutableSet *folderIDs = [NSMutableSet set];
+    for (NSDictionary *f in self.mutableFolders) [folderIDs addObject:f[@"id"]];
+    for (NSDictionary *f in [self mutableCopies:root[@"folders"]]) {
+        if (![f[@"id"] length] || [folderIDs containsObject:f[@"id"]]) { skipped++; continue; }
+        [self.mutableFolders addObject:[f mutableCopy]];
+        [folderIDs addObject:f[@"id"]];
+        addedFolders++;
+    }
+    NSMutableSet *albumIDs = [NSMutableSet set];
+    for (NSDictionary *a in self.mutableAlbums) [albumIDs addObject:a[@"id"]];
+    for (NSDictionary *a in [self mutableCopies:root[@"albums"]]) {
+        if (![a[@"id"] length] || [albumIDs containsObject:a[@"id"]]) { skipped++; continue; }
+        NSMutableDictionary *album = [a mutableCopy];
+        if ([album[@"folderId"] length] &&
+            ![folderIDs containsObject:album[@"folderId"]]) {
+            [album removeObjectForKey:@"folderId"];
+        }
+        [self.mutableAlbums addObject:album];
+        [albumIDs addObject:album[@"id"]];
+        addedAlbums++;
+    }
+    NSMutableSet *itemIDs = [NSMutableSet set];
+    for (NSDictionary *i in self.mutableItems) [itemIDs addObject:i[@"id"]];
+    for (NSDictionary *i in [self mutableCopies:root[@"items"]]) {
+        NSString *itemID = i[@"id"];
+        NSString *fileName = [i[@"fileName"] lastPathComponent];
+        if (!itemID.length || !fileName.length ||
+            [itemIDs containsObject:itemID]) { skipped++; continue; }
+        NSData *media = files[[NSString stringWithFormat:@"Media/%@", fileName]];
+        if (!media) { skipped++; continue; } // record without its file
+        NSMutableDictionary *item = [i mutableCopy];
+        item[@"fileName"] = fileName;
+        NSString *albumID = item[@"albumId"] ?: @"";
+        if (albumID.length && ![albumIDs containsObject:albumID]) {
+            // Album record missing from both sides: park in 未分类
+            // rather than dropping the photo.
+            item[@"albumId"] = @"";
+        }
+        NSURL *dest = [self.mediaURL URLByAppendingPathComponent:fileName];
+        if (![fm fileExistsAtPath:dest.path] &&
+            ![media writeToURL:dest atomically:YES]) { skipped++; continue; }
+        NSString *thumbName = [i[@"thumbName"] lastPathComponent];
+        NSData *thumb = thumbName.length
+            ? files[[NSString stringWithFormat:@"Thumbs/%@", thumbName]] : nil;
+        if (thumb) {
+            item[@"thumbName"] = thumbName;
+            NSURL *tdest = [self.thumbURL URLByAppendingPathComponent:thumbName];
+            if (![fm fileExistsAtPath:tdest.path])
+                [thumb writeToURL:tdest atomically:YES];
+        } else {
+            item[@"thumbName"] = [itemID stringByAppendingPathExtension:@"jpg"];
+        }
+        [self.mutableItems addObject:item];
+        [itemIDs addObject:itemID];
+        addedItems++;
+    }
+    [self save];
+    return @{@"albums": @(addedAlbums), @"folders": @(addedFolders),
+             @"items": @(addedItems), @"skipped": @(skipped)};
 }
 
 @end

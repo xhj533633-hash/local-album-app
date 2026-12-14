@@ -53,11 +53,13 @@ CFLAGS=(
   -O2
   -Wno-deprecated-declarations
 )
+# zlib for backup zip restore (raw deflate entries)
+LDFLAGS=(-lz)
 
-SHARED_SOURCES=(LAStore.m LAUI.m LAPicker.m)
+SHARED_SOURCES=(LAStore.m LAUI.m LAPicker.m LAAppSettings.m)
 
 echo "=== Building main app ==="
-"$CLANG" "${CFLAGS[@]}" "${FRAMEWORKS[@]}" \
+"$CLANG" "${CFLAGS[@]}" "${FRAMEWORKS[@]}" "${LDFLAGS[@]}" \
   main.m AppDelegate.m RootViewController.m LAViewer.m LASettings.m \
   "${SHARED_SOURCES[@]}" \
   -o "$APP/LocalAlbum"
@@ -65,7 +67,7 @@ echo "=== Building main app ==="
 echo "=== Building share extension ==="
 "$CLANG" "${CFLAGS[@]}" -fapplication-extension \
   -Wl,-e,_NSExtensionMain \
-  "${FRAMEWORKS[@]}" \
+  "${FRAMEWORKS[@]}" "${LDFLAGS[@]}" \
   ShareExtension/ShareViewController.m "${SHARED_SOURCES[@]}" \
   -o "$APPEX/LocalAlbumShare"
 

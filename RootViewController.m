@@ -4,6 +4,7 @@
 #import "LAPicker.h"
 #import "LAViewer.h"
 #import "LASettings.h"
+#import "LAAppSettings.h"
 #import <PhotosUI/PhotosUI.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import <LocalAuthentication/LocalAuthentication.h>
@@ -107,11 +108,14 @@
         }];
     }
     BOOL isVideo = [item[@"kind"] isEqualToString:@"video"];
+    LAAppSettings *settings = [LAAppSettings sharedSettings];
+    self.sizeLabel.hidden = !settings.badgeFileSize;
     self.sizeLabel.text = LAFormatBytes([item[@"fileSize"] longLongValue]);
-    self.durationLabel.hidden = !isVideo;
+    self.durationLabel.hidden = !isVideo || !settings.badgeDuration;
     self.playBadge.hidden = !isVideo;
     if (isVideo) self.durationLabel.text = LAFormatDuration([item[@"duration"] doubleValue]);
-    self.favBadge.hidden = ![item[@"favorite"] boolValue] || selecting;
+    self.favBadge.hidden = ![item[@"favorite"] boolValue] || selecting ||
+        !settings.badgeFavorite;
     self.checkBadge.hidden = !selecting;
     if (selecting) {
         self.checkBadge.image = LASymbolImage(
@@ -253,6 +257,8 @@
 @property (nonatomic, assign) CGPoint dragTouchInView;
 @property (nonatomic, strong, nullable) CADisplayLink *autoScrollLink;
 @property (nonatomic, strong) UISelectionFeedbackGenerator *selectionFeedback;
+@property (nonatomic, assign) NSTimeInterval backgroundedAt;
+@property (nonatomic, assign) BOOL applyingLocalChange;
 @end
 
 @implementation RootViewController
@@ -268,10 +274,18 @@
     self.expandedFolders = [NSMutableSet set];
     self.collapsedSections = [NSMutableSet set];
     self.unlockMode = LAUnlockLocked;
-    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
-    self.columns = [defaults integerForKey:@"la_columns"] ?: 3;
-    self.columns = MAX(2, MIN(6, self.columns));
-    self.sortKey = [defaults stringForKey:@"la_sort"] ?: @"dateDesc";
+    LAAppSettings *settings = [LAAppSettings sharedSettings];
+    self.columns = settings.columns;
+    self.sortKey = settings.sortKey;
+    // Settings 一般·启动目的地： last album when it still exists and
+    // is not private (private stays locked at launch, so landing
+    // there would leak its name/grid before unlock).
+    if (settings.launchDestination == 1 && settings.lastAlbumID.length) {
+        NSDictionary *album = [[LAStore sharedStore] albumWithID:settings.lastAlbumID];
+        if (album && ![album[@"private"] boolValue]) {
+            self.scope = @{@"type": @"album", @"albumId": settings.lastAlbumID};
+        }
+    }
 
     [self buildTopBar];
     [self buildGrid];
@@ -285,6 +299,14 @@
     [[NSNotificationCenter defaultCenter] addObserver:self
                                              selector:@selector(appDidEnterBackground)
                                                  name:UIApplicationDidEnterBackgroundNotification
+                                               object:nil];
+    [[NSNotificationCenter defaultCenter] addObserver:self
+                                             selector:@selector(appWillEnterForeground)
+                                                 name:UIApplicationWillEnterForegroundNotification
+                                               object:nil];
+    [[NSNotificationCenter defaultCenter] addObserver:self
+                                             selector:@selector(settingsChanged)
+                                                 name:LAAppSettingsDidChangeNotification
                                                object:nil];
     [self reloadAll];
 }
@@ -307,10 +329,33 @@
 }
 
 - (void)appDidEnterBackground {
-    // Auto-lock private albums whenever the app leaves the foreground.
-    if (self.unlockMode != LAUnlockLocked) {
+    // Settings 安全·自动锁定： immediate (default) locks now; timed
+    //档位 lock on return once the interval has elapsed; never
+    // leaves the manual red lock as the only way.
+    self.backgroundedAt = [[NSDate date] timeIntervalSince1970];
+    if ([LAAppSettings sharedSettings].autoLockInterval == 0 &&
+        self.unlockMode != LAUnlockLocked) {
         [self lockNow];
     }
+}
+- (void)appWillEnterForeground {
+    NSTimeInterval interval = [LAAppSettings sharedSettings].autoLockInterval;
+    if (interval > 0 && self.unlockMode != LAUnlockLocked &&
+        self.backgroundedAt > 0 &&
+        [[NSDate date] timeIntervalSince1970] - self.backgroundedAt >= interval) {
+        [self lockNow];
+    }
+    self.backgroundedAt = 0;
+}
+- (void)settingsChanged {
+    if (self.applyingLocalChange) return; // pinch/menu already applied it
+    LAAppSettings *settings = [LAAppSettings sharedSettings];
+    self.columns = settings.columns;
+    self.sortKey = settings.sortKey;
+    [settings applyAppearanceToWindow:self.view.window];
+    [self applyGridSpacing];
+    [self.collection.collectionViewLayout invalidateLayout];
+    [self reloadAll];
 }
 
 #pragma mark Layout
@@ -476,7 +521,9 @@
         UIAction *action = [UIAction actionWithTitle:opt[1] image:nil identifier:nil
                                              handler:^(UIAction *a) {
             weakSelf.sortKey = key;
-            [[NSUserDefaults standardUserDefaults] setObject:key forKey:@"la_sort"];
+            weakSelf.applyingLocalChange = YES;
+            [LAAppSettings sharedSettings].sortKey = key;
+            weakSelf.applyingLocalChange = NO;
             [weakSelf reloadGrid];
             [weakSelf refreshTopBar];
         }];
@@ -489,7 +536,9 @@
                                                image:nil identifier:nil
                                              handler:^(UIAction *a) {
             weakSelf.columns = c;
-            [[NSUserDefaults standardUserDefaults] setInteger:c forKey:@"la_columns"];
+            weakSelf.applyingLocalChange = YES;
+            [LAAppSettings sharedSettings].columns = c;
+            weakSelf.applyingLocalChange = NO;
             [weakSelf.collection.collectionViewLayout invalidateLayout];
             [weakSelf refreshTopBar];
         }];
@@ -552,15 +601,13 @@
 
 - (void)buildGrid {
     UICollectionViewFlowLayout *layout = [[UICollectionViewFlowLayout alloc] init];
-    layout.minimumLineSpacing = 8;
-    layout.minimumInteritemSpacing = 8;
-    layout.sectionInset = UIEdgeInsetsMake(4, 12, 12, 12);
     self.collection = [[UICollectionView alloc] initWithFrame:CGRectZero
                                          collectionViewLayout:layout];
     self.collection.dataSource = self;
     self.collection.delegate = self;
     self.collection.backgroundColor = [UIColor secondarySystemBackgroundColor];
     self.collection.alwaysBounceVertical = YES;
+    [self applyGridSpacing];
     [self.collection registerClass:[LAGridCell class] forCellWithReuseIdentifier:@"cell"];
     [self.view addSubview:self.collection];
 
@@ -590,6 +637,16 @@
     [self.view addSubview:self.emptyLabel];
 }
 
+- (void)applyGridSpacing {
+    // Settings 缩略图·间距： 紧 2/4, 中 8/12 (pre-1.6), 宽 16/16.
+    LAAppSettings *settings = [LAAppSettings sharedSettings];
+    UICollectionViewFlowLayout *layout =
+        (UICollectionViewFlowLayout *)self.collection.collectionViewLayout;
+    layout.minimumLineSpacing = settings.gridSpacingPoints;
+    layout.minimumInteritemSpacing = settings.gridSpacingPoints;
+    CGFloat inset = settings.gridInsetPoints;
+    layout.sectionInset = UIEdgeInsetsMake(4, inset, 12, inset);
+}
 - (void)pinched:(UIPinchGestureRecognizer *)pinch {
     if (pinch.state != UIGestureRecognizerStateChanged) return;
     if (pinch.scale > 1.25 && self.columns > 2) {
@@ -601,7 +658,9 @@
     } else {
         return;
     }
-    [[NSUserDefaults standardUserDefaults] setInteger:self.columns forKey:@"la_columns"];
+    self.applyingLocalChange = YES;
+    [LAAppSettings sharedSettings].columns = self.columns; // pinch writes back
+    self.applyingLocalChange = NO;
     [UIView animateWithDuration:0.25 animations:^{
         [self.collection.collectionViewLayout invalidateLayout];
         [self.collection layoutIfNeeded];
@@ -731,7 +790,9 @@
 - (CGSize)collectionView:(UICollectionView *)collectionView
                   layout:(UICollectionViewLayout *)layout
   sizeForItemAtIndexPath:(NSIndexPath *)indexPath {
-    CGFloat spacing = 24 + 8 * (self.columns - 1);
+    LAAppSettings *settings = [LAAppSettings sharedSettings];
+    CGFloat spacing = settings.gridInsetPoints * 2 +
+        settings.gridSpacingPoints * (self.columns - 1);
     CGFloat side = floor((collectionView.bounds.size.width - spacing) / self.columns);
     return CGSizeMake(side, side);
 }
@@ -829,7 +890,28 @@
 }
 
 - (void)switchToScope:(NSDictionary *)scope {
+    // Settings 安全·离开私密相册自动锁： leaving a private album
+    // for anything that is not a private album locks immediately.
+    if ([LAAppSettings sharedSettings].lockOnLeavePrivate &&
+        self.unlockMode != LAUnlockLocked &&
+        [self.scope[@"type"] isEqualToString:@"album"]) {
+        NSDictionary *from = [[LAStore sharedStore] albumWithID:self.scope[@"albumId"]];
+        NSDictionary *to = [scope[@"type"] isEqualToString:@"album"]
+            ? [[LAStore sharedStore] albumWithID:scope[@"albumId"]] : nil;
+        if ([from[@"private"] boolValue] && ![to[@"private"] boolValue]) {
+            _scope = scope;
+            [self lockNow]; // also reloads; scope is non-private now
+            if (self.selecting) [self setSelecting:NO];
+            [self refreshTopBar];
+            [self rebuildSidebar];
+            [self.sidebarTable reloadData];
+            return;
+        }
+    }
     _scope = scope;
+    if ([scope[@"type"] isEqualToString:@"album"]) {
+        [LAAppSettings sharedSettings].lastAlbumID = scope[@"albumId"];
+    }
     if (self.selecting) [self setSelecting:NO];
     [self reloadGrid];
     [self refreshTopBar];
@@ -989,6 +1071,14 @@
 }
 - (void)deleteTapped {
     BOOL trash = [self.scope[@"type"] isEqualToString:@"trash"];
+    // Settings 一般·删除前确认 off: straight to 最近删除 (still
+    // recoverable). Permanent delete always confirms.
+    if (!trash && ![LAAppSettings sharedSettings].confirmDelete) {
+        [[LAStore sharedStore] trashItemIDs:[self selectedArray]];
+        [self setSelecting:NO];
+        LAShowToast(self.view, @"已移到最近删除");
+        return;
+    }
     NSUInteger n = self.selectedIDs.count;
     UIAlertController *alert = [UIAlertController
         alertControllerWithTitle:trash ? [NSString stringWithFormat:@"永久删除 %lu 项？", (unsigned long)n]
@@ -1131,6 +1221,24 @@
     edge.edges = UIRectEdgeLeft;
     edge.delegate = self;
     [self.view addGestureRecognizer:edge];
+
+    // Triple-tap the sidebar toggles the private section (doc
+    // 4.6): hide it for discretion, triple-tap again to bring it
+    // back. Touches still reach the rows underneath.
+    UITapGestureRecognizer *tripleTap =
+        [[UITapGestureRecognizer alloc] initWithTarget:self
+                                                action:@selector(sidebarTripleTapped)];
+    tripleTap.numberOfTapsRequired = 3;
+    tripleTap.cancelsTouchesInView = NO;
+    [panel addGestureRecognizer:tripleTap];
+}
+- (void)sidebarTripleTapped {
+    LAAppSettings *settings = [LAAppSettings sharedSettings];
+    settings.showPrivateSection = !settings.showPrivateSection;
+    [self rebuildSidebar];
+    [self.sidebarTable reloadData];
+    LAShowToast(self.view, settings.showPrivateSection
+        ? @"私密相册分区已显示" : @"私密相册分区已隐藏（三击侧边栏恢复）");
 }
 
 - (void)layoutSidebar {
@@ -1249,6 +1357,13 @@
 - (NSArray<NSDictionary *> *)rowsForAlbums:(NSArray<NSDictionary *> *)albums
                                    folders:(NSArray<NSDictionary *> *)folders {
     NSMutableArray *rows = [NSMutableArray array];
+    if (![LAAppSettings sharedSettings].showFolders) {
+        // Settings 侧边栏·显示文件夹 off: folder rows disappear and
+        // their albums surface at top level, nothing unreachable.
+        for (NSDictionary *album in albums)
+            [rows addObject:[self rowForAlbum:album indent:NO]];
+        return rows;
+    }
     for (NSDictionary *folder in folders) {
         [rows addObject:@{@"kind": @"folder", @"id": folder[@"id"],
                           @"name": folder[@"name"],
@@ -1270,16 +1385,23 @@
 - (void)rebuildSidebar {
     LAStore *store = [LAStore sharedStore];
     NSMutableArray *sections = [NSMutableArray array];
-    [sections addObject:@{@"title": @"本地图库", @"key": @"library", @"rows": @[
+    LAAppSettings *settings = [LAAppSettings sharedSettings];
+    NSMutableArray *libraryRows = [NSMutableArray arrayWithArray:@[
         @{@"kind": @"scope", @"scopeType": @"all", @"name": @"所有照片",
           @"symbol": @"photo.on.rectangle"},
         @{@"kind": @"scope", @"scopeType": @"uncategorized", @"name": @"未分类",
           @"symbol": @"rectangle.stack.badge.minus"},
         @{@"kind": @"scope", @"scopeType": @"favorites", @"name": @"收藏夹",
           @"symbol": @"heart"},
-        @{@"kind": @"scope", @"scopeType": @"trash", @"name": @"最近删除",
-          @"symbol": @"trash"},
-    ]}];
+    ]];
+    if (settings.showTrash) {
+        // Settings 资料库·显示最近删除 off hides the entry only;
+        // trashed data is retained.
+        [libraryRows addObject:@{@"kind": @"scope", @"scopeType": @"trash",
+                                 @"name": @"最近删除", @"symbol": @"trash"}];
+    }
+    [sections addObject:@{@"title": @"本地图库", @"key": @"library",
+                          @"rows": libraryRows}];
 
     NSArray *normalAlbums = [store albumsPrivate:NO space:@"real"];
     NSArray *normalFolders = [store foldersPrivate:NO space:@"real"];
@@ -1297,10 +1419,15 @@
     if (pinned.count) [sections addObject:@{@"title": @"固定", @"key": @"pinned",
                                             @"rows": pinned}];
 
-    [sections addObject:@{@"title": @"本地相册", @"key": @"local",
-                          @"rows": [self rowsForAlbums:normalAlbums folders:normalFolders]}];
+    if (settings.showLocalSection) {
+        [sections addObject:@{@"title": @"本地相册", @"key": @"local",
+                              @"rows": [self rowsForAlbums:normalAlbums
+                                                   folders:normalFolders]}];
+    }
 
-    if (self.unlockMode == LAUnlockLocked) {
+    if (!settings.showPrivateSection) {
+        // Hidden (settings or triple-tap): no private entry at all.
+    } else if (self.unlockMode == LAUnlockLocked) {
         [sections addObject:@{@"title": @"私密相册", @"key": @"private", @"rows": @[
             @{@"kind": @"lockedPrivate", @"name": @"私密相册（已锁定）"},
         ]}];

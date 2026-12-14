@@ -1,6 +1,7 @@
 #import "LAViewer.h"
 #import "LAUI.h"
 #import "LAPicker.h"
+#import "LAAppSettings.h"
 #import <AVFoundation/AVFoundation.h>
 #import <Photos/Photos.h>
 
@@ -87,6 +88,7 @@
 
 - (void)singleTapped { if (self.onTap) self.onTap(); }
 - (void)doubleTapped:(UITapGestureRecognizer *)tap {
+    if (![LAAppSettings sharedSettings].doubleTapZoom) return;
     if (self.scrollView.zoomScale > 1.01) {
         [self.scrollView setZoomScale:1.0 animated:YES];
     } else {
@@ -459,6 +461,7 @@
 
 - (BOOL)gestureRecognizerShouldBegin:(UIGestureRecognizer *)gesture {
     if (gesture != self.dismissPan) return YES;
+    if (![LAAppSettings sharedSettings].swipeDownDismiss) return NO;
     LAViewerCell *cell = [self currentCell];
     if (cell && cell.zoomScale > 1.01) return NO; // zoomed: pan the image
     CGPoint v = [self.dismissPan velocityInView:self.view];
@@ -551,10 +554,19 @@
     self.albumBadgeButton.frame = self.albumBadge.bounds;
     CGFloat bottomY = b.size.height - safe.bottom - 56;
     self.bottomBar.frame = CGRectMake(12, bottomY, b.size.width - 24, 52);
-    self.filmStrip.frame = CGRectMake(0, bottomY - 64, b.size.width, 56);
-    CGFloat filmInset = MAX(0, (b.size.width - 44) / 2);
+    // Settings 查看器·胶片条尺寸： 44/56/72 item side.
+    CGFloat filmSide = [LAAppSettings sharedSettings].filmstripItemSide;
+    UICollectionViewFlowLayout *filmLayout =
+        (UICollectionViewFlowLayout *)self.filmStrip.collectionViewLayout;
+    if (filmLayout.itemSize.width != filmSide) {
+        filmLayout.itemSize = CGSizeMake(filmSide, filmSide);
+        [filmLayout invalidateLayout];
+    }
+    CGFloat filmH = filmSide + 12;
+    self.filmStrip.frame = CGRectMake(0, bottomY - filmH - 8, b.size.width, filmH);
+    CGFloat filmInset = MAX(0, (b.size.width - filmSide) / 2);
     self.filmStrip.contentInset = UIEdgeInsetsMake(0, filmInset, 0, filmInset);
-    self.albumBar.frame = CGRectMake(12, bottomY - 140, b.size.width - 24, 68);
+    self.albumBar.frame = CGRectMake(12, bottomY - filmH - 84, b.size.width - 24, 68);
     self.albumScroll.frame = self.albumBar.bounds;
     [self layoutBarButtons];
 }
@@ -562,9 +574,12 @@
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
     self.collection.transform = CGAffineTransformIdentity;
-    _chromeHidden = NO;
-    self.view.backgroundColor = [UIColor systemBackgroundColor];
-    for (UIView *v in [self chromeViews]) v.alpha = 1;
+    // Settings 查看器·打开默认沉浸： straight to black, HUD hidden.
+    _chromeHidden = [LAAppSettings sharedSettings].defaultImmersive;
+    self.view.backgroundColor = [self backdropColor];
+    for (UIView *v in [self chromeViews]) v.alpha = _chromeHidden ? 0 : 1;
+    self.albumBadge.hidden = ![LAAppSettings sharedSettings].showAlbumBadge;
+    [self setNeedsStatusBarAppearanceUpdate];
     self.dismissStartRect = CGRectZero;
     self.dismissBackdropAlpha = 0;
     [self.collection reloadData];
@@ -750,6 +765,7 @@
     self.titleLabel.text = LAFormatDate([item[@"createdAt"] doubleValue]);
     self.subtitleLabel.text = [NSString stringWithFormat:@"%ld / %lu",
         (long)(self.index + 1), (unsigned long)self.items.count];
+    self.albumBadge.hidden = ![LAAppSettings sharedSettings].showAlbumBadge;
     [self.albumBadgeButton setTitle:
         [NSString stringWithFormat:@"▸ %@", album[@"name"] ?: @"未分类"]
                            forState:UIControlStateNormal];
@@ -968,6 +984,23 @@
     NSDictionary *item = self.currentItem;
     if (!item) return;
     BOOL trashed = [item[@"deletedAt"] doubleValue] > 0;
+    if (!trashed && ![LAAppSettings sharedSettings].confirmDelete) {
+        // Settings 一般·删除前确认 off: straight to 最近删除.
+        // Permanent delete below always confirms.
+        [[LAStore sharedStore] trashItemIDs:@[item[@"id"]]];
+        [self.items removeObjectAtIndex:self.index];
+        if (self.onChange) self.onChange();
+        if (!self.items.count) { [self closeTapped]; return; }
+        self.index = MIN(self.index, (NSInteger)self.items.count - 1);
+        [self.collection reloadData];
+        [self.collection layoutIfNeeded];
+        [self.collection setContentOffset:
+            CGPointMake(self.index * self.view.bounds.size.width, 0)
+                                 animated:NO];
+        [self refreshChrome];
+        LAShowToast(self.view, @"已移到最近删除");
+        return;
+    }
     UIAlertController *alert = [UIAlertController
         alertControllerWithTitle:trashed ? @"永久删除这项？" : @"移到最近删除？"
                          message:trashed ? @"文件将被永久删除，无法恢复。"

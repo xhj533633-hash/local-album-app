@@ -117,6 +117,20 @@ extern NSString * const LAUncategorizedAlbumID; // legacy v1 pseudo-id, migratio
 - (void)setItemID:(NSString *)itemID note:(NSString *)note;
 
 - (unsigned long long)totalMediaBytes;
+// Storage breakdown for Settings 数据： photoBytes/videoBytes are the
+// recorded original sizes by kind, thumbBytes is the on-disk
+// thumbnail cache, counts by kind.
+- (NSDictionary *)storageBreakdown;
+
+// Backup / restore (Settings 数据）. Export writes a zip holding a
+// sanitised library.json (albums/folders/items, NO security section
+// — password hashes never leave the device), Media/ originals and
+// Thumbs/. Restore merges: records whose id already exists are
+// skipped, existing data is never overwritten or deleted.
+- (BOOL)exportBackupToURL:(NSURL *)url error:(NSError **)error;
+// Returns @{albums, folders, items, skipped} counts, or nil on error.
+- (nullable NSDictionary *)restoreBackupAtURL:(NSURL *)url
+                                        error:(NSError **)error;
 
 // Security. Passwords are stored as salted SHA-256, never in plain text.
 @property (nonatomic, readonly) BOOL hasPassword;

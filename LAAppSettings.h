@@ -1,0 +1,59 @@
+#import <Foundation/Foundation.h>
+#import <UIKit/UIKit.h>
+
+NS_ASSUME_NONNULL_BEGIN
+
+// Unified settings model (handoff doc 4.6). Every value is persisted
+// in the App Group shared defaults suite (standard defaults when the
+// group is unavailable) so the share extension reads the same values
+// as the main app. Defaults reproduce the pre-1.6 behaviour exactly,
+// so upgrading changes nothing until the user touches a switch.
+extern NSString * const LAAppSettingsDidChangeNotification;
+
+@interface LAAppSettings : NSObject
++ (instancetype)sharedSettings;
+
+// 缩略图
+@property (nonatomic, assign) NSInteger columns;        // 2..6, default 3
+@property (nonatomic, copy) NSString *sortKey;          // dateDesc/dateAsc/name/size
+@property (nonatomic, assign) NSInteger gridSpacing;    // 0 紧 1 中(default) 2 宽
+@property (nonatomic, assign) BOOL badgeFileSize;       // default YES
+@property (nonatomic, assign) BOOL badgeDuration;       // default YES
+@property (nonatomic, assign) BOOL badgeFavorite;       // default YES
+
+// 查看器
+@property (nonatomic, assign) NSInteger filmstripSize;  // 0 默认 1 大 2 超大
+@property (nonatomic, assign) BOOL swipeDownDismiss;    // default YES
+@property (nonatomic, assign) BOOL doubleTapZoom;       // default YES
+@property (nonatomic, assign) BOOL defaultImmersive;    // default NO
+@property (nonatomic, assign) BOOL showAlbumBadge;      // default YES
+
+// 侧边栏
+@property (nonatomic, assign) BOOL showLocalSection;    // default YES
+@property (nonatomic, assign) BOOL showPrivateSection;  // default YES (triple-tap toggles)
+@property (nonatomic, assign) BOOL showFolders;         // default YES
+
+// 一般
+@property (nonatomic, assign) NSInteger appearance;     // 0 跟随系统 1 浅色 2 深色
+@property (nonatomic, assign) NSInteger launchDestination; // 0 所有照片 1 上次相册
+@property (nonatomic, assign) NSInteger newAlbumPosition;  // 0 末尾(default) 1 顶部
+@property (nonatomic, assign) BOOL confirmDelete;       // default YES
+@property (nonatomic, copy, nullable) NSString *lastAlbumID; // for launch destination
+
+// 资料库
+@property (nonatomic, assign) BOOL showTrash;           // default YES
+
+// 安全
+@property (nonatomic, assign) NSInteger autoLock;       // 0 立即(default) 1 一分钟 2 五分钟 3 不自动锁
+@property (nonatomic, assign) BOOL lockOnLeavePrivate;  // default NO
+
+// Derived values
+- (CGFloat)gridSpacingPoints;   // inter-item spacing for the档位
+- (CGFloat)gridInsetPoints;     // section side inset for the档位
+- (CGFloat)filmstripItemSide;   // 44 / 56 / 72
+- (NSTimeInterval)autoLockInterval; // seconds, -1 = never
+- (void)applyAppearanceToWindow:(nullable UIWindow *)window;
+
+@end
+
+NS_ASSUME_NONNULL_END
