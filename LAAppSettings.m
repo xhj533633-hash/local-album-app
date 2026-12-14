@@ -150,6 +150,30 @@ NSString * const LAAppSettingsDidChangeNotification = @"LAAppSettingsDidChange";
 - (void)setSwipeDownDismiss:(BOOL)v { [self setBool:v forKey:@"la_swipe_dismiss"]; }
 - (BOOL)swipeDeleteNeedsConfirm { return [self boolForKey:@"la_swipe_delete_confirm" default:YES]; }
 - (void)setSwipeDeleteNeedsConfirm:(BOOL)v { [self setBool:v forKey:@"la_swipe_delete_confirm"]; }
+- (BOOL)gridTitleBar { return [self boolForKey:@"la_grid_titlebar" default:YES]; }
+- (void)setGridTitleBar:(BOOL)v { [self setBool:v forKey:@"la_grid_titlebar"]; }
+- (NSInteger)thumbCorner { return [self intForKey:@"la_thumb_corner" default:1]; }
+- (void)setThumbCorner:(NSInteger)v { [self setInt:v forKey:@"la_thumb_corner"]; }
+- (BOOL)rememberScroll { return [self boolForKey:@"la_remember_scroll" default:NO]; }
+- (void)setRememberScroll:(BOOL)v { [self setBool:v forKey:@"la_remember_scroll"]; }
+- (BOOL)doubleTapExitSelect { return [self boolForKey:@"la_dt_exit_select" default:YES]; }
+- (void)setDoubleTapExitSelect:(BOOL)v { [self setBool:v forKey:@"la_dt_exit_select"]; }
+- (NSInteger)viewerBackground { return [self intForKey:@"la_viewer_bg" default:0]; }
+- (void)setViewerBackground:(NSInteger)v { [self setInt:v forKey:@"la_viewer_bg"]; }
+- (BOOL)showFilmstrip { return [self boolForKey:@"la_show_filmstrip" default:YES]; }
+- (void)setShowFilmstrip:(BOOL)v { [self setBool:v forKey:@"la_show_filmstrip"]; }
+- (BOOL)pinchClose { return [self boolForKey:@"la_pinch_close" default:YES]; }
+- (void)setPinchClose:(BOOL)v { [self setBool:v forKey:@"la_pinch_close"]; }
+- (BOOL)autoPlayVideo { return [self boolForKey:@"la_autoplay_video" default:NO]; }
+- (void)setAutoPlayVideo:(BOOL)v { [self setBool:v forKey:@"la_autoplay_video"]; }
+- (BOOL)hideControlsPlaying { return [self boolForKey:@"la_hide_controls_playing" default:NO]; }
+- (void)setHideControlsPlaying:(BOOL)v { [self setBool:v forKey:@"la_hide_controls_playing"]; }
+- (BOOL)longPressDoubleSpeed { return [self boolForKey:@"la_longpress_2x" default:YES]; }
+- (void)setLongPressDoubleSpeed:(BOOL)v { [self setBool:v forKey:@"la_longpress_2x"]; }
+- (NSInteger)sidebarNameLines { return [self intForKey:@"la_side_name_lines" default:1]; }
+- (void)setSidebarNameLines:(NSInteger)v { [self setInt:v forKey:@"la_side_name_lines"]; }
+- (BOOL)use24Hour { return [self boolForKey:@"la_24hour" default:NO]; }
+- (void)setUse24Hour:(BOOL)v { [self setBool:v forKey:@"la_24hour"]; }
 - (BOOL)doubleTapZoom { return [self boolForKey:@"la_double_tap_zoom" default:YES]; }
 - (void)setDoubleTapZoom:(BOOL)v { [self setBool:v forKey:@"la_double_tap_zoom"]; }
 - (BOOL)defaultImmersive { return [self boolForKey:@"la_default_immersive" default:NO]; }

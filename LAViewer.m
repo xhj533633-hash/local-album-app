@@ -100,8 +100,18 @@
     return self.liveView ?: self.imageView;
 }
 - (void)longPressed:(UILongPressGestureRecognizer *)press {
-    if (press.state == UIGestureRecognizerStateBegan && [self isLive])
-        [self playLive];
+    if ([self isLive]) {
+        if (press.state == UIGestureRecognizerStateBegan) [self playLive];
+        return;
+    }
+    if ([self isVideo] && self.player &&
+        [LAAppSettings sharedSettings].longPressDoubleSpeed) {
+        if (press.state == UIGestureRecognizerStateBegan)
+            self.player.rate = 2.0;
+        else if (press.state == UIGestureRecognizerStateEnded ||
+                 press.state == UIGestureRecognizerStateCancelled)
+            self.player.rate = 1.0;
+    }
 }
 - (void)scrollViewDidZoom:(UIScrollView *)scrollView {
     CGFloat w = MAX(scrollView.bounds.size.width, scrollView.contentSize.width);
@@ -196,6 +206,8 @@
                                          below:self.playButton.layer];
         self.playButton.hidden = NO;
         [self setPlayIcon:@"play.circle.fill"];
+        if ([LAAppSettings sharedSettings].autoPlayVideo)
+            [self togglePlayback];
     } else if (!active && self.player) {
         [self releasePlayer];
     }
@@ -580,8 +592,12 @@
 }
 - (BOOL)immersive { return self.chromeHidden; }
 - (UIColor *)backdropColor {
-    return self.chromeHidden ? [UIColor blackColor]
-                             : [UIColor systemBackgroundColor];
+    if (self.chromeHidden) return [UIColor blackColor];
+    switch ([LAAppSettings sharedSettings].viewerBackground) {
+        case 1: return [UIColor blackColor];
+        case 2: return [UIColor systemBackgroundColor];
+        default: return [UIColor whiteColor];
+    }
 }
 - (NSArray<UIView *> *)chromeViews {
     return @[self.topBar, self.bottomBar, self.filmStrip,
@@ -632,6 +648,10 @@
     self.dismissPan.delegate = self;
     self.dismissPan.maximumNumberOfTouches = 1;
     [self.view addGestureRecognizer:self.dismissPan];
+    UIPinchGestureRecognizer *pinchClose = [[UIPinchGestureRecognizer alloc]
+        initWithTarget:self action:@selector(pinchCloseChanged:)];
+    pinchClose.delegate = self;
+    [self.view addGestureRecognizer:pinchClose];
 
     // Swipe-up delete hint capsule (top centre, v2.3).
     self.deleteHint = LAGlassView(18, NO);
@@ -676,6 +696,30 @@
     return v.y < 0; // swipe-up delete (v2.3)
 }
 
+- (void)pinchCloseChanged:(UIPinchGestureRecognizer *)pinch {
+    if (![LAAppSettings sharedSettings].pinchClose) return;
+    LAViewerCell *cell = [self currentCell];
+    if (cell && cell.zoomScale > 1.01) return;
+    if (pinch.state == UIGestureRecognizerStateChanged) {
+        CGFloat scale = MAX(0.6, MIN(1.0, pinch.scale));
+        self.collection.transform =
+            CGAffineTransformMakeScale(scale, scale);
+        self.collection.layer.cornerRadius = 24 * (1 - scale);
+        self.collection.clipsToBounds = YES;
+    } else if (pinch.state == UIGestureRecognizerStateEnded ||
+               pinch.state == UIGestureRecognizerStateCancelled) {
+        if (pinch.scale < 0.72 &&
+            pinch.state == UIGestureRecognizerStateEnded) {
+            [self pauseAllCells];
+            [self dismissViewControllerAnimated:YES completion:nil];
+        } else {
+            LAAnimateSpring(0.35, 0.86, 0.3, ^{
+                self.collection.transform = CGAffineTransformIdentity;
+                self.collection.layer.cornerRadius = 0;
+            }, nil);
+        }
+    }
+}
 - (void)dismissPanned:(UIPanGestureRecognizer *)pan {
     CGPoint t = [pan translationInView:self.view];
     CGFloat dy = t.y; // down = dismiss, up = delete (v2.3)
@@ -904,6 +948,7 @@
         [filmLayout invalidateLayout];
     }
     CGFloat filmH = filmSide + 12;
+    self.filmStrip.hidden = ![LAAppSettings sharedSettings].showFilmstrip;
     self.filmStrip.frame = CGRectMake(0, bottomY - filmH - 8, b.size.width, filmH);
     CGFloat filmInset = MAX(0, (b.size.width - filmSide) / 2);
     self.filmStrip.contentInset = UIEdgeInsetsMake(0, filmInset, 0, filmInset);
@@ -1191,8 +1236,11 @@
     NSInteger nowYear = [cal component:NSCalendarUnitYear fromDate:[NSDate date]];
     NSDateFormatter *f = [[NSDateFormatter alloc] init];
     f.locale = [NSLocale localeWithLocaleIdentifier:@"zh_CN"];
-    f.dateFormat = year == nowYear ? @"M月d日 EEE a h:mm"
-                                   : @"yyyy年M月d日 EEE a h:mm";
+    BOOL h24 = [LAAppSettings sharedSettings].use24Hour;
+    f.dateFormat = h24 ? (year == nowYear ? @"M月d日 EEE HH:mm"
+                                          : @"yyyy年M月d日 EEE HH:mm")
+                       : (year == nowYear ? @"M月d日 EEE a h:mm"
+                                   : @"yyyy年M月d日 EEE a h:mm");
     return [f stringFromDate:date];
 }
 

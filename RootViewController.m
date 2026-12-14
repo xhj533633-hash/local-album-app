@@ -104,6 +104,8 @@
     self.checkBadge.frame = CGRectMake(CGRectGetMaxX(r) - 30, r.origin.y + 6, 24, 24);
 }
 - (void)configureWithItem:(NSDictionary *)item selecting:(BOOL)selecting selected:(BOOL)selected {
+    NSInteger corner = [LAAppSettings sharedSettings].thumbCorner;
+    self.imageView.layer.cornerRadius = corner == 0 ? 0 : (corner == 2 ? 16 : 8);
     LAStore *store = [LAStore sharedStore];
     if (self.thumbToken) [store cancelThumbnailLoad:self.thumbToken];
     self.itemID = item[@"id"];
@@ -717,6 +719,8 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         self.nameLabel.adjustsFontForContentSizeCategory = YES;
         self.nameLabel.textColor = [UIColor labelColor];
         self.nameLabel.lineBreakMode = NSLineBreakByTruncatingTail;
+        self.nameLabel.numberOfLines =
+            [LAAppSettings sharedSettings].sidebarNameLines;
         [self.contentView addSubview:self.nameLabel];
         self.countLabel = [[UILabel alloc] init];
         self.countLabel.font = [UIFont systemFontOfSize:13];
@@ -1098,7 +1102,12 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
                        forState:UIControlStateNormal];
     LAIconButtonSetLabel(self.selectButton, self.selecting ? @"取消选择" : @"选择");
     BOOL favVisible = [type isEqualToString:@"all"];
-    self.favGlass.hidden = !favVisible;
+    BOOL titleBar = [LAAppSettings sharedSettings].gridTitleBar || self.selecting;
+    self.titleLabel.hidden = !titleBar;
+    self.titleIcon.hidden = !titleBar;
+    self.favGlass.hidden = !favVisible || !titleBar;
+    self.importGlass.hidden = !titleBar;
+    self.selectGlass.hidden = !titleBar;
     [self.favButton setImage:LASymbolImage(
         self.favFilter ? @"heart.fill" : @"heart", 20)
                     forState:UIControlStateNormal];
@@ -1481,6 +1490,12 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 }
 
 - (void)switchToScope:(NSDictionary *)scope {
+    if ([LAAppSettings sharedSettings].rememberScroll && self.scope) {
+        NSString *key = [NSString stringWithFormat:@"la_scroll_%@_%@",
+            self.scope[@"type"], self.scope[@"albumId"] ?: @""];
+        [[NSUserDefaults standardUserDefaults]
+            setDouble:self.collection.contentOffset.y forKey:key];
+    }
     self.favFilter = NO; // switching albums leaves the filter
     // Settings 安全·离开私密相册自动锁： leaving a private album
     // for anything that is not a private album locks immediately.
@@ -1506,6 +1521,16 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     }
     if (self.selecting) [self setSelecting:NO];
     [self reloadGrid];
+    if ([LAAppSettings sharedSettings].rememberScroll) {
+        NSString *key = [NSString stringWithFormat:@"la_scroll_%@_%@",
+            scope[@"type"], scope[@"albumId"] ?: @""];
+        double y = [[NSUserDefaults standardUserDefaults] doubleForKey:key];
+        [self.collection layoutIfNeeded];
+        CGFloat maxY = MAX(0, self.collection.contentSize.height -
+                           self.collection.bounds.size.height);
+        [self.collection setContentOffset:CGPointMake(0, MIN(y, maxY))
+                                 animated:NO];
+    }
     [self refreshTopBar];
     [self rebuildSidebar];
     [self.sidebarTable reloadData];

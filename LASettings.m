@@ -62,6 +62,7 @@
 @property (nonatomic, strong) NSArray<NSDictionary *> *sections;
 @property (nonatomic, strong) NSDictionary *cachedBreakdown;
 @property (nonatomic) BOOL appearedOnce;
+@property (nonatomic, copy) NSString *category; // nil = settings home
 @end
 
 @implementation LASettingsViewController
@@ -69,7 +70,10 @@
 - (void)viewDidLoad {
     [super viewDidLoad];
     self.view.backgroundColor = [UIColor systemGroupedBackgroundColor];
-    self.title = @"设置";
+    self.title = self.category ?: @"设置";
+    self.navigationItem.largeTitleDisplayMode = self.category
+        ? UINavigationItemLargeTitleDisplayModeNever
+        : UINavigationItemLargeTitleDisplayModeAlways;
     // Doc 4.6.3: × top-right returns to the main interface.
     UIButton *close = LAIconButton(@"xmark.circle.fill",
                                    [UIColor secondaryLabelColor]);
@@ -172,8 +176,10 @@
     } else {
         provisionDetail = @"描述文件存在，但未授予 application-groups";
     }
-    self.sections = @[
+    NSArray *allSections = @[
         @{@"title": @"缩略图", @"rows": @[
+            [self switchRow:@"标题栏" key:@"gridTitleBar"
+                     detail:@"关则隐藏网格顶部标题与按钮"],
             [self menuRow:@"布局样式" key:@"layoutStyle" options:@[
                 @[@0, @"网格"], @[@1, @"马赛克"], @[@2, @"自然"], @[@3, @"瀑布流"]]],
             [self menuRow:@"缩略图尺寸" key:@"thumbSize" options:@[
@@ -194,6 +200,12 @@
                 @[@0, @"文件大小"], @[@1, @"无"], @[@2, @"日期"], @[@3, @"文件名"]]],
             [self switchRow:@"视频时长角标" key:@"badgeDuration" detail:nil],
             [self switchRow:@"显示收藏标记" key:@"badgeFavorite" detail:nil],
+            [self menuRow:@"圆角" key:@"thumbCorner" options:@[
+                @[@0, @"无"], @[@1, @"小"], @[@2, @"大"]]],
+            [self switchRow:@"记住滚动位置" key:@"rememberScroll"
+                     detail:@"切回相册时恢复上次滚动位置"],
+            [self switchRow:@"双指点击退出选择模式" key:@"doubleTapExitSelect"
+                     detail:nil],
         ], @"footer": @"与网格左下「…」里的查看选项同源。在网格上双指捏合也能改列数，会同步回这里。"},
         @{@"title": @"查看器", @"rows": @[
             [self menuRow:@"胶片预览条尺寸" key:@"filmstripSize" options:@[
@@ -207,6 +219,15 @@
                      detail:@"进大图直接黑底隐藏工具栏，单击恢复"],
             [self switchRow:@"相册徽章" key:@"showAlbumBadge"
                      detail:@"右上角显示所属相册，点按移动"],
+            [self menuRow:@"背景颜色" key:@"viewerBackground" options:@[
+                @[@0, @"白色"], @[@1, @"黑色"], @[@2, @"跟随系统"]]],
+            [self switchRow:@"缩略图栏" key:@"showFilmstrip" detail:nil],
+            [self switchRow:@"捏合关闭" key:@"pinchClose"
+                     detail:@"双指捏合缩小大图关闭"],
+            [self switchRow:@"自动播放视频" key:@"autoPlayVideo" detail:nil],
+            [self switchRow:@"播放时隐藏控件" key:@"hideControlsPlaying" detail:nil],
+            [self switchRow:@"长按 2 倍速" key:@"longPressDoubleSpeed"
+                     detail:@"看视频时长按加速，松手恢复"],
         ]},
         @{@"title": @"侧边栏", @"rows": @[
             [self switchRow:@"显示本地相册分区" key:@"showLocalSection" detail:nil],
@@ -214,6 +235,8 @@
                      detail:@"隐藏后三击侧边栏可呼回"],
             [self switchRow:@"显示文件夹" key:@"showFolders"
                      detail:@"关则文件夹里的相册直接平铺显示"],
+            [self menuRow:@"相册名称行数限制" key:@"sidebarNameLines" options:@[
+                @[@1, @"1 行"], @[@2, @"2 行"]]],
         ]},
         @{@"title": @"一般", @"rows": @[
             [self menuRow:@"外观" key:@"appearance" options:@[
@@ -224,6 +247,8 @@
                 @[@0, @"列表末尾"], @[@1, @"列表顶部"]]],
             [self switchRow:@"删除前确认" key:@"confirmDelete"
                      detail:@"关则直接移到最近删除；永久删除始终确认"],
+            [self switchRow:@"24 小时制" key:@"use24Hour"
+                     detail:@"大图顶部时间用 24 小时显示"],
         ]},
         @{@"title": @"资料库", @"rows": @[
             [self switchRow:@"显示最近删除" key:@"showTrash"
@@ -248,6 +273,12 @@
             [self switchRow:@"离开私密相册自动锁" key:@"lockOnLeavePrivate" detail:nil],
             [self actionRow:@"立即锁定" detail:nil action:@"lock"],
         ], @"footer": @"忘记密码将无法打开私密相册。"},
+        @{@"title": @"隐私", @"rows": @[
+            [self switchRow:@"显示私密相册分区" key:@"showPrivateSection"
+                     detail:@"隐藏后三击侧边栏可呼回"],
+            [self switchRow:@"离开私密相册自动锁" key:@"lockOnLeavePrivate" detail:nil],
+            [self switchRow:@"Face ID 解锁" key:@"faceID" detail:nil],
+        ], @"footer": @"私密相册内容不会出现在所有照片与收藏里。"},
         @{@"title": @"数据", @"rows": @[
             [self infoRow:@"原图（照片）" detail:LAFormatBytes([bd[@"photoBytes"] longLongValue])],
             [self infoRow:@"原图（视频）" detail:LAFormatBytes([bd[@"videoBytes"] longLongValue])],
@@ -268,6 +299,38 @@
                    detail:[NSBundle mainBundle].infoDictionary[@"CFBundleShortVersionString"] ?: @""],
         ]},
     ];
+    if (self.category) {
+        // Subpage: only this category's card(s), lazily built on push.
+        NSMutableArray *filtered = [NSMutableArray array];
+        for (NSDictionary *sec in allSections)
+            if ([sec[@"title"] isEqualToString:self.category])
+                [filtered addObject:sec];
+        self.sections = filtered;
+    } else {
+        // Home: grouped category cards with coloured icons
+        // (benchmark two-level structure, v2.3). Only real
+        // categories — no 编辑/同步/账户/许可证 fake entries.
+        NSArray *cats = @[
+            @[@"缩略图", @"square.grid.2x2.fill", [UIColor systemOrangeColor]],
+            @[@"查看器", @"photo.fill", [UIColor systemTealColor]],
+            @[@"侧边栏", @"sidebar.left", [UIColor systemBrownColor]],
+            @[@"一般", @"gearshape.fill", [UIColor systemGrayColor]],
+            @[@"资料库", @"books.vertical.fill", [UIColor systemIndigoColor]],
+            @[@"安全", @"lock.shield.fill", [UIColor systemRedColor]],
+            @[@"隐私", @"hand.raised.fill", [UIColor systemBlueColor]],
+            @[@"数据", @"externaldrive.fill", [UIColor systemYellowColor]],
+            @[@"指南", @"questionmark.circle.fill", [UIColor systemGreenColor]],
+        ];
+        NSMutableArray *rows = [NSMutableArray array];
+        for (NSArray *c in cats)
+            [rows addObject:@{@"title": c[0], @"detail": @"",
+                              @"type": @"category", @"icon": c[1],
+                              @"color": c[2]}];
+        self.sections = @[
+            @{@"title": @"", @"rows": [rows subarrayWithRange:NSMakeRange(0, 3)]},
+            @{@"title": @"", @"rows": [rows subarrayWithRange:NSMakeRange(3, 6)]},
+        ];
+    }
 }
 
 #pragma mark Table
@@ -306,6 +369,13 @@
     cell.detailTextLabel.numberOfLines = 0;
     cell.accessoryView = nil;
     cell.accessoryType = UITableViewCellAccessoryNone;
+    cell.imageView.image = nil;
+    if ([row[@"type"] isEqualToString:@"category"]) {
+        cell.imageView.image = [self categoryIcon:row[@"icon"]
+                                            color:row[@"color"]];
+        cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+        return cell;
+    }
     cell.selectionStyle = UITableViewCellSelectionStyleDefault;
     cell.textLabel.textColor = [UIColor labelColor];
     NSString *type = row[@"type"];
@@ -344,6 +414,27 @@
     return cell;
 }
 
+- (UIImage *)categoryIcon:(NSString *)symbol color:(UIColor *)color {
+    CGSize size = CGSizeMake(30, 30);
+    UIGraphicsImageRenderer *renderer =
+        [[UIGraphicsImageRenderer alloc] initWithSize:size];
+    return [renderer imageWithActions:^(UIGraphicsImageRendererContext *ctx) {
+        UIBezierPath *path = [UIBezierPath bezierPathWithRoundedRect:
+            CGRectMake(0, 0, 30, 30) cornerRadius:7];
+        [color setFill];
+        [path fill];
+        UIImage *glyph = [UIImage systemImageNamed:symbol
+            withConfiguration:[UIImageSymbolConfiguration
+                configurationWithPointSize:15
+                                    weight:UIImageSymbolWeightSemibold]];
+        glyph = [glyph imageWithTintColor:[UIColor whiteColor]
+                            renderingMode:UIImageRenderingModeAlwaysOriginal];
+        CGSize gs = glyph.size;
+        [glyph drawInRect:CGRectMake((30 - gs.width) / 2,
+                                     (30 - gs.height) / 2,
+                                     gs.width, gs.height)];
+    }];
+}
 - (void)switchToggled:(UISwitch *)sw {
     NSString *key = objc_getAssociatedObject(sw, "laKey");
     if ([key isEqualToString:@"faceID"]) {
@@ -378,6 +469,16 @@
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
     [tableView deselectRowAtIndexPath:indexPath animated:YES];
     NSDictionary *row = self.sections[indexPath.section][@"rows"][indexPath.row];
+    if ([row[@"type"] isEqualToString:@"category"]) {
+        LASettingsViewController *sub = [[LASettingsViewController alloc] init];
+        sub.category = row[@"title"];
+        sub.cachedBreakdown = self.cachedBreakdown;
+        sub.onLockNow = self.onLockNow;
+        sub.onChangePassword = self.onChangePassword;
+        sub.onSetDecoyPassword = self.onSetDecoyPassword;
+        [self.navigationController pushViewController:sub animated:YES];
+        return;
+    }
     if ([row[@"type"] isEqualToString:@"menu"]) {
         [self showMenuForRow:row];
         return;

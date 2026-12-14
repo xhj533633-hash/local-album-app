@@ -29,6 +29,18 @@ extern NSString * const LAAppSettingsDidChangeNotification;
 @property (nonatomic, assign) NSInteger filmstripSize;  // 0 默认 1 大 2 超大
 @property (nonatomic, assign) BOOL swipeDownDismiss;    // default YES
 @property (nonatomic, assign) BOOL swipeDeleteNeedsConfirm; // default YES
+@property (nonatomic, assign) BOOL gridTitleBar;        // default YES
+@property (nonatomic, assign) NSInteger thumbCorner;    // 0无 1小 2大, default 1
+@property (nonatomic, assign) BOOL rememberScroll;      // default NO
+@property (nonatomic, assign) BOOL doubleTapExitSelect; // default YES
+@property (nonatomic, assign) NSInteger viewerBackground; // 0白 1黑 2跟随, default 0
+@property (nonatomic, assign) BOOL showFilmstrip;       // default YES
+@property (nonatomic, assign) BOOL pinchClose;          // default YES
+@property (nonatomic, assign) BOOL autoPlayVideo;       // default NO
+@property (nonatomic, assign) BOOL hideControlsPlaying; // default NO
+@property (nonatomic, assign) BOOL longPressDoubleSpeed;// default YES
+@property (nonatomic, assign) NSInteger sidebarNameLines;// 1/2, default 1
+@property (nonatomic, assign) BOOL use24Hour;           // default NO
 @property (nonatomic, assign) BOOL doubleTapZoom;       // default YES
 @property (nonatomic, assign) BOOL defaultImmersive;    // default NO
 @property (nonatomic, assign) BOOL showAlbumBadge;      // default YES
