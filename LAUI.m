@@ -14,74 +14,30 @@ UIVisualEffectView *LAGlassView(CGFloat radius, BOOL interactive) {
     UIVisualEffect *effect = nil;
     Class glassCls = NSClassFromString(@"UIGlassEffect");
     if (glassCls) {
-        // Official API (Apple docs): UIGlassEffect is created with
-        // the INSTANCE initializer -initWithStyle: (Swift
-        // init(style:)), style 0 = UIGlassEffectStyleRegular.
-        // There is NO +effectWithStyle: class factory — v2.13
-        // invoked that nonexistent selector, got a nil method
-        // signature, and NSInvocation raised on launch (crash).
-        // Reflection is fully guarded; blur is only a last-resort
-        // fallback if anything unexpected throws.
+        // v2.12 implementation, restored verbatim in v2.15: bare
+        // init + KVC style/interactive/tintColor is what produced
+        // the on-device liquid glass. v2.13/2.14 initWithStyle:
+        // reflection lost the glass (solid white bars). @try is
+        // only a no-crash guard; the normal path is identical.
         @try {
-            SEL initSel = NSSelectorFromString(@"initWithStyle:");
-            id glass = nil;
-            if ([glassCls instancesRespondToSelector:initSel]) {
-                NSMethodSignature *sig =
-                    [glassCls instanceMethodSignatureForSelector:initSel];
-                if (sig && sig.numberOfArguments == 3) {
-                    NSInvocation *inv =
-                        [NSInvocation invocationWithMethodSignature:sig];
-                    NSInteger style = 0; // UIGlassEffectStyleRegular
-                    [inv setTarget:[glassCls alloc]];
-                    [inv setSelector:initSel];
-                    [inv setArgument:&style atIndex:2];
-                    [inv invoke];
-                    __unsafe_unretained id result = nil;
-                    [inv getReturnValue:&result];
-                    glass = result; // +1 from init, ARC retains
-                }
-            }
-            if (!glass) glass = [[glassCls alloc] init];
-            if ([glass isKindOfClass:[UIVisualEffect class]]) {
-                // Property is isInteractive (getter), setter is
-                // setInteractive: — KVC key is @"interactive".
-                // v2.13's @"isInteractive" key also threw.
-                SEL setSel = NSSelectorFromString(@"setInteractive:");
-                if ([glass respondsToSelector:setSel]) {
-                    NSMethodSignature *sig =
-                        [glass methodSignatureForSelector:setSel];
-                    if (sig && sig.numberOfArguments == 3) {
-                        NSInvocation *inv =
-                            [NSInvocation invocationWithMethodSignature:sig];
-                        BOOL flag = interactive;
-                        [inv setTarget:glass];
-                        [inv setSelector:setSel];
-                        [inv setArgument:&flag atIndex:2];
-                        [inv invoke];
-                    }
-                }
-                effect = glass;
-            }
+            id glass = [[glassCls alloc] init];
+            [glass setValue:@0 forKey:@"style"]; // 0 = regular (text-heavy surfaces)
+            [glass setValue:@(interactive) forKey:@"interactive"];
+            [glass setValue:[UIColor colorWithWhite:1 alpha:0.06] forKey:@"tintColor"];
+            effect = glass;
         } @catch (NSException *e) {
             effect = nil;
         }
-    }
-    if (!effect) {
+        if (!effect) {
+            effect = [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemUltraThinMaterial];
+        }
+    } else {
         effect = [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemUltraThinMaterial];
     }
     UIVisualEffectView *v = [[UIVisualEffectView alloc] initWithEffect:effect];
     v.layer.cornerRadius = radius;
     v.layer.cornerCurve = kCACornerCurveContinuous;
     v.clipsToBounds = YES;
-    // Specular edge so glass reads over white content too
-    // (dynamic: bright rim in light, softer in dark).
-    v.layer.borderWidth = 0.5;
-    v.layer.borderColor = [UIColor colorWithDynamicProvider:
-        ^UIColor *(UITraitCollection *tc) {
-        return tc.userInterfaceStyle == UIUserInterfaceStyleDark
-            ? [UIColor colorWithWhite:1 alpha:0.22]
-            : [UIColor colorWithWhite:1 alpha:0.55];
-    }].CGColor;
     v.layer.shadowColor = [UIColor blackColor].CGColor;
     v.layer.shadowOpacity = 0.08;
     v.layer.shadowRadius = 12;
