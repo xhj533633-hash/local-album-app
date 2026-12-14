@@ -152,7 +152,11 @@
     // the chrome-free area shrink (normal photos stay full-bleed
     // under the glass, long screenshots/videos pull in).
     CGFloat fitH = MIN(b.size.height, b.size.width * (CGFloat)(mh / mw));
-    if (fitH <= avail.size.height + 1) {
+    // v2.18: normal portrait media (aspect <= 2.0) always fill
+    // the screen width with controls shown, sliding under the
+    // glass bars; only very long media shrink into the
+    // chrome-free area so filename/controls stay clear.
+    if (fitH <= avail.size.height + 1 || mh / mw <= 2.0) {
         self.scrollView.transform = CGAffineTransformIdentity;
         return;
     }
@@ -433,20 +437,26 @@
         // frames decode above; thumbnail shows meanwhile
     } else {
         NSUUID *token = self.loadToken;
-        UIImage *full = [UIImage imageWithContentsOfFile:
-                         [store fileURLForItem:item].path];
+        NSString *path = [store fileURLForItem:item].path;
         CGSize screen = [UIScreen mainScreen].bounds.size;
         CGSize target = CGSizeMake(MIN(screen.width * 2, 2048),
                                    MIN(screen.height * 2, 2048));
         __weak typeof(self) weakSelf = self;
-        [full prepareThumbnailOfSize:target
-                   completionHandler:^(UIImage *decoded) {
-            dispatch_async(dispatch_get_main_queue(), ^{
-                if (!decoded) return;
-                if (![weakSelf.loadToken isEqual:token]) return; // reused
-                weakSelf.imageView.image = decoded;
-            });
-        }];
+        // v2.18: never read/decode the original on the main thread
+        // during configure -- three neighbour cells doing that
+        // synchronously was the tap-to-open delay. Thumbnail shows
+        // on frame one, full image swaps in when decoded.
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            UIImage *full = [UIImage imageWithContentsOfFile:path];
+            [full prepareThumbnailOfSize:target
+                       completionHandler:^(UIImage *decoded) {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    if (!decoded) return;
+                    if (![weakSelf.loadToken isEqual:token]) return;
+                    weakSelf.imageView.image = decoded;
+                });
+            }];
+        });
     }
     [self setNeedsLayout];
 }
@@ -743,7 +753,9 @@
 }
 - (BOOL)immersive { return self.chromeHidden; }
 - (UIColor *)backdropColor {
-    if (self.chromeHidden) return [UIColor blackColor];
+    // v2.18 benchmark logic: background does not change between
+    // controls and immersive states (white stays white); only
+    // chrome + status bar fade and media scales to full width.
     switch ([LAAppSettings sharedSettings].viewerBackground) {
         case 1: return [UIColor blackColor];
         case 2: return [UIColor systemBackgroundColor];
@@ -811,7 +823,8 @@
     CGFloat fitH = MIN(b.size.height, b.size.width * (CGFloat)(mh / mw));
     CGFloat fitW = MIN(b.size.width, b.size.height * (CGFloat)(mw / mh));
     CGRect avail = [self chromeAvailRect];
-    if (!self.chromeHidden && fitH > avail.size.height + 1) {
+    if (!self.chromeHidden && fitH > avail.size.height + 1 &&
+        mh / mw > 2.0) {
         CGFloat s = avail.size.height / fitH;
         fitW *= s; fitH *= s;
         return CGRectMake(CGRectGetMidX(avail) - fitW / 2,
@@ -1543,7 +1556,7 @@
     // in the same spring (reference recording).
     NSArray<UIView *> *topViews = @[self.topBar, self.videoBadge, self.albumBadge];
     NSArray<UIView *> *bottomViews = @[self.bottomBar, self.filmStrip, self.albumBar, self.playerWrap];
-    LAAnimateSpring(0.34, 0.9, 0, ^{
+    LAAnimateSpring(0.25, 0.9, 0, ^{
         [self applyMediaFit];
         self.view.backgroundColor = [self backdropColor];
         for (UIView *v in topViews) {
