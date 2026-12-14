@@ -1741,16 +1741,17 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     LAAppSettings *settings = [LAAppSettings sharedSettings];
     NSMutableArray *items = [NSMutableArray array];
     if ([level isEqualToString:@"root"]) {
-        // v2.4: 刷新/幻灯片/查找重复照片/相机/粘贴 removed
-        // (feature code retained, entries gone).
-        [items addObject:[self menuItem:@"查看选项" icon:@"slider.horizontal.3"
-            key:@"viewOptions" subtitle:nil check:NO chevron:YES separator:NO]];
-        [items addObject:[self menuItem:@"添加" icon:@"plus"
-            key:@"add" subtitle:nil check:NO chevron:YES separator:YES]];
-    } else if ([level isEqualToString:@"viewOptions"]) {
+        // v2.5: 添加 merged into the root card — tapping … lists
+        // everything in one level (no 查看选项/添加 first step).
+        // 新建相册 row and 相册选项 row removed (album rename /
+        // pin / move / delete live on the sidebar long-press menu).
+        [items addObject:[self menuItem:@"从系统相册" icon:@"photo.on.rectangle"
+            key:@"addPhotos" subtitle:nil check:NO chevron:NO separator:NO]];
+        [items addObject:[self menuItem:@"从文件" icon:@"folder"
+            key:@"addFiles" subtitle:nil check:NO chevron:NO separator:NO]];
         [items addObject:[self menuItem:@"布局样式" icon:@"square.grid.3x3.fill"
             key:@"layoutStyle" subtitle:[self layoutStyleName]
-            check:NO chevron:YES separator:NO]];
+            check:NO chevron:YES separator:YES]];
         // v1.9: 缩略图尺寸 row removed from this menu (settings
         // centre + pinch-to-change-columns still cover it).
         [items addObject:[self menuItem:@"正方形视图" icon:@"square.dashed"
@@ -1764,9 +1765,6 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
             check:NO chevron:YES separator:NO]];
         // v1.9: 显示收藏标记 row removed from this menu (settings
         // centre switch remains).
-        [items addObject:[self menuItem:@"相册选项" icon:@"gearshape"
-            key:@"albumOptions" subtitle:[self scopeTitle]
-            check:NO chevron:YES separator:YES]];
     } else if ([level isEqualToString:@"layoutStyle"]) {
         NSArray *names = @[@"网格", @"马赛克", @"自然", @"瀑布流"];
         NSArray *icons = @[@"square.grid.3x3.fill", @"rectangle.3.group",
@@ -1804,40 +1802,14 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
                 subtitle:nil check:[self.sortKey isEqualToString:opt[0]]
                 chevron:NO separator:NO]];
         }
-    } else if ([level isEqualToString:@"add"]) {
-        [items addObject:[self menuItem:@"从系统相册" icon:@"photo.on.rectangle"
-            key:@"addPhotos" subtitle:nil check:NO chevron:NO separator:NO]];
-        [items addObject:[self menuItem:@"从文件" icon:@"folder"
-            key:@"addFiles" subtitle:nil check:NO chevron:NO separator:NO]];
-        [items addObject:[self menuItem:@"新建相册" icon:@"folder.badge.plus"
-            key:@"newAlbum" subtitle:nil check:NO chevron:NO separator:YES]];
-    } else if ([level isEqualToString:@"albumOptions"]) {
-        if ([self.scope[@"type"] isEqualToString:@"album"]) {
-            NSDictionary *album = [[LAStore sharedStore] albumWithID:self.scope[@"albumId"]];
-            BOOL pinned = [album[@"pinned"] boolValue];
-            [items addObject:[self menuItem:@"重命名相册" icon:@"pencil"
-                key:@"albumRename" subtitle:nil check:NO chevron:NO separator:NO]];
-            [items addObject:[self menuItem:pinned ? @"取消固定" : @"固定相册"
-                icon:pinned ? @"pin.slash" : @"pin"
-                key:@"albumPin" subtitle:nil check:NO chevron:NO separator:NO]];
-            [items addObject:[self menuItem:@"移到文件夹" icon:@"folder"
-                key:@"albumFolder" subtitle:nil check:NO chevron:NO separator:NO]];
-            [items addObject:[self menuItem:@"删除相册" icon:@"trash"
-                key:@"albumDelete" subtitle:nil check:NO chevron:NO separator:YES]];
-        } else {
-            [items addObject:[self menuItem:@"新建相册" icon:@"folder.badge.plus"
-                key:@"newAlbum" subtitle:nil check:NO chevron:NO separator:NO]];
-            [items addObject:[self menuItem:@"设置" icon:@"gearshape"
-                key:@"settings" subtitle:nil check:NO chevron:NO separator:NO]];
-        }
     }
     return items;
 }
 
 - (NSString *)menuTitleForLevel:(NSString *)level {
-    NSDictionary *titles = @{@"viewOptions": @"查看选项", @"layoutStyle": @"布局样式",
+    NSDictionary *titles = @{@"layoutStyle": @"布局样式",
         @"thumbSize": @"缩略图尺寸", @"thumbInfo": @"缩略图信息",
-        @"sort": @"排序方式", @"add": @"添加", @"albumOptions": @"相册选项"};
+        @"sort": @"排序方式"};
     return titles[level];
 }
 - (NSString *)menuSubtitleForLevel:(NSString *)level {
@@ -2097,8 +2069,8 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     NSArray *stack = objc_getAssociatedObject(sender, "laStack") ?: @[];
     LAAppSettings *settings = [LAAppSettings sharedSettings];
     // Submenu navigation keeps the menu open (stacked cards).
-    NSArray *submenus = @[@"viewOptions", @"layoutStyle", @"thumbSize",
-                          @"thumbInfo", @"sort", @"add", @"albumOptions"];
+    NSArray *submenus = @[@"layoutStyle", @"thumbSize",
+                          @"thumbInfo", @"sort"];
     if ([submenus containsObject:key]) {
         [[self.view viewWithTag:991] removeFromSuperview];
         [self showMenuLevel:key stack:[stack arrayByAddingObject:level]];
