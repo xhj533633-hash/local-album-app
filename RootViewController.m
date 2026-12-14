@@ -226,6 +226,7 @@
 @property (nonatomic, assign) BOOL square;
 @property (nonatomic, assign) CGFloat spacing;
 @property (nonatomic, assign) CGFloat inset;
+@property (nonatomic, assign) CGFloat columnWidthOverride; // pinch preview, 0=auto
 @property (nonatomic, strong) NSArray<NSNumber *> *aspects; // h/w
 @property (nonatomic, strong) NSMutableArray<UICollectionViewLayoutAttributes *> *attrs;
 @property (nonatomic, assign) CGSize contentSize;
@@ -252,6 +253,12 @@
     NSInteger cols = MAX(1, self.columns);
     NSInteger count = [self.collectionView numberOfItemsInSection:0];
     CGFloat colW = floor((width - self.inset * 2 - self.spacing * (cols - 1)) / cols);
+    if (self.columnWidthOverride > 0) {
+        colW = self.columnWidthOverride;
+        // Column count follows the previewed width continuously.
+        cols = MAX(1, MIN(8, (NSInteger)llround(
+            (width - self.inset * 2 + self.spacing) / (colW + self.spacing))));
+    }
     if (colW < 10) colW = 10;
     CGFloat y = 4;
     if (self.style == 3) { // 瀑布流
@@ -276,6 +283,7 @@
         NSInteger unitCols = MAX(3, cols);
         CGFloat unit = floor((width - self.inset * 2 -
                               self.spacing * (unitCols - 1)) / unitCols);
+        if (self.columnWidthOverride > 0) unit = self.columnWidthOverride;
         // Occupancy rows of unit cells; pattern gives big tiles to
         // every few items so the collage reads as mosaic, not grid.
         NSMutableArray<NSMutableArray<NSNumber *> *> *grid = [NSMutableArray array];
@@ -800,6 +808,14 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 @property (nonatomic, weak, nullable) LAGridFooterView *countFooter;
 @property (nonatomic, strong, nullable) UIView *menuDim;
 @property (nonatomic, strong, nullable) UIVisualEffectView *menuPanel;
+@property (nonatomic, strong, nullable) UIViewPropertyAnimator *menuAnimator;
+@property (nonatomic, assign) NSInteger menuMode; // 0 grow 1 fwd 2 back 3 refresh
+@property (nonatomic, strong, nullable) UIViewPropertyAnimator *sidebarAnimator;
+@property (nonatomic, assign) NSInteger pinchStartColumns;
+@property (nonatomic, assign) CGFloat pinchStartColW;
+@property (nonatomic, weak, nullable) UICollectionViewCell *pressCell;
+@property (nonatomic, assign) CGPoint pressStartPoint;
+@property (nonatomic, assign) BOOL pressProgressActive;
 
 @property (nonatomic, strong) UIView *dimView;
 @property (nonatomic, strong) UIVisualEffectView *sidebar;
@@ -966,7 +982,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     CGFloat sideW = b.size.width * 0.65;
     CGFloat panelY = safe.top + 6;
     CGFloat panelH = b.size.height - panelY - safe.bottom - 12;
-    CGFloat sideX = 8 - (sideW + 40) * (1.0 - self.sidebarProgress);
+    CGFloat sideX = 8 - (sideW + 8) * (1.0 - self.sidebarProgress);
     self.sidebar.frame = CGRectMake(sideX, panelY, sideW, panelH);
     self.dimView.frame = b;
     self.dimView.alpha = MAX(0, MIN(1, self.sidebarProgress));
@@ -1205,6 +1221,16 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         [[UILongPressGestureRecognizer alloc] initWithTarget:self action:@selector(longPressed:)];
     longPress.minimumPressDuration = 0.45;
     [self.collection addGestureRecognizer:longPress];
+    // Press-progress preview (Emil long-press asymmetry): a
+    // near-instant recognizer drives a LINEAR shrink over the
+    // 0.45s wait; early release snaps back fast ease-out.
+    UILongPressGestureRecognizer *pressPreview =
+        [[UILongPressGestureRecognizer alloc] initWithTarget:self
+            action:@selector(pressPreviewChanged:)];
+    pressPreview.minimumPressDuration = 0.01;
+    pressPreview.cancelsTouchesInView = NO;
+    pressPreview.delegate = self;
+    [self.collection addGestureRecognizer:pressPreview];
 
     // Drag-to-select (4.5.4): in select mode a horizontal-dominant
     // drag sweeps a range; vertical drags still scroll the grid.
@@ -1244,27 +1270,84 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     }
     self.gridLayout.aspects = aspects;
 }
+- (CGFloat)columnWidthForColumns:(NSInteger)cols {
+    CGFloat width = self.collection.bounds.size.width;
+    CGFloat inset = self.gridLayout.inset, spacing = self.gridLayout.spacing;
+    return floor((width - inset * 2 - spacing * (cols - 1)) / MAX(1, cols));
+}
 - (void)pinched:(UIPinchGestureRecognizer *)pinch {
-    if (pinch.state != UIGestureRecognizerStateChanged) return;
-    if (pinch.scale > 1.25 && self.columns > 1) {
-        self.columns--;
-        pinch.scale = 1.0;
-    } else if (pinch.scale < 0.8 && self.columns < 8) {
-        self.columns++;
-        pinch.scale = 1.0;
-    } else {
-        return;
-    }
-    self.applyingLocalChange = YES;
-    [LAAppSettings sharedSettings].columns = self.columns; // pinch writes back
-    self.applyingLocalChange = NO;
-    [self applyGridSpacing];
-    LAAnimateSpring(0.38, 0.9, 0, ^{
+    // Continuous preview: column width tracks the pinch 1:1
+    // (no stepped jumps), release snaps to the nearest column
+    // count with a spring.
+    if (pinch.state == UIGestureRecognizerStateBegan) {
+        self.pinchStartColumns = self.columns;
+        self.pinchStartColW = [self columnWidthForColumns:self.columns];
+    } else if (pinch.state == UIGestureRecognizerStateChanged) {
+        CGFloat minW = [self columnWidthForColumns:8];
+        CGFloat maxW = [self columnWidthForColumns:1];
+        CGFloat w = MIN(MAX(self.pinchStartColW * pinch.scale, minW), maxW);
+        self.gridLayout.columnWidthOverride = w;
         [self.collection.collectionViewLayout invalidateLayout];
         [self.collection layoutIfNeeded];
-    }, nil);
+    } else if (pinch.state == UIGestureRecognizerStateEnded ||
+               pinch.state == UIGestureRecognizerStateCancelled) {
+        CGFloat w = self.gridLayout.columnWidthOverride;
+        if (w <= 0) return;
+        CGFloat width = self.collection.bounds.size.width;
+        CGFloat inset = self.gridLayout.inset, spacing = self.gridLayout.spacing;
+        NSInteger cols = MAX(1, MIN(8, (NSInteger)llround(
+            (width - inset * 2 + spacing) / (w + spacing))));
+        self.columns = cols;
+        self.applyingLocalChange = YES;
+        [LAAppSettings sharedSettings].columns = cols;
+        self.applyingLocalChange = NO;
+        [self applyGridSpacing];
+        self.gridLayout.columnWidthOverride = 0;
+        LAAnimateSpring(0.38, 0.9, 0, ^{
+            [self.collection.collectionViewLayout invalidateLayout];
+            [self.collection layoutIfNeeded];
+        }, nil);
+    }
 }
 
+- (void)pressPreviewChanged:(UILongPressGestureRecognizer *)press {
+    CGPoint point = [press locationInView:self.collection];
+    if (press.state == UIGestureRecognizerStateBegan) {
+        if (self.selecting) return;
+        NSIndexPath *path = [self.collection indexPathForItemAtPoint:point];
+        if (!path) return;
+        self.pressCell = [self.collection cellForItemAtIndexPath:path];
+        self.pressStartPoint = point;
+        self.pressProgressActive = YES;
+        UICollectionViewCell *cell = self.pressCell;
+        [UIView animateWithDuration:0.45 delay:0
+            options:UIViewAnimationOptionCurveLinear |
+                    UIViewAnimationOptionAllowUserInteraction
+            animations:^{
+                cell.transform = CGAffineTransformMakeScale(0.96, 0.96);
+            } completion:nil];
+    } else if (press.state == UIGestureRecognizerStateChanged) {
+        if (self.pressProgressActive &&
+            hypot(point.x - self.pressStartPoint.x,
+                  point.y - self.pressStartPoint.y) > 12)
+            [self endPressPreviewFast];
+    } else if (press.state == UIGestureRecognizerStateEnded ||
+               press.state == UIGestureRecognizerStateCancelled) {
+        [self endPressPreviewFast];
+    }
+}
+- (void)endPressPreviewFast {
+    if (!self.pressProgressActive) return;
+    self.pressProgressActive = NO;
+    UICollectionViewCell *cell = self.pressCell;
+    self.pressCell = nil;
+    [cell.layer removeAllAnimations];
+    [UIView animateWithDuration:0.15 delay:0
+        options:UIViewAnimationOptionCurveEaseOut |
+                UIViewAnimationOptionAllowUserInteraction
+        animations:^{ cell.transform = CGAffineTransformIdentity; }
+        completion:nil];
+}
 - (void)longPressed:(UILongPressGestureRecognizer *)press {
     CGPoint point = [press locationInView:self.collection];
     self.dragTouchInView = [press locationInView:self.view];
@@ -1362,9 +1445,18 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     if (self.dragAnchor < 0) { [self endDragSelect]; return; }
     CGRect frame = self.collection.frame;
     CGFloat y = self.dragTouchInView.y;
+    // Speed proportional to how far into the edge zone the finger
+    // pushes, scaled by frame dt (120Hz-safe, no fixed 8pt/frame).
+    CGFloat dt = self.autoScrollLink.duration;
+    if (dt <= 0 || dt > 0.1) dt = 1.0 / 60;
     CGFloat delta = 0;
-    if (y < CGRectGetMinY(frame) + 70) delta = -8;
-    else if (y > CGRectGetMaxY(frame) - 70) delta = 8;
+    if (y < CGRectGetMinY(frame) + 70) {
+        CGFloat pen = CGRectGetMinY(frame) + 70 - y;
+        delta = -MIN(1200, pen / 70 * 900) * dt;
+    } else if (y > CGRectGetMaxY(frame) - 70) {
+        CGFloat pen = y - (CGRectGetMaxY(frame) - 70);
+        delta = MIN(1200, pen / 70 * 900) * dt;
+    }
     if (delta == 0) return;
     CGFloat maxOffset = MAX(0, self.collection.contentSize.height +
                             self.collection.contentInset.bottom -
@@ -1855,6 +1947,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 
 - (void)moreTapped {
     if (self.menuDim) { [self dismissMoreMenu]; return; }
+    self.menuMode = 0;
     UIView *dim = [[UIView alloc] initWithFrame:self.view.bounds];
     dim.backgroundColor = [UIColor colorWithWhite:0 alpha:0.08];
     dim.alpha = 0;
@@ -1882,6 +1975,12 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         return;
     }
     UIScrollView *scroll = panel.contentView.subviews.firstObject;
+    // Closing mid-grow: capture the visible frame first so the
+    // shrink starts where the card actually is, no jump.
+    LACapturePresentation(self.menuAnimator,
+                          scroll ? @[panel, scroll] : @[panel]);
+    self.menuAnimator = nil;
+    panel.transform = CGAffineTransformIdentity;
     CGFloat panelW = panel.bounds.size.width;
     CGFloat panelH = panel.bounds.size.height;
     CGFloat bottom = panel.frame.origin.y + panelH;
@@ -1901,7 +2000,13 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 // over the previous one (previous card peeks out at the bottom),
 // header carries title + current value, tap header to go back.
 - (void)showMenuLevel:(NSString *)level stack:(NSArray<NSString *> *)stack {
-    [self.menuPanel removeFromSuperview];
+    // Emil: submenu/switch rows never regrow the whole card from
+    // 48x48. Forward/back slide+crossfade between cards; a switch
+    // row refreshes checkmarks in place inside the same panel.
+    UIVisualEffectView *oldPanel = self.menuPanel;
+    NSInteger mode = self.menuMode;
+    self.menuMode = 0;
+    if (mode == 0) { [oldPanel removeFromSuperview]; oldPanel = nil; }
     NSArray<NSDictionary *> *items = [self menuItemsForLevel:level];
     NSString *title = [self menuTitleForLevel:level];
     CGFloat rowH = 44; // measured from reference video
@@ -1916,14 +2021,22 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     CGFloat bottom = b.size.height - self.view.safeAreaInsets.bottom - 80;
     // Cap height so long submenus (sizes) still fit on screen.
     height = MIN(height, bottom - self.view.safeAreaInsets.top - 70);
-    UIVisualEffectView *panel = LAGlassView(28, NO);
-    panel.frame = CGRectMake(16, bottom - height, panelW, height);
-    [self.view addSubview:panel];
+    UIVisualEffectView *panel;
+    CGRect finalFrame = CGRectMake(16, bottom - height, panelW, height);
+    if (mode == 3 && oldPanel) {
+        panel = oldPanel; // refresh in place, same glass card
+        for (UIView *v in [panel.contentView.subviews copy])
+            [v removeFromSuperview];
+    } else {
+        panel = LAGlassView(28, NO);
+        panel.frame = finalFrame;
+        [self.view addSubview:panel];
+    }
     self.menuPanel = panel;
     UIView *c = panel.contentView;
 
     // Peek of the parent card under the bottom edge.
-    if (stack.count) {
+    if (stack.count && ![self.view viewWithTag:991]) {
         UIVisualEffectView *peek = LAGlassView(24, NO);
         peek.frame = CGRectMake(24, bottom - 14, panelW - 16, 28);
         [self.view insertSubview:peek belowSubview:panel];
@@ -2060,17 +2173,43 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     // frame expands up/right from the button with content anchored
     // bottom-left and clipped — no scale transform on the glass
     // (corner radius/refraction stay true, no square-card bug).
+    // Submenu levels instead slide/crossfade; switch rows refresh
+    // in place (mode 3) with only a height glide if needed.
     if (UIAccessibilityIsReduceMotionEnabled()) {
-        // final frame already set
+        panel.frame = finalFrame;
+        if (oldPanel && oldPanel != panel) [oldPanel removeFromSuperview];
+    } else if (mode == 1 || mode == 2) {
+        CGFloat dir = mode == 1 ? 1 : -1;
+        panel.transform = CGAffineTransformMakeTranslation(28 * dir, 0);
+        scroll.alpha = 0;
+        UIScrollView *oldScroll = oldPanel.contentView.subviews.firstObject;
+        self.menuAnimator = LAAnimateSpring(0.32, 0.9, 0, ^{
+            panel.transform = CGAffineTransformIdentity;
+            scroll.alpha = 1;
+            if (oldPanel && oldPanel != panel) {
+                oldPanel.transform =
+                    CGAffineTransformMakeTranslation(-14 * dir, 0);
+                oldScroll.alpha = 0;
+            }
+        }, ^(BOOL done) {
+            (void)done;
+            if (oldPanel && oldPanel != panel)
+                [oldPanel removeFromSuperview];
+        });
+    } else if (mode == 3 && oldPanel == panel) {
+        scroll.alpha = 0;
+        self.menuAnimator = LAAnimateSpring(0.28, 0.92, 0, ^{
+            panel.frame = finalFrame;
+            scroll.alpha = 1;
+        }, nil);
     } else {
-        CGRect finalFrame = panel.frame;
         scroll.autoresizingMask = UIViewAutoresizingNone;
         scroll.frame = CGRectMake(0, 48 - finalFrame.size.height,
                                   panelW, finalFrame.size.height);
         panel.clipsToBounds = YES;
         panel.frame = CGRectMake(16, bottom - 48, 48, 48);
         [panel layoutIfNeeded];
-        LAAnimateSpring(0.38, 0.86, 0.25, ^{
+        self.menuAnimator = LAAnimateSpring(0.38, 0.86, 0.25, ^{
             panel.frame = finalFrame;
             scroll.frame = CGRectMake(0, 0, panelW, finalFrame.size.height);
         }, ^(BOOL done) {
@@ -2087,8 +2226,8 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 - (void)menuHeaderTapped:(UIButton *)sender {
     NSArray *stack = objc_getAssociatedObject(sender, "laStack");
     if (!stack.count) { [self dismissMoreMenu]; return; }
-    [self.view viewWithTag:991].hidden = YES;
-    [[self.view viewWithTag:991] removeFromSuperview];
+    if (stack.count == 1) [[self.view viewWithTag:991] removeFromSuperview];
+    self.menuMode = 2;
     [self showMenuLevel:stack.lastObject
                   stack:[stack subarrayWithRange:NSMakeRange(0, stack.count - 1)]];
 }
@@ -2112,7 +2251,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     NSArray *submenus = @[@"layoutStyle", @"thumbSize",
                           @"thumbInfo", @"sort", @"add"];
     if ([submenus containsObject:key]) {
-        [[self.view viewWithTag:991] removeFromSuperview];
+        self.menuMode = 1;
         [self showMenuLevel:key stack:[stack arrayByAddingObject:level]];
         return;
     }
@@ -2167,7 +2306,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     }
     if (stayOpen) {
         [self applyViewSettingChange];
-        [[self.view viewWithTag:991] removeFromSuperview];
+        self.menuMode = 3; // refresh checkmarks in place
         [self showMenuLevel:level stack:stack];
         return;
     }
@@ -2554,6 +2693,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 }
 - (void)setSidebarProgress:(CGFloat)progress animated:(BOOL)animated
                   velocity:(CGFloat)velocityX {
+    CGFloat prevProgress = _sidebarProgress;
     _sidebarProgress = progress;
     self.dimView.hidden = progress <= 0;
     // Invalidate layout BEFORE animating: viewDidLayoutSubviews
@@ -2578,8 +2718,12 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         return;
     }
     CGFloat sideW = self.view.bounds.size.width * 0.65;
-    CGFloat springVelocity = MIN(MAX(fabs(velocityX) / MAX(sideW, 1), 0.2), 3.0);
-    LAAnimateSpring(0.42, 0.86, springVelocity,
+    // Real release velocity, signed toward the target (negative
+    // when flicked away first — fluid reversal, no velocity cliff).
+    CGFloat dir = progress >= prevProgress ? 1 : -1;
+    CGFloat springVelocity = velocityX == 0 ? 0.2
+        : MIN(MAX(dir * velocityX / MAX(sideW, 1), -3.0), 3.0);
+    self.sidebarAnimator = LAAnimateSpring(0.42, 0.86, springVelocity,
         ^{ [self.view layoutIfNeeded]; },
         ^(BOOL done) { (void)done; self.dimView.hidden = self.sidebarProgress <= 0; });
 }
@@ -2596,6 +2740,18 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 
 #pragma mark Sidebar pan
 
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)gesture
+    shouldRecognizeSimultaneouslyWithGestureRecognizer:
+        (UIGestureRecognizer *)other {
+    // Press-progress preview rides along with scroll/long-press.
+    if ([gesture isKindOfClass:[UILongPressGestureRecognizer class]] &&
+        [(UILongPressGestureRecognizer *)gesture minimumPressDuration] < 0.1)
+        return YES;
+    if ([other isKindOfClass:[UILongPressGestureRecognizer class]] &&
+        [(UILongPressGestureRecognizer *)other minimumPressDuration] < 0.1)
+        return YES;
+    return NO;
+}
 - (BOOL)gestureRecognizerShouldBegin:(UIGestureRecognizer *)gesture {
     if (![gesture isKindOfClass:[UIPanGestureRecognizer class]]) return YES;
     if (gesture == self.dragSelectPan) {
@@ -2616,6 +2772,20 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     CGFloat sideW = self.view.bounds.size.width * 0.65;
     if (sideW <= 0) return;
     if (pan.state == UIGestureRecognizerStateBegan) {
+        // Re-grab mid-flight: capture the panel's presentation
+        // frame and continue from the visible progress, no jump.
+        if (self.sidebarAnimator &&
+            self.sidebarAnimator.state == UIViewAnimatingStateActive) {
+            CALayer *p = self.sidebar.layer.presentationLayer;
+            if (p) {
+                CGFloat travel = sideW + 8;
+                _sidebarProgress = 1.0 - (8 - p.frame.origin.x) / travel;
+            }
+            LACapturePresentation(self.sidebarAnimator, @[self.sidebar]);
+            self.sidebarAnimator = nil;
+            [self.view setNeedsLayout];
+            [self.view layoutIfNeeded];
+        }
         self.panStartProgress = self.sidebarProgress;
         if (self.sidebarProgress <= 0) {
             [self rebuildSidebar];
@@ -2623,18 +2793,27 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         }
         self.dimView.hidden = NO;
     } else if (pan.state == UIGestureRecognizerStateChanged) {
+        // 1:1 finger follow (travel = sideW+8, no +40 lag);
+        // overshoot past either end rubber-bands (0.55 formula).
+        CGFloat travel = sideW + 8;
         CGFloat raw = self.panStartProgress +
-                      [pan translationInView:self.view].x / (sideW + 40);
+                      [pan translationInView:self.view].x / travel;
         CGFloat progress = raw;
-        if (raw > 1) progress = 1 + (raw - 1) * 0.25; // damped overshoot
-        if (raw < 0) progress = raw * 0.25;
+        if (raw > 1)
+            progress = 1 + LARubberband((raw - 1) * travel, travel) / travel;
+        else if (raw < 0)
+            progress = LARubberband(raw * travel, travel) / travel;
         _sidebarProgress = progress;
         [self.view setNeedsLayout];
         [self.view layoutIfNeeded];
     } else if (pan.state == UIGestureRecognizerStateEnded ||
                pan.state == UIGestureRecognizerStateCancelled) {
         CGFloat vx = [pan velocityInView:self.view].x;
-        BOOL open = vx > 500 || (vx >= -500 && self.sidebarProgress > 0.5);
+        // Snap target from momentum projection, not release point.
+        CGFloat projected = LAProjectedValue(self.sidebarProgress,
+                                             vx / (sideW + 8));
+        BOOL open = pan.state == UIGestureRecognizerStateEnded &&
+                    projected > 0.5;
         self.sidebarOpen = open;
         [self setSidebarProgress:open ? 1 : 0 animated:YES velocity:vx];
     }
@@ -2767,9 +2946,11 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     [rowTap addTarget:self action:@selector(sectionCollapseTapped:)
      forControlEvents:UIControlEventTouchUpInside];
     [header addSubview:rowTap];
-    UIButton *chev = LAIconButtonSized(collapsed ? @"chevron.right" : @"chevron.down",
+    UIButton *chev = LAIconButtonSized(@"chevron.right",
                                   [UIColor secondaryLabelColor], 11);
     LAIconButtonSetLabel(chev, collapsed ? @"展开" : @"折叠");
+    chev.transform = collapsed ? CGAffineTransformIdentity
+        : CGAffineTransformMakeRotation(M_PI_2);
     chev.tag = 1000 + section;
     chev.frame = CGRectMake(w - 48, 2, 44, 44);
     [chev addTarget:self action:@selector(sectionCollapseTapped:)
@@ -2820,12 +3001,13 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         [paths addObject:[NSIndexPath indexPathForRow:i inSection:section]];
     if (collapsing) [self.collapsedSections addObject:sec[@"key"]];
     else [self.collapsedSections removeObject:sec[@"key"]];
-    // Chevron flips immediately, not after the row animation.
+    // Chevron rotates immediately, not after the row animation.
     UIView *header = sender.superview;
     UIButton *chev = (UIButton *)[header viewWithTag:1000 + section];
-    [chev setImage:LASymbolImage(collapsing ? @"chevron.right"
-                                            : @"chevron.down", 11)
-          forState:UIControlStateNormal];
+    LAAnimateSpring(0.32, 0.9, 0, ^{
+        chev.transform = collapsing ? CGAffineTransformIdentity
+            : CGAffineTransformMakeRotation(M_PI_2);
+    }, nil);
     // Incremental insert/delete only (no reloadSections full
     // re-layout over the glass panel). Rapid repeat taps skip
     // animation instead of queueing behind the running one, so
@@ -2912,7 +3094,10 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         cell.iconView.contentMode = UIViewContentModeCenter;
         cell.countLabel.hidden = YES;
         cell.chevView.hidden = NO;
-        cell.chevView.image = LASymbolImage(expanded ? @"chevron.down" : @"chevron.right", 11);
+        cell.chevView.image = LASymbolImage(@"chevron.right", 11);
+        cell.chevView.transform = expanded
+            ? CGAffineTransformMakeRotation(M_PI_2)
+            : CGAffineTransformIdentity;
     } else { // album
         BOOL priv = [row[@"private"] boolValue];
         cell.countLabel.text = LAFormatCount([store countForAlbumID:row[@"id"]]);
@@ -2946,13 +3131,28 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         [self switchToScope:@{@"type": @"album", @"albumId": row[@"id"]}];
         [self closeSidebar];
     } else if ([kind isEqualToString:@"folder"]) {
-        if ([self.expandedFolders containsObject:row[@"id"]]) {
-            [self.expandedFolders removeObject:row[@"id"]];
+        BOOL expanding = ![self.expandedFolders containsObject:row[@"id"]];
+        if (expanding) [self.expandedFolders addObject:row[@"id"]];
+        else [self.expandedFolders removeObject:row[@"id"]];
+        LASidebarCell *cell = (LASidebarCell *)
+            [tableView cellForRowAtIndexPath:indexPath];
+        if ([cell isKindOfClass:[LASidebarCell class]] &&
+            !UIAccessibilityIsReduceMotionEnabled()) {
+            LAAnimateSpring(0.32, 0.9, 0, ^{
+                cell.chevView.transform = expanding
+                    ? CGAffineTransformMakeRotation(M_PI_2)
+                    : CGAffineTransformIdentity;
+            }, nil);
+            __weak typeof(self) weakSelf = self;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                (int64_t)(0.16 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                [weakSelf rebuildSidebar];
+                [weakSelf.sidebarTable reloadData];
+            });
         } else {
-            [self.expandedFolders addObject:row[@"id"]];
+            [self rebuildSidebar];
+            [self.sidebarTable reloadData];
         }
-        [self rebuildSidebar];
-        [self.sidebarTable reloadData];
     } else if ([kind isEqualToString:@"lockedPrivate"]) {
         __weak typeof(self) weakSelf = self;
         [self unlockWithCompletion:^(LAUnlockMode mode) {

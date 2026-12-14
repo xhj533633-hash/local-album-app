@@ -39,9 +39,26 @@ void LALabelDynamic(UILabel *label, UIFontTextStyle style);
 // UISpringTimingParameters (damping 0.86-0.92), menus scale+fade
 // from their trigger anchor like the system context menu, and
 // Reduce Motion collapses everything to a short fade.
-void LAAnimateSpring(NSTimeInterval duration, CGFloat damping,
+// Returns the animator so callers can interrupt mid-flight and
+// capture the presentation value (Emil fluid rules: a grabbed
+// animation continues from where it visibly is, never jumps).
+UIViewPropertyAnimator *LAAnimateSpring(NSTimeInterval duration, CGFloat damping,
                      CGFloat velocity, void (^animations)(void),
                      void (^ _Nullable completion)(BOOL finished));
+// 2D variant: X/Y carry independent initial velocities.
+UIViewPropertyAnimator *LAAnimateSpringVelocity(NSTimeInterval duration,
+                     CGFloat damping, CGVector velocity,
+                     void (^animations)(void),
+                     void (^ _Nullable completion)(BOOL finished));
+// Pause + stop an animator and sync each view's model frame /
+// transform / alpha from its presentationLayer, so a re-grab or
+// reversal starts from the visible state.
+void LACapturePresentation(UIViewPropertyAnimator * _Nullable animator,
+                           NSArray<UIView *> *views);
+// Apple fluid formulas (Emil): rubber-band overshoot resistance
+// and momentum projection for snap-target decisions.
+CGFloat LARubberband(CGFloat overshoot, CGFloat dimension);
+CGFloat LAProjectedValue(CGFloat current, CGFloat velocityPerSecond);
 void LAAnimateMenuIn(UIView *view, CGPoint anchorInSuperview);
 void LAAnimateMenuOut(UIView *view, CGPoint anchorInSuperview,
                       void (^ _Nullable completion)(void));

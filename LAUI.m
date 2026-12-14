@@ -97,21 +97,22 @@ UIView *LAFillView(CGFloat radius) {
     LAAnimateSpring(highlighted ? 0.18 : 0.32, highlighted ? 0.92 : 0.86,
                     0, ^{
         self.transform = highlighted
-            ? CGAffineTransformMakeScale(0.93, 0.93)
+            ? CGAffineTransformMakeScale(0.97, 0.97)
             : CGAffineTransformIdentity;
         self.alpha = highlighted ? 0.75 : 1.0;
     }, nil);
 }
 @end
 
-void LAAnimateSpring(NSTimeInterval duration, CGFloat damping,
-                     CGFloat velocity, void (^animations)(void),
+UIViewPropertyAnimator *LAAnimateSpringVelocity(NSTimeInterval duration,
+                     CGFloat damping, CGVector velocity,
+                     void (^animations)(void),
                      void (^completion)(BOOL finished)) {
-    if (!animations) { if (completion) completion(YES); return; }
+    if (!animations) { if (completion) completion(YES); return nil; }
     BOOL reduce = UIAccessibilityIsReduceMotionEnabled();
     UISpringTimingParameters *spring = [[UISpringTimingParameters alloc]
         initWithDampingRatio:reduce ? 1.0 : damping
-             initialVelocity:CGVectorMake(reduce ? 0 : velocity, 0)];
+             initialVelocity:reduce ? CGVectorMake(0, 0) : velocity];
     UIViewPropertyAnimator *animator = [[UIViewPropertyAnimator alloc]
         initWithDuration:reduce ? MIN(duration, 0.2) : duration
         timingParameters:spring];
@@ -122,6 +123,44 @@ void LAAnimateSpring(NSTimeInterval duration, CGFloat damping,
         }];
     }
     [animator startAnimation];
+    return animator;
+}
+UIViewPropertyAnimator *LAAnimateSpring(NSTimeInterval duration, CGFloat damping,
+                     CGFloat velocity, void (^animations)(void),
+                     void (^completion)(BOOL finished)) {
+    return LAAnimateSpringVelocity(duration, damping,
+                                   CGVectorMake(velocity, 0),
+                                   animations, completion);
+}
+void LACapturePresentation(UIViewPropertyAnimator *animator,
+                           NSArray<UIView *> *views) {
+    if (!animator || animator.state != UIViewAnimatingStateActive) return;
+    [animator pauseAnimation];
+    for (UIView *v in views) {
+        CALayer *p = v.layer.presentationLayer;
+        if (!p) continue;
+        v.alpha = p.opacity;
+        CATransform3D t = p.transform;
+        if (fabs(t.m34) < 0.0001) {
+            v.transform = CGAffineTransformMake(t.m11, t.m12, t.m21,
+                                                t.m22, t.m41, t.m42);
+        }
+        // Frame only when untransformed: setting frame under a
+        // transform is undefined; transform capture covers those.
+        if (CGAffineTransformIsIdentity(v.transform))
+            v.frame = p.frame;
+    }
+    [animator stopAnimation:NO];
+    [animator finishAnimationAtPosition:UIViewAnimatingPositionCurrent];
+}
+CGFloat LARubberband(CGFloat overshoot, CGFloat dimension) {
+    if (dimension <= 0) return 0;
+    return overshoot * dimension * 0.55 /
+           (dimension + 0.55 * fabs(overshoot));
+}
+CGFloat LAProjectedValue(CGFloat current, CGFloat velocityPerSecond) {
+    // Exponential-decay projection, rate 0.99: (v/1000)*99.
+    return current + (velocityPerSecond / 1000.0) * 99.0;
 }
 
 void LAAnimateMenuIn(UIView *view, CGPoint anchorInSuperview) {

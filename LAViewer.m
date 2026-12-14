@@ -678,6 +678,12 @@
 @property (nonatomic, copy, nullable) NSString *thumbItemID;
 @property (nonatomic, strong, nullable) UIView *playerMenuDim;
 @property (nonatomic, strong, nullable) UIVisualEffectView *playerMenuPanel;
+@property (nonatomic, strong, nullable) UIViewPropertyAnimator *playerMenuAnimator;
+@property (nonatomic, assign) NSInteger playerMenuMode; // 0 grow 1 fwd 2 back 3 refresh
+@property (nonatomic, strong, nullable) UIViewPropertyAnimator *dismissAnimator;
+@property (nonatomic, assign) CGFloat dismissBaseTX;
+@property (nonatomic, assign) CGFloat dismissBaseTY;
+@property (nonatomic, assign) CGFloat dismissBaseScale;
 @end
 
 @implementation LAViewerViewController
@@ -883,19 +889,28 @@
     // already at the 0.3x floor, so the two never fight.
     if (self.pinchCloseStartZoom > 0.31) return;
     if (pinch.state == UIGestureRecognizerStateChanged) {
-        CGFloat scale = MAX(0.6, MIN(1.0, pinch.scale));
+        // Rubber-band resistance instead of a hard 0.6 clamp:
+        // the further past, the less it follows, never frozen.
+        CGFloat h = MAX(1, self.view.bounds.size.height);
+        CGFloat shrink = MAX(0, (1.0 - pinch.scale)) * h;
+        CGFloat scale = 1.0 - LARubberband(shrink, h) / h;
         self.collection.transform =
             CGAffineTransformMakeScale(scale, scale);
         self.collection.layer.cornerRadius = 24 * (1 - scale);
         self.collection.clipsToBounds = YES;
     } else if (pinch.state == UIGestureRecognizerStateEnded ||
                pinch.state == UIGestureRecognizerStateCancelled) {
-        if (pinch.scale < 0.72 &&
+        // Decision by momentum projection using pinch velocity.
+        CGFloat projected = LAProjectedValue(pinch.scale, pinch.velocity);
+        if (projected < 0.72 &&
             pinch.state == UIGestureRecognizerStateEnded) {
             [self pauseAllCells];
             [self dismissViewControllerAnimated:YES completion:nil];
         } else {
-            LAAnimateSpring(0.35, 0.86, 0.3, ^{
+            CGFloat vel = pinch.velocity /
+                MAX(0.05, fabs(1.0 - pinch.scale));
+            self.dismissAnimator = LAAnimateSpringVelocity(0.35, 0.86,
+                CGVectorMake(vel, vel), ^{
                 self.collection.transform = CGAffineTransformIdentity;
                 self.collection.layer.cornerRadius = 0;
             }, nil);
@@ -904,12 +919,31 @@
 }
 - (void)dismissPanned:(UIPanGestureRecognizer *)pan {
     CGPoint t = [pan translationInView:self.view];
-    CGFloat dy = t.y; // down = dismiss, up = delete (v2.3)
+    if (pan.state == UIGestureRecognizerStateBegan) {
+        // Re-grab mid-rebound: capture presentation transform and
+        // continue from the visible offset/scale, no jump.
+        self.dismissBaseTX = 0; self.dismissBaseTY = 0;
+        self.dismissBaseScale = 1.0;
+        if (self.dismissAnimator &&
+            self.dismissAnimator.state == UIViewAnimatingStateActive) {
+            NSMutableArray *views = [NSMutableArray arrayWithObject:self.collection];
+            [views addObjectsFromArray:[self chromeViews]];
+            LACapturePresentation(self.dismissAnimator, views);
+            self.dismissAnimator = nil;
+            CGAffineTransform ct = self.collection.transform;
+            self.dismissBaseTX = ct.tx;
+            self.dismissBaseTY = ct.ty;
+            self.dismissBaseScale = ct.a > 0 ? ct.a : 1.0;
+        }
+    }
+    CGFloat dy = self.dismissBaseTY + t.y; // down = dismiss, up = delete
+    CGFloat dx = self.dismissBaseTX + t.x * 0.4;
     CGFloat progress = MIN(fabs(dy) / 150.0, 1.0);
     if (pan.state == UIGestureRecognizerStateChanged) {
-        CGFloat scale = 1.0 - 0.22 * progress; // floor 0.78
+        CGFloat scale = self.dismissBaseScale * (1.0 - 0.22 * progress);
+        scale = MAX(0.6, MIN(1.0, scale));
         CGAffineTransform transform =
-            CGAffineTransformScale(CGAffineTransformMakeTranslation(t.x * 0.4, dy),
+            CGAffineTransformScale(CGAffineTransformMakeTranslation(dx, dy),
                                    scale, scale);
         self.collection.transform = transform;
         self.collection.layer.cornerRadius = 20 * progress;
@@ -937,20 +971,24 @@
         }
     } else if (pan.state == UIGestureRecognizerStateEnded ||
                pan.state == UIGestureRecognizerStateCancelled) {
-        CGFloat vy = [pan velocityInView:self.view].y;
+        CGPoint v = [pan velocityInView:self.view];
+        CGFloat vy = v.y;
         BOOL needsConfirm =
             [LAAppSettings sharedSettings].swipeDeleteNeedsConfirm;
+        // Snap decision from momentum projection: a fast light
+        // flick dismisses/deletes even from a short drag; a slow
+        // drag past the line with reverse velocity springs back.
+        CGFloat projected = LAProjectedValue(dy, vy);
         BOOL deleteFinish = pan.state == UIGestureRecognizerStateEnded &&
-            dy < 0 && (needsConfirm ? (dy < -50 || vy < -400)
-                                    : (dy < -110 || vy < -650));
+            dy < 0 && (needsConfirm ? projected < -50 : projected < -110);
         if (deleteFinish) {
-            [self swipeUpDelete];
+            [self swipeUpDeleteWithVelocity:vy offset:dy];
             return;
         }
         self.deleteHint.alpha = 0;
         self.deleteHint.hidden = YES;
         BOOL finish = pan.state == UIGestureRecognizerStateEnded &&
-                      (dy > 110 || vy > 650);
+                      projected > 110;
         if (finish) {
             // Hand the dragged frame to the fly-back animation.
             self.dismissStartRect = [self draggedImageRectWithTranslation:t
@@ -960,29 +998,31 @@
             [self pauseAllCells];
             [self dismissViewControllerAnimated:YES completion:nil];
         } else {
-            LAAnimateSpring(0.4, 0.86, 0.35, ^{
-                self.collection.transform = CGAffineTransformIdentity;
-                self.collection.layer.cornerRadius = 0;
-                self.view.backgroundColor = [self backdropColor];
-                CGFloat chrome = self.chromeHidden ? 0 : 1.0;
-                for (UIView *v in [self chromeViews]) v.alpha = chrome;
-                self.albumBar.alpha = (self.albumBarVisible && !self.chromeHidden) ? chrome : 0;
-            }, nil);
+            [self restoreAfterDragWithVelocity:v offset:CGPointMake(dx, dy)];
         }
     }
 }
 
-- (void)restoreAfterDrag {
+// Rebound spring fed the real release velocity: initial velocity
+// = velocity / remaining distance, signed toward the target,
+// X and Y independent.
+- (void)restoreAfterDragWithVelocity:(CGPoint)v offset:(CGPoint)offset {
     self.deleteHint.alpha = 0;
     self.deleteHint.hidden = YES;
-    LAAnimateSpring(0.4, 0.86, 0.35, ^{
+    CGFloat velY = -v.y / MAX(40.0, fabs(offset.y));
+    CGFloat velX = -v.x / MAX(40.0, fabs(offset.x));
+    self.dismissAnimator = LAAnimateSpringVelocity(0.4, 0.86,
+        CGVectorMake(MIN(MAX(velX, -3), 3), MIN(MAX(velY, -3), 3)), ^{
         self.collection.transform = CGAffineTransformIdentity;
         self.collection.layer.cornerRadius = 0;
         self.view.backgroundColor = [self backdropColor];
         CGFloat chrome = self.chromeHidden ? 0 : 1.0;
-        for (UIView *v in [self chromeViews]) v.alpha = chrome;
+        for (UIView *cv in [self chromeViews]) cv.alpha = chrome;
         self.albumBar.alpha = (self.albumBarVisible && !self.chromeHidden) ? chrome : 0;
     }, nil);
+}
+- (void)restoreAfterDrag {
+    [self restoreAfterDragWithVelocity:CGPointZero offset:CGPointZero];
 }
 
 // Swipe-up delete (v2.3): same confirm setting as the trash
@@ -990,7 +1030,7 @@
 // Confirm off (or already-trashed still confirms permanent):
 // fly the page up and out, then remove and land on the next
 // item (previous if last, close if it was the only one).
-- (void)swipeUpDelete {
+- (void)swipeUpDeleteWithVelocity:(CGFloat)vy offset:(CGFloat)dy {
     if (![LAAppSettings sharedSettings].swipeDeleteNeedsConfirm) {
         // Direct mode: fly out and delete, no button, no sheet.
         NSDictionary *item = self.currentItem;
@@ -1004,7 +1044,10 @@
         self.deleteHint.hidden = YES;
         [self pauseAllCells];
         CGFloat h = self.view.bounds.size.height;
-        LAAnimateSpring(0.3, 0.9, 0.4, ^{
+        // Fly-out fed the real release velocity / remaining travel.
+        CGFloat vel = -vy / MAX(60.0, fabs(-h * 0.7 - dy));
+        self.dismissAnimator = LAAnimateSpringVelocity(0.3, 0.9,
+            CGVectorMake(0, MIN(MAX(vel, -3), 3)), ^{
             self.collection.transform =
                 CGAffineTransformMakeTranslation(0, -h * 0.7);
         }, ^(BOOL done) {
@@ -1019,8 +1062,10 @@
     }
     // Video4 logic: swipe up and release -> confirmation pops
     // straight away (anchored to the delete key), image springs
-    // back behind it; cancel / tap outside keeps the item.
-    [self restoreAfterDrag];
+    // back behind it with the release velocity; cancel / tap
+    // outside keeps the item.
+    [self restoreAfterDragWithVelocity:CGPointMake(0, vy)
+                                offset:CGPointMake(0, dy)];
     [self presentDeleteConfirmForce:YES];
 }
 - (void)hideSwipeDeleteButton {
@@ -2345,6 +2390,10 @@
         [panel removeFromSuperview]; return;
     }
     UIScrollView *scroll = panel.contentView.subviews.firstObject;
+    LACapturePresentation(self.playerMenuAnimator,
+                          scroll ? @[panel, scroll] : @[panel]);
+    self.playerMenuAnimator = nil;
+    panel.transform = CGAffineTransformIdentity;
     CGFloat pw = panel.bounds.size.width, ph = panel.bounds.size.height;
     CGFloat bottom = panel.frame.origin.y + ph;
     panel.clipsToBounds = YES;
@@ -2359,8 +2408,12 @@
     });
 }
 - (void)showPlayerMenuLevel:(NSString *)level stack:(NSArray<NSString *> *)stack {
-    [self.playerMenuPanel removeFromSuperview];
-    [[self.view viewWithTag:992] removeFromSuperview];
+    UIVisualEffectView *oldPanel = self.playerMenuPanel;
+    NSInteger mode = self.playerMenuMode;
+    self.playerMenuMode = 0;
+    if (mode == 0) { [oldPanel removeFromSuperview]; oldPanel = nil; }
+    if (mode != 3 && stack.count == 0)
+        [[self.view viewWithTag:992] removeFromSuperview];
     NSArray<NSDictionary *> *items = [self playerMenuItems:level];
     NSDictionary *titles = @{@"options": @"选项", @"skip": @"跳过秒数",
                              @"speed": @"播放速度"};
@@ -2376,12 +2429,20 @@
     CGFloat panelW = MIN(280.0, round(b.size.width * 0.56));
     CGFloat bottom = CGRectGetMinY(self.playerWrap.frame) - 8;
     height = MIN(height, bottom - self.view.safeAreaInsets.top - 60);
-    UIVisualEffectView *panel = LAGlassView(28, NO);
-    panel.frame = CGRectMake(b.size.width - 16 - panelW, bottom - height,
-                             panelW, height);
-    [self.view addSubview:panel];
+    CGRect finalFrame = CGRectMake(b.size.width - 16 - panelW,
+                                   bottom - height, panelW, height);
+    UIVisualEffectView *panel;
+    if (mode == 3 && oldPanel) {
+        panel = oldPanel;
+        for (UIView *v in [panel.contentView.subviews copy])
+            [v removeFromSuperview];
+    } else {
+        panel = LAGlassView(28, NO);
+        panel.frame = finalFrame;
+        [self.view addSubview:panel];
+    }
     self.playerMenuPanel = panel;
-    if (stack.count) {
+    if (stack.count && ![self.view viewWithTag:992]) {
         UIVisualEffectView *peek = LAGlassView(28, NO);
         peek.frame = CGRectMake(b.size.width - 16 - panelW + 8, bottom - 14,
                                 panelW - 16, 28);
@@ -2506,15 +2567,41 @@
         y += thisH;
     }
     scroll.contentSize = CGSizeMake(panelW, y + 10);
-    if (!UIAccessibilityIsReduceMotionEnabled()) {
-        CGRect finalFrame = panel.frame;
+    if (UIAccessibilityIsReduceMotionEnabled()) {
+        panel.frame = finalFrame;
+        if (oldPanel && oldPanel != panel) [oldPanel removeFromSuperview];
+    } else if (mode == 1 || mode == 2) {
+        CGFloat dir = mode == 1 ? -1 : 1; // anchored right: fwd from right
+        panel.transform = CGAffineTransformMakeTranslation(28 * dir, 0);
+        scroll.alpha = 0;
+        UIScrollView *oldScroll = oldPanel.contentView.subviews.firstObject;
+        self.playerMenuAnimator = LAAnimateSpring(0.32, 0.9, 0, ^{
+            panel.transform = CGAffineTransformIdentity;
+            scroll.alpha = 1;
+            if (oldPanel && oldPanel != panel) {
+                oldPanel.transform =
+                    CGAffineTransformMakeTranslation(-14 * dir, 0);
+                oldScroll.alpha = 0;
+            }
+        }, ^(BOOL done) {
+            (void)done;
+            if (oldPanel && oldPanel != panel)
+                [oldPanel removeFromSuperview];
+        });
+    } else if (mode == 3 && oldPanel == panel) {
+        scroll.alpha = 0;
+        self.playerMenuAnimator = LAAnimateSpring(0.28, 0.92, 0, ^{
+            panel.frame = finalFrame;
+            scroll.alpha = 1;
+        }, nil);
+    } else {
         scroll.autoresizingMask = UIViewAutoresizingNone;
         scroll.frame = CGRectMake(48 - panelW, 48 - finalFrame.size.height,
                                   panelW, finalFrame.size.height);
         panel.clipsToBounds = YES;
         panel.frame = CGRectMake(b.size.width - 16 - 48, bottom - 48, 48, 48);
         [panel layoutIfNeeded];
-        LAAnimateSpring(0.38, 0.86, 0.25, ^{
+        self.playerMenuAnimator = LAAnimateSpring(0.38, 0.86, 0.25, ^{
             panel.frame = finalFrame;
             scroll.frame = CGRectMake(0, 0, panelW, finalFrame.size.height);
         }, ^(BOOL done) { (void)done; panel.clipsToBounds = NO; });
@@ -2523,6 +2610,7 @@
 - (void)playerMenuHeaderTapped:(UIButton *)sender {
     NSArray *stack = objc_getAssociatedObject(sender, "laStack");
     if (!stack.count) { [self dismissPlayerMenu]; return; }
+    self.playerMenuMode = 2;
     [self showPlayerMenuLevel:stack.lastObject
         stack:[stack subarrayWithRange:NSMakeRange(0, stack.count - 1)]];
 }
@@ -2532,6 +2620,7 @@
     NSArray *stack = objc_getAssociatedObject(sender, "laStack") ?: @[];
     LAAppSettings *s = [LAAppSettings sharedSettings];
     if ([@[@"options", @"skip", @"speed"] containsObject:key]) {
+        self.playerMenuMode = 1;
         [self showPlayerMenuLevel:key stack:[stack arrayByAddingObject:level]];
         return;
     }
@@ -2554,6 +2643,7 @@
     [self.view setNeedsLayout];
     [self layoutPlayerBar];
     [self generateThumbFramesIfNeeded];
+    self.playerMenuMode = 3;
     [self showPlayerMenuLevel:level stack:stack];
 }
 
