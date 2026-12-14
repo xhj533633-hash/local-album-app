@@ -216,7 +216,7 @@
                 @[@0, @"默认"], @[@1, @"大"], @[@2, @"超大"]]],
             [self switchRow:@"下滑关闭" key:@"swipeDownDismiss" detail:nil],
             [self switchRow:@"上滑删除需确认" key:@"swipeDeleteNeedsConfirm"
-                     detail:@"开：上滑弹出删除按钮，点按钮才删；关：上滑直接删"],
+                     detail:@"开：上滑松手弹确认框；关：上滑直接删"],
             [self switchRow:@"双击缩放" key:@"doubleTapZoom"
                      detail:@"关则双击不放大"],
             [self switchRow:@"打开默认沉浸" key:@"defaultImmersive"
@@ -225,7 +225,8 @@
                      detail:@"右上角显示所属相册，点按移动"],
             [self menuRow:@"背景颜色" key:@"viewerBackground" options:@[
                 @[@0, @"白色"], @[@1, @"黑色"], @[@2, @"跟随系统"]]],
-            [self switchRow:@"缩略图栏" key:@"showFilmstrip" detail:nil],
+            [self switchRow:@"胶片预览条" key:@"showFilmstrip"
+                     detail:@"大图底部胶片条，关则不显示"],
             [self switchRow:@"捏合关闭" key:@"pinchClose"
                      detail:@"双指捏合缩小大图关闭"],
             [self switchRow:@"自动播放视频" key:@"autoPlayVideo" detail:nil],

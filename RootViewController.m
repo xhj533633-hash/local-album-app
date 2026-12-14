@@ -1067,8 +1067,10 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     if ([type isEqualToString:@"trash"]) return @"最近删除";
     if ([type isEqualToString:@"album"]) {
         NSDictionary *album = [[LAStore sharedStore] albumWithID:self.scope[@"albumId"]];
-        return album[@"name"] ?: @"相册";
+        NSString *name = album[@"name"] ?: @"相册";
+        return self.favFilter ? [name stringByAppendingString:@" · 收藏"] : name;
     }
+    if (self.favFilter) return @"收藏";
     return @"所有照片";
 }
 
@@ -1565,7 +1567,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     self.items = [[LAStore sharedStore] itemsForScope:self.scope
                                                 search:search
                                                   sort:self.sortKey];
-    if (self.favFilter && [self.scope[@"type"] isEqualToString:@"all"]) {
+    if (self.favFilter) { // current scope only; scope items already exclude private content unless inside an unlocked private album
         NSMutableArray *favs = [NSMutableArray array];
         for (NSDictionary *i in self.items)
             if ([i[@"favorite"] boolValue]) [favs addObject:i];
@@ -1784,6 +1786,9 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         [items addObject:[self menuItem:@"缩略图信息" icon:@"info.circle"
             key:@"thumbInfo" subtitle:[self thumbInfoName]
             check:NO chevron:YES separator:NO]];
+        [items addObject:[self menuItem:@"收藏" icon:@"heart"
+            key:@"favFilter" subtitle:nil check:self.favFilter
+            chevron:NO separator:NO]];
         [items addObject:[self menuItem:@"添加" icon:@"plus"
             key:@"add" subtitle:nil check:NO chevron:YES separator:YES]];
         // v1.9: 显示收藏标记 row removed from this menu (settings
@@ -2149,6 +2154,12 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         stayOpen = YES;
     } else if ([key isEqualToString:@"squareView"]) {
         settings.squareView = !settings.squareView;
+        stayOpen = YES;
+    } else if ([key isEqualToString:@"favFilter"]) {
+        self.favFilter = !self.favFilter;
+        if (self.selecting) [self setSelecting:NO];
+        [self reloadGrid];
+        [self refreshTopBar];
         stayOpen = YES;
     } else if ([key isEqualToString:@"badgeFavorite"]) {
         settings.badgeFavorite = !settings.badgeFavorite;

@@ -60,6 +60,14 @@ void LAConfigureSheet(UIViewController *vc);
 void LAPresentAnchoredMenu(UIButton *button,
                            UIViewController *presenter,
                            NSArray<NSDictionary *> *items);
+// Destructive confirmation as a system popover anchored to its
+// trigger button (arrow points at the button, card grows from it,
+// tap outside cancels) instead of a centred alert.
+void LAPresentAnchoredConfirm(UIButton *button,
+                              UIViewController *presenter,
+                              NSString *title, NSString *message,
+                              NSString *destructiveTitle,
+                              void (^handler)(void));
 
 // Short toast pinned above the bottom bar.
 void LAShowToast(UIView *host, NSString *text);

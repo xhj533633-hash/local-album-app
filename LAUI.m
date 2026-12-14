@@ -292,6 +292,73 @@ void LAPresentAnchoredMenu(UIButton *button, UIViewController *presenter,
     [presenter presentViewController:vc animated:YES completion:nil];
 }
 
+@interface LAAnchoredConfirmVC : UIViewController <UIPopoverPresentationControllerDelegate>
+@property (nonatomic, copy) NSString *confirmTitle;
+@property (nonatomic, copy) NSString *confirmMessage;
+@property (nonatomic, copy) NSString *destructiveTitle;
+@property (nonatomic, copy) void (^confirmHandler)(void);
+@end
+@implementation LAAnchoredConfirmVC
+- (UIModalPresentationStyle)adaptivePresentationStyleForPresentationController:
+    (UIPresentationController *)controller {
+    return UIModalPresentationNone;
+}
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.view.backgroundColor = [UIColor clearColor];
+    CGFloat w = self.preferredContentSize.width;
+    UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(20, 16, w - 40, 26)];
+    title.text = self.confirmTitle;
+    title.font = [UIFont systemFontOfSize:17 weight:UIFontWeightSemibold];
+    title.textColor = [UIColor labelColor];
+    [self.view addSubview:title];
+    UILabel *msg = [[UILabel alloc] initWithFrame:CGRectMake(20, 46, w - 40, 42)];
+    msg.text = self.confirmMessage;
+    msg.font = [UIFont systemFontOfSize:14];
+    msg.textColor = [UIColor secondaryLabelColor];
+    msg.numberOfLines = 2;
+    [self.view addSubview:msg];
+    UIButton *del = [[LAFeedbackButton alloc]
+        initWithFrame:CGRectMake(16, 96, w - 32, 50)];
+    del.backgroundColor = [UIColor tertiarySystemFillColor];
+    del.layer.cornerRadius = 25;
+    del.layer.cornerCurve = kCACornerCurveContinuous;
+    del.clipsToBounds = YES;
+    [del setTitle:self.destructiveTitle forState:UIControlStateNormal];
+    [del setTitleColor:[UIColor systemRedColor] forState:UIControlStateNormal];
+    del.titleLabel.font = [UIFont systemFontOfSize:16 weight:UIFontWeightSemibold];
+    [del addTarget:self action:@selector(confirmTapped)
+  forControlEvents:UIControlEventTouchUpInside];
+    [self.view addSubview:del];
+}
+- (void)confirmTapped {
+    void (^handler)(void) = self.confirmHandler;
+    [self dismissViewControllerAnimated:YES completion:^{
+        if (handler) handler();
+    }];
+}
+@end
+
+void LAPresentAnchoredConfirm(UIButton *button, UIViewController *presenter,
+                              NSString *title, NSString *message,
+                              NSString *destructiveTitle,
+                              void (^handler)(void)) {
+    if (!button || !presenter) return;
+    LAAnchoredConfirmVC *vc = [[LAAnchoredConfirmVC alloc] init];
+    vc.confirmTitle = title;
+    vc.confirmMessage = message;
+    vc.destructiveTitle = destructiveTitle;
+    vc.confirmHandler = handler;
+    vc.preferredContentSize = CGSizeMake(280, 162);
+    vc.modalPresentationStyle = UIModalPresentationPopover;
+    UIPopoverPresentationController *pop = vc.popoverPresentationController;
+    pop.sourceView = button;
+    pop.sourceRect = button.bounds;
+    pop.permittedArrowDirections = UIPopoverArrowDirectionDown;
+    pop.delegate = vc;
+    [presenter presentViewController:vc animated:YES completion:nil];
+}
+
 void LAShowToast(UIView *host, NSString *text) {
     if (!host) return;
     UIVisualEffectView *glass = LAGlassView(18, NO);

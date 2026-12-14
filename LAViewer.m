@@ -89,7 +89,7 @@
         self.imageView.frame = self.bounds;
         self.scrollView.contentSize = self.bounds.size;
     }
-    self.playerLayer.frame = self.bounds;
+    self.playerLayer.frame = self.imageView.bounds;
     if (self.liveView && self.scrollView.zoomScale == 1.0) {
         self.liveView.frame = self.bounds;
     }
@@ -199,12 +199,10 @@
         self.player = [AVPlayer playerWithURL:[store fileURLForItem:self.item]];
         self.playerLayer = [AVPlayerLayer playerLayerWithPlayer:self.player];
         self.playerLayer.videoGravity = AVLayerVideoGravityResizeAspect;
-        self.playerLayer.frame = self.bounds;
-    if (self.liveView && self.scrollView.zoomScale == 1.0) {
-        self.liveView.frame = self.bounds;
-    }
-        [self.contentView.layer insertSublayer:self.playerLayer
-                                         below:self.playButton.layer];
+        // Player layer rides inside imageView so pinch zoom /
+        // double-tap zoom scale the video with the poster.
+        self.playerLayer.frame = self.imageView.bounds;
+        [self.imageView.layer addSublayer:self.playerLayer];
         self.playButton.hidden = NO;
         [self setPlayIcon:@"play.circle.fill"];
         if ([LAAppSettings sharedSettings].autoPlayVideo)
@@ -229,7 +227,7 @@
     [self.scrollView setZoomScale:1.0 animated:NO];
     LAStore *store = [LAStore sharedStore];
     BOOL isVideo = [self isVideo];
-    self.scrollView.scrollEnabled = !isVideo;
+    self.scrollView.scrollEnabled = YES; // video pinch-zoom too (video5)
     // Poster/placeholder from the thumbnail first; the full image
     // decodes asynchronously, downsampled to ~2x screen size for
     // zoom headroom, so paging never blocks on a huge original.
@@ -545,6 +543,9 @@
 @property (nonatomic, strong) UIVisualEffectView *albumBar;
 @property (nonatomic, strong) UIScrollView *albumScroll;
 @property (nonatomic, strong) UIButton *favButton;
+@property (nonatomic, strong) UIButton *deleteButton;
+@property (nonatomic, strong, nullable) CADisplayLink *playerLink;
+@property (nonatomic, copy, nullable) NSString *playerIconState;
 @property (nonatomic, assign) BOOL chromeHidden;
 @property (nonatomic, assign) BOOL albumBarVisible;
 @property (nonatomic, strong) UIPanGestureRecognizer *dismissPan;
@@ -624,8 +625,11 @@
              self.videoBadge, self.albumBadge, self.playerWrap];
 }
 - (void)setContentHiddenForTransition:(BOOL)hidden {
+    // Chrome (filename/size + bottom controls) is visible from
+    // the first transition frame; only the paging collection
+    // waits for the flyer to land (v2.8 delay fix).
     self.collection.alpha = hidden ? 0 : 1;
-    for (UIView *v in [self chromeViews]) v.alpha = hidden ? 0 : (self.chromeHidden ? 0 : 1);
+    for (UIView *v in [self chromeViews]) v.alpha = self.chromeHidden ? 0 : 1;
     self.albumBar.alpha = (!hidden && !self.chromeHidden && self.albumBarVisible) ? 1 : 0;
 }
 - (void)fadeChromeForDismiss:(void (^)(void))completion {
@@ -679,7 +683,7 @@
     self.deleteHint.alpha = 0;
     self.deleteHint.hidden = YES;
     self.deleteHintLabel = [[UILabel alloc] init];
-    self.deleteHintLabel.text = @"上滑弹出删除";
+    self.deleteHintLabel.text = @"上滑删除";
     self.deleteHintLabel.font = [UIFont systemFontOfSize:14
                                                   weight:UIFontWeightSemibold];
     self.deleteHintLabel.textColor = [UIColor systemRedColor];
@@ -768,7 +772,7 @@
                 [LAAppSettings sharedSettings].swipeDeleteNeedsConfirm;
             BOOL armed = dy < (needsConfirm ? -50 : -110);
             self.deleteHintLabel.text = needsConfirm
-                ? (armed ? @"松手弹出删除" : @"上滑弹出删除")
+                ? (armed ? @"松手确认删除" : @"上滑删除")
                 : (armed ? @"松手删除" : @"上滑删除");
         } else {
             self.deleteHint.alpha = 0;
@@ -856,26 +860,11 @@
         });
         return;
     }
-    // Reveal only: image springs back, red delete button pops
-    // in above the bottom bar. Tap it to delete (confirm
-    // setting honoured in deleteTapped); tap elsewhere, page
-    // away, or wait 4s and it retracts.
+    // Video4 logic: swipe up and release -> confirmation pops
+    // straight away (anchored to the delete key), image springs
+    // back behind it; cancel / tap outside keeps the item.
     [self restoreAfterDrag];
-    self.deleteButtonGlass.hidden = NO;
-    self.deleteButtonGlass.transform =
-        CGAffineTransformMakeTranslation(0, 24);
-    [self.view bringSubviewToFront:self.deleteButtonGlass];
-    LAAnimateSpring(0.38, 0.86, 0.3, ^{
-        self.deleteButtonGlass.transform = CGAffineTransformIdentity;
-    }, nil);
-    NSUInteger token = ++self.deleteButtonToken;
-    __weak typeof(self) weakSelf = self;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
-                                 (int64_t)(4.0 * NSEC_PER_SEC)),
-                   dispatch_get_main_queue(), ^{
-        if (weakSelf.deleteButtonToken == token)
-            [weakSelf hideSwipeDeleteButton];
-    });
+    [self presentDeleteConfirmForce:YES];
 }
 - (void)hideSwipeDeleteButton {
     if (self.deleteButtonGlass.hidden) return;
@@ -968,8 +957,9 @@
         filmLayout.itemSize = CGSizeMake(filmSide, filmSide);
         [filmLayout invalidateLayout];
     }
-    CGFloat filmH = filmSide + 12;
-    self.filmStrip.hidden = ![LAAppSettings sharedSettings].showFilmstrip;
+    BOOL showFilm = [LAAppSettings sharedSettings].showFilmstrip;
+    CGFloat filmH = showFilm ? filmSide + 12 : 0; // off: space reclaimed
+    self.filmStrip.hidden = !showFilm;
     CGFloat playerExtra = [self playerBarVisible]
         ? [self playerBarHeight] + 16 +
           (([LAAppSettings sharedSettings].playerAlwaysShowTime || self.scrubbing) ? 20 : 0)
@@ -983,7 +973,7 @@
                                        safe.top + 70, 140, 36);
     self.deleteHintLabel.frame = self.deleteHint.bounds;
     self.deleteButtonGlass.frame =
-        CGRectMake((b.size.width - 160) / 2, bottomY - playerExtra - filmH - 72, 160, 52);
+        CGRectMake((b.size.width - 160) / 2, bottomY - playerExtra - filmH - (filmH ? 72 : 64), 160, 52);
     [self.deleteButtonGlass viewWithTag:61].frame =
         self.deleteButtonGlass.bounds;
     [self layoutBarButtons];
@@ -1008,6 +998,7 @@
     [self.collection setContentOffset:
         CGPointMake(self.index * self.view.bounds.size.width, 0) animated:NO];
     [self refreshChrome];
+    [self.view layoutIfNeeded]; // chrome frames ready pre-transition
     [self activateCurrentCell];
 }
 
@@ -1149,6 +1140,7 @@
                                          action:@selector(deleteTapped)
                                        diameter:50];
     del.tag = 33;
+    self.deleteButton = del.contentView.subviews.firstObject;
     [self.bottomBar addSubview:del];
 }
 
@@ -1507,40 +1499,32 @@
     if (!item) return;
     BOOL trashed = [item[@"deletedAt"] doubleValue] > 0;
     if (!trashed && ![LAAppSettings sharedSettings].confirmDelete) {
-        // Settings 一般·删除前确认 off: straight to 最近删除.
-        // Permanent delete below always confirms.
-        [[LAStore sharedStore] trashItemIDs:@[item[@"id"]]];
-        [self.items removeObjectAtIndex:self.index];
-        if (self.onChange) self.onChange();
-        if (!self.items.count) { [self closeTapped]; return; }
-        self.index = MIN(self.index, (NSInteger)self.items.count - 1);
-        [self.collection reloadData];
-        [self.collection layoutIfNeeded];
-        [self.collection setContentOffset:
-            CGPointMake(self.index * self.view.bounds.size.width, 0)
-                                 animated:NO];
-        [self refreshChrome];
-        LAShowToast(self.view, @"已移到最近删除");
+        [self deleteCurrentDirect];
         return;
     }
-    UIAlertController *alert = [UIAlertController
-        alertControllerWithTitle:trashed ? @"永久删除这项？" : @"移到最近删除？"
-                         message:trashed ? @"文件将被永久删除，无法恢复。"
-                                         : @"可在侧边栏「最近删除」里恢复。"
-                  preferredStyle:UIAlertControllerStyleActionSheet];
+    [self presentDeleteConfirmForce:NO];
+}
+// Confirmation anchored to the bottom-right delete circle:
+// popover card above it, arrow pointing at the key, growing
+// out of it (fig2 fix). Tap outside cancels.
+- (void)presentDeleteConfirmForce:(BOOL)force {
+    NSDictionary *item = self.currentItem;
+    if (!item) return;
+    (void)force;
+    BOOL trashed = [item[@"deletedAt"] doubleValue] > 0;
     __weak typeof(self) weakSelf = self;
-    [alert addAction:[UIAlertAction actionWithTitle:trashed ? @"永久删除" : @"删除"
-                                              style:UIAlertActionStyleDestructive
-                                            handler:^(UIAlertAction *a) {
+    LAPresentAnchoredConfirm(self.deleteButton, self,
+        trashed ? @"永久删除这项？" : @"移到最近删除？",
+        trashed ? @"文件将被永久删除，无法恢复。"
+                : @"可在侧边栏「最近删除」里恢复。",
+        trashed ? @"永久删除" : @"删除", ^{
         LAStore *store = [LAStore sharedStore];
         if (trashed) [store purgeItemIDs:@[item[@"id"]]];
         else [store trashItemIDs:@[item[@"id"]]];
+        if (!weakSelf.items.count) return;
         [weakSelf.items removeObjectAtIndex:weakSelf.index];
         if (weakSelf.onChange) weakSelf.onChange();
-        if (!weakSelf.items.count) {
-            [weakSelf closeTapped];
-            return;
-        }
+        if (!weakSelf.items.count) { [weakSelf closeTapped]; return; }
         weakSelf.index = MIN(weakSelf.index, (NSInteger)weakSelf.items.count - 1);
         [weakSelf.collection reloadData];
         [weakSelf.collection layoutIfNeeded];
@@ -1548,11 +1532,9 @@
             CGPointMake(weakSelf.index * weakSelf.view.bounds.size.width, 0)
                                      animated:NO];
         [weakSelf refreshChrome];
-    }]];
-    [alert addAction:[UIAlertAction actionWithTitle:@"取消"
-                                              style:UIAlertActionStyleCancel handler:nil]];
-    alert.popoverPresentationController.sourceView = self.bottomBar;
-    [self presentViewController:alert animated:YES completion:nil];
+        [weakSelf activateCurrentCell];
+        if (!trashed) LAShowToast(weakSelf.view, @"已移到最近删除");
+    });
 }
 - (void)saveToPhotos {
     NSDictionary *item = self.currentItem;
@@ -1622,23 +1604,16 @@
     // HUD (4.5.3). Single tap already waits for double-tap to fail,
     // so the HUD never flickers on a zoom double-tap.
     cell.onTap = ^{
+        (void)weakCell;
         if (!weakSelf.deleteButtonGlass.hidden) {
             [weakSelf hideSwipeDeleteButton];
             return;
         }
-        if ([weakCell isVideo]) {
-            // Video tap stays play/pause; if immersive was entered on
-            // a photo first, the tap exits immersive instead so the
-            // controls are reachable again.
-            if (weakSelf.chromeHidden) [weakSelf setChromeHidden:NO];
-            else {
-                [weakCell togglePlayback];
-                if ([LAAppSettings sharedSettings].hideControlsPlaying)
-                    [weakSelf setChromeHidden:YES];
-            }
-        } else {
-            [weakSelf setChromeHidden:!weakSelf.chromeHidden];
-        }
+        // Video1/5 logic: single tap toggles immersive for photo
+        // AND video (controls + filename hide, black backdrop,
+        // status bar hides; tap again restores). Play/pause lives
+        // on the player bar / centre button, not the tap.
+        [weakSelf setChromeHidden:!weakSelf.chromeHidden];
     };
     if (indexPath.item == self.index) [cell setActive:YES];
     return cell;
@@ -1851,19 +1826,26 @@
     CGFloat w = self.thumbStrip.bounds.size.width;
     self.thumbPlayhead.frame = CGRectMake(frac * MAX(0, w - 3), 0, 3,
                                           self.thumbStrip.bounds.size.height);
+    // Icons only when state changes: rebuilding SF symbols every
+    // display frame was a jank source.
     BOOL playing = player && player.rate > 0;
-    [self.playBtn setImage:LASymbolImage(playing ? @"pause.fill" : @"play.fill", 18)
-                  forState:UIControlStateNormal];
-    [self.muteBtn setImage:LASymbolImage(player.muted ? @"speaker.slash.fill"
-                                                       : @"speaker.wave.2.fill", 18)
-                  forState:UIControlStateNormal];
     NSInteger skip = [LAAppSettings sharedSettings].playerSkipSeconds;
-    [self.backBtn setImage:LASymbolImage(
-        [NSString stringWithFormat:@"gobackward.%ld", (long)skip], 18)
-                  forState:UIControlStateNormal];
-    [self.fwdBtn setImage:LASymbolImage(
-        [NSString stringWithFormat:@"goforward.%ld", (long)skip], 18)
-                 forState:UIControlStateNormal];
+    NSString *state = [NSString stringWithFormat:@"%d-%d-%ld",
+        playing, player.muted, (long)skip];
+    if (![state isEqualToString:self.playerIconState]) {
+        self.playerIconState = state;
+        [self.playBtn setImage:LASymbolImage(playing ? @"pause.fill" : @"play.fill", 18)
+                      forState:UIControlStateNormal];
+        [self.muteBtn setImage:LASymbolImage(player.muted ? @"speaker.slash.fill"
+                                                           : @"speaker.wave.2.fill", 18)
+                      forState:UIControlStateNormal];
+        [self.backBtn setImage:LASymbolImage(
+            [NSString stringWithFormat:@"gobackward.%ld", (long)skip], 18)
+                      forState:UIControlStateNormal];
+        [self.fwdBtn setImage:LASymbolImage(
+            [NSString stringWithFormat:@"goforward.%ld", (long)skip], 18)
+                     forState:UIControlStateNormal];
+    }
 }
 - (void)attachPlayerObserver {
     AVPlayer *player = [self currentCell].player;
@@ -1872,17 +1854,27 @@
         [self.observedPlayer removeTimeObserver:self.timeObserver];
     self.timeObserver = nil;
     self.observedPlayer = player;
-    if (!player) return;
-    __weak typeof(self) weakSelf = self;
-    self.timeObserver = [player addPeriodicTimeObserverForInterval:
-        CMTimeMakeWithSeconds(0.25, NSEC_PER_SEC) queue:dispatch_get_main_queue()
-        usingBlock:^(CMTime t) { (void)t; [weakSelf updatePlayerTimeUI]; }];
+    if (!player) {
+        [self.playerLink invalidate]; self.playerLink = nil;
+        return;
+    }
+    // CADisplayLink drives the progress bar at display rate
+    // (120Hz) so it flows steplessly instead of stepping 4x/s.
+    [self.playerLink invalidate];
+    self.playerLink = [CADisplayLink displayLinkWithTarget:self
+                                                  selector:@selector(playerTick)];
+    [self.playerLink addToRunLoop:[NSRunLoop mainRunLoop]
+                          forMode:NSRunLoopCommonModes];
     [[NSNotificationCenter defaultCenter] removeObserver:self
         name:AVPlayerItemDidPlayToEndTimeNotification object:nil];
     [[NSNotificationCenter defaultCenter] addObserver:self
         selector:@selector(playerEnded)
         name:AVPlayerItemDidPlayToEndTimeNotification
         object:player.currentItem];
+    [self updatePlayerTimeUI];
+}
+- (void)playerTick {
+    if (!self.observedPlayer || self.chromeHidden) return;
     [self updatePlayerTimeUI];
 }
 - (void)playerEnded {
@@ -1928,7 +1920,17 @@
 }
 - (void)sliderChanged:(UISlider *)s {
     self.scrubbing = YES; self.scrubFraction = s.value;
-    [self layoutPlayerBar];
+    // Follow-finger preview: tolerant seek while dragging,
+    // exact seek on release (sliderEnded).
+    AVPlayer *p = [self currentCell].player;
+    double dur = p ? CMTimeGetSeconds(p.currentItem.duration) : 0;
+    if (p && isfinite(dur) && dur > 0) {
+        [p.currentItem cancelPendingSeeks];
+        [p seekToTime:CMTimeMakeWithSeconds(s.value * dur, NSEC_PER_SEC)
+            toleranceBefore:CMTimeMakeWithSeconds(0.15, NSEC_PER_SEC)
+             toleranceAfter:CMTimeMakeWithSeconds(0.15, NSEC_PER_SEC)];
+    }
+    [self updatePlayerTimeUI];
 }
 - (void)sliderEnded:(UISlider *)s {
     [self seekToFraction:s.value];
@@ -1941,7 +1943,16 @@
     CGFloat frac = MIN(1, MAX(0, [g locationInView:self.thumbStrip].x / w));
     self.scrubbing = YES; self.scrubFraction = frac;
     self.progressSlider.value = frac;
-    [self layoutPlayerBar];
+    AVPlayer *p = [self currentCell].player;
+    double dur = p ? CMTimeGetSeconds(p.currentItem.duration) : 0;
+    if (p && isfinite(dur) && dur > 0 &&
+        g.state == UIGestureRecognizerStateChanged) {
+        [p.currentItem cancelPendingSeeks];
+        [p seekToTime:CMTimeMakeWithSeconds(frac * dur, NSEC_PER_SEC)
+            toleranceBefore:CMTimeMakeWithSeconds(0.15, NSEC_PER_SEC)
+             toleranceAfter:CMTimeMakeWithSeconds(0.15, NSEC_PER_SEC)];
+    }
+    [self updatePlayerTimeUI];
     if (g.state == UIGestureRecognizerStateEnded ||
         [g isKindOfClass:[UITapGestureRecognizer class]]) {
         [self seekToFraction:frac];
@@ -2309,6 +2320,7 @@
 }
 
 - (void)pauseAllCells {
+    [self.playerLink invalidate]; self.playerLink = nil;
     for (UICollectionViewCell *cell in self.collection.visibleCells) {
         if ([cell isKindOfClass:[LAViewerCell class]]) {
             [(LAViewerCell *)cell pause];
@@ -2379,10 +2391,14 @@ static CGRect LAAspectFitRect(CGSize imageSize, CGRect bounds) {
 
     if (self.presenting) {
         toVC.view.frame = [ctx finalFrameForViewController:toVC];
-        [container addSubview:toVC.view];
-        [viewer setContentHiddenForTransition:YES];
         backdrop.alpha = 0;
         [container addSubview:backdrop];
+        [container addSubview:toVC.view];
+        // Viewer bg clear during the flight so backdrop + chrome
+        // show through; restored on landing.
+        toVC.view.backgroundColor = [UIColor clearColor];
+        [viewer setContentHiddenForTransition:YES];
+        [viewer.view layoutIfNeeded];
         flyer.frame = cellInContainer;
         flyer.layer.cornerRadius = 8; // grid cell radius -> 0
         [container addSubview:flyer];
@@ -2394,14 +2410,8 @@ static CGRect LAAspectFitRect(CGSize imageSize, CGRect bounds) {
         }, ^(BOOL done) {
             [flyer removeFromSuperview];
             [backdrop removeFromSuperview];
+            toVC.view.backgroundColor = [viewer backdropColor];
             [viewer setContentHiddenForTransition:NO];
-            // HUD floats in instead of popping.
-            if (!viewer.immersive) {
-                for (UIView *v in [viewer chromeViews]) v.alpha = 0;
-                LAAnimateSpring(0.34, 0.9, 0, ^{
-                    for (UIView *v in [viewer chromeViews]) v.alpha = 1;
-                }, nil);
-            }
             if (itemID && self.owner.didFinishForItemID) {
                 self.owner.didFinishForItemID(itemID);
             }
