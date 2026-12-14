@@ -11,7 +11,8 @@
 
 #pragma mark - Viewer cell
 
-@interface LAViewerCell : UICollectionViewCell <UIScrollViewDelegate>
+@interface LAViewerCell : UICollectionViewCell <UIScrollViewDelegate,
+                                                UIGestureRecognizerDelegate>
 @property (nonatomic, strong) UIScrollView *scrollView;
 @property (nonatomic, strong) UIImageView *imageView;
 @property (nonatomic, strong) AVPlayer *player;
@@ -26,6 +27,8 @@
 @property (nonatomic, strong, nullable) NSArray<NSNumber *> *gifDelays;
 @property (nonatomic, strong, nullable) NSTimer *gifTimer;
 @property (nonatomic, assign) NSUInteger gifIndex;
+@property (nonatomic, strong, nullable) AVPlayerItem *preloadedItem;
+@property (nonatomic, assign) CGRect chromeAvailRect;
 - (void)configureWithItem:(NSDictionary *)item;
 - (void)setActive:(BOOL)active; // video: create/release AVPlayer (4.5.5)
 - (void)play;
@@ -36,6 +39,9 @@
 - (void)playLive;
 - (void)togglePlayback;
 - (CGFloat)zoomScale;
+// Long media: shrink the whole canvas into the chrome-free rect
+// while controls show; identity (full-screen fit) in immersive.
+- (void)applyChromeFitAvailRect:(CGRect)avail;
 @end
 
 @implementation LAViewerCell
@@ -46,7 +52,9 @@
         self.backgroundColor = [UIColor clearColor];
         self.scrollView = [[UIScrollView alloc] initWithFrame:self.bounds];
         self.scrollView.delegate = self;
-        self.scrollView.minimumZoomScale = 1.0;
+        // Pinch may shrink below fit (v2.9): wherever the user
+        // lets go it stays, down to 0.3x; double-tap restores fit.
+        self.scrollView.minimumZoomScale = 0.3;
         self.scrollView.maximumZoomScale = 5.0;
         self.scrollView.showsHorizontalScrollIndicator = NO;
         self.scrollView.showsVerticalScrollIndicator = NO;
@@ -65,19 +73,26 @@
         self.playButton.hidden = YES;
         [self.contentView addSubview:self.playButton];
 
+        // Taps live on contentView (full cell), not the scroll
+        // view: when long media shrinks to avoid the chrome, or
+        // the user pinches below fit, taps in the empty margin
+        // still toggle chrome / double-tap back to fit.
         UITapGestureRecognizer *doubleTap =
             [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(doubleTapped:)];
         doubleTap.numberOfTapsRequired = 2;
-        [self.scrollView addGestureRecognizer:doubleTap];
+        doubleTap.delegate = self;
+        [self.contentView addGestureRecognizer:doubleTap];
         UITapGestureRecognizer *singleTap =
             [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(singleTapped)];
         [singleTap requireGestureRecognizerToFail:doubleTap];
-        [self.scrollView addGestureRecognizer:singleTap];
+        singleTap.delegate = self;
+        [self.contentView addGestureRecognizer:singleTap];
         UILongPressGestureRecognizer *longPress =
             [[UILongPressGestureRecognizer alloc] initWithTarget:self
                                                           action:@selector(longPressed:)];
         longPress.minimumPressDuration = 0.35;
-        [self.scrollView addGestureRecognizer:longPress];
+        longPress.delegate = self;
+        [self.contentView addGestureRecognizer:longPress];
     }
     return self;
 }
@@ -100,6 +115,37 @@
 - (UIView *)viewForZoomingInScrollView:(UIScrollView *)scrollView {
     return self.liveView ?: self.imageView;
 }
+// Centre play button keeps its own tap; cell taps ignore it.
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)gesture
+       shouldReceiveTouch:(UITouch *)touch {
+    return ![touch.view isKindOfClass:[UIButton class]];
+}
+- (void)applyChromeFitAvailRect:(CGRect)avail {
+    self.chromeAvailRect = avail;
+    CGRect b = self.bounds;
+    double mw = [self.item[@"width"] doubleValue];
+    double mh = [self.item[@"height"] doubleValue];
+    if (CGRectIsEmpty(avail) || mw <= 0 || mh <= 0 ||
+        avail.size.height >= b.size.height - 1) {
+        self.scrollView.transform = CGAffineTransformIdentity;
+        return;
+    }
+    // Aspect-fit height at full screen; only media taller than
+    // the chrome-free area shrink (normal photos stay full-bleed
+    // under the glass, long screenshots/videos pull in).
+    CGFloat fitH = MIN(b.size.height, b.size.width * (CGFloat)(mh / mw));
+    if (fitH <= avail.size.height + 1) {
+        self.scrollView.transform = CGAffineTransformIdentity;
+        return;
+    }
+    CGFloat s = avail.size.height / fitH;
+    // Transform is about the scroll view centre; the fitted media
+    // is centred there too, so translate the centre to avail's.
+    CGFloat tx = CGRectGetMidX(avail) - CGRectGetMidX(b);
+    CGFloat ty = CGRectGetMidY(avail) - CGRectGetMidY(b);
+    self.scrollView.transform =
+        CGAffineTransformScale(CGAffineTransformMakeTranslation(tx, ty), s, s);
+}
 - (void)longPressed:(UILongPressGestureRecognizer *)press {
     if ([self isLive]) {
         if (press.state == UIGestureRecognizerStateBegan) [self playLive];
@@ -118,12 +164,17 @@
     CGFloat w = MAX(scrollView.bounds.size.width, scrollView.contentSize.width);
     CGFloat h = MAX(scrollView.bounds.size.height, scrollView.contentSize.height);
     self.imageView.center = CGPointMake(w / 2, h / 2);
+    if (self.liveView) self.liveView.center = self.imageView.center;
+    // Below fit there is nothing to pan: hand horizontal drags
+    // back to paging so a shrunk page still swipes to the next.
+    scrollView.panGestureRecognizer.enabled = scrollView.zoomScale > 0.99;
 }
 
 - (void)singleTapped { if (self.onTap) self.onTap(); }
 - (void)doubleTapped:(UITapGestureRecognizer *)tap {
     if (![LAAppSettings sharedSettings].doubleTapZoom) return;
-    if (self.scrollView.zoomScale > 1.01) {
+    if (fabs(self.scrollView.zoomScale - 1.0) > 0.01) {
+        // Zoomed in OR shrunk below fit: double-tap restores fit.
         [self.scrollView setZoomScale:1.0 animated:YES];
     } else {
         CGPoint p = [tap locationInView:self.imageView];
@@ -175,7 +226,9 @@
     self.player = nil;
     self.playerLayer = nil;
     if ([self isVideo]) {
-        self.playButton.hidden = NO;
+        // Autoplay on: never flash a centre icon on the way in.
+        self.playButton.hidden =
+            [LAAppSettings sharedSettings].autoPlayVideo;
         [self setPlayIcon:@"play.circle.fill"];
     }
 }
@@ -194,19 +247,40 @@
     if (![self isVideo]) return;
     if (active && !self.player) {
         // Only the current page owns an AVPlayer (4.5.5); neighbours
-        // show the poster thumbnail until they become current.
+        // show the poster thumbnail until they become current. The
+        // item was preloaded in configure, so activation does not
+        // stall on asset loading (v2.9 open-stutter fix).
         LAStore *store = [LAStore sharedStore];
-        self.player = [AVPlayer playerWithURL:[store fileURLForItem:self.item]];
+        AVPlayerItem *item = self.preloadedItem;
+        if (!item || item.status == AVPlayerItemStatusFailed) {
+            item = [AVPlayerItem playerItemWithURL:
+                    [store fileURLForItem:self.item]];
+            self.preloadedItem = item;
+        }
+        // Reused preloaded item may sit at its end from a prior
+        // activation; rewind so autoplay starts from the top.
+        double itemDur = CMTimeGetSeconds(item.duration);
+        double itemCur = CMTimeGetSeconds(item.currentTime);
+        if (isfinite(itemDur) && itemDur > 0 && itemCur >= itemDur - 0.05)
+            [item seekToTime:kCMTimeZero toleranceBefore:kCMTimeZero
+                toleranceAfter:kCMTimeZero completionHandler:nil];
+        self.player = [AVPlayer playerWithPlayerItem:item];
+        // Local file: start on the first frame instead of waiting
+        // to build a buffer (that wait was the opening hitch).
+        self.player.automaticallyWaitsToMinimizeStalling = NO;
         self.playerLayer = [AVPlayerLayer playerLayerWithPlayer:self.player];
         self.playerLayer.videoGravity = AVLayerVideoGravityResizeAspect;
         // Player layer rides inside imageView so pinch zoom /
         // double-tap zoom scale the video with the poster.
         self.playerLayer.frame = self.imageView.bounds;
         [self.imageView.layer addSublayer:self.playerLayer];
-        self.playButton.hidden = NO;
-        [self setPlayIcon:@"play.circle.fill"];
-        if ([LAAppSettings sharedSettings].autoPlayVideo)
-            [self togglePlayback];
+        if ([LAAppSettings sharedSettings].autoPlayVideo) {
+            self.playButton.hidden = YES;
+            [self play];
+        } else {
+            self.playButton.hidden = NO;
+            [self setPlayIcon:@"play.circle.fill"];
+        }
     } else if (!active && self.player) {
         [self releasePlayer];
     }
@@ -224,7 +298,10 @@
     _active = NO;
     self.item = item;
     self.loadToken = [NSUUID UUID];
+    self.preloadedItem = nil;
+    self.scrollView.transform = CGAffineTransformIdentity;
     [self.scrollView setZoomScale:1.0 animated:NO];
+    self.scrollView.panGestureRecognizer.enabled = YES;
     LAStore *store = [LAStore sharedStore];
     BOOL isVideo = [self isVideo];
     self.scrollView.scrollEnabled = YES; // video pinch-zoom too (video5)
@@ -232,7 +309,20 @@
     // decodes asynchronously, downsampled to ~2x screen size for
     // zoom headroom, so paging never blocks on a huge original.
     self.imageView.image = [store thumbnailForItem:item];
-    self.playButton.hidden = !isVideo;
+    // Centre play icon only when autoplay is off; with autoplay
+    // the video starts clean over the poster, no icon flash.
+    self.playButton.hidden = !isVideo ||
+        [LAAppSettings sharedSettings].autoPlayVideo;
+    if (isVideo) {
+        // Preload the item (tracks/duration) while this page is
+        // still a neighbour, so becoming current plays at once.
+        AVURLAsset *asset = [AVURLAsset URLAssetWithURL:
+                             [store fileURLForItem:item] options:nil];
+        self.preloadedItem = [AVPlayerItem playerItemWithAsset:asset];
+        [asset loadValuesAsynchronouslyForKeys:@[@"playable", @"tracks",
+                                                 @"duration"]
+                             completionHandler:^{}];
+    }
     if ([self isLive]) {
         // PHLivePhotoView over the still; the still stays as the
         // poster until the live photo object is ready.
@@ -348,7 +438,13 @@
                      forState:UIControlStateNormal];
 }
 - (void)togglePlayback {
-    if (!self.player) [self setActive:YES];
+    if (!self.player) {
+        // Activation already autoplays when the setting is on;
+        // toggling again here would instantly pause it.
+        [self setActive:YES];
+        if (![LAAppSettings sharedSettings].autoPlayVideo) [self play];
+        return;
+    }
     if (self.player.rate > 0) [self pause]; else [self play];
 }
 - (void)playTapped {
@@ -356,12 +452,12 @@
 }
 - (void)play {
     if (!self.player) return;
-    [self.player setRate:[LAAppSettings sharedSettings].playerRate];
-    [self setPlayIcon:@"pause.circle.fill"];
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)),
-                   dispatch_get_main_queue(), ^{
-        if (self.player.rate > 0) self.playButton.hidden = YES;
-    });
+    // No centre pause-icon flash: the button simply hides the
+    // moment playback starts (root cause of the v2.8 flash was
+    // showing pause.circle.fill for 0.8s on every open).
+    self.playButton.hidden = YES;
+    [self.player playImmediatelyAtRate:
+        [LAAppSettings sharedSettings].playerRate];
 }
 - (void)pause {
     [self.liveView stopPlayback];
@@ -385,8 +481,11 @@
     [self releasePlayer];
     _active = NO;
     self.item = nil;
+    self.preloadedItem = nil;
     self.imageView.image = nil;
+    self.scrollView.transform = CGAffineTransformIdentity;
     [self.scrollView setZoomScale:1.0 animated:NO];
+    self.scrollView.panGestureRecognizer.enabled = YES;
 }
 
 @end
@@ -570,6 +669,12 @@
 @property (nonatomic, strong, nullable) id timeObserver;
 @property (nonatomic, assign) BOOL scrubbing;
 @property (nonatomic, assign) CGFloat scrubFraction;
+@property (nonatomic, assign) double scrubTime;      // frame-quantised
+@property (nonatomic, assign) BOOL scrubWasPlaying;
+@property (nonatomic, assign) BOOL scrubSeekInFlight;
+@property (nonatomic, assign) double scrubSeekPending; // <0 = none
+@property (nonatomic, assign) BOOL chromeAnimating;
+@property (nonatomic, assign) CGFloat pinchCloseStartZoom;
 @property (nonatomic, copy, nullable) NSString *thumbItemID;
 @property (nonatomic, strong, nullable) UIView *playerMenuDim;
 @property (nonatomic, strong, nullable) UIVisualEffectView *playerMenuPanel;
@@ -623,6 +728,53 @@
 - (NSArray<UIView *> *)chromeViews {
     return @[self.topBar, self.bottomBar, self.filmStrip,
              self.videoBadge, self.albumBadge, self.playerWrap];
+}
+// Chrome-free area between the filename block and the bottom
+// stack (player bar / filmstrip / bottom bar). Long media fit
+// inside it while controls show; immersive returns full bounds.
+// The scrub time-label row is excluded so the media does not
+// jump when it appears mid-scrub.
+- (CGRect)chromeAvailRect {
+    CGRect b = self.view.bounds;
+    if (self.chromeHidden) return b;
+    CGFloat safeTop = self.view.safeAreaInsets.top;
+    CGFloat safeBottom = self.view.safeAreaInsets.bottom;
+    CGFloat top = safeTop + 68; // below filename + size lines
+    CGFloat bottomY = b.size.height - safeBottom - 50;
+    CGFloat filmSide = [LAAppSettings sharedSettings].filmstripItemSide;
+    CGFloat filmH = [LAAppSettings sharedSettings].showFilmstrip
+        ? filmSide + 12 : 0;
+    CGFloat playerExtra = [self playerBarVisible]
+        ? [self playerBarHeight] + 16 : 0;
+    CGFloat bottom = bottomY - playerExtra - filmH - 16;
+    if (bottom - top < 120) return b; // degenerate: do not shrink
+    return CGRectMake(0, top, b.size.width, bottom - top);
+}
+- (void)applyMediaFit {
+    CGRect avail = [self chromeAvailRect];
+    for (UICollectionViewCell *cell in self.collection.visibleCells)
+        if ([cell isKindOfClass:[LAViewerCell class]])
+            [(LAViewerCell *)cell applyChromeFitAvailRect:avail];
+}
+// Where the current media actually sits on screen (fly transition
+// target / dismiss start), honouring the chrome-avoid shrink.
+- (CGRect)currentMediaDisplayRect {
+    CGRect b = self.view.bounds;
+    NSDictionary *item = self.currentItem;
+    double mw = [item[@"width"] doubleValue];
+    double mh = [item[@"height"] doubleValue];
+    if (mw <= 0 || mh <= 0) return b;
+    CGFloat fitH = MIN(b.size.height, b.size.width * (CGFloat)(mh / mw));
+    CGFloat fitW = MIN(b.size.width, b.size.height * (CGFloat)(mw / mh));
+    CGRect avail = [self chromeAvailRect];
+    if (!self.chromeHidden && fitH > avail.size.height + 1) {
+        CGFloat s = avail.size.height / fitH;
+        fitW *= s; fitH *= s;
+        return CGRectMake(CGRectGetMidX(avail) - fitW / 2,
+                          CGRectGetMidY(avail) - fitH / 2, fitW, fitH);
+    }
+    return CGRectMake(CGRectGetMidX(b) - fitW / 2,
+                      CGRectGetMidY(b) - fitH / 2, fitW, fitH);
 }
 - (void)setContentHiddenForTransition:(BOOL)hidden {
     // Chrome (filename/size + bottom controls) is visible from
@@ -724,7 +876,12 @@
 - (void)pinchCloseChanged:(UIPinchGestureRecognizer *)pinch {
     if (![LAAppSettings sharedSettings].pinchClose) return;
     LAViewerCell *cell = [self currentCell];
-    if (cell && cell.zoomScale > 1.01) return;
+    if (pinch.state == UIGestureRecognizerStateBegan)
+        self.pinchCloseStartZoom = cell ? cell.zoomScale : 1.0;
+    // Pinch-in first shrinks the media (v2.9, stays where left);
+    // pinch-close only engages on a fresh pinch that starts
+    // already at the 0.3x floor, so the two never fight.
+    if (self.pinchCloseStartZoom > 0.31) return;
     if (pinch.state == UIGestureRecognizerStateChanged) {
         CGFloat scale = MAX(0.6, MIN(1.0, pinch.scale));
         self.collection.transform =
@@ -911,12 +1068,10 @@
     UIImage *img = [self currentImage];
     CGRect bounds = self.view.bounds;
     if (!img || img.size.width <= 0 || img.size.height <= 0) return CGRectZero;
-    CGFloat scale = MIN(bounds.size.width / img.size.width,
-                        bounds.size.height / img.size.height);
-    CGSize size = CGSizeMake(img.size.width * scale, img.size.height * scale);
-    CGRect fit = CGRectMake((bounds.size.width - size.width) / 2,
-                            (bounds.size.height - size.height) / 2,
-                            size.width, size.height);
+    // Start from where the media actually sits (chrome-avoid
+    // shrink for long media), not the full-screen fit.
+    CGRect fit = [self currentMediaDisplayRect];
+    CGSize size = fit.size;
     CGFloat dragScale = 1.0 - 0.22 * progress;
     CGPoint collCenter = CGPointMake(CGRectGetMidX(bounds), CGRectGetMidY(bounds));
     CGPoint center = CGPointMake(
@@ -978,6 +1133,9 @@
         self.deleteButtonGlass.bounds;
     [self layoutBarButtons];
     [self layoutPlayerBar];
+    // Keep long media clear of the chrome; skip mid-animation so
+    // the spring transform is not snapped by a layout pass.
+    if (!self.chromeAnimating) [self applyMediaFit];
 }
 
 - (void)viewWillAppear:(BOOL)animated {
@@ -1254,6 +1412,7 @@
     self.favButton.tintColor = fav ? [UIColor systemRedColor] : [UIColor labelColor];
     if (self.albumBarVisible) [self rebuildAlbumBar];
     [self syncFilmStrip];
+    if (!self.chromeAnimating) [self applyMediaFit];
     [self.view setNeedsLayout];
     [self layoutPlayerBar];
     [self attachPlayerObserver];
@@ -1289,11 +1448,15 @@
 // Single tap = immersive toggle (5.5): white + HUD <-> black, no HUD.
 - (void)setChromeHidden:(BOOL)hidden {
     _chromeHidden = hidden;
+    self.chromeAnimating = YES;
     [self setNeedsStatusBarAppearanceUpdate];
     // Alpha + 6pt drift (top up, bottom down), never a hard cut.
+    // Long media shrink into / grow out of the chrome-free area
+    // in the same spring (reference recording).
     NSArray<UIView *> *topViews = @[self.topBar, self.videoBadge, self.albumBadge];
     NSArray<UIView *> *bottomViews = @[self.bottomBar, self.filmStrip, self.albumBar, self.playerWrap];
     LAAnimateSpring(0.34, 0.9, 0, ^{
+        [self applyMediaFit];
         self.view.backgroundColor = [self backdropColor];
         for (UIView *v in topViews) {
             v.alpha = hidden ? 0 : 1;
@@ -1309,6 +1472,7 @@
         self.playerWrap.alpha = hidden ? 0 : 1;
         self.albumBar.alpha = (!hidden && self.albumBarVisible) ? 1 : 0;
     }, ^(BOOL done) {
+        self.chromeAnimating = NO;
         NSDictionary *cur = self.currentItem;
         self.videoBadge.hidden = hidden ||
             !([cur[@"kind"] isEqualToString:@"video"] ||
@@ -1598,6 +1762,7 @@
     LAViewerCell *cell = [collectionView dequeueReusableCellWithReuseIdentifier:@"page"
                                                                    forIndexPath:indexPath];
     [cell configureWithItem:self.items[indexPath.item]];
+    [cell applyChromeFitAvailRect:[self chromeAvailRect]];
     __weak typeof(self) weakSelf = self;
     __weak LAViewerCell *weakCell = cell;
     // Video tap = play/pause and keep HUD up; photo tap toggles
@@ -1818,8 +1983,12 @@
     if (!isfinite(dur) || dur <= 0) dur = [self.currentItem[@"duration"] doubleValue];
     double cur = player ? CMTimeGetSeconds(player.currentTime) : 0;
     if (!isfinite(cur)) cur = 0;
-    if (self.scrubbing) cur = self.scrubFraction * dur;
-    self.curTimeLabel.text = [self timeText:cur];
+    if (self.scrubbing) cur = self.scrubTime;
+    // While scrubbing, show frame-level time (mm:ss.mmm).
+    self.curTimeLabel.text = self.scrubbing
+        ? [NSString stringWithFormat:@"%@.%03ld", [self timeText:cur],
+           (long)llround((cur - floor(cur)) * 1000) % 1000]
+        : [self timeText:cur];
     self.remTimeLabel.text = [NSString stringWithFormat:@"-%@", [self timeText:MAX(0, dur - cur)]];
     CGFloat frac = dur > 0 ? MIN(1, MAX(0, cur / dur)) : 0;
     if (!self.scrubbing) self.progressSlider.value = frac;
@@ -1918,46 +2087,115 @@
     [p seekToTime:CMTimeMakeWithSeconds(frac * dur, NSEC_PER_SEC)
         toleranceBefore:kCMTimeZero toleranceAfter:kCMTimeZero];
 }
-- (void)sliderChanged:(UISlider *)s {
-    self.scrubbing = YES; self.scrubFraction = s.value;
-    // Follow-finger preview: tolerant seek while dragging,
-    // exact seek on release (sliderEnded).
+// Frame-accurate scrubbing (v2.9): target times quantise to the
+// video's frame grid, seeks are zero-tolerance and coalesced —
+// one in flight, latest pending wins — so a slow drag walks
+// frame by frame with the picture following exactly, no
+// keyframe snapping or blurry tolerant seeks.
+- (double)frameDurationForPlayer:(AVPlayer *)p {
+    AVAssetTrack *track = [p.currentItem.asset
+        tracksWithMediaType:AVMediaTypeVideo].firstObject;
+    float fps = track ? track.nominalFrameRate : 0;
+    if (fps < 1 || fps > 240) fps = 30;
+    return 1.0 / fps;
+}
+- (void)scrubBegin {
+    if (self.scrubbing) return;
+    self.scrubbing = YES;
+    self.scrubSeekPending = -1;
+    AVPlayer *p = [self currentCell].player;
+    self.scrubWasPlaying = p && p.rate > 0;
+    if (self.scrubWasPlaying) [p pause]; // frame-step on a still
+    [self layoutPlayerBar]; // time labels appear
+}
+- (void)scrubToFraction:(CGFloat)frac {
     AVPlayer *p = [self currentCell].player;
     double dur = p ? CMTimeGetSeconds(p.currentItem.duration) : 0;
-    if (p && isfinite(dur) && dur > 0) {
-        [p.currentItem cancelPendingSeeks];
-        [p seekToTime:CMTimeMakeWithSeconds(s.value * dur, NSEC_PER_SEC)
-            toleranceBefore:CMTimeMakeWithSeconds(0.15, NSEC_PER_SEC)
-             toleranceAfter:CMTimeMakeWithSeconds(0.15, NSEC_PER_SEC)];
+    if (!p || !isfinite(dur) || dur <= 0) return;
+    double frame = [self frameDurationForPlayer:p];
+    double t = llround(frac * dur / frame) * frame;
+    t = MAX(0, MIN(dur, t));
+    self.scrubTime = t;
+    self.scrubFraction = dur > 0 ? t / dur : 0;
+    self.progressSlider.value = (float)self.scrubFraction;
+    if (self.scrubSeekInFlight) {
+        self.scrubSeekPending = t; // coalesce: latest wins
+    } else {
+        [self issueScrubSeek:t];
     }
     [self updatePlayerTimeUI];
 }
-- (void)sliderEnded:(UISlider *)s {
-    [self seekToFraction:s.value];
+- (void)issueScrubSeek:(double)t {
+    AVPlayer *p = [self currentCell].player;
+    if (!p) { self.scrubSeekInFlight = NO; return; }
+    self.scrubSeekInFlight = YES;
+    __weak typeof(self) weakSelf = self;
+    [p seekToTime:CMTimeMakeWithSeconds(t, NSEC_PER_SEC)
+        toleranceBefore:kCMTimeZero toleranceAfter:kCMTimeZero
+        completionHandler:^(BOOL finished) {
+            (void)finished;
+            dispatch_async(dispatch_get_main_queue(), ^{
+                weakSelf.scrubSeekInFlight = NO;
+                double pending = weakSelf.scrubSeekPending;
+                weakSelf.scrubSeekPending = -1;
+                if (pending >= 0 && fabs(pending - t) > 0.0005)
+                    [weakSelf issueScrubSeek:pending];
+            });
+        }];
+}
+- (void)scrubEnd {
+    AVPlayer *p = [self currentCell].player;
+    // Land exactly on the quantised frame, then resume if the
+    // video was playing when the drag began.
+    if (p) {
+        self.scrubSeekPending = -1;
+        [p.currentItem cancelPendingSeeks];
+        self.scrubSeekInFlight = NO;
+        [p seekToTime:CMTimeMakeWithSeconds(self.scrubTime, NSEC_PER_SEC)
+            toleranceBefore:kCMTimeZero toleranceAfter:kCMTimeZero];
+        if (self.scrubWasPlaying)
+            [p playImmediatelyAtRate:
+                [LAAppSettings sharedSettings].playerRate];
+    }
     self.scrubbing = NO;
+    self.scrubWasPlaying = NO;
     [self layoutPlayerBar];
+    [self updatePlayerTimeUI];
+}
+- (void)sliderChanged:(UISlider *)s {
+    [self scrubBegin];
+    [self scrubToFraction:s.value];
+}
+- (void)sliderEnded:(UISlider *)s {
+    [self scrubToFraction:s.value];
+    [self scrubEnd];
 }
 - (void)thumbScrubbed:(UIGestureRecognizer *)g {
     CGFloat w = self.thumbStrip.bounds.size.width;
     if (w <= 0) return;
     CGFloat frac = MIN(1, MAX(0, [g locationInView:self.thumbStrip].x / w));
-    self.scrubbing = YES; self.scrubFraction = frac;
-    self.progressSlider.value = frac;
-    AVPlayer *p = [self currentCell].player;
-    double dur = p ? CMTimeGetSeconds(p.currentItem.duration) : 0;
-    if (p && isfinite(dur) && dur > 0 &&
-        g.state == UIGestureRecognizerStateChanged) {
-        [p.currentItem cancelPendingSeeks];
-        [p seekToTime:CMTimeMakeWithSeconds(frac * dur, NSEC_PER_SEC)
-            toleranceBefore:CMTimeMakeWithSeconds(0.15, NSEC_PER_SEC)
-             toleranceAfter:CMTimeMakeWithSeconds(0.15, NSEC_PER_SEC)];
+    if ([g isKindOfClass:[UITapGestureRecognizer class]]) {
+        // Tap-to-seek: frame-quantised, playback state untouched.
+        AVPlayer *p = [self currentCell].player;
+        double dur = p ? CMTimeGetSeconds(p.currentItem.duration) : 0;
+        if (p && isfinite(dur) && dur > 0) {
+            double frame = [self frameDurationForPlayer:p];
+            double t = MAX(0, MIN(dur, llround(frac * dur / frame) * frame));
+            [p seekToTime:CMTimeMakeWithSeconds(t, NSEC_PER_SEC)
+                toleranceBefore:kCMTimeZero toleranceAfter:kCMTimeZero];
+        }
+        [self updatePlayerTimeUI];
+        return;
     }
-    [self updatePlayerTimeUI];
+    if (g.state == UIGestureRecognizerStateBegan ||
+        g.state == UIGestureRecognizerStateChanged) {
+        [self scrubBegin];
+        [self scrubToFraction:frac];
+    }
     if (g.state == UIGestureRecognizerStateEnded ||
-        [g isKindOfClass:[UITapGestureRecognizer class]]) {
-        [self seekToFraction:frac];
-        self.scrubbing = NO;
-        [self layoutPlayerBar];
+        g.state == UIGestureRecognizerStateCancelled) {
+        [self scrubToFraction:frac];
+        [self scrubEnd];
     }
 }
 - (void)generateThumbFramesIfNeeded {
@@ -2379,7 +2617,12 @@ static CGRect LAAspectFitRect(CGSize imageSize, CGRect bounds) {
     }
     // Cell rect arrives in window coords; container is full-window.
     CGRect cellInContainer = [container convertRect:cellRect fromView:nil];
-    CGRect fitRect = LAAspectFitRect(image.size, container.bounds);
+    // Land where the media will actually sit: long media shrink
+    // clear of the chrome, so the fly target is that rect, not
+    // the full-screen fit (otherwise it jumps on landing).
+    CGRect fitRect = [viewer currentMediaDisplayRect];
+    if (CGRectIsEmpty(fitRect))
+        fitRect = LAAspectFitRect(image.size, container.bounds);
 
     UIView *backdrop = [[UIView alloc] initWithFrame:container.bounds];
     backdrop.backgroundColor = self.presenting ? [UIColor systemBackgroundColor]

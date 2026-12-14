@@ -23,6 +23,8 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, assign) CGFloat dismissCornerRadius; // dragged corner, fly-back start
 @property (nonatomic, readonly) BOOL immersive;
 - (UIColor *)backdropColor;
+// On-screen rect of the current media (chrome-avoid shrink applied).
+- (CGRect)currentMediaDisplayRect;
 - (NSArray<UIView *> *)chromeViews;
 - (void)setContentHiddenForTransition:(BOOL)hidden;
 - (void)fadeChromeForDismiss:(void (^)(void))completion;
