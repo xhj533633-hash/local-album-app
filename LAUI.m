@@ -33,51 +33,6 @@ UIVisualEffectView *LAGlassView(CGFloat radius, BOOL interactive) {
     return v;
 }
 
-UIColor *LAAccentColor(void) { return [UIColor systemOrangeColor]; }
-UIColor *LADrawerColor(void) { return [UIColor colorWithWhite:0.11 alpha:1]; }
-
-UIVisualEffectView *LADarkGlassView(CGFloat radius, BOOL interactive) {
-    if (UIAccessibilityIsReduceTransparencyEnabled()) {
-        UIVisualEffectView *v = [[UIVisualEffectView alloc] initWithEffect:nil];
-        v.backgroundColor = [UIColor colorWithWhite:0.16 alpha:1];
-        v.layer.cornerRadius = radius;
-        v.layer.cornerCurve = kCACornerCurveContinuous;
-        v.layer.borderWidth = 0.5;
-        v.layer.borderColor = [UIColor colorWithWhite:1 alpha:0.18].CGColor;
-        v.clipsToBounds = YES;
-        return v;
-    }
-    UIVisualEffect *effect = nil;
-    Class glassCls = NSClassFromString(@"UIGlassEffect");
-    if (glassCls) {
-        id glass = [[glassCls alloc] init];
-        [glass setValue:@0 forKey:@"style"]; // regular
-        [glass setValue:@(interactive) forKey:@"interactive"];
-        [glass setValue:[UIColor colorWithWhite:0 alpha:0.28] forKey:@"tintColor"];
-        effect = glass;
-    } else {
-        effect = [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemUltraThinMaterialDark];
-    }
-    UIVisualEffectView *v = [[UIVisualEffectView alloc] initWithEffect:effect];
-    v.layer.cornerRadius = radius;
-    v.layer.cornerCurve = kCACornerCurveContinuous;
-    v.clipsToBounds = YES;
-    v.layer.shadowColor = [UIColor blackColor].CGColor;
-    v.layer.shadowOpacity = 0.18;
-    v.layer.shadowRadius = 12;
-    v.layer.shadowOffset = CGSizeMake(0, 2);
-    return v;
-}
-
-UIView *LADarkFillView(CGFloat radius) {
-    UIView *v = [[UIView alloc] init];
-    v.backgroundColor = [UIColor colorWithWhite:1 alpha:0.12];
-    v.layer.cornerRadius = radius;
-    v.layer.cornerCurve = kCACornerCurveContinuous;
-    v.clipsToBounds = YES;
-    return v;
-}
-
 UIView *LAFillView(CGFloat radius) {
     UIView *v = [[UIView alloc] init];
     // Semantic fill, not a second material: controls on glass stay
@@ -133,11 +88,11 @@ void LALabelDynamic(UILabel *label, UIFontTextStyle style) {
 
 void LAShowToast(UIView *host, NSString *text) {
     if (!host) return;
-    UIVisualEffectView *glass = LADarkGlassView(18, NO);
+    UIVisualEffectView *glass = LAGlassView(18, NO);
     UILabel *label = [[UILabel alloc] init];
     label.text = text;
     LALabelDynamic(label, UIFontTextStyleSubheadline);
-    label.textColor = [UIColor whiteColor];
+    label.textColor = [UIColor labelColor];
     label.textAlignment = NSTextAlignmentCenter;
     [glass.contentView addSubview:label];
     CGFloat w = MIN(host.bounds.size.width - 48,

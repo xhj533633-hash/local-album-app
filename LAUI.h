@@ -10,17 +10,6 @@ NS_ASSUME_NONNULL_BEGIN
 // (user preference: glass must stay clear, not milky).
 UIVisualEffectView *LAGlassView(CGFloat radius, BOOL interactive);
 
-// v1.2 style tokens (Gemini handoff doc section 4): systemOrange is
-// the single app accent; the drawer/viewer/picker surfaces are a
-// fixed dark (white 0.11) that marks the local library, while the
-// grid stays white. Dark glass is the same regular Liquid Glass
-// with a dark tint so controls over photos/dark surfaces stay
-// legible; Reduce Transparency falls back to opaque dark.
-UIColor *LAAccentColor(void);
-UIColor *LADrawerColor(void);
-UIVisualEffectView *LADarkGlassView(CGFloat radius, BOOL interactive);
-UIView *LADarkFillView(CGFloat radius);
-
 // Fill surface for controls that sit ON glass (segment capsule,
 // sidebar bottom buttons, viewer chips): no second glass layer.
 UIView *LAFillView(CGFloat radius);

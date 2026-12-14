@@ -19,9 +19,7 @@
 
 - (void)viewDidLoad {
     [super viewDidLoad];
-    self.overrideUserInterfaceStyle = UIUserInterfaceStyleDark;
-    self.view.backgroundColor = LADrawerColor();
-    self.view.tintColor = LAAccentColor();
+    self.view.backgroundColor = [UIColor secondarySystemBackgroundColor];
     self.preferredContentSize = [UIScreen mainScreen].bounds.size;
 
     NSMutableArray *providers = [NSMutableArray array];
@@ -74,7 +72,7 @@
     self.statusLabel.textAlignment = NSTextAlignmentCenter;
     self.statusLabel.font = LAFontWeighted(UIFontTextStyleSubheadline, UIFontWeightMedium);
     self.statusLabel.adjustsFontForContentSizeCategory = YES;
-    self.statusLabel.backgroundColor = [LAAccentColor() colorWithAlphaComponent:0.92];
+    self.statusLabel.backgroundColor = [UIColor colorWithWhite:0 alpha:0.65];
     self.statusLabel.textColor = [UIColor whiteColor];
     self.statusLabel.layer.cornerRadius = 14;
     self.statusLabel.clipsToBounds = YES;
@@ -94,13 +92,12 @@
     label.numberOfLines = 0;
     label.textAlignment = NSTextAlignmentCenter;
     LALabelDynamic(label, UIFontTextStyleBody);
-    label.textColor = [UIColor whiteColor];
+    label.textColor = [UIColor labelColor];
     label.autoresizingMask = UIViewAutoresizingFlexibleWidth |
                              UIViewAutoresizingFlexibleHeight;
     [self.view addSubview:label];
     UIButton *close = [UIButton buttonWithType:UIButtonTypeSystem];
     [close setTitle:@"关闭" forState:UIControlStateNormal];
-    [close setTitleColor:LAAccentColor() forState:UIControlStateNormal];
     close.titleLabel.font = LAFontWeighted(UIFontTextStyleHeadline, UIFontWeightSemibold);
     close.titleLabel.adjustsFontForContentSizeCategory = YES;
     close.frame = CGRectMake((self.view.bounds.size.width - 120) / 2,

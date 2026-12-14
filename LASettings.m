@@ -11,16 +11,13 @@
 
 - (void)viewDidLoad {
     [super viewDidLoad];
-    self.overrideUserInterfaceStyle = UIUserInterfaceStyleDark;
-    self.view.backgroundColor = LADrawerColor();
-    self.view.tintColor = LAAccentColor();
+    self.view.backgroundColor = [UIColor systemGroupedBackgroundColor];
     self.title = @"设置";
     self.navigationItem.rightBarButtonItem =
         [[UIBarButtonItem alloc] initWithTitle:@"完成" style:UIBarButtonItemStyleDone
                                         target:self action:@selector(doneTapped)];
     self.table = [[UITableView alloc] initWithFrame:CGRectZero
                                               style:UITableViewStyleInsetGrouped];
-    self.table.backgroundColor = [UIColor clearColor];
     self.table.dataSource = self;
     self.table.delegate = self;
     self.table.rowHeight = UITableViewAutomaticDimension;
@@ -121,7 +118,6 @@
     cell.selectionStyle = UITableViewCellSelectionStyleDefault;
     if ([row[@"action"] isEqualToString:@"faceID"]) {
         UISwitch *sw = [[UISwitch alloc] init];
-        sw.onTintColor = LAAccentColor();
         sw.on = [LAStore sharedStore].faceIDEnabled;
         [sw addTarget:self action:@selector(faceIDToggled:)
      forControlEvents:UIControlEventValueChanged];
@@ -130,13 +126,11 @@
     } else if (![row[@"action"] length]) {
         cell.selectionStyle = UITableViewCellSelectionStyleNone;
     }
-    cell.backgroundColor = [UIColor colorWithWhite:1 alpha:0.07];
     if ([row[@"action"] isEqualToString:@"lock"]) {
         cell.textLabel.textColor = [UIColor systemRedColor];
     } else {
-        cell.textLabel.textColor = [UIColor whiteColor];
+        cell.textLabel.textColor = [UIColor labelColor];
     }
-    cell.detailTextLabel.textColor = [UIColor colorWithWhite:1 alpha:0.55];
     return cell;
 }
 - (void)faceIDToggled:(UISwitch *)sw {

@@ -6,8 +6,7 @@
     didFinishLaunchingWithOptions:(NSDictionary *)launchOptions {
     self.window = [[UIWindow alloc] initWithFrame:[[UIScreen mainScreen] bounds]];
     self.window.rootViewController = [[RootViewController alloc] init];
-    self.window.backgroundColor = [UIColor systemBackgroundColor];
-    self.window.tintColor = [UIColor systemOrangeColor];
+    self.window.backgroundColor = [UIColor secondarySystemBackgroundColor];
     [self.window makeKeyAndVisible];
     return YES;
 }

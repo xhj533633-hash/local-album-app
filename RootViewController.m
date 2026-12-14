@@ -17,7 +17,6 @@
 @property (nonatomic, strong) UIImageView *favBadge;
 @property (nonatomic, strong) UIImageView *checkBadge;
 @property (nonatomic, strong) UIImageView *playBadge;
-@property (nonatomic, strong) UIView *veilView;
 @property (nonatomic, strong, nullable) NSUUID *thumbToken;
 @property (nonatomic, copy, nullable) NSString *itemID;
 - (void)configureWithItem:(NSDictionary *)item selecting:(BOOL)selecting selected:(BOOL)selected;
@@ -39,8 +38,8 @@
     self = [super initWithFrame:frame];
     if (self) {
         self.backgroundColor = [UIColor clearColor];
-        // v1.2: tight square tiles, no radius (handoff doc grid).
-        self.contentView.layer.cornerRadius = 0;
+        self.contentView.layer.cornerRadius = 12;
+        self.contentView.layer.cornerCurve = kCACornerCurveContinuous;
         self.contentView.clipsToBounds = YES;
         self.contentView.backgroundColor = [UIColor tertiarySystemBackgroundColor];
         self.imageView = [[UIImageView alloc] initWithFrame:self.bounds];
@@ -72,16 +71,7 @@
         self.playBadge.layer.shadowOffset = CGSizeZero;
         [self.contentView addSubview:self.playBadge];
 
-        self.veilView = [[UIView alloc] init];
-        self.veilView.backgroundColor = [UIColor colorWithWhite:1 alpha:0.38];
-        self.veilView.hidden = YES;
-        self.veilView.userInteractionEnabled = NO;
-        [self.contentView addSubview:self.veilView];
         self.checkBadge = [[UIImageView alloc] init];
-        self.checkBadge.layer.shadowColor = [UIColor blackColor].CGColor;
-        self.checkBadge.layer.shadowOpacity = 0.35;
-        self.checkBadge.layer.shadowRadius = 2;
-        self.checkBadge.layer.shadowOffset = CGSizeZero;
         [self.contentView addSubview:self.checkBadge];
     }
     return self;
@@ -93,10 +83,8 @@
     CGSize sizeFit = [self.sizeLabel sizeThatFits:CGSizeMake(120, 18)];
     self.sizeLabel.frame = CGRectMake(6, b.size.height - 24, sizeFit.width + 12, 18);
     CGSize durFit = [self.durationLabel sizeThatFits:CGSizeMake(90, 18)];
-    // Duration capsule top-right (preview 02); size stays bottom-left.
     self.durationLabel.frame = CGRectMake(b.size.width - durFit.width - 18,
-                                          6, durFit.width + 12, 18);
-    self.veilView.frame = b;
+                                          b.size.height - 24, durFit.width + 12, 18);
     self.favBadge.frame = CGRectMake(b.size.width - 24, 6, 18, 18);
     self.checkBadge.frame = CGRectMake(b.size.width - 30, 6, 24, 24);
     self.playBadge.frame = CGRectMake(6, 6, 18, 18);
@@ -123,22 +111,17 @@
     self.durationLabel.hidden = !isVideo;
     self.playBadge.hidden = !isVideo;
     if (isVideo) self.durationLabel.text = LAFormatDuration([item[@"duration"] doubleValue]);
-    self.favBadge.hidden = ![item[@"favorite"] boolValue] || selecting || isVideo;
+    self.favBadge.hidden = ![item[@"favorite"] boolValue] || selecting;
     self.checkBadge.hidden = !selecting;
-    self.veilView.hidden = !(selecting && !selected);
     if (selecting) {
-        // Preview 03: selected = blue border + blue check;
-        // unselected = white veil + hollow circle.
         self.checkBadge.image = LASymbolImage(
             selected ? @"checkmark.circle.fill" : @"circle", 22);
         self.checkBadge.tintColor = selected ? [UIColor systemBlueColor]
-                                             : [UIColor colorWithWhite:1 alpha:0.95];
-        self.contentView.layer.borderWidth = selected ? 3 : 0;
-        self.contentView.layer.borderColor = [UIColor systemBlueColor].CGColor;
+                                             : [UIColor colorWithWhite:1 alpha:0.9];
+        self.imageView.alpha = selected ? 0.75 : 1.0;
     } else {
-        self.contentView.layer.borderWidth = 0;
+        self.imageView.alpha = 1.0;
     }
-    self.imageView.alpha = 1.0;
     [self setNeedsLayout];
 }
 - (void)prepareForReuse {
@@ -150,8 +133,6 @@
     self.itemID = nil;
     self.imageView.image = nil;
     self.imageView.alpha = 1.0;
-    self.veilView.hidden = YES;
-    self.contentView.layer.borderWidth = 0;
 }
 @end
 
@@ -166,7 +147,6 @@
 @property (nonatomic, strong) UIImageView *chevView;
 @property (nonatomic, assign) BOOL indentRow;
 @property (nonatomic, assign) BOOL rowSelected;
-@property (nonatomic, assign) BOOL folderRow;
 @end
 
 @implementation LASidebarCell
@@ -178,22 +158,22 @@
         self.selectionStyle = UITableViewCellSelectionStyleNone;
         self.iconView = [[UIImageView alloc] init];
         self.iconView.contentMode = UIViewContentModeScaleAspectFill;
-        self.iconView.layer.cornerRadius = 8;
+        self.iconView.layer.cornerRadius = 9;
         self.iconView.layer.cornerCurve = kCACornerCurveContinuous;
         self.iconView.clipsToBounds = YES;
         [self.contentView addSubview:self.iconView];
         self.nameLabel = [[UILabel alloc] init];
         LALabelDynamic(self.nameLabel, UIFontTextStyleBody);
-        self.nameLabel.textColor = [UIColor whiteColor];
+        self.nameLabel.textColor = [UIColor labelColor];
         self.nameLabel.lineBreakMode = NSLineBreakByTruncatingTail;
         [self.contentView addSubview:self.nameLabel];
         self.countLabel = [[UILabel alloc] init];
         LALabelDynamic(self.countLabel, UIFontTextStyleCallout);
-        self.countLabel.textColor = [UIColor colorWithWhite:1 alpha:0.5];
+        self.countLabel.textColor = [UIColor secondaryLabelColor];
         self.countLabel.textAlignment = NSTextAlignmentRight;
         [self.contentView addSubview:self.countLabel];
         self.chevView = [[UIImageView alloc] initWithImage:LASymbolImage(@"chevron.right", 13)];
-        self.chevView.tintColor = [UIColor colorWithWhite:1 alpha:0.45];
+        self.chevView.tintColor = [UIColor tertiaryLabelColor];
         self.chevView.contentMode = UIViewContentModeCenter;
         [self.contentView addSubview:self.chevView];
     }
@@ -202,19 +182,20 @@
 - (void)layoutSubviews {
     [super layoutSubviews];
     CGRect b = self.contentView.bounds;
-    CGFloat x = 16 + (self.indentRow ? 24 : 0);
+    CGFloat x = 16 + (self.indentRow ? 20 : 0);
     self.iconView.frame = CGRectMake(x, (b.size.height - 38) / 2, 38, 38);
-    self.countLabel.frame = CGRectMake(b.size.width - 126, 0, 110, b.size.height);
-    self.chevView.frame = CGRectMake(self.folderRow ? b.size.width - 152
-                                                    : b.size.width - 34,
-                                     (b.size.height - 24) / 2, 24, 24);
+    self.chevView.frame = CGRectMake(b.size.width - 34, (b.size.height - 24) / 2, 24, 24);
+    self.countLabel.frame = CGRectMake(b.size.width - 110, 0, 76, b.size.height);
     self.nameLabel.frame = CGRectMake(x + 54, 0,
-                                      b.size.width - 132 - (x + 54), b.size.height);
+                                      b.size.width - (x + 54) - 118, b.size.height);
     if (self.rowSelected) {
-        // Orange wash + orange icon (preview 01 selected row).
         self.contentView.backgroundColor =
-            [LAAccentColor() colorWithAlphaComponent:0.22];
-        self.contentView.layer.cornerRadius = 12;
+            [UIColor colorWithDynamicProvider:^UIColor *(UITraitCollection *tc) {
+                return tc.userInterfaceStyle == UIUserInterfaceStyleDark
+                    ? [UIColor colorWithWhite:1 alpha:0.12]
+                    : [UIColor colorWithWhite:0 alpha:0.07];
+            }];
+        self.contentView.layer.cornerRadius = 14;
         self.contentView.layer.cornerCurve = kCACornerCurveContinuous;
     } else {
         self.contentView.backgroundColor = [UIColor clearColor];
@@ -238,28 +219,26 @@
 @property (nonatomic, strong) NSMutableSet<NSString *> *expandedFolders;
 @property (nonatomic, strong) NSMutableSet<NSString *> *collapsedSections;
 
-@property (nonatomic, strong) UIView *navBar;
-@property (nonatomic, strong) UIButton *menuButton;
+@property (nonatomic, strong) UIVisualEffectView *sidebarButtonGlass;
+@property (nonatomic, strong) UIVisualEffectView *titleGlass;
 @property (nonatomic, strong) UIButton *titleButton;
-@property (nonatomic, strong) UILabel *navCountLabel;
+@property (nonatomic, strong) UIVisualEffectView *importGlass;
+@property (nonatomic, strong) UIVisualEffectView *selectGlass;
 @property (nonatomic, strong) UIButton *selectButton;
+@property (nonatomic, strong) UIVisualEffectView *searchGlass;
 @property (nonatomic, strong) UIVisualEffectView *searchBarGlass;
 @property (nonatomic, strong) UISearchBar *searchBar;
 @property (nonatomic, strong) UIButton *sortButton;
-@property (nonatomic, strong) UIButton *selectMoreButton;
 @property (nonatomic, assign) BOOL searchVisible;
 @property (nonatomic, strong) UICollectionView *collection;
 @property (nonatomic, strong) UIVisualEffectView *bottomBar;
 @property (nonatomic, strong) UILabel *emptyLabel;
+@property (nonatomic, strong) UILabel *countLabel;
 
 @property (nonatomic, strong) UIView *dimView;
-@property (nonatomic, strong) UIView *sidebar;
+@property (nonatomic, strong) UIVisualEffectView *sidebar;
 @property (nonatomic, strong) UIView *segmentCapsule;
-@property (nonatomic, strong) UIButton *drawerPlusButton;
 @property (nonatomic, strong) UITableView *sidebarTable;
-@property (nonatomic, strong) UIView *drawerSeparator;
-@property (nonatomic, strong) UIButton *drawerSettingsButton;
-@property (nonatomic, strong) UILabel *drawerUsageLabel;
 @property (nonatomic, strong) NSArray<NSDictionary *> *sidebarSections;
 @property (nonatomic, assign) BOOL sidebarOpen;
 @property (nonatomic, assign) CGFloat sidebarProgress; // 0 closed, 1 open
@@ -280,8 +259,7 @@
 
 - (void)viewDidLoad {
     [super viewDidLoad];
-    self.view.backgroundColor = [UIColor systemBackgroundColor];
-    self.view.tintColor = LAAccentColor();
+    self.view.backgroundColor = [UIColor secondarySystemBackgroundColor];
     self.scope = @{@"type": @"all"};
     self.selectedIDs = [NSMutableSet set];
     self.dragAnchor = -1;
@@ -295,7 +273,7 @@
     self.columns = MAX(2, MIN(6, self.columns));
     self.sortKey = [defaults stringForKey:@"la_sort"] ?: @"dateDesc";
 
-    [self buildNavBar];
+    [self buildTopBar];
     [self buildGrid];
     [self buildBottomBar];
     [self buildSidebar];
@@ -337,52 +315,100 @@
 
 #pragma mark Layout
 
-- (CGFloat)bottomBarHeight { return 64; }
+- (CGFloat)bottomBarHeight { return 52; }
 
 - (void)viewDidLayoutSubviews {
     [super viewDidLayoutSubviews];
     CGRect b = self.view.bounds;
     UIEdgeInsets safe = self.view.safeAreaInsets;
 
-    // Standard nav bar on top; grid extends under the floating
-    // glass bottom bar, inset so the last row rests clear of it.
-    CGFloat navH = safe.top + 52;
-    self.navBar.frame = CGRectMake(0, 0, b.size.width, navH);
-    [self layoutNavBar];
+    // Grid extends under the floating glass controls (HIG layout.md:
+    // extend content beneath bars); insets keep the first/last rows
+    // clear of the glass at rest.
     self.collection.frame = b;
-    CGFloat searchH = self.searchVisible ? 64 : 0;
-    self.collection.contentInset = UIEdgeInsetsMake(navH, 0,
-        safe.bottom + 12 + [self bottomBarHeight] + 16 + searchH, 0);
+    CGFloat searchH = self.searchVisible ? 56 : 0;
+    self.collection.contentInset = UIEdgeInsetsMake(safe.top + 66, 0,
+                                                    safe.bottom + 176 + searchH, 0);
     self.collection.verticalScrollIndicatorInsets = self.collection.contentInset;
     self.emptyLabel.frame = CGRectInset(b, 32, 220);
+
+    CGFloat topY = safe.top + 8;
+    self.sidebarButtonGlass.frame = CGRectMake(16, topY, 48, 48);
+    CGFloat titleW = MIN(230.0, b.size.width - 72 - 124);
+    self.titleGlass.frame = CGRectMake(72, topY, titleW, 48);
+    self.titleButton.frame = self.titleGlass.bounds;
+    self.importGlass.frame = CGRectMake(b.size.width - 120, topY, 48, 48);
+    self.selectGlass.frame = CGRectMake(b.size.width - 64, topY, 48, 48);
 
     CGFloat bottomY = b.size.height - safe.bottom - 12 - [self bottomBarHeight];
     self.bottomBar.frame = CGRectMake(16, bottomY, b.size.width - 32, [self bottomBarHeight]);
     [self layoutBottomBar];
-    self.searchBarGlass.frame = CGRectMake(16, bottomY - 64, b.size.width - 32, 52);
+    self.searchGlass.frame = CGRectMake(b.size.width - 76, bottomY - 72, 60, 60);
+    self.searchBarGlass.frame = CGRectMake(16, bottomY - 68, b.size.width - 108, 52);
     self.searchBarGlass.hidden = !self.searchVisible;
     self.searchBar.frame = self.searchBarGlass.bounds;
 
-    // Full-height dark drawer, 78% of screen width (handoff doc),
-    // main view dimmed 45% behind it.
-    CGFloat sideW = b.size.width * 0.78;
-    self.sidebar.frame = CGRectMake(-sideW + sideW * self.sidebarProgress,
-                                    0, sideW, b.size.height);
+    // Floating glass sidebar panel: margins on every side, grid
+    // visible (lightly dimmed) around it.
+    CGFloat sideW = MIN(320.0, b.size.width * 0.72);
+    CGFloat panelY = safe.top + 6;
+    CGFloat panelH = b.size.height - panelY - safe.bottom - 12;
+    // Progress-driven frame so pan + spring share one source of
+    // truth (v1.2 drawer bug: progress changed without invalidating
+    // layout, so layoutIfNeeded in the animation block was a no-op
+    // and the panel stayed at its last pan position).
+    CGFloat sideX = 8 - (sideW + 40) * (1.0 - self.sidebarProgress);
+    self.sidebar.frame = CGRectMake(sideX, panelY, sideW, panelH);
     self.dimView.frame = b;
     self.dimView.alpha = MAX(0, MIN(1, self.sidebarProgress));
     [self layoutSidebar];
 }
 
-- (UIStatusBarStyle)preferredStatusBarStyle {
-    return self.sidebarProgress > 0.5 ? UIStatusBarStyleLightContent
-                                      : UIStatusBarStyleDefault;
+#pragma mark Top bar
+
+- (UIVisualEffectView *)glassCircleButton:(NSString *)symbol
+                                   action:(SEL)action
+                                    label:(NSString *)label {
+    UIVisualEffectView *glass = LAGlassView(24, YES);
+    UIButton *b = LAIconButton(symbol, [UIColor labelColor]);
+    LAIconButtonSetLabel(b, label);
+    b.frame = CGRectMake(2, 2, 44, 44);
+    b.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    if (action) [b addTarget:self action:action forControlEvents:UIControlEventTouchUpInside];
+    [glass.contentView addSubview:b];
+    [self.view addSubview:glass];
+    return glass;
 }
 
-#pragma mark Nav bar
+- (void)buildTopBar {
+    // Floating glass controls over the grid (screenshot style):
+    // sidebar circle + title capsule on the left, import and
+    // select circles top-right, search circle bottom-right.
+    self.sidebarButtonGlass = [self glassCircleButton:@"sidebar.left"
+                                               action:@selector(openSidebar)
+                                                label:@"打开侧边栏"];
+    self.titleGlass = LAGlassView(24, YES);
+    [self.view addSubview:self.titleGlass];
+    self.titleButton = [UIButton buttonWithType:UIButtonTypeSystem];
+    self.titleButton.titleLabel.font = LAFontWeighted(UIFontTextStyleHeadline, UIFontWeightSemibold);
+    self.titleButton.titleLabel.adjustsFontForContentSizeCategory = YES;
+    self.titleButton.titleLabel.lineBreakMode = NSLineBreakByTruncatingTail;
+    [self.titleButton setTitleColor:[UIColor labelColor] forState:UIControlStateNormal];
+    [self.titleButton setImage:LASymbolImage(@"chevron.down", 12)
+                      forState:UIControlStateNormal];
+    self.titleButton.tintColor = [UIColor secondaryLabelColor];
+    self.titleButton.semanticContentAttribute = UISemanticContentAttributeForceRightToLeft;
+    self.titleButton.accessibilityLabel = @"切换相册";
+    [self.titleButton addTarget:self action:@selector(titleTapped)
+               forControlEvents:UIControlEventTouchUpInside];
+    [self.titleGlass.contentView addSubview:self.titleButton];
 
-- (UIMenu *)importMenu {
+    self.importGlass = [self glassCircleButton:@"tray.and.arrow.down"
+                                        action:nil label:@"导入"];
+    UIButton *add = self.importGlass.contentView.subviews.firstObject;
+    add.showsMenuAsPrimaryAction = YES;
     __weak typeof(self) weakSelf = self;
-    return [UIMenu menuWithTitle:@"导入到本地图库" children:@[
+    add.menu = [UIMenu menuWithTitle:@"导入到本地图库" children:@[
         [UIAction actionWithTitle:@"从系统相册导入" image:LASymbolImage(@"photo.on.rectangle", 18)
                        identifier:nil handler:^(UIAction *a) { [weakSelf importFromPhotos]; }],
         [UIAction actionWithTitle:@"从文件导入" image:LASymbolImage(@"folder", 18)
@@ -390,54 +416,20 @@
         [UIAction actionWithTitle:@"粘贴剪贴板图片" image:LASymbolImage(@"doc.on.clipboard", 18)
                        identifier:nil handler:^(UIAction *a) { [weakSelf importFromClipboard]; }],
     ]];
-}
 
-- (void)buildNavBar {
-    // Standard navigation bar (preview 02): hamburger left,
-    // centered title + item count, 选择/取消 right. White surface,
-    // hairline below; orange accent.
-    self.navBar = [[UIView alloc] init];
-    self.navBar.backgroundColor = [UIColor systemBackgroundColor];
-    [self.view addSubview:self.navBar];
-    UIView *hairline = [[UIView alloc] init];
-    hairline.tag = 60;
-    hairline.backgroundColor = [UIColor separatorColor];
-    [self.navBar addSubview:hairline];
+    self.selectGlass = [self glassCircleButton:@"checkmark.circle"
+                                        action:@selector(selectTapped)
+                                         label:@"选择"];
+    self.selectButton = self.selectGlass.contentView.subviews.firstObject;
 
-    self.menuButton = LAIconButton(@"line.3.horizontal", [UIColor labelColor]);
-    LAIconButtonSetLabel(self.menuButton, @"打开侧边栏");
-    [self.menuButton addTarget:self action:@selector(openSidebar)
-              forControlEvents:UIControlEventTouchUpInside];
-    [self.navBar addSubview:self.menuButton];
-
-    self.titleButton = [UIButton buttonWithType:UIButtonTypeSystem];
-    self.titleButton.titleLabel.font = LAFontWeighted(UIFontTextStyleHeadline, UIFontWeightSemibold);
-    self.titleButton.titleLabel.adjustsFontForContentSizeCategory = YES;
-    self.titleButton.titleLabel.lineBreakMode = NSLineBreakByTruncatingTail;
-    [self.titleButton setTitleColor:[UIColor labelColor] forState:UIControlStateNormal];
-    [self.titleButton setImage:LASymbolImage(@"chevron.down", 11)
-                      forState:UIControlStateNormal];
-    self.titleButton.tintColor = [UIColor secondaryLabelColor];
-    self.titleButton.semanticContentAttribute = UISemanticContentAttributeForceRightToLeft;
-    self.titleButton.accessibilityLabel = @"切换相册";
-    [self.titleButton addTarget:self action:@selector(titleTapped)
-               forControlEvents:UIControlEventTouchUpInside];
-    [self.navBar addSubview:self.titleButton];
-
-    self.navCountLabel = [[UILabel alloc] init];
-    self.navCountLabel.font = [UIFont systemFontOfSize:11];
-    self.navCountLabel.textColor = [UIColor secondaryLabelColor];
-    self.navCountLabel.textAlignment = NSTextAlignmentCenter;
-    [self.navBar addSubview:self.navCountLabel];
-
-    self.selectButton = [UIButton buttonWithType:UIButtonTypeSystem];
-    [self.selectButton setTitle:@"选择" forState:UIControlStateNormal];
-    self.selectButton.titleLabel.font = LAFont(UIFontTextStyleBody);
-    self.selectButton.titleLabel.adjustsFontForContentSizeCategory = YES;
-    [self.selectButton setTitleColor:LAAccentColor() forState:UIControlStateNormal];
-    [self.selectButton addTarget:self action:@selector(selectTapped)
-                forControlEvents:UIControlEventTouchUpInside];
-    [self.navBar addSubview:self.selectButton];
+    self.searchGlass = LAGlassView(30, YES);
+    [self.view addSubview:self.searchGlass];
+    UIButton *search = LAIconButtonSized(@"magnifyingglass", [UIColor labelColor], 22);
+    LAIconButtonSetLabel(search, @"搜索");
+    search.frame = CGRectMake(8, 8, 44, 44);
+    [search addTarget:self action:@selector(toggleSearch)
+     forControlEvents:UIControlEventTouchUpInside];
+    [self.searchGlass.contentView addSubview:search];
 
     self.searchBarGlass = LAGlassView(26, NO);
     self.searchBarGlass.hidden = YES;
@@ -448,16 +440,6 @@
     self.searchBar.backgroundImage = [[UIImage alloc] init];
     self.searchBar.delegate = self;
     [self.searchBarGlass.contentView addSubview:self.searchBar];
-}
-
-- (void)layoutNavBar {
-    CGRect b = self.navBar.bounds;
-    CGFloat safeTop = self.view.safeAreaInsets.top;
-    [self.navBar viewWithTag:60].frame = CGRectMake(0, b.size.height - 0.5, b.size.width, 0.5);
-    self.menuButton.frame = CGRectMake(8, safeTop + 4, 44, 44);
-    self.selectButton.frame = CGRectMake(b.size.width - 72, safeTop + 4, 64, 44);
-    self.titleButton.frame = CGRectMake(60, safeTop, b.size.width - 140, 34);
-    self.navCountLabel.frame = CGRectMake(60, safeTop + 34, b.size.width - 140, 16);
 }
 
 - (NSString *)scopeTitle {
@@ -515,15 +497,11 @@
         [colChildren addObject:action];
     }
     [children addObject:[UIMenu menuWithTitle:@"列数" children:colChildren]];
-    UIMenu *sortMenu = [UIMenu menuWithTitle:@"排序与视图" children:children];
-    sort.menu = sortMenu;
-    self.selectMoreButton.menu = [UIMenu menuWithChildren:@[
-        [UIAction actionWithTitle:@"取消选择" image:LASymbolImage(@"xmark.circle", 18)
-                       identifier:nil handler:^(UIAction *a) { [weakSelf setSelecting:NO]; }],
-        sortMenu,
-    ]];
-    [self.selectButton setTitle:self.selecting ? @"取消" : @"选择"
+    sort.menu = [UIMenu menuWithTitle:@"排序与视图" children:children];
+    [self.selectButton setImage:LASymbolImage(
+        self.selecting ? @"xmark.circle" : @"checkmark.circle", 20)
                        forState:UIControlStateNormal];
+    LAIconButtonSetLabel(self.selectButton, self.selecting ? @"取消选择" : @"选择");
 }
 
 - (void)titleTapped {
@@ -574,15 +552,14 @@
 
 - (void)buildGrid {
     UICollectionViewFlowLayout *layout = [[UICollectionViewFlowLayout alloc] init];
-    // Tight edge-to-edge tiles (handoff doc: 1.5pt spacing).
-    layout.minimumLineSpacing = 1.5;
-    layout.minimumInteritemSpacing = 1.5;
-    layout.sectionInset = UIEdgeInsetsZero;
+    layout.minimumLineSpacing = 8;
+    layout.minimumInteritemSpacing = 8;
+    layout.sectionInset = UIEdgeInsetsMake(4, 12, 12, 12);
     self.collection = [[UICollectionView alloc] initWithFrame:CGRectZero
                                          collectionViewLayout:layout];
     self.collection.dataSource = self;
     self.collection.delegate = self;
-    self.collection.backgroundColor = [UIColor systemBackgroundColor];
+    self.collection.backgroundColor = [UIColor secondarySystemBackgroundColor];
     self.collection.alwaysBounceVertical = YES;
     [self.collection registerClass:[LAGridCell class] forCellWithReuseIdentifier:@"cell"];
     [self.view addSubview:self.collection];
@@ -754,8 +731,8 @@
 - (CGSize)collectionView:(UICollectionView *)collectionView
                   layout:(UICollectionViewLayout *)layout
   sizeForItemAtIndexPath:(NSIndexPath *)indexPath {
-    CGFloat side = (collectionView.bounds.size.width - 1.5 * (self.columns - 1))
-                   / self.columns;
+    CGFloat spacing = 24 + 8 * (self.columns - 1);
+    CGFloat side = floor((collectionView.bounds.size.width - spacing) / self.columns);
     return CGSizeMake(side, side);
 }
 - (void)collectionView:(UICollectionView *)collectionView
@@ -879,7 +856,7 @@
         } else if (search.length) {
             self.emptyLabel.text = @"没有找到匹配的照片或视频";
         } else {
-            self.emptyLabel.text = @"这里还没有内容\n点下方导入按钮，或从其他 App 分享到「本地相册」";
+            self.emptyLabel.text = @"这里还没有内容\n点右上角导入按钮，或从其他 App 分享到「本地相册」";
         }
     }
     [self refreshBottomBar];
@@ -901,69 +878,34 @@
 
 #pragma mark Bottom bar
 
-- (UIButton *)barActionButton:(NSString *)symbol title:(NSString *)title tag:(NSInteger)tag {
-    UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
-    b.tag = tag;
-    [self styleBarButton:b symbol:symbol title:title color:[UIColor labelColor]
-               prominent:NO];
-    [self.bottomBar.contentView addSubview:b];
-    return b;
-}
-
-- (void)styleBarButton:(UIButton *)b symbol:(NSString *)symbol title:(NSString *)title
-                 color:(UIColor *)color prominent:(BOOL)prominent {
-    UIButtonConfiguration *cfg = [UIButtonConfiguration plainButtonConfiguration];
-    cfg.image = LASymbolImage(symbol, 20);
-    cfg.imagePlacement = NSDirectionalRectEdgeTop;
-    cfg.imagePadding = 3;
-    cfg.baseForegroundColor = prominent ? [UIColor whiteColor] : color;
-    cfg.attributedTitle = [[NSAttributedString alloc] initWithString:title
-        attributes:@{NSFontAttributeName: [UIFont systemFontOfSize:11]}];
-    if (prominent) {
-        cfg.background.backgroundColor = LAAccentColor();
-        cfg.background.cornerRadius = 22;
-    }
-    b.configuration = cfg;
-    b.accessibilityLabel = title;
-}
-
 - (void)buildBottomBar {
     self.bottomBar = LAGlassView(26, NO);
     [self.view addSubview:self.bottomBar];
-    __weak typeof(self) weakSelf = self;
-
-    // Browse state (preview 02).
-    UIButton *importBtn = [self barActionButton:@"tray.and.arrow.down" title:@"导入" tag:21];
-    importBtn.showsMenuAsPrimaryAction = YES;
-    importBtn.menu = [self importMenu];
-    UIButton *searchBtn = [self barActionButton:@"magnifyingglass" title:@"搜索" tag:22];
-    [searchBtn addTarget:self action:@selector(toggleSearch)
-        forControlEvents:UIControlEventTouchUpInside];
-    self.sortButton = [self barActionButton:@"arrow.up.arrow.down" title:@"排序" tag:23];
+    UIView *c = self.bottomBar.contentView;
+    NSArray *defs = @[
+        @[@"square.and.arrow.up", @"shareTapped", @"分享"],
+        @[@"folder", @"moveTapped", @"移动到相册"],
+        @[@"trash", @"deleteTapped", @"删除"],
+        @[@"arrow.up.arrow.down", @"", @"排序与视图"],
+    ];
+    NSInteger tag = 21;
+    for (NSArray *def in defs) {
+        UIButton *b = LAIconButton(def[0], [UIColor labelColor]);
+        LAIconButtonSetLabel(b, def[2]);
+        b.tag = tag++;
+        if ([def[1] length]) {
+            [b addTarget:self action:NSSelectorFromString(def[1])
+                forControlEvents:UIControlEventTouchUpInside];
+        }
+        [c addSubview:b];
+    }
+    self.sortButton = [c viewWithTag:24];
     self.sortButton.showsMenuAsPrimaryAction = YES;
-    UIButton *moreBtn = [self barActionButton:@"ellipsis" title:@"更多" tag:24];
-    moreBtn.showsMenuAsPrimaryAction = YES;
-    moreBtn.menu = [UIMenu menuWithChildren:@[
-        [UIAction actionWithTitle:@"新建相册" image:LASymbolImage(@"folder.badge.plus", 18)
-                       identifier:nil handler:^(UIAction *a) { [weakSelf sidebarPlusTapped]; }],
-        [UIAction actionWithTitle:@"锁定/解锁私密相册" image:LASymbolImage(@"lock.fill", 18)
-                       identifier:nil handler:^(UIAction *a) { [weakSelf lockButtonTapped]; }],
-        [UIAction actionWithTitle:@"设置" image:LASymbolImage(@"gearshape", 18)
-                       identifier:nil handler:^(UIAction *a) { [weakSelf settingsTapped]; }],
-    ]];
-
-    // Selecting state (preview 03): 移动 is the orange prominent pill.
-    UIButton *moveBtn = [self barActionButton:@"folder" title:@"移动" tag:31];
-    [moveBtn addTarget:self action:@selector(moveTapped)
-      forControlEvents:UIControlEventTouchUpInside];
-    UIButton *shareBtn = [self barActionButton:@"square.and.arrow.up" title:@"分享" tag:32];
-    [shareBtn addTarget:self action:@selector(shareTapped)
-       forControlEvents:UIControlEventTouchUpInside];
-    UIButton *delBtn = [self barActionButton:@"trash" title:@"删除" tag:33];
-    [delBtn addTarget:self action:@selector(deleteTapped)
-     forControlEvents:UIControlEventTouchUpInside];
-    self.selectMoreButton = [self barActionButton:@"ellipsis" title:@"更多" tag:34];
-    self.selectMoreButton.showsMenuAsPrimaryAction = YES;
+    self.countLabel = [[UILabel alloc] init];
+    LALabelDynamic(self.countLabel, UIFontTextStyleCaption1);
+    self.countLabel.textColor = [UIColor secondaryLabelColor];
+    self.countLabel.textAlignment = NSTextAlignmentCenter;
+    [c addSubview:self.countLabel];
 }
 
 - (void)layoutBottomBar {
@@ -971,37 +913,29 @@
     CGFloat w = self.bottomBar.bounds.size.width;
     CGFloat slot = w / 4;
     for (NSInteger tag = 21; tag <= 24; tag++) {
-        [c viewWithTag:tag].frame =
-            CGRectMake((tag - 21) * slot + 6, 8, slot - 12, 48);
+        [c viewWithTag:tag].frame = CGRectMake((tag - 21) * slot + (slot - 44) / 2, 2, 44, 44);
     }
-    for (NSInteger tag = 31; tag <= 34; tag++) {
-        [c viewWithTag:tag].frame =
-            CGRectMake((tag - 31) * slot + 6, 8, slot - 12, 48);
-    }
+    self.countLabel.frame = CGRectMake(0, 40, w, 12);
 }
 
 - (void)refreshBottomBar {
     BOOL trash = [self.scope[@"type"] isEqualToString:@"trash"];
     BOOL hasSelection = self.selecting && self.selectedIDs.count > 0;
     UIView *c = self.bottomBar.contentView;
-    for (NSInteger tag = 21; tag <= 24; tag++) [c viewWithTag:tag].hidden = self.selecting;
-    for (NSInteger tag = 31; tag <= 34; tag++) [c viewWithTag:tag].hidden = !self.selecting;
-    UIButton *move = [c viewWithTag:31];
-    UIButton *share = [c viewWithTag:32];
-    UIButton *del = [c viewWithTag:33];
-    [self styleBarButton:move symbol:trash ? @"arrow.uturn.backward" : @"folder"
-                   title:trash ? @"恢复" : @"移动"
-                   color:[UIColor labelColor] prominent:YES];
-    [self styleBarButton:del symbol:@"trash" title:trash ? @"永久删除" : @"删除"
-                   color:trash ? [UIColor systemRedColor] : [UIColor labelColor]
-               prominent:NO];
+    UIButton *share = [c viewWithTag:21];
+    UIButton *move = [c viewWithTag:22];
+    UIButton *del = [c viewWithTag:23];
+    [move setImage:LASymbolImage(trash ? @"arrow.uturn.backward" : @"folder", 20)
+          forState:UIControlStateNormal];
+    LAIconButtonSetLabel(move, trash ? @"恢复" : @"移动到相册");
     share.enabled = hasSelection && !trash;
     move.enabled = hasSelection;
     del.enabled = hasSelection;
     share.alpha = share.enabled ? 1 : 0.3;
-    move.alpha = move.enabled ? 1 : 0.45;
+    move.alpha = move.enabled ? 1 : 0.3;
     del.alpha = del.enabled ? 1 : 0.3;
-    self.navCountLabel.text = self.selecting
+    del.tintColor = trash ? [UIColor systemRedColor] : [UIColor labelColor];
+    self.countLabel.text = self.selecting
         ? [NSString stringWithFormat:@"%@ / %@",
            LAFormatCount(self.selectedIDs.count), LAFormatCount(self.items.count)]
         : [NSString stringWithFormat:@"%@ 项", LAFormatCount(self.items.count)];
@@ -1080,39 +1014,39 @@
 
 - (void)buildSidebar {
     self.dimView = [[UIView alloc] init];
-    self.dimView.backgroundColor = [UIColor colorWithWhite:0 alpha:0.45];
+    self.dimView.backgroundColor = [UIColor colorWithWhite:0 alpha:0.18];
     self.dimView.alpha = 0;
     self.dimView.hidden = YES;
     [self.dimView addGestureRecognizer:
         [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(closeSidebar)]];
     [self.view addSubview:self.dimView];
 
-    // Full-height dark drawer (white 0.11) marking the local
-    // library, per the handoff doc; content layer, not glass.
-    self.sidebar = [[UIView alloc] init];
-    self.sidebar.backgroundColor = LADrawerColor();
-    self.sidebar.layer.shadowColor = [UIColor blackColor].CGColor;
-    self.sidebar.layer.shadowOpacity = 0.35;
-    self.sidebar.layer.shadowRadius = 16;
-    self.sidebar.layer.shadowOffset = CGSizeMake(4, 0);
+    // Floating Liquid Glass panel (regular variant: text-heavy
+    // sidebar, materials.md). Radius 36; inner capsule radius is
+    // concentric (36 - 16 inset = 20... capsule is pill, h/2).
+    self.sidebar = LAGlassView(36, NO);
     [self.view addSubview:self.sidebar];
-    UIView *panel = self.sidebar;
+    UIView *panel = self.sidebar.contentView;
 
     // Top capsule: only the local library exists, so a single
-    // selected pill (no fake system-library segment). Orange
-    // new-folder button on the right (doc skeleton).
-    self.segmentCapsule = LADarkFillView(24);
+    // selected segment with our own icon (no fake libraries, no
+    // HashPhotos/Apple Photos marks). Fill, not glass-on-glass.
+    self.segmentCapsule = LAFillView(24);
     [panel addSubview:self.segmentCapsule];
     UIView *pill = [[UIView alloc] init];
     pill.tag = 40;
-    pill.backgroundColor = [UIColor whiteColor];
+    pill.backgroundColor = [UIColor systemBackgroundColor];
     pill.layer.cornerRadius = 18;
     pill.layer.cornerCurve = kCACornerCurveContinuous;
+    pill.layer.shadowColor = [UIColor blackColor].CGColor;
+    pill.layer.shadowOpacity = 0.08;
+    pill.layer.shadowRadius = 6;
+    pill.layer.shadowOffset = CGSizeMake(0, 1);
     [self.segmentCapsule addSubview:pill];
     UIImageView *segIcon = [[UIImageView alloc]
-        initWithImage:LASymbolImage(@"lock.shield.fill", 19)];
+        initWithImage:LASymbolImage(@"photo.on.rectangle.angled", 20)];
     segIcon.tag = 41;
-    segIcon.tintColor = [UIColor blackColor];
+    segIcon.tintColor = [UIColor systemBlueColor];
     segIcon.contentMode = UIViewContentModeCenter;
     [pill addSubview:segIcon];
     UILabel *segLabel = [[UILabel alloc] init];
@@ -1120,14 +1054,8 @@
     segLabel.text = @"本地图库";
     segLabel.font = LAFontWeighted(UIFontTextStyleHeadline, UIFontWeightSemibold);
     segLabel.adjustsFontForContentSizeCategory = YES;
-    segLabel.textColor = [UIColor blackColor];
+    segLabel.textColor = [UIColor labelColor];
     [pill addSubview:segLabel];
-
-    self.drawerPlusButton = LAIconButtonSized(@"folder.badge.plus", LAAccentColor(), 22);
-    LAIconButtonSetLabel(self.drawerPlusButton, @"新建");
-    [self.drawerPlusButton addTarget:self action:@selector(sidebarPlusTapped)
-                    forControlEvents:UIControlEventTouchUpInside];
-    [panel addSubview:self.drawerPlusButton];
 
     self.sidebarTable = [[UITableView alloc] initWithFrame:CGRectZero
                                                      style:UITableViewStylePlain];
@@ -1141,40 +1069,52 @@
               forCellReuseIdentifier:@"side"];
     [panel addSubview:self.sidebarTable];
 
-    // Bottom: settings row + local library usage (preview 01).
-    self.drawerSeparator = [[UIView alloc] init];
-    self.drawerSeparator.backgroundColor = [UIColor colorWithWhite:1 alpha:0.15];
-    [panel addSubview:self.drawerSeparator];
-    self.drawerSettingsButton = [UIButton buttonWithType:UIButtonTypeSystem];
-    UIButtonConfiguration *cfg = [UIButtonConfiguration plainButtonConfiguration];
-    cfg.image = LASymbolImage(@"gearshape", 20);
-    cfg.imagePadding = 12;
-    cfg.baseForegroundColor = [UIColor whiteColor];
-    cfg.attributedTitle = [[NSAttributedString alloc] initWithString:@"设置"
-        attributes:@{NSFontAttributeName: LAFont(UIFontTextStyleBody)}];
-    cfg.contentInsets = NSDirectionalEdgeInsetsMake(0, 16, 0, 0);
-    self.drawerSettingsButton.configuration = cfg;
-    self.drawerSettingsButton.contentHorizontalAlignment =
-        UIControlContentHorizontalAlignmentLeft;
-    [self.drawerSettingsButton addTarget:self action:@selector(settingsTapped)
-                        forControlEvents:UIControlEventTouchUpInside];
-    [panel addSubview:self.drawerSettingsButton];
-    self.drawerUsageLabel = [[UILabel alloc] init];
-    self.drawerUsageLabel.font = LAFont(UIFontTextStyleFootnote);
-    self.drawerUsageLabel.adjustsFontForContentSizeCategory = YES;
-    self.drawerUsageLabel.textColor = [UIColor colorWithWhite:1 alpha:0.5];
-    self.drawerUsageLabel.textAlignment = NSTextAlignmentRight;
-    [panel addSubview:self.drawerUsageLabel];
+    // Bottom row: round gear (settings) left, … + ＋ capsule right.
+    // Fill surfaces inside the glass panel, not a second material.
+    UIView *gearFill = LAFillView(28);
+    gearFill.tag = 43;
+    [panel addSubview:gearFill];
+    UIButton *gear = LAIconButton(@"gearshape", [UIColor labelColor]);
+    LAIconButtonSetLabel(gear, @"设置");
+    gear.tag = 36;
+    gear.frame = CGRectMake(6, 6, 44, 44);
+    [gear addTarget:self action:@selector(settingsTapped)
+   forControlEvents:UIControlEventTouchUpInside];
+    [gearFill addSubview:gear];
 
-    // Edge + global horizontal swipe drives the drawer with the
-    // finger (damped overshoot), per the handoff doc.
+    UIView *capsule = LAFillView(28);
+    capsule.tag = 44;
+    [panel addSubview:capsule];
+    UIButton *more = LAIconButton(@"ellipsis", [UIColor labelColor]);
+    LAIconButtonSetLabel(more, @"更多");
+    more.tag = 37;
+    more.showsMenuAsPrimaryAction = YES;
+    __weak typeof(self) weakSelf = self;
+    more.menu = [UIMenu menuWithChildren:@[
+        [UIAction actionWithTitle:@"新建相册" image:LASymbolImage(@"folder.badge.plus", 18)
+                       identifier:nil handler:^(UIAction *a) { [weakSelf sidebarPlusTapped]; }],
+        [UIAction actionWithTitle:@"锁定/解锁私密相册" image:LASymbolImage(@"lock.fill", 18)
+                       identifier:nil handler:^(UIAction *a) { [weakSelf lockButtonTapped]; }],
+        [UIAction actionWithTitle:@"设置" image:LASymbolImage(@"gearshape", 18)
+                       identifier:nil handler:^(UIAction *a) { [weakSelf settingsTapped]; }],
+    ]];
+    [capsule addSubview:more];
+    UIButton *plus = LAIconButton(@"plus", [UIColor labelColor]);
+    LAIconButtonSetLabel(plus, @"新建");
+    plus.tag = 34;
+    [plus addTarget:self action:@selector(sidebarPlusTapped)
+   forControlEvents:UIControlEventTouchUpInside];
+    [capsule addSubview:plus];
+
+    // Edge + global horizontal swipe drives the floating panel
+    // with the finger (damped overshoot); tap outside closes.
     UIPanGestureRecognizer *pan =
-        [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(drawerPanned:)];
+        [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(sidebarPanned:)];
     pan.delegate = self;
     [self.view addGestureRecognizer:pan];
     UIScreenEdgePanGestureRecognizer *edge =
         [[UIScreenEdgePanGestureRecognizer alloc] initWithTarget:self
-                                                          action:@selector(drawerPanned:)];
+                                                          action:@selector(sidebarPanned:)];
     edge.edges = UIRectEdgeLeft;
     edge.delegate = self;
     [self.view addGestureRecognizer:edge];
@@ -1182,38 +1122,38 @@
 
 - (void)layoutSidebar {
     CGRect b = self.sidebar.bounds;
-    CGFloat safeTop = self.view.safeAreaInsets.top;
-    CGFloat safeBottom = self.view.safeAreaInsets.bottom;
-    self.segmentCapsule.frame = CGRectMake(16, safeTop + 10, b.size.width - 32 - 56, 48);
+    UIView *panel = self.sidebar.contentView;
+    self.segmentCapsule.frame = CGRectMake(16, 16, b.size.width - 32, 48);
     UIView *pill = [self.segmentCapsule viewWithTag:40];
     CGFloat pillW = 176;
     pill.frame = CGRectMake((self.segmentCapsule.bounds.size.width - pillW) / 2, 6, pillW, 36);
     [pill viewWithTag:41].frame = CGRectMake(18, 4, 32, 28);
     [pill viewWithTag:42].frame = CGRectMake(54, 0, pillW - 60, 36);
-    self.drawerPlusButton.frame = CGRectMake(b.size.width - 60, safeTop + 12, 44, 44);
 
-    CGFloat bottomH = safeBottom + 72;
-    self.sidebarTable.frame = CGRectMake(8, safeTop + 70, b.size.width - 16,
-                                         b.size.height - safeTop - 70 - bottomH);
-    self.drawerSeparator.frame = CGRectMake(16, b.size.height - bottomH, b.size.width - 32, 0.5);
-    self.drawerSettingsButton.frame = CGRectMake(0, b.size.height - bottomH + 6, 180, 52);
-    self.drawerUsageLabel.frame = CGRectMake(b.size.width - 196,
-                                             b.size.height - bottomH + 6, 180, 52);
-    self.drawerUsageLabel.text = [NSString stringWithFormat:@"本地库 %@",
-        LAFormatBytes([[LAStore sharedStore] totalMediaBytes])];
+    CGFloat bottomH = 84;
+    self.sidebarTable.frame = CGRectMake(8, 76, b.size.width - 16,
+                                         b.size.height - 76 - bottomH);
+    UIView *gearFill = [panel viewWithTag:43];
+    gearFill.frame = CGRectMake(16, b.size.height - 72, 56, 56);
+    UIView *capsule = [panel viewWithTag:44];
+    capsule.frame = CGRectMake(b.size.width - 16 - 128, b.size.height - 72, 128, 56);
+    [capsule viewWithTag:37].frame = CGRectMake(10, 6, 44, 44);
+    [capsule viewWithTag:34].frame = CGRectMake(74, 6, 44, 44);
 }
 
 - (void)setSidebarProgress:(CGFloat)progress animated:(BOOL)animated {
     _sidebarProgress = progress;
     self.dimView.hidden = progress <= 0;
+    // Invalidate layout BEFORE animating: viewDidLayoutSubviews
+    // derives the panel frame from progress, and layoutIfNeeded
+    // with no pending layout changes nothing (the v1.2 bug that
+    // left the drawer stuck at a partial offset).
+    [self.view setNeedsLayout];
     if (!animated) {
-        [self.view setNeedsLayout];
         [self.view layoutIfNeeded];
         return;
     }
-    BOOL reduceMotion = UIAccessibilityIsReduceMotionEnabled();
-    if (reduceMotion) {
-        // Fade instead of slide (HIG motion / accessibility).
+    if (UIAccessibilityIsReduceMotionEnabled()) {
         self.sidebar.alpha = progress > 0 ? 0 : 1;
         [self.view layoutIfNeeded];
         [UIView animateWithDuration:0.2 animations:^{
@@ -1221,7 +1161,6 @@
             self.sidebar.alpha = 1;
         } completion:^(BOOL done) {
             self.dimView.hidden = progress <= 0;
-            [self setNeedsStatusBarAppearanceUpdate];
         }];
         return;
     }
@@ -1230,24 +1169,20 @@
         animations:^{ [self.view layoutIfNeeded]; }
         completion:^(BOOL done) {
             self.dimView.hidden = self.sidebarProgress <= 0;
-            [self setNeedsStatusBarAppearanceUpdate];
         }];
 }
-
 - (void)openSidebar {
     self.sidebarOpen = YES;
     [self rebuildSidebar];
     [self.sidebarTable reloadData];
     [self setSidebarProgress:1 animated:YES];
-    [self setNeedsStatusBarAppearanceUpdate];
 }
 - (void)closeSidebar {
     self.sidebarOpen = NO;
     [self setSidebarProgress:0 animated:YES];
-    [self setNeedsStatusBarAppearanceUpdate];
 }
 
-#pragma mark Drawer pan
+#pragma mark Sidebar pan
 
 - (BOOL)gestureRecognizerShouldBegin:(UIGestureRecognizer *)gesture {
     if (![gesture isKindOfClass:[UIPanGestureRecognizer class]]) return YES;
@@ -1265,9 +1200,9 @@
     return YES;
 }
 
-- (void)drawerPanned:(UIPanGestureRecognizer *)pan {
-    CGFloat drawerW = self.view.bounds.size.width * 0.78;
-    if (drawerW <= 0) return;
+- (void)sidebarPanned:(UIPanGestureRecognizer *)pan {
+    CGFloat sideW = MIN(320.0, self.view.bounds.size.width * 0.72);
+    if (sideW <= 0) return;
     if (pan.state == UIGestureRecognizerStateBegan) {
         self.panStartProgress = self.sidebarProgress;
         if (self.sidebarProgress <= 0) {
@@ -1277,10 +1212,9 @@
         self.dimView.hidden = NO;
     } else if (pan.state == UIGestureRecognizerStateChanged) {
         CGFloat raw = self.panStartProgress +
-                      [pan translationInView:self.view].x / drawerW;
-        // Damped overshoot past either end.
+                      [pan translationInView:self.view].x / (sideW + 40);
         CGFloat progress = raw;
-        if (raw > 1) progress = 1 + (raw - 1) * 0.25;
+        if (raw > 1) progress = 1 + (raw - 1) * 0.25; // damped overshoot
         if (raw < 0) progress = raw * 0.25;
         _sidebarProgress = progress;
         [self.view setNeedsLayout];
@@ -1291,7 +1225,6 @@
         BOOL open = vx > 500 || (vx >= -500 && self.sidebarProgress > 0.5);
         self.sidebarOpen = open;
         [self setSidebarProgress:open ? 1 : 0 animated:YES];
-        [self setNeedsStatusBarAppearanceUpdate];
     }
 }
 
@@ -1304,11 +1237,8 @@
                                    folders:(NSArray<NSDictionary *> *)folders {
     NSMutableArray *rows = [NSMutableArray array];
     for (NSDictionary *folder in folders) {
-        NSUInteger sub = 0;
-        for (NSDictionary *album in albums)
-            if ([album[@"folderId"] isEqualToString:folder[@"id"]]) sub++;
         [rows addObject:@{@"kind": @"folder", @"id": folder[@"id"],
-                          @"name": folder[@"name"], @"subCount": @(sub),
+                          @"name": folder[@"name"],
                           @"private": folder[@"private"] ?: @NO}];
         if ([self.expandedFolders containsObject:folder[@"id"]]) {
             for (NSDictionary *album in albums) {
@@ -1388,15 +1318,15 @@
     header.backgroundColor = [UIColor clearColor];
     UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(16, 8, 160, 32)];
     title.text = sec[@"title"];
-    title.font = LAFontWeighted(UIFontTextStyleFootnote, UIFontWeightSemibold);
+    title.font = LAFontWeighted(UIFontTextStyleHeadline, UIFontWeightSemibold);
     title.adjustsFontForContentSizeCategory = YES;
-    title.textColor = [UIColor colorWithWhite:1 alpha:0.55];
+    title.textColor = [UIColor secondaryLabelColor];
     [header addSubview:title];
 
     CGFloat w = tableView.bounds.size.width;
     BOOL collapsed = [self.collapsedSections containsObject:sec[@"key"]];
     UIButton *chev = LAIconButton(collapsed ? @"chevron.right" : @"chevron.down",
-                                  [UIColor colorWithWhite:1 alpha:0.55]);
+                                  [UIColor secondaryLabelColor]);
     LAIconButtonSetLabel(chev, collapsed ? @"展开" : @"折叠");
     chev.tag = section;
     chev.frame = CGRectMake(w - 48, 2, 44, 44);
@@ -1405,10 +1335,10 @@
     [header addSubview:chev];
 
     // Circular … button (fill on glass, not another glass layer).
-    UIView *dotFill = LADarkFillView(16);
+    UIView *dotFill = LAFillView(16);
     dotFill.frame = CGRectMake(w - 92, 8, 32, 32);
     [header addSubview:dotFill];
-    UIButton *dots = LAIconButtonSized(@"ellipsis", [UIColor whiteColor], 15);
+    UIButton *dots = LAIconButtonSized(@"ellipsis", [UIColor labelColor], 15);
     LAIconButtonSetLabel(dots, @"分区菜单");
     dots.frame = CGRectMake(-6, -6, 44, 44);
     dots.showsMenuAsPrimaryAction = YES;
@@ -1466,7 +1396,6 @@
     LAStore *store = [LAStore sharedStore];
     NSString *kind = row[@"kind"];
     cell.indentRow = [row[@"indent"] boolValue];
-    cell.folderRow = [kind isEqualToString:@"folder"];
     cell.rowSelected = NO;
     cell.chevView.hidden = YES;
     cell.countLabel.hidden = NO;
@@ -1475,13 +1404,12 @@
 
     if ([kind isEqualToString:@"scope"]) {
         cell.iconView.image = LASymbolImage(row[@"symbol"], 21);
+        cell.iconView.tintColor = [UIColor systemBlueColor];
         cell.iconView.contentMode = UIViewContentModeCenter;
         NSUInteger n = [[store itemsForScope:@{@"type": row[@"scopeType"]}
                                       search:nil sort:@"dateDesc"] count];
         cell.countLabel.text = LAFormatCount(n);
         cell.rowSelected = [self.scope[@"type"] isEqualToString:row[@"scopeType"]];
-        cell.iconView.tintColor = cell.rowSelected
-            ? LAAccentColor() : [UIColor colorWithWhite:1 alpha:0.85];
     } else if ([kind isEqualToString:@"lockedPrivate"]) {
         cell.iconView.image = LASymbolImage(@"lock.fill", 20);
         cell.iconView.tintColor = [UIColor systemRedColor];
@@ -1490,10 +1418,9 @@
     } else if ([kind isEqualToString:@"folder"]) {
         BOOL expanded = [self.expandedFolders containsObject:row[@"id"]];
         cell.iconView.image = LASymbolImage(expanded ? @"folder.fill" : @"folder", 21);
-        cell.iconView.tintColor = [UIColor colorWithWhite:1 alpha:0.85];
+        cell.iconView.tintColor = [UIColor systemBlueColor];
         cell.iconView.contentMode = UIViewContentModeCenter;
-        cell.countLabel.text = [NSString stringWithFormat:@"%lu 个子相册",
-                                (unsigned long)[row[@"subCount"] unsignedIntegerValue]];
+        cell.countLabel.hidden = YES;
         cell.chevView.hidden = NO;
         cell.chevView.image = LASymbolImage(expanded ? @"chevron.down" : @"chevron.right", 13);
     } else { // album
@@ -1507,13 +1434,11 @@
         } else {
             cell.iconView.image = LASymbolImage(priv ? @"lock" : @"folder", 20);
             cell.iconView.tintColor = priv ? [UIColor systemRedColor]
-                                           : [UIColor colorWithWhite:1 alpha:0.85];
+                                           : [UIColor systemBlueColor];
             cell.iconView.contentMode = UIViewContentModeCenter;
         }
         cell.rowSelected = [self.scope[@"type"] isEqualToString:@"album"] &&
             [self.scope[@"albumId"] isEqualToString:row[@"id"]];
-        if (cell.rowSelected && !priv && !cover)
-            cell.iconView.tintColor = LAAccentColor();
     }
     [cell setNeedsLayout];
     return cell;
