@@ -56,6 +56,16 @@ UIView *LAFillView(CGFloat radius) {
 - (void)setHighlighted:(BOOL)highlighted {
     [super setHighlighted:highlighted];
     if (!self.enabled) return;
+    // Menu-anchor buttons: the system menu morphs out of this
+    // button and inherits its transform — a press scale here
+    // stretches the menu into a square, overflowing card and
+    // forces offscreen glass re-render (v2.1 recording bug).
+    // Alpha-only feedback for these.
+    if (self.showsMenuAsPrimaryAction) {
+        self.alpha = highlighted ? 0.6 : 1.0;
+        if (!highlighted) self.transform = CGAffineTransformIdentity;
+        return;
+    }
     if (UIAccessibilityIsReduceMotionEnabled()) {
         self.alpha = highlighted ? 0.6 : 1.0;
         return;
@@ -90,51 +100,40 @@ void LAAnimateSpring(NSTimeInterval duration, CGFloat damping,
     [animator startAnimation];
 }
 
-// Anchor the layer at the trigger point so scaling grows out of
-// the button that opened the menu (system context-menu geometry),
-// then restore the centre anchor so later layout math is normal.
-static void LASetAnchor(UIView *view, CGPoint anchorInSuperview) {
-    CGRect f = view.frame;
-    if (f.size.width <= 0 || f.size.height <= 0) return;
-    CGPoint a = CGPointMake((anchorInSuperview.x - f.origin.x) / f.size.width,
-                            (anchorInSuperview.y - f.origin.y) / f.size.height);
-    a.x = MIN(MAX(a.x, 0), 1); a.y = MIN(MAX(a.y, 0), 1);
-    view.layer.anchorPoint = a;
-    view.layer.position = anchorInSuperview;
-}
-static void LAResetAnchor(UIView *view) {
-    CGRect f = view.frame;
-    view.layer.anchorPoint = CGPointMake(0.5, 0.5);
-    view.layer.position = CGPointMake(CGRectGetMidX(f), CGRectGetMidY(f));
-}
 void LAAnimateMenuIn(UIView *view, CGPoint anchorInSuperview) {
+    (void)anchorInSuperview;
     [view.layer removeAllAnimations];
+    view.transform = CGAffineTransformIdentity;
+    // Layout the final frame BEFORE animating, then only alpha +
+    // a slight rise: scaling a liquid-glass surface deforms its
+    // corner radius/refraction mid-flight (the square-card bug)
+    // and re-renders the glass offscreen every frame (the jank).
+    [view layoutIfNeeded];
     if (UIAccessibilityIsReduceMotionEnabled()) {
         view.alpha = 0;
         LAAnimateSpring(0.2, 1.0, 0, ^{ view.alpha = 1; }, nil);
         return;
     }
-    LASetAnchor(view, anchorInSuperview);
     view.alpha = 0;
-    view.transform = CGAffineTransformMakeScale(0.82, 0.82);
-    LAAnimateSpring(0.38, 0.88, 0.3, ^{
+    view.transform = CGAffineTransformMakeTranslation(0, 10);
+    LAAnimateSpring(0.32, 0.9, 0.2, ^{
         view.alpha = 1;
         view.transform = CGAffineTransformIdentity;
-    }, ^(BOOL done) { if (done) LAResetAnchor(view); });
+    }, nil);
 }
 void LAAnimateMenuOut(UIView *view, CGPoint anchorInSuperview,
                       void (^completion)(void)) {
+    (void)anchorInSuperview;
     [view.layer removeAllAnimations];
-    if (UIAccessibilityIsReduceMotionEnabled()) {
-        LAAnimateSpring(0.18, 1.0, 0, ^{ view.alpha = 0; },
-                        ^(BOOL done) { if (completion) completion(); });
-        return;
-    }
-    LASetAnchor(view, anchorInSuperview);
-    LAAnimateSpring(0.26, 0.92, 0, ^{
+    LAAnimateSpring(UIAccessibilityIsReduceMotionEnabled() ? 0.18 : 0.22,
+                    0.92, 0, ^{
         view.alpha = 0;
-        view.transform = CGAffineTransformMakeScale(0.88, 0.88);
-    }, ^(BOOL done) { if (completion) completion(); });
+        if (!UIAccessibilityIsReduceMotionEnabled())
+            view.transform = CGAffineTransformMakeTranslation(0, 6);
+    }, ^(BOOL done) {
+        view.transform = CGAffineTransformIdentity;
+        if (completion) completion();
+    });
 }
 void LAConfigureSheet(UIViewController *vc) {
     vc.modalPresentationStyle = UIModalPresentationPageSheet;

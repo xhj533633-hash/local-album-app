@@ -713,13 +713,13 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         self.iconView.clipsToBounds = YES;
         [self.contentView addSubview:self.iconView];
         self.nameLabel = [[UILabel alloc] init];
-        self.nameLabel.font = [UIFont systemFontOfSize:16];
+        self.nameLabel.font = [UIFont systemFontOfSize:14.5];
         self.nameLabel.adjustsFontForContentSizeCategory = YES;
         self.nameLabel.textColor = [UIColor labelColor];
         self.nameLabel.lineBreakMode = NSLineBreakByTruncatingTail;
         [self.contentView addSubview:self.nameLabel];
         self.countLabel = [[UILabel alloc] init];
-        self.countLabel.font = [UIFont systemFontOfSize:14];
+        self.countLabel.font = [UIFont systemFontOfSize:13];
         self.countLabel.adjustsFontForContentSizeCategory = YES;
         self.countLabel.textColor = [UIColor secondaryLabelColor];
         self.countLabel.textAlignment = NSTextAlignmentRight;
@@ -735,11 +735,11 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     [super layoutSubviews];
     CGRect b = self.contentView.bounds;
     CGFloat x = 16 + (self.indentRow ? 20 : 0);
-    self.iconView.frame = CGRectMake(x, (b.size.height - 32) / 2, 32, 32);
+    self.iconView.frame = CGRectMake(x, (b.size.height - 28) / 2, 28, 28);
     self.chevView.frame = CGRectMake(b.size.width - 34, (b.size.height - 24) / 2, 24, 24);
     self.countLabel.frame = CGRectMake(b.size.width - 110, 0, 76, b.size.height);
-    self.nameLabel.frame = CGRectMake(x + 44, 0,
-                                      b.size.width - (x + 44) - 118, b.size.height);
+    self.nameLabel.frame = CGRectMake(x + 40, 0,
+                                      b.size.width - (x + 40) - 118, b.size.height);
     if (self.rowSelected) {
         self.contentView.backgroundColor =
             [UIColor colorWithDynamicProvider:^UIColor *(UITraitCollection *tc) {
@@ -2382,7 +2382,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     self.segmentCapsule = LAGlassView(24, YES);
     [panel addSubview:self.segmentCapsule];
     UIImageView *segIcon = [[UIImageView alloc]
-        initWithImage:LASymbolImage(@"photo.on.rectangle.angled", 18)];
+        initWithImage:LASymbolImage(@"photo.on.rectangle.angled", 16)];
     segIcon.tag = 41;
     segIcon.tintColor = [UIColor systemBlueColor];
     segIcon.contentMode = UIViewContentModeCenter;
@@ -2390,7 +2390,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     UILabel *segLabel = [[UILabel alloc] init];
     segLabel.tag = 42;
     segLabel.text = @"本地图库";
-    segLabel.font = [UIFont systemFontOfSize:15 weight:UIFontWeightSemibold];
+    segLabel.font = [UIFont systemFontOfSize:14 weight:UIFontWeightSemibold];
     segLabel.adjustsFontForContentSizeCategory = YES;
     segLabel.textColor = [UIColor labelColor];
     [((UIVisualEffectView *)self.segmentCapsule).contentView addSubview:segLabel];
@@ -2482,19 +2482,19 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 - (void)layoutSidebar {
     CGRect b = self.sidebar.bounds;
     UIView *panel = self.sidebar.contentView;
-    self.segmentCapsule.frame = CGRectMake(16, 14, b.size.width - 32, 48);
+    self.segmentCapsule.frame = CGRectMake(16, 14, b.size.width - 32, 44);
     // Icon + label centred as one group inside the single capsule.
     UILabel *segLabel = (UILabel *)[self.segmentCapsule viewWithTag:42];
     CGFloat labelW = [segLabel.text sizeWithAttributes:
         @{NSFontAttributeName: segLabel.font}].width;
     CGFloat groupW = 28 + 8 + labelW;
     CGFloat groupX = (self.segmentCapsule.bounds.size.width - groupW) / 2;
-    [self.segmentCapsule viewWithTag:41].frame = CGRectMake(groupX, 10, 28, 28);
-    segLabel.frame = CGRectMake(groupX + 36, 0, labelW + 4, 48);
+    [self.segmentCapsule viewWithTag:41].frame = CGRectMake(groupX, 8, 28, 28);
+    segLabel.frame = CGRectMake(groupX + 36, 0, labelW + 4, 44);
 
     CGFloat bottomH = 72;
-    self.sidebarTable.frame = CGRectMake(8, 74, b.size.width - 16,
-                                         b.size.height - 74 - bottomH);
+    self.sidebarTable.frame = CGRectMake(8, 70, b.size.width - 16,
+                                         b.size.height - 70 - bottomH);
     UIView *gearFill = [panel viewWithTag:43];
     gearFill.frame = CGRectMake(16, b.size.height - 60, 44, 44);
     UIView *capsule = [panel viewWithTag:44];
@@ -2703,7 +2703,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     header.backgroundColor = [UIColor clearColor];
     UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(16, 6, 160, 32)];
     title.text = sec[@"title"];
-    title.font = [UIFont systemFontOfSize:15 weight:UIFontWeightSemibold];
+    title.font = [UIFont systemFontOfSize:13.5 weight:UIFontWeightSemibold];
     title.adjustsFontForContentSizeCategory = YES;
     title.textColor = [UIColor secondaryLabelColor];
     [header addSubview:title];
@@ -2711,7 +2711,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     CGFloat w = tableView.bounds.size.width;
     BOOL collapsed = [self.collapsedSections containsObject:sec[@"key"]];
     UIButton *chev = LAIconButtonSized(collapsed ? @"chevron.right" : @"chevron.down",
-                                  [UIColor secondaryLabelColor], 13);
+                                  [UIColor secondaryLabelColor], 11);
     LAIconButtonSetLabel(chev, collapsed ? @"展开" : @"折叠");
     chev.tag = section;
     chev.frame = CGRectMake(w - 48, 2, 44, 44);
@@ -2720,22 +2720,27 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     [header addSubview:chev];
 
     // Circular … button: native liquid glass (v1.9 figure 2).
-    UIVisualEffectView *dotFill = LAGlassView(14, YES);
-    dotFill.frame = CGRectMake(w - 88, 8, 28, 28);
+    UIVisualEffectView *dotFill = LAGlassView(11, YES);
+    dotFill.frame = CGRectMake(w - 84, 11, 22, 22);
+    dotFill.userInteractionEnabled = NO;
     [header addSubview:dotFill];
-    UIButton *dots = LAIconButtonSized(@"ellipsis", [UIColor labelColor], 13);
+    // Menu button sits in the header itself, NOT inside the
+    // glass contentView: the system menu morphs from the button
+    // and the glass container's clipping/transform stretched it
+    // into a square overflowing card (v2.1 recording).
+    UIButton *dots = LAIconButtonSized(@"ellipsis", [UIColor labelColor], 11);
     LAIconButtonSetLabel(dots, @"分区菜单");
-    dots.frame = CGRectMake(-8, -8, 44, 44);
+    dots.frame = CGRectMake(w - 95, 0, 44, 44);
     dots.showsMenuAsPrimaryAction = YES;
     dots.menu = [self menuForSectionKey:sec[@"key"]];
-    [dotFill.contentView addSubview:dots];
+    [header addSubview:dots];
 
     if ([sec[@"key"] isEqualToString:@"private"]) {
         BOOL locked = self.unlockMode == LAUnlockLocked;
         UIButton *lock = LAIconButtonSized(locked ? @"lock.fill" : @"lock.open.fill",
                                       [UIColor systemRedColor], 15);
         LAIconButtonSetLabel(lock, locked ? @"解锁私密相册" : @"锁定私密相册");
-        lock.frame = CGRectMake(w - 134, 2, 44, 44);
+        lock.frame = CGRectMake(w - 130, 2, 44, 44);
         [lock addTarget:self action:@selector(lockButtonTapped)
        forControlEvents:UIControlEventTouchUpInside];
         [header addSubview:lock];
@@ -2790,7 +2795,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     cell.nameLabel.text = row[@"name"];
 
     if ([kind isEqualToString:@"scope"]) {
-        cell.iconView.image = LASymbolImage(row[@"symbol"], 18);
+        cell.iconView.image = LASymbolImage(row[@"symbol"], 15);
         cell.iconView.tintColor = [UIColor systemBlueColor];
         cell.iconView.contentMode = UIViewContentModeCenter;
         NSUInteger n = [[store itemsForScope:@{@"type": row[@"scopeType"]}
@@ -2798,13 +2803,13 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         cell.countLabel.text = LAFormatCount(n);
         cell.rowSelected = [self.scope[@"type"] isEqualToString:row[@"scopeType"]];
     } else if ([kind isEqualToString:@"lockedPrivate"]) {
-        cell.iconView.image = LASymbolImage(@"lock.fill", 15);
+        cell.iconView.image = LASymbolImage(@"lock.fill", 13);
         cell.iconView.tintColor = [UIColor systemRedColor];
         cell.iconView.contentMode = UIViewContentModeCenter;
         cell.countLabel.hidden = YES;
     } else if ([kind isEqualToString:@"folder"]) {
         BOOL expanded = [self.expandedFolders containsObject:row[@"id"]];
-        cell.iconView.image = LASymbolImage(expanded ? @"folder.fill" : @"folder", 18);
+        cell.iconView.image = LASymbolImage(expanded ? @"folder.fill" : @"folder", 15);
         cell.iconView.tintColor = [UIColor systemBlueColor];
         cell.iconView.contentMode = UIViewContentModeCenter;
         cell.countLabel.hidden = YES;
@@ -2819,7 +2824,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
             cell.iconView.image = LAResizedImage(thumb, CGSizeMake(64, 64));
             cell.iconView.contentMode = UIViewContentModeScaleAspectFill;
         } else {
-            cell.iconView.image = LASymbolImage(priv ? @"lock.fill" : @"folder", priv ? 15 : 18);
+            cell.iconView.image = LASymbolImage(priv ? @"lock.fill" : @"folder", priv ? 13 : 15);
             cell.iconView.tintColor = priv ? [UIColor systemRedColor]
                                            : [UIColor systemBlueColor];
             cell.iconView.contentMode = UIViewContentModeCenter;
