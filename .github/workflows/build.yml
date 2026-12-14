@@ -1,0 +1,28 @@
+name: Build LocalAlbum
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build unsigned IPA
+        run: bash build.sh
+      - name: Publish IPA to dist branch
+        run: |
+          mkdir -p /tmp/dist
+          base64 -i LocalAlbum-unsigned.ipa | split -b 900k - /tmp/dist/ipa.b64.
+          shasum -a 256 LocalAlbum-unsigned.ipa | awk '{print $1}' > /tmp/dist/sha256.txt
+          ls /tmp/dist > /tmp/dist/list.txt
+          cd /tmp/dist
+          git init -q
+          git config user.name github-actions
+          git config user.email github-actions@github.com
+          git checkout -q -b dist
+          git add -A
+          git commit -qm "LocalAlbum IPA"
+          git push -f "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git" dist
