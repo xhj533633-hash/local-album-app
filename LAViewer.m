@@ -29,6 +29,7 @@
 @property (nonatomic, assign) NSUInteger gifIndex;
 @property (nonatomic, strong, nullable) AVPlayerItem *preloadedItem;
 @property (nonatomic, assign) CGRect chromeAvailRect;
+@property (nonatomic, assign) CGSize chromeFitBoundsSize;
 - (void)configureWithItem:(NSDictionary *)item;
 - (void)setActive:(BOOL)active; // video: create/release AVPlayer (4.5.5)
 - (void)play;
@@ -117,6 +118,15 @@
     }
     self.playButton.frame = CGRectMake((self.bounds.size.width - 72) / 2,
                                        (self.bounds.size.height - 72) / 2, 72, 72);
+    // First real layout may arrive after configure (cell created
+    // at a placeholder size, viewer not yet in the window): the
+    // chrome-avoid shrink must land in this same layout pass,
+    // before the cell is ever drawn full-screen (v2.12). Only
+    // on size change, so the immersive spring is never snapped.
+    if (!CGSizeEqualToSize(self.chromeFitBoundsSize, self.bounds.size) &&
+        !CGRectIsEmpty(self.chromeAvailRect) && self.item) {
+        [self applyChromeFitAvailRect:self.chromeAvailRect];
+    }
 }
 
 - (UIView *)viewForZoomingInScrollView:(UIScrollView *)scrollView {
@@ -129,6 +139,7 @@
 }
 - (void)applyChromeFitAvailRect:(CGRect)avail {
     self.chromeAvailRect = avail;
+    self.chromeFitBoundsSize = self.bounds.size;
     CGRect b = self.bounds;
     double mw = [self.item[@"width"] doubleValue];
     double mh = [self.item[@"height"] doubleValue];
@@ -307,6 +318,8 @@
     self.item = item;
     self.loadToken = [NSUUID UUID];
     self.preloadedItem = nil;
+    self.chromeAvailRect = CGRectZero;
+    self.chromeFitBoundsSize = CGSizeZero;
     self.scrollView.transform = CGAffineTransformIdentity;
     [self.scrollView setZoomScale:1.0 animated:NO];
     self.scrollView.panGestureRecognizer.enabled = YES;
@@ -748,27 +761,46 @@
 // inside it while controls show; immersive returns full bounds.
 // The scrub time-label row is excluded so the media does not
 // jump when it appears mid-scrub.
-- (CGRect)chromeAvailRect {
+// Per-item: a neighbour page must already sit at its own
+// chrome-avoid size while paging in, not resize when it becomes
+// current and the player bar appears/disappears (v2.12).
+// Safe-area/bounds fall back to the window/screen so the rect
+// is already correct before the viewer enters the window
+// (fly-in target, first layout) instead of shrinking on landing.
+- (CGRect)chromeAvailRectForItem:(NSDictionary *)item {
     CGRect b = self.view.bounds;
+    if (b.size.width <= 0 || b.size.height <= 0)
+        b = [UIScreen mainScreen].bounds;
     if (self.chromeHidden) return b;
-    CGFloat safeTop = self.view.safeAreaInsets.top;
-    CGFloat safeBottom = self.view.safeAreaInsets.bottom;
-    CGFloat top = safeTop + 68; // below filename + size lines
-    CGFloat bottomY = b.size.height - safeBottom - 50;
+    UIEdgeInsets safe = self.view.safeAreaInsets;
+    if (safe.top <= 0 && safe.bottom <= 0) {
+        UIWindow *win = self.view.window;
+        if (!win) {
+            for (UIWindow *w in [UIApplication sharedApplication].windows)
+                if (w.isKeyWindow) { win = w; break; }
+        }
+        if (win) safe = win.safeAreaInsets;
+    }
+    CGFloat top = safe.top + 68; // below filename + size lines
+    CGFloat bottomY = b.size.height - safe.bottom - 50;
     CGFloat filmSide = [LAAppSettings sharedSettings].filmstripItemSide;
     CGFloat filmH = [LAAppSettings sharedSettings].showFilmstrip
         ? filmSide + 12 : 0;
-    CGFloat playerExtra = [self playerBarVisible]
-        ? [self playerBarHeight] + 16 : 0;
+    BOOL isVideo = [item[@"kind"] isEqualToString:@"video"];
+    CGFloat playerExtra = isVideo ? [self playerBarHeightForItem:item] + 16 : 0;
     CGFloat bottom = bottomY - playerExtra - filmH - 16;
     if (bottom - top < 120) return b; // degenerate: do not shrink
     return CGRectMake(0, top, b.size.width, bottom - top);
 }
+- (CGRect)chromeAvailRect {
+    return [self chromeAvailRectForItem:self.currentItem];
+}
 - (void)applyMediaFit {
-    CGRect avail = [self chromeAvailRect];
     for (UICollectionViewCell *cell in self.collection.visibleCells)
-        if ([cell isKindOfClass:[LAViewerCell class]])
-            [(LAViewerCell *)cell applyChromeFitAvailRect:avail];
+        if ([cell isKindOfClass:[LAViewerCell class]]) {
+            LAViewerCell *c = (LAViewerCell *)cell;
+            [c applyChromeFitAvailRect:[self chromeAvailRectForItem:c.item]];
+        }
 }
 // Where the current media actually sits on screen (fly transition
 // target / dismiss start), honouring the chrome-avoid shrink.
@@ -1210,6 +1242,7 @@
         CGPointMake(self.index * self.view.bounds.size.width, 0) animated:NO];
     [self refreshChrome];
     [self.view layoutIfNeeded]; // chrome frames ready pre-transition
+    [self applyMediaFit]; // shrunk from the first frame, not on landing
     [self activateCurrentCell];
 }
 
@@ -1816,7 +1849,8 @@
     LAViewerCell *cell = [collectionView dequeueReusableCellWithReuseIdentifier:@"page"
                                                                    forIndexPath:indexPath];
     [cell configureWithItem:self.items[indexPath.item]];
-    [cell applyChromeFitAvailRect:[self chromeAvailRect]];
+    [cell applyChromeFitAvailRect:
+        [self chromeAvailRectForItem:self.items[indexPath.item]]];
     __weak typeof(self) weakSelf = self;
     __weak LAViewerCell *weakCell = cell;
     // Video tap = play/pause and keep HUD up; photo tap toggles
@@ -1836,6 +1870,15 @@
     };
     if (indexPath.item == self.index) [cell setActive:YES];
     return cell;
+}
+- (void)collectionView:(UICollectionView *)collectionView
+       willDisplayCell:(UICollectionViewCell *)cell
+    forItemAtIndexPath:(NSIndexPath *)indexPath {
+    if (collectionView != self.collection ||
+        ![cell isKindOfClass:[LAViewerCell class]]) return;
+    if (self.chromeAnimating) return;
+    [(LAViewerCell *)cell applyChromeFitAvailRect:
+        [self chromeAvailRectForItem:self.items[indexPath.item]]];
 }
 - (void)scrollViewDidEndDecelerating:(UIScrollView *)scrollView {
     if (scrollView == self.filmStrip) [self settleFilmStrip];
@@ -1886,13 +1929,17 @@
 
 #pragma mark Video player bar (v2.6)
 
-- (BOOL)playerIsFull {
+- (BOOL)playerIsFullForItem:(NSDictionary *)item {
     NSInteger style = [LAAppSettings sharedSettings].playerControlStyle;
     if (style == 1) return NO;
     if (style == 2) return YES;
-    NSDictionary *item = self.currentItem; // 自动： long or landscape -> 全部
+    // 自动： long or landscape -> 全部
     return [item[@"duration"] doubleValue] >= 60 ||
            [item[@"width"] doubleValue] > [item[@"height"] doubleValue];
+}
+- (BOOL)playerIsFull { return [self playerIsFullForItem:self.currentItem]; }
+- (CGFloat)playerBarHeightForItem:(NSDictionary *)item {
+    return [self playerIsFullForItem:item] ? 88 : 48;
 }
 - (CGFloat)playerBarHeight { return [self playerIsFull] ? 88 : 48; }
 - (BOOL)playerBarVisible {
@@ -2742,6 +2789,9 @@ static CGRect LAAspectFitRect(CGSize imageSize, CGRect bounds) {
         toVC.view.backgroundColor = [UIColor clearColor];
         [viewer setContentHiddenForTransition:YES];
         [viewer.view layoutIfNeeded];
+        // Now in the window with real safe area: fly straight to
+        // the chrome-avoid rect, no full-screen -> shrink on landing.
+        fitRect = [viewer currentMediaDisplayRect];
         flyer.frame = cellInContainer;
         flyer.layer.cornerRadius = 8; // grid cell radius -> 0
         [container addSubview:flyer];
