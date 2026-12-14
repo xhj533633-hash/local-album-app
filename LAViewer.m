@@ -4,6 +4,9 @@
 #import "LAAppSettings.h"
 #import <AVFoundation/AVFoundation.h>
 #import <Photos/Photos.h>
+#import <PhotosUI/PhotosUI.h>
+#import <ImageIO/ImageIO.h>
+#import <CoreLocation/CoreLocation.h>
 
 #pragma mark - Viewer cell
 
@@ -17,11 +20,19 @@
 @property (nonatomic, strong, nullable) NSDictionary *item;
 @property (nonatomic, assign) BOOL active;
 @property (nonatomic, strong, nullable) NSUUID *loadToken;
+@property (nonatomic, strong, nullable) PHLivePhotoView *liveView;
+@property (nonatomic, strong, nullable) NSArray<UIImage *> *gifFrames;
+@property (nonatomic, strong, nullable) NSArray<NSNumber *> *gifDelays;
+@property (nonatomic, strong, nullable) NSTimer *gifTimer;
+@property (nonatomic, assign) NSUInteger gifIndex;
 - (void)configureWithItem:(NSDictionary *)item;
 - (void)setActive:(BOOL)active; // video: create/release AVPlayer (4.5.5)
 - (void)play;
 - (void)pause;
 - (BOOL)isVideo;
+- (BOOL)isLive;
+- (BOOL)isGIF;
+- (void)playLive;
 - (void)togglePlayback;
 - (CGFloat)zoomScale;
 @end
@@ -61,6 +72,11 @@
             [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(singleTapped)];
         [singleTap requireGestureRecognizerToFail:doubleTap];
         [self.scrollView addGestureRecognizer:singleTap];
+        UILongPressGestureRecognizer *longPress =
+            [[UILongPressGestureRecognizer alloc] initWithTarget:self
+                                                          action:@selector(longPressed:)];
+        longPress.minimumPressDuration = 0.35;
+        [self.scrollView addGestureRecognizer:longPress];
     }
     return self;
 }
@@ -73,12 +89,19 @@
         self.scrollView.contentSize = self.bounds.size;
     }
     self.playerLayer.frame = self.bounds;
+    if (self.liveView && self.scrollView.zoomScale == 1.0) {
+        self.liveView.frame = self.bounds;
+    }
     self.playButton.frame = CGRectMake((self.bounds.size.width - 72) / 2,
                                        (self.bounds.size.height - 72) / 2, 72, 72);
 }
 
 - (UIView *)viewForZoomingInScrollView:(UIScrollView *)scrollView {
-    return self.imageView;
+    return self.liveView ?: self.imageView;
+}
+- (void)longPressed:(UILongPressGestureRecognizer *)press {
+    if (press.state == UIGestureRecognizerStateBegan && [self isLive])
+        [self playLive];
 }
 - (void)scrollViewDidZoom:(UIScrollView *)scrollView {
     CGFloat w = MAX(scrollView.bounds.size.width, scrollView.contentSize.width);
@@ -105,6 +128,35 @@
 
 - (CGFloat)zoomScale { return self.scrollView.zoomScale; }
 - (BOOL)isVideo { return [self.item[@"kind"] isEqualToString:@"video"]; }
+- (BOOL)isLive { return [LAStore isLiveItem:self.item]; }
+- (BOOL)isGIF { return [LAStore isGIFItem:self.item]; }
+- (void)playLive {
+    if (!self.liveView.livePhoto) return;
+    [self.liveView startPlaybackWithStyle:PHLivePhotoViewPlaybackStyleFull];
+}
+- (void)stopGIF {
+    [self.gifTimer invalidate];
+    self.gifTimer = nil;
+}
+- (void)stepGIF {
+    if (!self.gifFrames.count) return;
+    self.gifIndex = (self.gifIndex + 1) % self.gifFrames.count;
+    self.imageView.image = self.gifFrames[self.gifIndex];
+    double delay = [self.gifDelays[self.gifIndex] doubleValue];
+    [self stopGIF];
+    if (self.active) {
+        self.gifTimer = [NSTimer scheduledTimerWithTimeInterval:MAX(0.02, delay)
+            target:self selector:@selector(stepGIF) userInfo:nil repeats:NO];
+    }
+}
+- (void)startGIFIfReady {
+    if (!self.active || !self.gifFrames.count || self.gifTimer) return;
+    self.gifIndex = 0;
+    self.imageView.image = self.gifFrames[0];
+    double delay = [self.gifDelays[0] doubleValue];
+    self.gifTimer = [NSTimer scheduledTimerWithTimeInterval:MAX(0.02, delay)
+        target:self selector:@selector(stepGIF) userInfo:nil repeats:NO];
+}
 
 - (void)releasePlayer {
     [self.player pause];
@@ -118,6 +170,16 @@
 }
 - (void)setActive:(BOOL)active {
     _active = active;
+    if ([self isLive]) {
+        if (active) [self playLive]; // auto-play once on open/page-in
+        else [self.liveView stopPlayback];
+        return;
+    }
+    if ([self isGIF]) {
+        if (active) [self startGIFIfReady];
+        else [self stopGIF];
+        return;
+    }
     if (![self isVideo]) return;
     if (active && !self.player) {
         // Only the current page owns an AVPlayer (4.5.5); neighbours
@@ -127,6 +189,9 @@
         self.playerLayer = [AVPlayerLayer playerLayerWithPlayer:self.player];
         self.playerLayer.videoGravity = AVLayerVideoGravityResizeAspect;
         self.playerLayer.frame = self.bounds;
+    if (self.liveView && self.scrollView.zoomScale == 1.0) {
+        self.liveView.frame = self.bounds;
+    }
         [self.contentView.layer insertSublayer:self.playerLayer
                                          below:self.playButton.layer];
         self.playButton.hidden = NO;
@@ -138,6 +203,13 @@
 
 - (void)configureWithItem:(NSDictionary *)item {
     [self releasePlayer];
+    [self stopGIF];
+    self.gifFrames = nil;
+    self.gifDelays = nil;
+    [self.liveView stopPlayback];
+    [self.liveView removeFromSuperview];
+    self.liveView = nil;
+    self.imageView.hidden = NO;
     _active = NO;
     self.item = item;
     self.loadToken = [NSUUID UUID];
@@ -150,8 +222,93 @@
     // zoom headroom, so paging never blocks on a huge original.
     self.imageView.image = [store thumbnailForItem:item];
     self.playButton.hidden = !isVideo;
+    if ([self isLive]) {
+        // PHLivePhotoView over the still; the still stays as the
+        // poster until the live photo object is ready.
+        self.liveView = [[PHLivePhotoView alloc] initWithFrame:self.bounds];
+        self.liveView.contentMode = UIViewContentModeScaleAspectFit;
+        self.liveView.muted = NO;
+        [self.scrollView addSubview:self.liveView];
+        NSUUID *token = self.loadToken;
+        NSURL *still = [store fileURLForItem:item];
+        NSURL *paired = [store pairedVideoURLForItem:item];
+        __weak typeof(self) weakSelf = self;
+        if (paired) {
+            [PHLivePhoto requestLivePhotoWithResourceFileURLs:@[still, paired]
+                placeholderImage:self.imageView.image targetSize:CGSizeZero
+                contentMode:PHImageContentModeAspectFit
+                resultHandler:^(PHLivePhoto *live, NSDictionary *info) {
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        if (![weakSelf.loadToken isEqual:token] || !live) return;
+                        weakSelf.liveView.livePhoto = live;
+                        weakSelf.imageView.hidden = YES;
+                        if (weakSelf.active) [weakSelf playLive];
+                    });
+                }];
+        }
+    } else if ([self isGIF]) {
+        // Decode frames off-thread with a memory cap: downsample
+        // large GIFs and cap frame count so a huge GIF cannot OOM.
+        NSUUID *token = self.loadToken;
+        NSURL *url = [store fileURLForItem:item];
+        __weak typeof(self) weakSelf = self;
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            CGImageSourceRef src = CGImageSourceCreateWithURL(
+                (__bridge CFURLRef)url, NULL);
+            if (!src) return;
+            size_t count = CGImageSourceGetCount(src);
+            NSDictionary *props = (__bridge_transfer NSDictionary *)
+                CGImageSourceCopyPropertiesAtIndex(src, 0, NULL);
+            CGFloat pw = [props[(id)kCGImagePropertyPixelWidth] doubleValue];
+            CGFloat ph = [props[(id)kCGImagePropertyPixelHeight] doubleValue];
+            // ~64MB budget for decoded frames.
+            CGFloat maxPixel = 1024;
+            double frameBytes = MAX(1.0, pw * ph * 4);
+            while (count > 1 && frameBytes * MIN(count, (size_t)240) > 64e6 &&
+                   maxPixel > 256) {
+                maxPixel *= 0.75;
+                double scale = maxPixel / MAX(pw, ph);
+                frameBytes = pw * scale * ph * scale * 4;
+            }
+            NSUInteger step = count > 240 ? (count + 239) / 240 : 1;
+            NSMutableArray<UIImage *> *frames = [NSMutableArray array];
+            NSMutableArray<NSNumber *> *delays = [NSMutableArray array];
+            for (size_t i = 0; i < count; i += step) {
+                @autoreleasepool {
+                    NSDictionary *opts = @{
+                        (id)kCGImageSourceCreateThumbnailFromImageAlways: @YES,
+                        (id)kCGImageSourceThumbnailMaxPixelSize: @(maxPixel),
+                        (id)kCGImageSourceShouldCacheImmediately: @YES,
+                    };
+                    CGImageRef cg = CGImageSourceCreateThumbnailAtIndex(
+                        src, i, (__bridge CFDictionaryRef)opts);
+                    if (!cg) continue;
+                    [frames addObject:[UIImage imageWithCGImage:cg]];
+                    CGImageRelease(cg);
+                    NSDictionary *fp = (__bridge_transfer NSDictionary *)
+                        CGImageSourceCopyPropertiesAtIndex(src, i, NULL);
+                    NSDictionary *gif = fp[(id)kCGImagePropertyGIFDictionary];
+                    double delay = [gif[(id)kCGImagePropertyGIFUnclampedDelayTime] doubleValue];
+                    if (delay <= 0)
+                        delay = [gif[(id)kCGImagePropertyGIFDelayTime] doubleValue];
+                    if (delay < 0.02) delay = 0.1; // browsers' floor
+                    [delays addObject:@(delay * step)];
+                }
+            }
+            CFRelease(src);
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (![weakSelf.loadToken isEqual:token] || !frames.count) return;
+                weakSelf.gifFrames = frames;
+                weakSelf.gifDelays = delays;
+                weakSelf.imageView.image = frames[0];
+                [weakSelf startGIFIfReady];
+            });
+        });
+    }
     if (isVideo) {
         [self setPlayIcon:@"play.circle.fill"];
+    } else if ([self isGIF]) {
+        // frames decode above; thumbnail shows meanwhile
     } else {
         NSUUID *token = self.loadToken;
         UIImage *full = [UIImage imageWithContentsOfFile:
@@ -196,6 +353,8 @@
     });
 }
 - (void)pause {
+    [self.liveView stopPlayback];
+    [self stopGIF];
     [self.player pause];
     if (self.player) {
         self.playButton.hidden = NO;
@@ -205,6 +364,13 @@
 - (void)prepareForReuse {
     [super prepareForReuse];
     self.loadToken = nil; // cancels the pending async decode
+    [self stopGIF];
+    self.gifFrames = nil;
+    self.gifDelays = nil;
+    [self.liveView stopPlayback];
+    [self.liveView removeFromSuperview];
+    self.liveView = nil;
+    self.imageView.hidden = NO;
     [self releasePlayer];
     _active = NO;
     self.item = nil;
@@ -271,7 +437,8 @@
     NSMutableArray *rows = [NSMutableArray arrayWithArray:@[
         @[@"文件名", self.item[@"originalName"] ?: @"—"],
         @[@"所在相册", album[@"name"] ?: @"未分类"],
-        @[@"类型", isVideo ? @"视频" : @"照片"],
+        @[@"类型", isVideo ? @"视频" : ([LAStore isLiveItem:self.item] ? @"实况照片"
+                     : ([LAStore isGIFItem:self.item] ? @"GIF 动图" : @"照片"))],
         @[@"尺寸", [NSString stringWithFormat:@"%.0f × %.0f",
                      [self.item[@"width"] doubleValue], [self.item[@"height"] doubleValue]]],
         @[@"大小", LAFormatBytes([self.item[@"fileSize"] longLongValue])],
@@ -281,6 +448,9 @@
     if (isVideo) {
         [rows insertObject:@[@"时长", LAFormatDuration([self.item[@"duration"] doubleValue])]
                    atIndex:4];
+    }
+    if ([self.item[@"placeName"] length]) {
+        [rows addObject:@[@"地点", self.item[@"placeName"]]];
     }
     _rows = rows;
 
@@ -354,6 +524,9 @@
 @property (nonatomic, strong) UIVisualEffectView *albumBadge;
 @property (nonatomic, strong) UILabel *videoBadgeLabel;
 @property (nonatomic, strong) UIButton *albumBadgeButton;
+@property (nonatomic, strong) UIButton *liveBadgeButton;
+@property (nonatomic, strong) UIButton *slidersButton;
+@property (nonatomic, assign) BOOL hasPlace;
 @property (nonatomic, strong) UILabel *titleLabel;
 @property (nonatomic, strong) UILabel *subtitleLabel;
 @property (nonatomic, assign) NSInteger filmCount;
@@ -553,12 +726,13 @@
         [self.collection setContentOffset:CGPointMake(self.index * b.size.width, 0)
                                  animated:NO];
     }
-    self.topBar.frame = CGRectMake(12, safe.top + 6, b.size.width - 24, 52);
-    self.videoBadge.frame = CGRectMake(12, safe.top + 66, 76, 28);
-    self.albumBadge.frame = CGRectMake(b.size.width - 12 - 132, safe.top + 66, 132, 28);
+    self.topBar.frame = CGRectMake(16, safe.top + 6, b.size.width - 32, 56);
+    self.videoBadge.frame = CGRectMake(16, safe.top + 74, 84, 32);
+    self.liveBadgeButton.frame = self.videoBadge.bounds;
+    self.albumBadge.frame = CGRectMake(b.size.width - 16 - 104, safe.top + 74, 104, 32);
     self.albumBadgeButton.frame = self.albumBadge.bounds;
-    CGFloat bottomY = b.size.height - safe.bottom - 56;
-    self.bottomBar.frame = CGRectMake(12, bottomY, b.size.width - 24, 52);
+    CGFloat bottomY = b.size.height - safe.bottom - 62;
+    self.bottomBar.frame = CGRectMake(16, bottomY, b.size.width - 32, 56);
     // Settings 查看器·胶片条尺寸： 44/56/72 item side.
     CGFloat filmSide = [LAAppSettings sharedSettings].filmstripItemSide;
     UICollectionViewFlowLayout *filmLayout =
@@ -604,7 +778,8 @@
     NSDictionary *labels = @{@"chevron.left": @"返回", @"heart": @"收藏",
         @"info.circle": @"信息", @"square.and.arrow.up": @"分享",
         @"folder": @"移动到相册", @"trash": @"删除", @"ellipsis": @"更多",
-        @"photo.badge.plus": @"存回系统相册"};
+        @"photo.badge.plus": @"存回系统相册",
+        @"slider.horizontal.3": @"查看器选项"};
     if (labels[symbol]) LAIconButtonSetLabel(b, labels[symbol]);
     [b addTarget:self action:action forControlEvents:UIControlEventTouchUpInside];
     [parent addSubview:b];
@@ -617,76 +792,129 @@
 // 88% fill; 44pt circles/capsules, label-coloured symbols so controls
 // stay readable on the white default background.
 - (UIVisualEffectView *)glassCircle:(NSString *)symbol action:(SEL)action {
-    UIVisualEffectView *g = LAGlassView(22, YES);
+    return [self glassCircle:symbol action:action diameter:48];
+}
+- (UIVisualEffectView *)glassCircle:(NSString *)symbol action:(SEL)action
+                           diameter:(CGFloat)d {
+    UIVisualEffectView *g = LAGlassView(d / 2, YES);
     UIButton *b = [self barButton:symbol action:action in:g.contentView];
-    b.frame = CGRectMake(0, 0, 44, 44);
+    b.frame = CGRectMake(0, 0, d, d);
     return g;
 }
 
 - (void)buildTopBar {
+    // Figure 1 (iOS Photos viewer): back circle left; centred
+    // two-line place/date text (no capsule, as native); info and
+    // sliders circles right. All buttons native liquid glass.
     self.topBar = [[UIView alloc] init];
     [self.view addSubview:self.topBar];
     [self.topBar addSubview:[self glassCircle:@"chevron.left"
                                        action:@selector(closeTapped)]];
-    // Centre capsule: date + count (no location metadata is stored,
-    // so no place name is invented).
-    UIVisualEffectView *capsule = LAGlassView(22, NO);
-    capsule.tag = 20;
-    [self.topBar addSubview:capsule];
     self.titleLabel = [[UILabel alloc] init];
-    self.titleLabel.font = LAFontWeighted(UIFontTextStyleSubheadline, UIFontWeightSemibold);
-    self.titleLabel.adjustsFontForContentSizeCategory = YES;
+    self.titleLabel.font = [UIFont systemFontOfSize:17 weight:UIFontWeightSemibold];
     self.titleLabel.textColor = [UIColor labelColor];
     self.titleLabel.textAlignment = NSTextAlignmentCenter;
-    [capsule.contentView addSubview:self.titleLabel];
+    self.titleLabel.lineBreakMode = NSLineBreakByTruncatingTail;
+    [self.topBar addSubview:self.titleLabel];
     self.subtitleLabel = [[UILabel alloc] init];
-    self.subtitleLabel.font = LAFont(UIFontTextStyleCaption1);
-    self.subtitleLabel.adjustsFontForContentSizeCategory = YES;
+    self.subtitleLabel.font = [UIFont systemFontOfSize:13];
     self.subtitleLabel.textColor = [UIColor secondaryLabelColor];
     self.subtitleLabel.textAlignment = NSTextAlignmentCenter;
-    [capsule.contentView addSubview:self.subtitleLabel];
+    self.subtitleLabel.lineBreakMode = NSLineBreakByTruncatingTail;
+    [self.topBar addSubview:self.subtitleLabel];
 
-    UIVisualEffectView *moreGlass = LAGlassView(22, YES);
-    moreGlass.tag = 21;
-    UIButton *more = [self barButton:@"ellipsis" action:nil in:moreGlass.contentView];
-    more.frame = CGRectMake(0, 0, 44, 44);
-    LAIconButtonSetLabel(more, @"更多");
-    more.showsMenuAsPrimaryAction = YES;
+    UIVisualEffectView *infoGlass = [self glassCircle:@"info.circle"
+                                               action:@selector(infoTapped)];
+    infoGlass.tag = 21;
+    [self.topBar addSubview:infoGlass];
+
+    UIVisualEffectView *slidersGlass = LAGlassView(24, YES);
+    slidersGlass.tag = 22;
+    self.slidersButton = [self barButton:@"slider.horizontal.3" action:nil
+                                      in:slidersGlass.contentView];
+    self.slidersButton.frame = CGRectMake(0, 0, 48, 48);
+    self.slidersButton.showsMenuAsPrimaryAction = YES;
+    [self.topBar addSubview:slidersGlass];
+    [self rebuildSlidersMenu];
+}
+
+// Sliders = viewer options entry: real LAAppSettings toggles,
+// applied live; checkmarks rebuilt on every chrome refresh.
+- (void)rebuildSlidersMenu {
+    if (!self.slidersButton) return;
+    LAAppSettings *set = [LAAppSettings sharedSettings];
     __weak typeof(self) weakSelf = self;
-    more.menu = [UIMenu menuWithChildren:@[
-        [UIAction actionWithTitle:@"移动到相册" image:[UIImage systemImageNamed:@"folder"]
-                       identifier:nil handler:^(UIAction *a) { [weakSelf moveTapped]; }],
-        [UIAction actionWithTitle:@"存回系统相册" image:[UIImage systemImageNamed:@"photo.badge.plus"]
-                       identifier:nil handler:^(UIAction *a) { [weakSelf saveToPhotos]; }],
-        [UIAction actionWithTitle:@"编辑备注" image:[UIImage systemImageNamed:@"note.text"]
-                       identifier:nil handler:^(UIAction *a) { [weakSelf infoTapped]; }],
+    NSMutableArray *film = [NSMutableArray array];
+    NSArray *names = @[@"胶片条：小", @"胶片条：中", @"胶片条：大"];
+    for (NSInteger i = 0; i < 3; i++) {
+        UIAction *a = [UIAction actionWithTitle:names[i] image:nil identifier:nil
+            handler:^(UIAction *act) {
+                [LAAppSettings sharedSettings].filmstripSize = i;
+                [weakSelf.view setNeedsLayout];
+                [weakSelf rebuildSlidersMenu];
+            }];
+        a.state = set.filmstripSize == i ? UIMenuElementStateOn
+                                         : UIMenuElementStateOff;
+        [film addObject:a];
+    }
+    UIAction *(^toggle)(NSString *, BOOL, void (^)(BOOL)) =
+        ^UIAction *(NSString *title, BOOL on, void (^apply)(BOOL)) {
+            UIAction *a = [UIAction actionWithTitle:title image:nil identifier:nil
+                handler:^(UIAction *act) {
+                    apply(!on);
+                    [weakSelf rebuildSlidersMenu];
+                    [weakSelf refreshChrome];
+                }];
+            a.state = on ? UIMenuElementStateOn : UIMenuElementStateOff;
+            return a;
+        };
+    self.slidersButton.menu = [UIMenu menuWithTitle:@"查看器选项" children:@[
+        [UIMenu menuWithTitle:@"胶片条尺寸" children:film],
+        toggle(@"下滑关闭", set.swipeDownDismiss,
+               ^(BOOL v) { [LAAppSettings sharedSettings].swipeDownDismiss = v; }),
+        toggle(@"双击放大", set.doubleTapZoom,
+               ^(BOOL v) { [LAAppSettings sharedSettings].doubleTapZoom = v; }),
+        toggle(@"显示「添加到」", set.showAlbumBadge,
+               ^(BOOL v) { [LAAppSettings sharedSettings].showAlbumBadge = v; }),
+        toggle(@"打开默认沉浸", set.defaultImmersive,
+               ^(BOOL v) { [LAAppSettings sharedSettings].defaultImmersive = v; }),
     ]];
-    [self.topBar addSubview:moreGlass];
 }
 
 - (void)buildBadges {
-    // Second row (5.5): left live/video badge, right album badge.
-    self.videoBadge = LAGlassView(14, NO);
-    self.videoBadgeLabel = [[UILabel alloc] initWithFrame:CGRectMake(0, 0, 76, 28)];
-    self.videoBadgeLabel.font = LAFontWeighted(UIFontTextStyleCaption1, UIFontWeightSemibold);
-    self.videoBadgeLabel.adjustsFontForContentSizeCategory = YES;
-    self.videoBadgeLabel.textColor = [UIColor labelColor];
-    self.videoBadgeLabel.textAlignment = NSTextAlignmentCenter;
-    [self.videoBadge.contentView addSubview:self.videoBadgeLabel];
+    // Second row (figure 1): left LIVE capsule (Live only; video
+    // shows duration, GIF shows GIF), right 添加到⌄ capsule opening
+    // the album bar. Both liquid glass.
+    self.videoBadge = LAGlassView(16, YES);
+    self.liveBadgeButton = [UIButton buttonWithType:UIButtonTypeSystem];
+    self.liveBadgeButton.titleLabel.font =
+        [UIFont systemFontOfSize:13 weight:UIFontWeightSemibold];
+    [self.liveBadgeButton setTitleColor:[UIColor labelColor]
+                               forState:UIControlStateNormal];
+    [self.liveBadgeButton addTarget:self action:@selector(liveBadgeTapped)
+                   forControlEvents:UIControlEventTouchUpInside];
+    LAIconButtonSetLabel(self.liveBadgeButton, @"实况照片，点按播放");
+    [self.videoBadge.contentView addSubview:self.liveBadgeButton];
     [self.view addSubview:self.videoBadge];
 
-    self.albumBadge = LAGlassView(14, YES);
+    self.albumBadge = LAGlassView(16, YES);
     self.albumBadgeButton = [UIButton buttonWithType:UIButtonTypeSystem];
     self.albumBadgeButton.titleLabel.font =
-        LAFontWeighted(UIFontTextStyleCaption1, UIFontWeightSemibold);
-    self.albumBadgeButton.titleLabel.adjustsFontForContentSizeCategory = YES;
-    self.albumBadgeButton.titleLabel.lineBreakMode = NSLineBreakByTruncatingTail;
-    [self.albumBadgeButton setTitleColor:[UIColor labelColor] forState:UIControlStateNormal];
+        [UIFont systemFontOfSize:14 weight:UIFontWeightMedium];
+    [self.albumBadgeButton setTitle:@"添加到⌄" forState:UIControlStateNormal];
+    [self.albumBadgeButton setTitleColor:[UIColor labelColor]
+                                forState:UIControlStateNormal];
     [self.albumBadgeButton addTarget:self action:@selector(toggleAlbumBar)
                     forControlEvents:UIControlEventTouchUpInside];
-    LAIconButtonSetLabel(self.albumBadgeButton, @"所属相册，点按移动");
+    LAIconButtonSetLabel(self.albumBadgeButton, @"添加到相册");
     [self.albumBadge.contentView addSubview:self.albumBadgeButton];
     [self.view addSubview:self.albumBadge];
+}
+
+- (void)liveBadgeTapped {
+    LAViewerCell *cell = [self currentCell];
+    if ([cell isLive]) [cell playLive];
+    else if ([cell isVideo]) [cell togglePlayback];
 }
 
 - (void)buildFilmStrip {
@@ -710,24 +938,48 @@
 }
 
 - (void)buildBottomBar {
+    // Figure 1 bottom, minus icon 2 (tray/download) and icon 4
+    // (tag) per user: left capsule = share only (narrowed to 64),
+    // centre capsule = favourite + … (112), right delete circle
+    // (52). Group positions/sizes keep figure-1 spacing; all glass.
     self.bottomBar = [[UIView alloc] init];
     [self.view addSubview:self.bottomBar];
-    [self.bottomBar addSubview:[self glassCircle:@"square.and.arrow.up"
-                                          action:@selector(shareTapped)]];
-    // Centre three-in-one capsule: favourite / info / save back to
-    // Photos (no image-adjustment feature exists, so the third slot
-    // is the existing save action, not a fake adjust button).
-    UIVisualEffectView *capsule = LAGlassView(22, NO);
+    UIVisualEffectView *left = LAGlassView(26, YES);
+    left.tag = 34;
+    UIButton *share = [self barButton:@"square.and.arrow.up"
+                               action:@selector(shareTapped)
+                                   in:left.contentView];
+    share.frame = CGRectMake(8, 2, 48, 48);
+    [self.bottomBar addSubview:left];
+
+    UIVisualEffectView *capsule = LAGlassView(26, NO);
     capsule.tag = 30;
     [self.bottomBar addSubview:capsule];
     self.favButton = [self barButton:@"heart" action:@selector(favTapped)
                                   in:capsule.contentView];
-    [self barButton:@"info.circle" action:@selector(infoTapped)
-                 in:capsule.contentView].tag = 31;
-    [self barButton:@"photo.badge.plus" action:@selector(saveToPhotos)
-                 in:capsule.contentView].tag = 32;
+    UIVisualEffectView *moreGlass = LAGlassView(24, YES);
+    moreGlass.tag = 35;
+    UIButton *more = [self barButton:@"ellipsis" action:nil
+                                  in:moreGlass.contentView];
+    more.frame = CGRectMake(0, 0, 48, 48);
+    LAIconButtonSetLabel(more, @"更多");
+    more.showsMenuAsPrimaryAction = YES;
+    __weak typeof(self) weakSelf = self;
+    more.menu = [UIMenu menuWithChildren:@[
+        [UIAction actionWithTitle:@"存回系统相册" image:[UIImage systemImageNamed:@"photo.badge.plus"]
+                       identifier:nil handler:^(UIAction *a) { [weakSelf saveToPhotos]; }],
+        [UIAction actionWithTitle:@"移动到相册" image:[UIImage systemImageNamed:@"folder"]
+                       identifier:nil handler:^(UIAction *a) { [weakSelf moveTapped]; }],
+        [UIAction actionWithTitle:@"编辑备注" image:[UIImage systemImageNamed:@"note.text"]
+                       identifier:nil handler:^(UIAction *a) { [weakSelf infoTapped]; }],
+        [UIAction actionWithTitle:@"信息" image:[UIImage systemImageNamed:@"info.circle"]
+                       identifier:nil handler:^(UIAction *a) { [weakSelf infoTapped]; }],
+    ]];
+    [capsule.contentView addSubview:moreGlass];
+
     UIVisualEffectView *del = [self glassCircle:@"trash"
-                                         action:@selector(deleteTapped)];
+                                         action:@selector(deleteTapped)
+                                       diameter:52];
     del.tag = 33;
     [self.bottomBar addSubview:del];
 }
@@ -745,47 +997,102 @@
 
 - (void)layoutBarButtons {
     CGFloat w = self.topBar.bounds.size.width;
-    self.topBar.subviews[0].frame = CGRectMake(0, 4, 44, 44);
-    UIView *capsule = [self.topBar viewWithTag:20];
-    CGFloat capW = MIN(220, w - 44 * 2 - 24);
-    capsule.frame = CGRectMake((w - capW) / 2, 4, capW, 44);
-    self.titleLabel.frame = CGRectMake(8, 3, capW - 16, 20);
-    self.subtitleLabel.frame = CGRectMake(8, 23, capW - 16, 16);
-    [self.topBar viewWithTag:21].frame = CGRectMake(w - 44, 4, 44, 44);
+    self.topBar.subviews[0].frame = CGRectMake(0, 4, 48, 48);
+    [self.topBar viewWithTag:22].frame = CGRectMake(w - 48, 4, 48, 48);
+    [self.topBar viewWithTag:21].frame = CGRectMake(w - 48 - 10 - 48, 4, 48, 48);
+    CGFloat textX = 56, textW = MAX(0, w - 56 - 114);
+    if (self.hasPlace) {
+        self.titleLabel.hidden = NO;
+        self.titleLabel.frame = CGRectMake(textX, 6, textW, 22);
+        self.subtitleLabel.frame = CGRectMake(textX, 29, textW, 18);
+        self.subtitleLabel.font = [UIFont systemFontOfSize:13];
+    } else {
+        // No GPS: date line only, centred (never invent a place).
+        self.titleLabel.hidden = YES;
+        self.subtitleLabel.frame = CGRectMake(textX, 17, textW, 22);
+        self.subtitleLabel.font = [UIFont systemFontOfSize:15
+                                                     weight:UIFontWeightMedium];
+    }
 
     CGFloat bw = self.bottomBar.bounds.size.width;
-    self.bottomBar.subviews[0].frame = CGRectMake(0, 4, 44, 44);
+    [self.bottomBar viewWithTag:34].frame = CGRectMake(0, 2, 64, 52);
     UIView *mid = [self.bottomBar viewWithTag:30];
-    CGFloat midW = 44 * 3 + 16;
-    mid.frame = CGRectMake((bw - midW) / 2, 4, midW, 44);
-    self.favButton.frame = CGRectMake(8, 0, 44, 44);
-    [mid viewWithTag:31].frame = CGRectMake(52, 0, 44, 44);
-    [mid viewWithTag:32].frame = CGRectMake(96, 0, 44, 44);
-    [self.bottomBar viewWithTag:33].frame = CGRectMake(bw - 44, 4, 44, 44);
+    CGFloat midW = 112;
+    mid.frame = CGRectMake((bw - midW) / 2, 2, midW, 52);
+    self.favButton.frame = CGRectMake(8, 2, 48, 48);
+    [mid viewWithTag:35].frame = CGRectMake(56, 2, 48, 48);
+    [self.bottomBar viewWithTag:33].frame = CGRectMake(bw - 52, 2, 52, 52);
+}
+
+- (NSString *)viewerDateText:(double)ts {
+    // Figure 1: 12月1日 周二 晚上11:58 (year added when not current).
+    NSDate *date = [NSDate dateWithTimeIntervalSince1970:ts];
+    NSCalendar *cal = [NSCalendar currentCalendar];
+    NSInteger year = [cal component:NSCalendarUnitYear fromDate:date];
+    NSInteger nowYear = [cal component:NSCalendarUnitYear fromDate:[NSDate date]];
+    NSDateFormatter *f = [[NSDateFormatter alloc] init];
+    f.locale = [NSLocale localeWithLocaleIdentifier:@"zh_CN"];
+    f.dateFormat = year == nowYear ? @"M月d日 EEE a h:mm"
+                                   : @"yyyy年M月d日 EEE a h:mm";
+    return [f stringFromDate:date];
 }
 
 - (void)refreshChrome {
     NSDictionary *item = self.currentItem;
     if (!item) return;
-    LAStore *store = [LAStore sharedStore];
-    NSDictionary *album = [store albumWithID:item[@"albumId"]];
-    self.titleLabel.text = LAFormatDate([item[@"createdAt"] doubleValue]);
-    self.subtitleLabel.text = [NSString stringWithFormat:@"%ld / %lu",
-        (long)(self.index + 1), (unsigned long)self.items.count];
-    self.albumBadge.hidden = ![LAAppSettings sharedSettings].showAlbumBadge;
-    [self.albumBadgeButton setTitle:
-        [NSString stringWithFormat:@"▸ %@", album[@"name"] ?: @"未分类"]
-                           forState:UIControlStateNormal];
-    BOOL isVideo = [item[@"kind"] isEqualToString:@"video"];
-    self.videoBadge.hidden = !isVideo || self.chromeHidden;
-    if (isVideo) {
-        self.videoBadgeLabel.text = [NSString stringWithFormat:@"▶ %@",
-            LAFormatDuration([item[@"duration"] doubleValue])];
+    NSString *place = item[@"placeName"];
+    self.hasPlace = place.length > 0;
+    self.titleLabel.text = place;
+    self.subtitleLabel.text =
+        [self viewerDateText:[item[@"createdAt"] doubleValue]];
+    [self layoutBarButtons];
+    // Reverse-geocode EXIF GPS once, cache placeName on the record.
+    if (!place.length && item[@"latitude"] && item[@"longitude"] &&
+        ![item[@"placeTried"] boolValue]) {
+        NSString *itemID = item[@"id"];
+        CLLocation *loc = [[CLLocation alloc]
+            initWithLatitude:[item[@"latitude"] doubleValue]
+                   longitude:[item[@"longitude"] doubleValue]];
+        __weak typeof(self) weakSelf = self;
+        [[[CLGeocoder alloc] init]
+            reverseGeocodeLocation:loc
+            preferredLocale:[NSLocale localeWithLocaleIdentifier:@"zh_CN"]
+            completionHandler:^(NSArray<CLPlacemark *> *marks, NSError *err) {
+                CLPlacemark *m = marks.firstObject;
+                NSString *city = m.locality ?: m.administrativeArea;
+                NSString *district = m.subLocality ?: m.subAdministrativeArea;
+                NSString *name = nil;
+                if (city.length && district.length &&
+                    ![city isEqualToString:district])
+                    name = [NSString stringWithFormat:@"%@ - %@", city, district];
+                else
+                    name = city ?: district;
+                if (name.length) {
+                    [[LAStore sharedStore] setItemID:itemID placeName:name];
+                    NSDictionary *updated = [[LAStore sharedStore] itemWithID:itemID];
+                    if (updated && [weakSelf.currentItem[@"id"] isEqualToString:itemID]) {
+                        weakSelf.items[weakSelf.index] = updated;
+                        [weakSelf refreshChrome];
+                    }
+                }
+            }];
     }
+    self.albumBadge.hidden = ![LAAppSettings sharedSettings].showAlbumBadge;
+    BOOL isVideo = [item[@"kind"] isEqualToString:@"video"];
+    BOOL isLive = [LAStore isLiveItem:item];
+    BOOL isGIF = [LAStore isGIFItem:item];
+    self.videoBadge.hidden = !(isVideo || isLive || isGIF) || self.chromeHidden;
+    if (isLive) [self.liveBadgeButton setTitle:@"◉ LIVE" forState:UIControlStateNormal];
+    else if (isGIF) [self.liveBadgeButton setTitle:@"GIF" forState:UIControlStateNormal];
+    else if (isVideo)
+        [self.liveBadgeButton setTitle:[NSString stringWithFormat:@"▶ %@",
+            LAFormatDuration([item[@"duration"] doubleValue])]
+                              forState:UIControlStateNormal];
     BOOL fav = [item[@"favorite"] boolValue];
     [self.favButton setImage:LASymbolImage(fav ? @"heart.fill" : @"heart", 20)
                     forState:UIControlStateNormal];
     self.favButton.tintColor = fav ? [UIColor systemRedColor] : [UIColor labelColor];
+    [self rebuildSlidersMenu];
     if (self.albumBarVisible) [self rebuildAlbumBar];
     [self syncFilmStrip];
 }
@@ -845,8 +1152,10 @@
         self.filmStrip.alpha = hidden ? 0 : 1;
         self.albumBar.alpha = (!hidden && self.albumBarVisible) ? 1 : 0;
     } completion:^(BOOL done) {
+        NSDictionary *cur = self.currentItem;
         self.videoBadge.hidden = hidden ||
-            ![self.currentItem[@"kind"] isEqualToString:@"video"];
+            !([cur[@"kind"] isEqualToString:@"video"] ||
+              [LAStore isLiveItem:cur] || [LAStore isGIFItem:cur]);
     }];
 }
 - (UIStatusBarStyle)preferredStatusBarStyle {
@@ -976,9 +1285,13 @@
 - (void)shareTapped {
     NSDictionary *item = self.currentItem;
     if (!item) return;
-    NSURL *url = [[LAStore sharedStore] fileURLForItem:item];
+    LAStore *store = [LAStore sharedStore];
+    NSMutableArray *urls = [NSMutableArray arrayWithObject:
+                            [store fileURLForItem:item]];
+    NSURL *paired = [store pairedVideoURLForItem:item];
+    if (paired) [urls addObject:paired]; // Live: share still + .mov
     UIActivityViewController *share =
-        [[UIActivityViewController alloc] initWithActivityItems:@[url]
+        [[UIActivityViewController alloc] initWithActivityItems:urls
                                               applicationActivities:nil];
     share.popoverPresentationController.sourceView = self.bottomBar;
     [self presentViewController:share animated:YES completion:nil];
@@ -1066,13 +1379,24 @@
 - (void)saveToPhotos {
     NSDictionary *item = self.currentItem;
     if (!item) return;
-    NSURL *url = [[LAStore sharedStore] fileURLForItem:item];
+    LAStore *store = [LAStore sharedStore];
+    NSURL *url = [store fileURLForItem:item];
+    NSURL *paired = [store pairedVideoURLForItem:item];
     BOOL isVideo = [item[@"kind"] isEqualToString:@"video"];
     __weak typeof(self) weakSelf = self;
     [[PHPhotoLibrary sharedPhotoLibrary] performChanges:^{
         if (isVideo) {
             [PHAssetChangeRequest creationRequestForAssetFromVideoAtFileURL:url];
+        } else if (paired) {
+            // Restore as a real Live Photo (photo + paired video).
+            PHAssetCreationRequest *req =
+                [PHAssetCreationRequest creationRequestForAsset];
+            [req addResourceWithType:PHAssetResourceTypePhoto
+                             fileURL:url options:nil];
+            [req addResourceWithType:PHAssetResourceTypePairedVideo
+                             fileURL:paired options:nil];
         } else {
+            // GIF file URL keeps the original animated data.
             [PHAssetChangeRequest creationRequestForAssetFromImageAtFileURL:url];
         }
     } completionHandler:^(BOOL success, NSError *error) {

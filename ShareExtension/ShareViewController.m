@@ -1,5 +1,6 @@
 #import <UIKit/UIKit.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
+#import <Photos/Photos.h>
 #import "../LAStore.h"
 #import "../LAPicker.h"
 #import "../LAUI.h"
@@ -122,20 +123,46 @@
     self.view.userInteractionEnabled = NO;
 
     __block NSInteger saved = 0;
+    // Non-live attachments are first copied to a temp folder so an
+    // image + .mov pair (same basename, as Photos shares a Live
+    // Photo in some flows) can be matched before importing.
+    NSMutableArray<NSURL *> *tempFiles = [NSMutableArray array];
+    NSString *dir = [NSTemporaryDirectory()
+        stringByAppendingPathComponent:[[NSUUID UUID] UUIDString]];
+    [[NSFileManager defaultManager] createDirectoryAtPath:dir
+        withIntermediateDirectories:YES attributes:nil error:nil];
     dispatch_group_t group = dispatch_group_create();
     for (NSItemProvider *provider in self.providers) {
+        NSString *suggested = provider.suggestedName;
+        if ([provider canLoadObjectOfClass:[PHLivePhoto class]]) {
+            dispatch_group_enter(group);
+            [provider loadObjectOfClass:[PHLivePhoto class]
+                      completionHandler:^(id<NSItemProviderReading> obj, NSError *err) {
+                if ([obj isKindOfClass:[PHLivePhoto class]]) {
+                    [[LAStore sharedStore] importLivePhoto:(PHLivePhoto *)obj
+                        albumID:albumID originalName:suggested
+                        completion:^(NSString *itemID) {
+                            if (itemID) @synchronized (self) { saved++; }
+                            dispatch_group_leave(group);
+                        }];
+                } else {
+                    dispatch_group_leave(group);
+                }
+            }];
+            continue;
+        }
         NSString *typeID = nil;
-        if ([provider hasItemConformingToTypeIdentifier:UTTypeMovie.identifier]) {
+        if ([provider hasItemConformingToTypeIdentifier:UTTypeGIF.identifier]) {
+            typeID = UTTypeGIF.identifier;
+        } else if ([provider hasItemConformingToTypeIdentifier:UTTypeMovie.identifier]) {
             typeID = UTTypeMovie.identifier;
         } else if ([provider hasItemConformingToTypeIdentifier:UTTypeImage.identifier]) {
             typeID = UTTypeImage.identifier;
         }
         if (!typeID) continue;
         dispatch_group_enter(group);
-        NSString *suggested = provider.suggestedName;
         [provider loadFileRepresentationForTypeIdentifier:typeID
                                         completionHandler:^(NSURL *url, NSError *error) {
-            // Temp URL only valid in this handler; store copies now.
             if (url) {
                 NSString *name = url.lastPathComponent;
                 if (suggested.length) {
@@ -144,35 +171,71 @@
                         ? suggested
                         : [suggested stringByAppendingPathExtension:url.pathExtension];
                 }
-                if ([[LAStore sharedStore] importFileAtURL:url
-                                                   albumID:albumID
-                                              originalName:name]) {
-                    @synchronized (self) { saved++; }
+                NSURL *dest = [NSURL fileURLWithPath:
+                    [dir stringByAppendingPathComponent:name]];
+                // Avoid clobbering same-named attachments.
+                NSInteger n = 1;
+                while ([[NSFileManager defaultManager] fileExistsAtPath:dest.path]) {
+                    dest = [NSURL fileURLWithPath:[dir stringByAppendingPathComponent:
+                        [NSString stringWithFormat:@"%@-%ld.%@",
+                            name.stringByDeletingPathExtension, (long)n++,
+                            name.pathExtension]]];
+                }
+                if ([[NSFileManager defaultManager] copyItemAtURL:url
+                                                            toURL:dest error:nil]) {
+                    @synchronized (tempFiles) { [tempFiles addObject:dest]; }
                 }
             }
             dispatch_group_leave(group);
         }];
     }
     __weak typeof(self) weakSelf = self;
-    dispatch_group_notify(group, dispatch_get_main_queue(), ^{
-        if (saved > 0) {
-            weakSelf.statusLabel.text =
-                [NSString stringWithFormat:@"已存入 %ld 项", (long)saved];
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)),
-                           dispatch_get_main_queue(), ^{
-                [weakSelf.extensionContext
-                    completeRequestReturningItems:weakSelf.extensionContext.inputItems
-                                completionHandler:nil];
-            });
-        } else {
-            weakSelf.view.userInteractionEnabled = YES;
-            weakSelf.saving = NO;
-            weakSelf.statusLabel.text = @"存入失败，请重试";
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.2 * NSEC_PER_SEC)),
-                           dispatch_get_main_queue(), ^{
-                weakSelf.statusLabel.hidden = YES;
-            });
+    dispatch_group_notify(group, dispatch_get_global_queue(
+        QOS_CLASS_USER_INITIATED, 0), ^{
+        NSMutableDictionary<NSString *, NSURL *> *movies =
+            [NSMutableDictionary dictionary];
+        for (NSURL *url in tempFiles) {
+            if ([@[@"mov", @"mp4"] containsObject:url.pathExtension.lowercaseString])
+                movies[url.lastPathComponent.stringByDeletingPathExtension.lowercaseString] = url;
         }
+        NSMutableSet<NSURL *> *consumed = [NSMutableSet set];
+        for (NSURL *url in tempFiles) {
+            if ([consumed containsObject:url]) continue;
+            NSURL *paired = nil;
+            if (![@[@"mov", @"mp4", @"gif"]
+                    containsObject:url.pathExtension.lowercaseString]) {
+                paired = movies[url.lastPathComponent
+                    .stringByDeletingPathExtension.lowercaseString];
+                if (paired) [consumed addObject:paired];
+            }
+            if ([[LAStore sharedStore] importFileAtURL:url
+                                      pairedVideoURL:paired
+                                               albumID:albumID
+                                          originalName:url.lastPathComponent]) {
+                saved++;
+            }
+        }
+        [[NSFileManager defaultManager] removeItemAtPath:dir error:nil];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (saved > 0) {
+                weakSelf.statusLabel.text =
+                    [NSString stringWithFormat:@"已存入 %ld 项", (long)saved];
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)),
+                               dispatch_get_main_queue(), ^{
+                    [weakSelf.extensionContext
+                        completeRequestReturningItems:weakSelf.extensionContext.inputItems
+                                    completionHandler:nil];
+                });
+            } else {
+                weakSelf.view.userInteractionEnabled = YES;
+                weakSelf.saving = NO;
+                weakSelf.statusLabel.text = @"存入失败，请重试";
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.2 * NSEC_PER_SEC)),
+                               dispatch_get_main_queue(), ^{
+                    weakSelf.statusLabel.hidden = YES;
+                });
+            }
+        });
     });
 }
 

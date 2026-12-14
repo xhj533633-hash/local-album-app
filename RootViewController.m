@@ -6,6 +6,7 @@
 #import "LASettings.h"
 #import "LAAppSettings.h"
 #import <PhotosUI/PhotosUI.h>
+#import <Photos/Photos.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import <LocalAuthentication/LocalAuthentication.h>
 #import <AVFoundation/AVFoundation.h>
@@ -149,8 +150,13 @@
             self.sizeLabel.text = LAFormatBytes([item[@"fileSize"] longLongValue]);
             break;
     }
-    self.durationLabel.hidden = !isVideo || !settings.badgeDuration;
-    if (isVideo) {
+    BOOL isLive = [LAStore isLiveItem:item];
+    BOOL isGIF = [LAStore isGIFItem:item];
+    self.durationLabel.hidden = !(isVideo || isLive || isGIF) ||
+                                !settings.badgeDuration;
+    if (isLive) self.durationLabel.text = @"◉ LIVE";
+    else if (isGIF) self.durationLabel.text = @"GIF";
+    else if (isVideo) {
         self.durationLabel.text =
             [NSString stringWithFormat:@"▶ %@", LAFormatDuration([item[@"duration"] doubleValue])];
     }
@@ -692,12 +698,14 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         self.iconView.clipsToBounds = YES;
         [self.contentView addSubview:self.iconView];
         self.nameLabel = [[UILabel alloc] init];
-        LALabelDynamic(self.nameLabel, UIFontTextStyleBody);
+        self.nameLabel.font = [UIFont systemFontOfSize:17];
+        self.nameLabel.adjustsFontForContentSizeCategory = YES;
         self.nameLabel.textColor = [UIColor labelColor];
         self.nameLabel.lineBreakMode = NSLineBreakByTruncatingTail;
         [self.contentView addSubview:self.nameLabel];
         self.countLabel = [[UILabel alloc] init];
-        LALabelDynamic(self.countLabel, UIFontTextStyleCallout);
+        self.countLabel.font = [UIFont systemFontOfSize:15];
+        self.countLabel.adjustsFontForContentSizeCategory = YES;
         self.countLabel.textColor = [UIColor secondaryLabelColor];
         self.countLabel.textAlignment = NSTextAlignmentRight;
         [self.contentView addSubview:self.countLabel];
@@ -1634,9 +1642,8 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         [items addObject:[self menuItem:@"布局样式" icon:@"square.grid.3x3.fill"
             key:@"layoutStyle" subtitle:[self layoutStyleName]
             check:NO chevron:YES separator:NO]];
-        [items addObject:[self menuItem:@"缩略图尺寸" icon:@"square.grid.2x2"
-            key:@"thumbSize" subtitle:[self thumbSizeName]
-            check:NO chevron:YES separator:NO]];
+        // v1.9: 缩略图尺寸 row removed from this menu (settings
+        // centre + pinch-to-change-columns still cover it).
         [items addObject:[self menuItem:@"正方形视图" icon:@"square.dashed"
             key:@"squareView" subtitle:nil check:settings.squareView
             chevron:NO separator:NO]];
@@ -1646,9 +1653,8 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         [items addObject:[self menuItem:@"缩略图信息" icon:@"info.circle"
             key:@"thumbInfo" subtitle:[self thumbInfoName]
             check:NO chevron:YES separator:NO]];
-        [items addObject:[self menuItem:@"显示收藏标记" icon:@"star"
-            key:@"badgeFavorite" subtitle:nil check:settings.badgeFavorite
-            chevron:NO separator:NO]];
+        // v1.9: 显示收藏标记 row removed from this menu (settings
+        // centre switch remains).
         [items addObject:[self menuItem:@"相册选项" icon:@"gearshape"
             key:@"albumOptions" subtitle:[self scopeTitle]
             check:NO chevron:YES separator:YES]];
@@ -1801,16 +1807,20 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
             LASymbolImage(@"slider.horizontal.3", 19)];
         icon.tintColor = [UIColor labelColor];
         icon.contentMode = UIViewContentModeCenter;
-        icon.frame = CGRectMake(24, 14, 28, 28);
+        // Icon, title (+subtitle group) and chevron all share the
+        // header's vertical centre (32) — v1.9 fix for the title
+        // sitting high next to its icon (figure 3).
+        NSString *subtitle = [self menuSubtitleForLevel:level];
+        icon.frame = CGRectMake(24, 18, 28, 28);
         [header addSubview:icon];
-        UILabel *t = [[UILabel alloc] initWithFrame:CGRectMake(66, 8, panelW - 110, 30)];
+        UILabel *t = [[UILabel alloc] initWithFrame:
+            CGRectMake(66, subtitle ? 8 : 17, panelW - 110, subtitle ? 26 : 30)];
         t.text = title;
         t.font = [UIFont systemFontOfSize:19 weight:UIFontWeightSemibold];
         t.textColor = [UIColor labelColor];
         [header addSubview:t];
-        NSString *subtitle = [self menuSubtitleForLevel:level];
         if (subtitle) {
-            UILabel *st = [[UILabel alloc] initWithFrame:CGRectMake(66, 38, panelW - 110, 22)];
+            UILabel *st = [[UILabel alloc] initWithFrame:CGRectMake(66, 36, panelW - 110, 20)];
             st.text = subtitle;
             st.font = [UIFont systemFontOfSize:15];
             st.textColor = [UIColor secondaryLabelColor];
@@ -2167,7 +2177,11 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     NSMutableArray *urls = [NSMutableArray array];
     for (NSString *itemID in self.selectedIDs) {
         NSDictionary *item = [store itemWithID:itemID];
-        if (item) [urls addObject:[store fileURLForItem:item]];
+        if (item) {
+            [urls addObject:[store fileURLForItem:item]];
+            NSURL *paired = [store pairedVideoURLForItem:item];
+            if (paired) [urls addObject:paired];
+        }
     }
     if (!urls.count) return;
     UIActivityViewController *share =
@@ -2262,9 +2276,8 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     // selected segment with our own icon (no fake libraries, no
     // HashPhotos/Apple Photos marks). 5.3B: systemGray5 at 65%,
     // corner radius 22 continuous.
-    self.segmentCapsule = LAFillView(22);
-    self.segmentCapsule.backgroundColor =
-        [[UIColor systemGray5Color] colorWithAlphaComponent:0.65];
+    // v1.9: native liquid glass capsule, 52pt tall (figure 2).
+    self.segmentCapsule = LAGlassView(26, YES);
     [panel addSubview:self.segmentCapsule];
     UIView *pill = [[UIView alloc] init];
     pill.tag = 40;
@@ -2275,7 +2288,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     pill.layer.shadowOpacity = 0.08;
     pill.layer.shadowRadius = 6;
     pill.layer.shadowOffset = CGSizeMake(0, 1);
-    [self.segmentCapsule addSubview:pill];
+    [((UIVisualEffectView *)self.segmentCapsule).contentView addSubview:pill];
     UIImageView *segIcon = [[UIImageView alloc]
         initWithImage:LASymbolImage(@"photo.on.rectangle.angled", 20)];
     segIcon.tag = 41;
@@ -2285,7 +2298,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     UILabel *segLabel = [[UILabel alloc] init];
     segLabel.tag = 42;
     segLabel.text = @"本地图库";
-    segLabel.font = LAFontWeighted(UIFontTextStyleSubheadline, UIFontWeightSemibold);
+    segLabel.font = [UIFont systemFontOfSize:15 weight:UIFontWeightSemibold];
     segLabel.adjustsFontForContentSizeCategory = YES;
     segLabel.textColor = [UIColor labelColor];
     [pill addSubview:segLabel];
@@ -2305,9 +2318,9 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
               forCellReuseIdentifier:@"side"];
     [panel addSubview:self.sidebarTable];
 
-    // Bottom row: round gear (settings) left, … + ＋ capsule right.
-    // Fill surfaces inside the glass panel, not a second material.
-    UIView *gearFill = LAFillView(24);
+    // Bottom row: round gear (settings) left, … + ＋ capsule right,
+    // both native liquid glass (v1.9 figure 2), 48pt.
+    UIVisualEffectView *gearFill = LAGlassView(24, YES);
     gearFill.tag = 43;
     [panel addSubview:gearFill];
     UIButton *gear = LAIconButton(@"gearshape", [UIColor labelColor]);
@@ -2316,9 +2329,9 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     gear.frame = CGRectMake(2, 2, 44, 44);
     [gear addTarget:self action:@selector(settingsTapped)
    forControlEvents:UIControlEventTouchUpInside];
-    [gearFill addSubview:gear];
+    [gearFill.contentView addSubview:gear];
 
-    UIView *capsule = LAFillView(24);
+    UIVisualEffectView *capsule = LAGlassView(24, YES);
     capsule.tag = 44;
     [panel addSubview:capsule];
     UIButton *more = LAIconButton(@"ellipsis", [UIColor labelColor]);
@@ -2334,13 +2347,13 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         [UIAction actionWithTitle:@"设置" image:LASymbolImage(@"gearshape", 18)
                        identifier:nil handler:^(UIAction *a) { [weakSelf settingsTapped]; }],
     ]];
-    [capsule addSubview:more];
+    [capsule.contentView addSubview:more];
     UIButton *plus = LAIconButton(@"plus", [UIColor labelColor]);
     LAIconButtonSetLabel(plus, @"新建");
     plus.tag = 34;
     [plus addTarget:self action:@selector(sidebarPlusTapped)
    forControlEvents:UIControlEventTouchUpInside];
-    [capsule addSubview:plus];
+    [capsule.contentView addSubview:plus];
 
     // Edge + global horizontal swipe drives the floating panel
     // with the finger (damped overshoot); tap outside closes.
@@ -2377,16 +2390,16 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 - (void)layoutSidebar {
     CGRect b = self.sidebar.bounds;
     UIView *panel = self.sidebar.contentView;
-    self.segmentCapsule.frame = CGRectMake(16, 16, b.size.width - 32, 48);
+    self.segmentCapsule.frame = CGRectMake(16, 16, b.size.width - 32, 52);
     UIView *pill = [self.segmentCapsule viewWithTag:40];
     CGFloat pillW = 176;
-    pill.frame = CGRectMake((self.segmentCapsule.bounds.size.width - pillW) / 2, 6, pillW, 36);
-    [pill viewWithTag:41].frame = CGRectMake(18, 4, 32, 28);
-    [pill viewWithTag:42].frame = CGRectMake(54, 0, pillW - 60, 36);
+    pill.frame = CGRectMake((self.segmentCapsule.bounds.size.width - pillW) / 2, 6, pillW, 40);
+    [pill viewWithTag:41].frame = CGRectMake(18, 6, 32, 28);
+    [pill viewWithTag:42].frame = CGRectMake(54, 0, pillW - 60, 40);
 
     CGFloat bottomH = 76;
-    self.sidebarTable.frame = CGRectMake(8, 76, b.size.width - 16,
-                                         b.size.height - 76 - bottomH);
+    self.sidebarTable.frame = CGRectMake(8, 80, b.size.width - 16,
+                                         b.size.height - 80 - bottomH);
     UIView *gearFill = [panel viewWithTag:43];
     gearFill.frame = CGRectMake(16, b.size.height - 64, 48, 48);
     UIView *capsule = [panel viewWithTag:44];
@@ -2599,7 +2612,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     header.backgroundColor = [UIColor clearColor];
     UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(16, 6, 160, 32)];
     title.text = sec[@"title"];
-    title.font = LAFontWeighted(UIFontTextStyleSubheadline, UIFontWeightSemibold);
+    title.font = [UIFont systemFontOfSize:16 weight:UIFontWeightSemibold];
     title.adjustsFontForContentSizeCategory = YES;
     title.textColor = [UIColor secondaryLabelColor];
     [header addSubview:title];
@@ -2615,8 +2628,8 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
    forControlEvents:UIControlEventTouchUpInside];
     [header addSubview:chev];
 
-    // Circular … button (fill on glass, not another glass layer).
-    UIView *dotFill = LAFillView(16);
+    // Circular … button: native liquid glass (v1.9 figure 2).
+    UIVisualEffectView *dotFill = LAGlassView(16, YES);
     dotFill.frame = CGRectMake(w - 92, 8, 32, 32);
     [header addSubview:dotFill];
     UIButton *dots = LAIconButtonSized(@"ellipsis", [UIColor labelColor], 15);
@@ -2624,7 +2637,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     dots.frame = CGRectMake(-6, -6, 44, 44);
     dots.showsMenuAsPrimaryAction = YES;
     dots.menu = [self menuForSectionKey:sec[@"key"]];
-    [dotFill addSubview:dots];
+    [dotFill.contentView addSubview:dots];
 
     if ([sec[@"key"] isEqualToString:@"private"]) {
         BOOL locked = self.unlockMode == LAUnlockLocked;
@@ -3165,15 +3178,36 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     dispatch_group_t group = dispatch_group_create();
     for (PHPickerResult *result in results) {
         NSItemProvider *provider = result.itemProvider;
+        NSString *suggested = provider.suggestedName;
+        // Live Photo: load the PHLivePhoto object so the paired
+        // .mov comes along (plain file representation drops it).
+        if ([provider canLoadObjectOfClass:[PHLivePhoto class]]) {
+            dispatch_group_enter(group);
+            [provider loadObjectOfClass:[PHLivePhoto class]
+                      completionHandler:^(id<NSItemProviderReading> obj, NSError *err) {
+                if ([obj isKindOfClass:[PHLivePhoto class]]) {
+                    [[LAStore sharedStore] importLivePhoto:(PHLivePhoto *)obj
+                        albumID:albumID originalName:suggested
+                        completion:^(NSString *itemID) {
+                            if (itemID) @synchronized (weakSelf) { imported++; }
+                            dispatch_group_leave(group);
+                        }];
+                } else {
+                    dispatch_group_leave(group);
+                }
+            }];
+            continue;
+        }
         NSString *typeID = nil;
-        if ([provider hasItemConformingToTypeIdentifier:UTTypeMovie.identifier]) {
+        if ([provider hasItemConformingToTypeIdentifier:UTTypeGIF.identifier]) {
+            typeID = UTTypeGIF.identifier; // keep animated data
+        } else if ([provider hasItemConformingToTypeIdentifier:UTTypeMovie.identifier]) {
             typeID = UTTypeMovie.identifier;
         } else if ([provider hasItemConformingToTypeIdentifier:UTTypeImage.identifier]) {
             typeID = UTTypeImage.identifier;
         }
         if (!typeID) continue;
         dispatch_group_enter(group);
-        NSString *suggested = provider.suggestedName;
         [provider loadFileRepresentationForTypeIdentifier:typeID
                                         completionHandler:^(NSURL *url, NSError *error) {
             // The temporary URL is only valid inside this handler,
@@ -3213,8 +3247,23 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
     NSString *albumID = [self importTargetAlbumID];
     NSInteger imported = 0;
+    // Live Photo pairs exported to Files: same basename image+.mov
+    // selected together import as one Live item.
+    NSMutableDictionary<NSString *, NSURL *> *movies = [NSMutableDictionary dictionary];
     for (NSURL *url in urls) {
-        if ([[LAStore sharedStore] importFileAtURL:url albumID:albumID
+        if ([@[@"mov", @"mp4"] containsObject:url.pathExtension.lowercaseString])
+            movies[url.lastPathComponent.stringByDeletingPathExtension.lowercaseString] = url;
+    }
+    NSMutableSet<NSURL *> *consumed = [NSMutableSet set];
+    for (NSURL *url in urls) {
+        if ([consumed containsObject:url]) continue;
+        NSURL *paired = nil;
+        if (![@[@"mov", @"mp4", @"gif"] containsObject:url.pathExtension.lowercaseString]) {
+            paired = movies[url.lastPathComponent.stringByDeletingPathExtension.lowercaseString];
+            if (paired) [consumed addObject:paired];
+        }
+        if ([[LAStore sharedStore] importFileAtURL:url pairedVideoURL:paired
+                                           albumID:albumID
                                       originalName:url.lastPathComponent]) {
             imported++;
         }
@@ -3225,6 +3274,15 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 }
 
 - (void)importFromClipboard {
+    NSData *gif = [[UIPasteboard generalPasteboard]
+        dataForPasteboardType:UTTypeGIF.identifier];
+    if (gif.length) {
+        NSString *gid = [[LAStore sharedStore] importImageData:gif
+            albumID:[self importTargetAlbumID] originalName:@"粘贴的图片.gif"];
+        LAShowToast(self.view, gid ? @"已粘贴到本地图库" : @"粘贴失败");
+        if (gid) [self afterImport];
+        return;
+    }
     UIImage *image = [UIPasteboard generalPasteboard].image;
     if (!image) {
         LAShowToast(self.view, @"剪贴板里没有图片");

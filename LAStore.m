@@ -4,6 +4,7 @@
 #import <AVFoundation/AVFoundation.h>
 #import <CommonCrypto/CommonDigest.h>
 #import <ImageIO/ImageIO.h>
+#import <Photos/Photos.h>
 
 NSString * const LAStoreDidChangeNotification = @"LAStoreDidChange";
 NSString * const LAAppGroupID = @"group.com.jack.localalbum";
@@ -454,6 +455,14 @@ static NSDictionary *LAAppGroupDiagnostics(void) {
 - (NSString *)importFileAtURL:(NSURL *)srcURL
                       albumID:(NSString *)albumID
                  originalName:(NSString *)originalName {
+    return [self importFileAtURL:srcURL pairedVideoURL:nil
+                         albumID:albumID originalName:originalName];
+}
+
+- (NSString *)importFileAtURL:(NSURL *)srcURL
+             pairedVideoURL:(NSURL *)pairedURL
+                      albumID:(NSString *)albumID
+                 originalName:(NSString *)originalName {
     albumID = albumID ?: @"";
     if (!srcURL || (albumID.length && ![self albumWithID:albumID])) return nil;
     NSString *ext = srcURL.pathExtension.lowercaseString;
@@ -466,8 +475,21 @@ static NSDictionary *LAAppGroupDiagnostics(void) {
     BOOL ok = [[NSFileManager defaultManager] copyItemAtURL:srcURL toURL:dest error:&err];
     if (scoped) [srcURL stopAccessingSecurityScopedResource];
     if (!ok) return nil;
+    NSString *pairedName = nil;
+    if (pairedURL && ![self isVideoExtension:ext]) {
+        NSString *pext = pairedURL.pathExtension.lowercaseString;
+        if (!pext.length) pext = @"mov";
+        pairedName = [NSString stringWithFormat:@"%@-live.%@", itemID, pext];
+        NSURL *pdest = [self.mediaURL URLByAppendingPathComponent:pairedName];
+        BOOL pscoped = [pairedURL startAccessingSecurityScopedResource];
+        BOOL pok = [[NSFileManager defaultManager] copyItemAtURL:pairedURL
+                                                           toURL:pdest error:nil];
+        if (pscoped) [pairedURL stopAccessingSecurityScopedResource];
+        if (!pok) pairedName = nil; // still import the still image
+    }
     return [self registerItemID:itemID fileName:fileName albumID:albumID
-                   originalName:originalName ?: srcURL.lastPathComponent];
+                   originalName:originalName ?: srcURL.lastPathComponent
+                    pairedName:pairedName];
 }
 
 - (NSString *)importImageData:(NSData *)data
@@ -475,18 +497,83 @@ static NSDictionary *LAAppGroupDiagnostics(void) {
                  originalName:(NSString *)originalName {
     albumID = albumID ?: @"";
     if (!data.length || (albumID.length && ![self albumWithID:albumID])) return nil;
+    // Preserve GIF bytes as .gif (clipboard/paste path); anything
+    // else keeps the historical .jpg naming.
+    BOOL isGIF = data.length >= 6 &&
+        (memcmp(data.bytes, "GIF87a", 6) == 0 ||
+         memcmp(data.bytes, "GIF89a", 6) == 0);
     NSString *itemID = [[NSUUID UUID] UUIDString];
-    NSString *fileName = [itemID stringByAppendingPathExtension:@"jpg"];
+    NSString *fileName = [itemID stringByAppendingPathExtension:
+                          isGIF ? @"gif" : @"jpg"];
     NSURL *dest = [self.mediaURL URLByAppendingPathComponent:fileName];
     if (![data writeToURL:dest atomically:YES]) return nil;
     return [self registerItemID:itemID fileName:fileName albumID:albumID
-                   originalName:originalName ?: @"粘贴的图片.jpg"];
+                   originalName:originalName ?:
+                       (isGIF ? @"粘贴的图片.gif" : @"粘贴的图片.jpg")
+                    pairedName:nil];
+}
+
+- (void)importLivePhoto:(PHLivePhoto *)livePhoto
+                albumID:(NSString *)albumID
+           originalName:(NSString *)originalName
+             completion:(void (^)(NSString *))completion {
+    NSArray<PHAssetResource *> *resources =
+        [PHAssetResource assetResourcesForLivePhoto:livePhoto];
+    PHAssetResource *photo = nil, *paired = nil;
+    for (PHAssetResource *r in resources) {
+        if (r.type == PHAssetResourceTypePhoto) photo = r;
+        else if (r.type == PHAssetResourceTypePairedVideo) paired = r;
+    }
+    if (!photo) { if (completion) completion(nil); return; }
+    NSString *dir = [NSTemporaryDirectory()
+        stringByAppendingPathComponent:[[NSUUID UUID] UUIDString]];
+    [[NSFileManager defaultManager] createDirectoryAtPath:dir
+        withIntermediateDirectories:YES attributes:nil error:nil];
+    NSURL *stillURL = [NSURL fileURLWithPath:
+        [dir stringByAppendingPathComponent:
+            photo.originalFilename.length ? photo.originalFilename : @"live.heic"]];
+    NSURL *pairedURL = paired ? [NSURL fileURLWithPath:
+        [dir stringByAppendingPathComponent:
+            paired.originalFilename.length ? paired.originalFilename : @"live.mov"]]
+                              : nil;
+    dispatch_group_t group = dispatch_group_create();
+    __block BOOL okPhoto = NO, okPaired = NO;
+    dispatch_group_enter(group);
+    [[PHAssetResourceManager defaultManager]
+        writeDataForAssetResource:photo toFile:stillURL options:nil
+        completionHandler:^(NSError *err) {
+            okPhoto = err == nil;
+            dispatch_group_leave(group);
+        }];
+    if (paired) {
+        dispatch_group_enter(group);
+        [[PHAssetResourceManager defaultManager]
+            writeDataForAssetResource:paired toFile:pairedURL options:nil
+            completionHandler:^(NSError *err) {
+                okPaired = err == nil;
+                dispatch_group_leave(group);
+            }];
+    }
+    dispatch_group_notify(group, dispatch_get_global_queue(
+        QOS_CLASS_USER_INITIATED, 0), ^{
+        NSString *itemID = nil;
+        if (okPhoto) {
+            itemID = [self importFileAtURL:stillURL
+                          pairedVideoURL:okPaired ? pairedURL : nil
+                                   albumID:albumID
+                              originalName:originalName ?:
+                                  stillURL.lastPathComponent];
+        }
+        [[NSFileManager defaultManager] removeItemAtPath:dir error:nil];
+        if (completion) completion(itemID);
+    });
 }
 
 - (NSString *)registerItemID:(NSString *)itemID
                     fileName:(NSString *)fileName
                      albumID:(NSString *)albumID
-                originalName:(NSString *)originalName {
+                originalName:(NSString *)originalName
+                 pairedName:(NSString *)pairedName {
     NSURL *fileURL = [self.mediaURL URLByAppendingPathComponent:fileName];
     BOOL isVideo = [self isVideoExtension:fileName.pathExtension];
     double now = [[NSDate date] timeIntervalSince1970];
@@ -498,6 +585,38 @@ static NSDictionary *LAAppGroupDiagnostics(void) {
     CGFloat w = 0, h = 0;
     double duration = 0;
     UIImage *thumbSource = nil;
+    BOOL isGIF = [fileName.pathExtension.lowercaseString isEqualToString:@"gif"];
+    NSNumber *latitude = nil, *longitude = nil;
+    if (!isVideo) {
+        // EXIF: capture date + GPS for the viewer title (v1.9).
+        // Missing EXIF simply leaves createdAt as the file date and
+        // no coordinates — a place name is never invented.
+        CGImageSourceRef src = CGImageSourceCreateWithURL(
+            (__bridge CFURLRef)fileURL, NULL);
+        if (src) {
+            NSDictionary *props = (__bridge_transfer NSDictionary *)
+                CGImageSourceCopyPropertiesAtIndex(src, 0, NULL);
+            CFRelease(src);
+            NSDictionary *exif = props[(id)kCGImagePropertyExifDictionary];
+            NSString *dto = exif[(id)kCGImagePropertyExifDateTimeOriginal];
+            if ([dto isKindOfClass:[NSString class]] && dto.length >= 19) {
+                NSDateFormatter *f = [[NSDateFormatter alloc] init];
+                f.locale = [NSLocale localeWithLocaleIdentifier:@"en_US_POSIX"];
+                f.dateFormat = @"yyyy:MM:dd HH:mm:ss";
+                NSDate *d = [f dateFromString:[dto substringToIndex:19]];
+                if (d) createdAt = [d timeIntervalSince1970];
+            }
+            NSDictionary *gps = props[(id)kCGImagePropertyGPSDictionary];
+            double lat = [gps[(id)kCGImagePropertyGPSLatitude] doubleValue];
+            double lon = [gps[(id)kCGImagePropertyGPSLongitude] doubleValue];
+            if ([gps[(id)kCGImagePropertyGPSLatitudeRef] isEqualToString:@"S"]) lat = -lat;
+            if ([gps[(id)kCGImagePropertyGPSLongitudeRef] isEqualToString:@"W"]) lon = -lon;
+            if ((lat != 0 || lon != 0) && fabs(lat) <= 90 && fabs(lon) <= 180) {
+                latitude = @(lat);
+                longitude = @(lon);
+            }
+        }
+    }
     if (isVideo) {
         AVURLAsset *asset = [AVURLAsset URLAssetWithURL:fileURL options:nil];
         duration = CMTimeGetSeconds(asset.duration);
@@ -532,14 +651,27 @@ static NSDictionary *LAAppGroupDiagnostics(void) {
         }
     }
 
-    [self.mutableItems addObject:[@{
+    NSMutableDictionary *record = [@{
         @"id": itemID, @"albumId": albumID, @"fileName": fileName,
-        @"thumbName": thumbName, @"kind": isVideo ? @"video" : @"image",
+        @"thumbName": thumbName,
+        @"kind": isVideo ? @"video" : (isGIF ? @"gif" : @"image"),
         @"originalName": originalName ?: fileName, @"note": @"",
         @"favorite": @NO, @"createdAt": @(createdAt), @"importedAt": @(now),
         @"deletedAt": @0, @"width": @(w), @"height": @(h),
         @"duration": @(duration), @"fileSize": @(size),
-    } mutableCopy]];
+    } mutableCopy];
+    if (pairedName.length) {
+        record[@"pairedVideoName"] = pairedName;
+        NSDictionary *pa = [[NSFileManager defaultManager]
+            attributesOfItemAtPath:[self.mediaURL
+                URLByAppendingPathComponent:pairedName].path error:nil];
+        record[@"pairedVideoSize"] = @([pa[NSFileSize] longLongValue]);
+    }
+    if (latitude && longitude) {
+        record[@"latitude"] = latitude;
+        record[@"longitude"] = longitude;
+    }
+    [self.mutableItems addObject:record];
     NSMutableDictionary *album = [self mutableAlbumWithID:albumID];
     if (album) album[@"lastUsedAt"] = @(now);
     [self save];
@@ -567,6 +699,28 @@ static NSDictionary *LAAppGroupDiagnostics(void) {
 
 - (NSURL *)fileURLForItem:(NSDictionary *)item {
     return [self.mediaURL URLByAppendingPathComponent:item[@"fileName"] ?: @""];
+}
+- (NSURL *)pairedVideoURLForItem:(NSDictionary *)item {
+    NSString *name = [item[@"pairedVideoName"] lastPathComponent];
+    if (!name.length) return nil;
+    NSURL *url = [self.mediaURL URLByAppendingPathComponent:name];
+    return [[NSFileManager defaultManager] fileExistsAtPath:url.path] ? url : nil;
+}
++ (BOOL)isLiveItem:(NSDictionary *)item {
+    return [item[@"pairedVideoName"] length] > 0 &&
+           ![item[@"kind"] isEqualToString:@"video"];
+}
++ (BOOL)isGIFItem:(NSDictionary *)item {
+    return [item[@"kind"] isEqualToString:@"gif"] ||
+           [[item[@"fileName"] pathExtension].lowercaseString
+               isEqualToString:@"gif"];
+}
+- (void)setItemID:(NSString *)itemID placeName:(NSString *)placeName {
+    NSMutableDictionary *i = [self mutableItemWithID:itemID];
+    if (!i) return;
+    if (placeName.length) i[@"placeName"] = placeName;
+    else [i removeObjectForKey:@"placeName"];
+    [self save];
 }
 - (NSURL *)thumbURLForItem:(NSDictionary *)item {
     NSString *name = item[@"thumbName"];
@@ -780,6 +934,8 @@ static NSDictionary *LAAppGroupDiagnostics(void) {
         NSMutableDictionary *i = [self mutableItemWithID:itemID];
         if (!i) continue;
         [fm removeItemAtURL:[self fileURLForItem:i] error:nil];
+        NSURL *paired = [self pairedVideoURLForItem:i];
+        if (paired) [fm removeItemAtURL:paired error:nil];
         NSURL *thumb = [self thumbURLForItem:i];
         if (thumb) [fm removeItemAtURL:thumb error:nil];
         [self.mutableItems removeObject:i];
@@ -792,7 +948,9 @@ static NSDictionary *LAAppGroupDiagnostics(void) {
 }
 - (unsigned long long)totalMediaBytes {
     unsigned long long total = 0;
-    for (NSDictionary *i in self.mutableItems) total += [i[@"fileSize"] unsignedLongLongValue];
+    for (NSDictionary *i in self.mutableItems)
+        total += [i[@"fileSize"] unsignedLongLongValue] +
+                 [i[@"pairedVideoSize"] unsignedLongLongValue];
     return total;
 }
 
@@ -853,7 +1011,8 @@ static NSDictionary *LAAppGroupDiagnostics(void) {
             videoBytes += [i[@"fileSize"] unsignedLongLongValue];
         } else {
             photos++;
-            photoBytes += [i[@"fileSize"] unsignedLongLongValue];
+            photoBytes += [i[@"fileSize"] unsignedLongLongValue] +
+                          [i[@"pairedVideoSize"] unsignedLongLongValue];
         }
     }
     unsigned long long thumbBytes = 0;
@@ -1084,6 +1243,20 @@ static NSDictionary<NSString *, NSData *> *LAUnzip(NSData *zip) {
         NSURL *dest = [self.mediaURL URLByAppendingPathComponent:fileName];
         if (![fm fileExistsAtPath:dest.path] &&
             ![media writeToURL:dest atomically:YES]) { skipped++; continue; }
+        NSString *pairedName = [i[@"pairedVideoName"] lastPathComponent];
+        NSData *paired = pairedName.length
+            ? files[[NSString stringWithFormat:@"Media/%@", pairedName]] : nil;
+        if (paired) {
+            item[@"pairedVideoName"] = pairedName;
+            NSURL *pdest = [self.mediaURL URLByAppendingPathComponent:pairedName];
+            if (![fm fileExistsAtPath:pdest.path])
+                [paired writeToURL:pdest atomically:YES];
+        } else if (pairedName.length) {
+            // Backup lacks the paired video: drop the dangling
+            // reference, keep the still image.
+            [item removeObjectForKey:@"pairedVideoName"];
+            [item removeObjectForKey:@"pairedVideoSize"];
+        }
         NSString *thumbName = [i[@"thumbName"] lastPathComponent];
         NSData *thumb = thumbName.length
             ? files[[NSString stringWithFormat:@"Thumbs/%@", thumbName]] : nil;

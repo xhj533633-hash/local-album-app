@@ -1,5 +1,6 @@
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
+@class PHLivePhoto;
 
 NS_ASSUME_NONNULL_BEGIN
 
@@ -50,6 +51,10 @@ extern NSString * const LAUncategorizedAlbumID; // legacy v1 pseudo-id, migratio
 // pinned,createdAt,lastUsedAt. Folders: id,name,private,space.
 // Items: id,albumId,fileName,thumbName,kind,originalName,note,favorite,
 // createdAt,importedAt,deletedAt,width,height,duration,fileSize.
+// v1.9 additions (all optional, old records stay valid): kind may be
+// @"gif"; Live Photos keep kind @"image" plus pairedVideoName /
+// pairedVideoSize (the .mov in Media/); EXIF capture adds
+// latitude/longitude and the reverse-geocoded placeName cache.
 @property (nonatomic, readonly) NSArray<NSDictionary *> *albums;
 @property (nonatomic, readonly) NSArray<NSDictionary *> *folders;
 @property (nonatomic, readonly) NSArray<NSDictionary *> *items;
@@ -94,6 +99,23 @@ extern NSString * const LAUncategorizedAlbumID; // legacy v1 pseudo-id, migratio
 - (nullable NSString *)importImageData:(NSData *)data
                                albumID:(NSString *)albumID
                           originalName:(nullable NSString *)originalName;
+// Live Photo: still image + paired .mov stored as one item.
+- (nullable NSString *)importFileAtURL:(NSURL *)srcURL
+                      pairedVideoURL:(nullable NSURL *)pairedURL
+                               albumID:(NSString *)albumID
+                          originalName:(nullable NSString *)originalName;
+- (nullable NSURL *)pairedVideoURLForItem:(NSDictionary *)item;
+// Export a PHLivePhoto's still + paired video resources and import
+// as one item (PHPicker / share extension). Async; completion on
+// an unspecified queue with the new item id or nil.
+- (void)importLivePhoto:(PHLivePhoto *)livePhoto
+                albumID:(NSString *)albumID
+           originalName:(nullable NSString *)originalName
+             completion:(void (^)(NSString * _Nullable itemID))completion;
++ (BOOL)isLiveItem:(NSDictionary *)item;
++ (BOOL)isGIFItem:(NSDictionary *)item;
+// Cache the reverse-geocoded place name (viewer title) on the record.
+- (void)setItemID:(NSString *)itemID placeName:(nullable NSString *)placeName;
 
 - (NSURL *)fileURLForItem:(NSDictionary *)item;
 - (NSURL *)thumbURLForItem:(NSDictionary *)item;

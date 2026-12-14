@@ -45,6 +45,7 @@ FRAMEWORKS=(
   -framework UniformTypeIdentifiers
   -framework LocalAuthentication
   -framework ImageIO
+  -framework CoreLocation
 )
 CFLAGS=(
   -target arm64-apple-ios15.0
