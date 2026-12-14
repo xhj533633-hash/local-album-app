@@ -30,13 +30,15 @@
 - (instancetype)initWithFrame:(CGRect)frame {
     self = [super initWithFrame:frame];
     if (self) {
-        self.backgroundColor = [UIColor blackColor];
+        self.backgroundColor = [UIColor clearColor];
         self.scrollView = [[UIScrollView alloc] initWithFrame:self.bounds];
         self.scrollView.delegate = self;
         self.scrollView.minimumZoomScale = 1.0;
         self.scrollView.maximumZoomScale = 5.0;
         self.scrollView.showsHorizontalScrollIndicator = NO;
         self.scrollView.showsVerticalScrollIndicator = NO;
+        self.scrollView.backgroundColor = [UIColor clearColor];
+        self.contentView.backgroundColor = [UIColor clearColor];
         [self.contentView addSubview:self.scrollView];
 
         self.imageView = [[UIImageView alloc] initWithFrame:self.bounds];
@@ -210,6 +212,39 @@
 
 @end
 
+#pragma mark - Filmstrip cell (5.5 scrubber)
+
+@interface LAFilmCell : UICollectionViewCell
+@property (nonatomic, strong) UIImageView *imageView;
+- (void)configureWithItem:(NSDictionary *)item current:(BOOL)current;
+@end
+@implementation LAFilmCell
+- (instancetype)initWithFrame:(CGRect)frame {
+    self = [super initWithFrame:frame];
+    if (self) {
+        self.imageView = [[UIImageView alloc] initWithFrame:self.bounds];
+        self.imageView.contentMode = UIViewContentModeScaleAspectFill;
+        self.imageView.clipsToBounds = YES;
+        self.imageView.layer.cornerRadius = 6;
+        self.imageView.layer.cornerCurve = kCACornerCurveContinuous;
+        self.imageView.backgroundColor = [UIColor tertiarySystemFillColor];
+        [self.contentView addSubview:self.imageView];
+    }
+    return self;
+}
+- (void)layoutSubviews { [super layoutSubviews]; self.imageView.frame = self.bounds; }
+- (void)configureWithItem:(NSDictionary *)item current:(BOOL)current {
+    // Small display size; reuses the shared thumbnail cache (no
+    // separate full-size decode for the strip).
+    self.imageView.image = [[LAStore sharedStore] thumbnailForItem:item];
+    self.imageView.layer.borderWidth = current ? 2 : 0;
+    self.imageView.layer.borderColor = [UIColor whiteColor].CGColor;
+    self.transform = current ? CGAffineTransformMakeScale(1.18, 1.18)
+                             : CGAffineTransformIdentity;
+    self.alpha = current ? 1 : 0.75;
+}
+@end
+
 #pragma mark - Info panel
 
 @interface LAInfoViewController : UIViewController <UITableViewDataSource>
@@ -310,11 +345,18 @@
 @property (nonatomic, assign) NSInteger index;
 @property (nonatomic, assign) LAUnlockMode unlockMode;
 @property (nonatomic, strong) UICollectionView *collection;
-@property (nonatomic, strong) UIVisualEffectView *topBar;
-@property (nonatomic, strong) UIVisualEffectView *bottomBar;
+@property (nonatomic, strong) UIView *topBar;
+@property (nonatomic, strong) UIView *bottomBar;
+@property (nonatomic, strong) UICollectionView *filmStrip;
+@property (nonatomic, strong) UIVisualEffectView *videoBadge;
+@property (nonatomic, strong) UIVisualEffectView *albumBadge;
+@property (nonatomic, strong) UILabel *videoBadgeLabel;
+@property (nonatomic, strong) UIButton *albumBadgeButton;
+@property (nonatomic, strong) UILabel *titleLabel;
+@property (nonatomic, strong) UILabel *subtitleLabel;
+@property (nonatomic, assign) NSInteger filmCount;
 @property (nonatomic, strong) UIVisualEffectView *albumBar;
 @property (nonatomic, strong) UIScrollView *albumScroll;
-@property (nonatomic, strong) UIButton *albumButton;
 @property (nonatomic, strong) UIButton *favButton;
 @property (nonatomic, assign) BOOL chromeHidden;
 @property (nonatomic, assign) BOOL albumBarVisible;
@@ -357,29 +399,30 @@
     NSDictionary *item = self.currentItem;
     return item ? [[LAStore sharedStore] thumbnailForItem:item] : nil;
 }
+- (BOOL)immersive { return self.chromeHidden; }
+- (UIColor *)backdropColor {
+    return self.chromeHidden ? [UIColor blackColor]
+                             : [UIColor systemBackgroundColor];
+}
+- (NSArray<UIView *> *)chromeViews {
+    return @[self.topBar, self.bottomBar, self.filmStrip,
+             self.videoBadge, self.albumBadge];
+}
 - (void)setContentHiddenForTransition:(BOOL)hidden {
     self.collection.alpha = hidden ? 0 : 1;
-    if (hidden) {
-        self.topBar.alpha = 0;
-        self.bottomBar.alpha = 0;
-        self.albumBar.alpha = 0;
-    } else if (!self.chromeHidden) {
-        self.topBar.alpha = 1;
-        self.bottomBar.alpha = 1;
-        if (self.albumBarVisible) self.albumBar.alpha = 1;
-    }
+    for (UIView *v in [self chromeViews]) v.alpha = hidden ? 0 : (self.chromeHidden ? 0 : 1);
+    self.albumBar.alpha = (!hidden && !self.chromeHidden && self.albumBarVisible) ? 1 : 0;
 }
 - (void)fadeChromeForDismiss:(void (^)(void))completion {
     [UIView animateWithDuration:0.12 animations:^{
-        self.topBar.alpha = 0;
-        self.bottomBar.alpha = 0;
+        for (UIView *v in [self chromeViews]) v.alpha = 0;
         self.albumBar.alpha = 0;
     } completion:^(BOOL done) { if (completion) completion(); }];
 }
 
 - (void)viewDidLoad {
     [super viewDidLoad];
-    self.view.backgroundColor = [UIColor blackColor];
+    self.view.backgroundColor = [UIColor systemBackgroundColor];
 
     UICollectionViewFlowLayout *layout = [[UICollectionViewFlowLayout alloc] init];
     layout.scrollDirection = UICollectionViewScrollDirectionHorizontal;
@@ -391,13 +434,15 @@
     self.collection.delegate = self;
     self.collection.pagingEnabled = YES;
     self.collection.showsHorizontalScrollIndicator = NO;
-    self.collection.backgroundColor = [UIColor blackColor];
+    self.collection.backgroundColor = [UIColor clearColor];
     self.collection.contentInsetAdjustmentBehavior = UIScrollViewContentInsetAdjustmentNever;
     [self.collection registerClass:[LAViewerCell class] forCellWithReuseIdentifier:@"page"];
     [self.view addSubview:self.collection];
 
     [self buildTopBar];
+    [self buildBadges];
     [self buildAlbumBar];
+    [self buildFilmStrip];
     [self buildBottomBar];
     [self refreshChrome];
 
@@ -430,11 +475,12 @@
             CGAffineTransformScale(CGAffineTransformMakeTranslation(t.x * 0.4, dy),
                                    scale, scale);
         self.collection.transform = transform;
+        CGFloat baseWhite = self.chromeHidden ? 0
+            : (self.traitCollection.userInterfaceStyle == UIUserInterfaceStyleDark ? 0 : 1);
         self.view.backgroundColor =
-            [UIColor colorWithWhite:0 alpha:1.0 - 0.75 * progress];
+            [UIColor colorWithWhite:baseWhite alpha:1.0 - 0.75 * progress];
         CGFloat chrome = (self.chromeHidden ? 0 : 1.0) * (1.0 - progress);
-        self.topBar.alpha = chrome;
-        self.bottomBar.alpha = chrome;
+        for (UIView *v in [self chromeViews]) v.alpha = chrome;
         self.albumBar.alpha = self.albumBarVisible ? chrome : 0;
     } else if (pan.state == UIGestureRecognizerStateEnded ||
                pan.state == UIGestureRecognizerStateCancelled) {
@@ -454,11 +500,10 @@
                                 options:UIViewAnimationOptionAllowUserInteraction
                              animations:^{
                 self.collection.transform = CGAffineTransformIdentity;
-                self.view.backgroundColor = [UIColor blackColor];
+                self.view.backgroundColor = [self backdropColor];
                 CGFloat chrome = self.chromeHidden ? 0 : 1.0;
-                self.topBar.alpha = chrome;
-                self.bottomBar.alpha = chrome;
-                self.albumBar.alpha = self.albumBarVisible ? chrome : 0;
+                for (UIView *v in [self chromeViews]) v.alpha = chrome;
+                self.albumBar.alpha = (self.albumBarVisible && !self.chromeHidden) ? chrome : 0;
             } completion:nil];
         }
     }
@@ -501,9 +546,15 @@
                                  animated:NO];
     }
     self.topBar.frame = CGRectMake(12, safe.top + 6, b.size.width - 24, 52);
-    CGFloat bottomY = b.size.height - safe.bottom - 64;
+    self.videoBadge.frame = CGRectMake(12, safe.top + 66, 76, 28);
+    self.albumBadge.frame = CGRectMake(b.size.width - 12 - 132, safe.top + 66, 132, 28);
+    self.albumBadgeButton.frame = self.albumBadge.bounds;
+    CGFloat bottomY = b.size.height - safe.bottom - 56;
     self.bottomBar.frame = CGRectMake(12, bottomY, b.size.width - 24, 52);
-    self.albumBar.frame = CGRectMake(12, bottomY - 76, b.size.width - 24, 68);
+    self.filmStrip.frame = CGRectMake(0, bottomY - 64, b.size.width, 56);
+    CGFloat filmInset = MAX(0, (b.size.width - 44) / 2);
+    self.filmStrip.contentInset = UIEdgeInsetsMake(0, filmInset, 0, filmInset);
+    self.albumBar.frame = CGRectMake(12, bottomY - 140, b.size.width - 24, 68);
     self.albumScroll.frame = self.albumBar.bounds;
     [self layoutBarButtons];
 }
@@ -511,7 +562,9 @@
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
     self.collection.transform = CGAffineTransformIdentity;
-    self.view.backgroundColor = [UIColor blackColor];
+    _chromeHidden = NO;
+    self.view.backgroundColor = [UIColor systemBackgroundColor];
+    for (UIView *v in [self chromeViews]) v.alpha = 1;
     self.dismissStartRect = CGRectZero;
     self.dismissBackdropAlpha = 0;
     [self.collection reloadData];
@@ -528,50 +581,133 @@
     UIButton *b = LAIconButton(symbol, [UIColor labelColor]);
     NSDictionary *labels = @{@"chevron.left": @"返回", @"heart": @"收藏",
         @"info.circle": @"信息", @"square.and.arrow.up": @"分享",
-        @"folder": @"移动到相册", @"trash": @"删除", @"ellipsis.circle": @"更多"};
+        @"folder": @"移动到相册", @"trash": @"删除", @"ellipsis": @"更多",
+        @"photo.badge.plus": @"存回系统相册"};
     if (labels[symbol]) LAIconButtonSetLabel(b, labels[symbol]);
     [b addTarget:self action:action forControlEvents:UIControlEventTouchUpInside];
     [parent addSubview:b];
     return b;
 }
 
-- (void)buildTopBar {
-    self.topBar = LAGlassView(26, NO);
-    [self.view addSubview:self.topBar];
-    UIView *c = self.topBar.contentView;
-    [self barButton:@"chevron.left" action:@selector(closeTapped) in:c].tag = 1;
 
-    self.albumButton = [UIButton buttonWithType:UIButtonTypeSystem];
-    self.albumButton.titleLabel.font = LAFontWeighted(UIFontTextStyleSubheadline, UIFontWeightSemibold);
-    self.albumButton.titleLabel.adjustsFontForContentSizeCategory = YES;
-    [self.albumButton setTitleColor:[UIColor labelColor] forState:UIControlStateNormal];
-    [self.albumButton addTarget:self action:@selector(toggleAlbumBar)
-               forControlEvents:UIControlEventTouchUpInside];
-    self.albumButton.tag = 2;
-    [c addSubview:self.albumButton];
-
-    self.favButton = [self barButton:@"heart" action:@selector(favTapped) in:c];
-    self.favButton.tag = 3;
-    [self barButton:@"info.circle" action:@selector(infoTapped) in:c].tag = 4;
+// 5.5 GlassControlFactory, adapted: native liquid glass (LAGlassView,
+// iOS 27 refraction) instead of the doc's flat secondarySystemBackground
+// 88% fill; 44pt circles/capsules, label-coloured symbols so controls
+// stay readable on the white default background.
+- (UIVisualEffectView *)glassCircle:(NSString *)symbol action:(SEL)action {
+    UIVisualEffectView *g = LAGlassView(22, YES);
+    UIButton *b = [self barButton:symbol action:action in:g.contentView];
+    b.frame = CGRectMake(0, 0, 44, 44);
+    return g;
 }
 
-- (void)buildBottomBar {
-    self.bottomBar = LAGlassView(26, NO);
-    [self.view addSubview:self.bottomBar];
-    UIView *c = self.bottomBar.contentView;
-    [self barButton:@"square.and.arrow.up" action:@selector(shareTapped) in:c].tag = 11;
-    [self barButton:@"folder" action:@selector(moveTapped) in:c].tag = 12;
-    [self barButton:@"trash" action:@selector(deleteTapped) in:c].tag = 13;
-    UIButton *more = [self barButton:@"ellipsis.circle" action:nil in:c];
-    more.tag = 14;
+- (void)buildTopBar {
+    self.topBar = [[UIView alloc] init];
+    [self.view addSubview:self.topBar];
+    [self.topBar addSubview:[self glassCircle:@"chevron.left"
+                                       action:@selector(closeTapped)]];
+    // Centre capsule: date + count (no location metadata is stored,
+    // so no place name is invented).
+    UIVisualEffectView *capsule = LAGlassView(22, NO);
+    capsule.tag = 20;
+    [self.topBar addSubview:capsule];
+    self.titleLabel = [[UILabel alloc] init];
+    self.titleLabel.font = LAFontWeighted(UIFontTextStyleSubheadline, UIFontWeightSemibold);
+    self.titleLabel.adjustsFontForContentSizeCategory = YES;
+    self.titleLabel.textColor = [UIColor labelColor];
+    self.titleLabel.textAlignment = NSTextAlignmentCenter;
+    [capsule.contentView addSubview:self.titleLabel];
+    self.subtitleLabel = [[UILabel alloc] init];
+    self.subtitleLabel.font = LAFont(UIFontTextStyleCaption1);
+    self.subtitleLabel.adjustsFontForContentSizeCategory = YES;
+    self.subtitleLabel.textColor = [UIColor secondaryLabelColor];
+    self.subtitleLabel.textAlignment = NSTextAlignmentCenter;
+    [capsule.contentView addSubview:self.subtitleLabel];
+
+    UIVisualEffectView *moreGlass = LAGlassView(22, YES);
+    moreGlass.tag = 21;
+    UIButton *more = [self barButton:@"ellipsis" action:nil in:moreGlass.contentView];
+    more.frame = CGRectMake(0, 0, 44, 44);
+    LAIconButtonSetLabel(more, @"更多");
     more.showsMenuAsPrimaryAction = YES;
     __weak typeof(self) weakSelf = self;
     more.menu = [UIMenu menuWithChildren:@[
+        [UIAction actionWithTitle:@"移动到相册" image:[UIImage systemImageNamed:@"folder"]
+                       identifier:nil handler:^(UIAction *a) { [weakSelf moveTapped]; }],
         [UIAction actionWithTitle:@"存回系统相册" image:[UIImage systemImageNamed:@"photo.badge.plus"]
                        identifier:nil handler:^(UIAction *a) { [weakSelf saveToPhotos]; }],
         [UIAction actionWithTitle:@"编辑备注" image:[UIImage systemImageNamed:@"note.text"]
                        identifier:nil handler:^(UIAction *a) { [weakSelf infoTapped]; }],
     ]];
+    [self.topBar addSubview:moreGlass];
+}
+
+- (void)buildBadges {
+    // Second row (5.5): left live/video badge, right album badge.
+    self.videoBadge = LAGlassView(14, NO);
+    self.videoBadgeLabel = [[UILabel alloc] initWithFrame:CGRectMake(0, 0, 76, 28)];
+    self.videoBadgeLabel.font = LAFontWeighted(UIFontTextStyleCaption1, UIFontWeightSemibold);
+    self.videoBadgeLabel.adjustsFontForContentSizeCategory = YES;
+    self.videoBadgeLabel.textColor = [UIColor labelColor];
+    self.videoBadgeLabel.textAlignment = NSTextAlignmentCenter;
+    [self.videoBadge.contentView addSubview:self.videoBadgeLabel];
+    [self.view addSubview:self.videoBadge];
+
+    self.albumBadge = LAGlassView(14, YES);
+    self.albumBadgeButton = [UIButton buttonWithType:UIButtonTypeSystem];
+    self.albumBadgeButton.titleLabel.font =
+        LAFontWeighted(UIFontTextStyleCaption1, UIFontWeightSemibold);
+    self.albumBadgeButton.titleLabel.adjustsFontForContentSizeCategory = YES;
+    self.albumBadgeButton.titleLabel.lineBreakMode = NSLineBreakByTruncatingTail;
+    [self.albumBadgeButton setTitleColor:[UIColor labelColor] forState:UIControlStateNormal];
+    [self.albumBadgeButton addTarget:self action:@selector(toggleAlbumBar)
+                    forControlEvents:UIControlEventTouchUpInside];
+    LAIconButtonSetLabel(self.albumBadgeButton, @"所属相册，点按移动");
+    [self.albumBadge.contentView addSubview:self.albumBadgeButton];
+    [self.view addSubview:self.albumBadge];
+}
+
+- (void)buildFilmStrip {
+    UICollectionViewFlowLayout *layout = [[UICollectionViewFlowLayout alloc] init];
+    layout.scrollDirection = UICollectionViewScrollDirectionHorizontal;
+    layout.itemSize = CGSizeMake(44, 44);
+    layout.minimumLineSpacing = 6;
+    layout.minimumInteritemSpacing = 6;
+    self.filmStrip = [[UICollectionView alloc] initWithFrame:CGRectZero
+                                        collectionViewLayout:layout];
+    self.filmStrip.dataSource = self;
+    self.filmStrip.delegate = self;
+    self.filmStrip.showsHorizontalScrollIndicator = NO;
+    self.filmStrip.backgroundColor = [UIColor clearColor];
+    self.filmStrip.contentInsetAdjustmentBehavior =
+        UIScrollViewContentInsetAdjustmentNever;
+    [self.filmStrip registerClass:[LAFilmCell class]
+       forCellWithReuseIdentifier:@"film"];
+    [self.view addSubview:self.filmStrip];
+    self.filmCount = -1;
+}
+
+- (void)buildBottomBar {
+    self.bottomBar = [[UIView alloc] init];
+    [self.view addSubview:self.bottomBar];
+    [self.bottomBar addSubview:[self glassCircle:@"square.and.arrow.up"
+                                          action:@selector(shareTapped)]];
+    // Centre three-in-one capsule: favourite / info / save back to
+    // Photos (no image-adjustment feature exists, so the third slot
+    // is the existing save action, not a fake adjust button).
+    UIVisualEffectView *capsule = LAGlassView(22, NO);
+    capsule.tag = 30;
+    [self.bottomBar addSubview:capsule];
+    self.favButton = [self barButton:@"heart" action:@selector(favTapped)
+                                  in:capsule.contentView];
+    [self barButton:@"info.circle" action:@selector(infoTapped)
+                 in:capsule.contentView].tag = 31;
+    [self barButton:@"photo.badge.plus" action:@selector(saveToPhotos)
+                 in:capsule.contentView].tag = 32;
+    UIVisualEffectView *del = [self glassCircle:@"trash"
+                                         action:@selector(deleteTapped)];
+    del.tag = 33;
+    [self.bottomBar addSubview:del];
 }
 
 - (void)buildAlbumBar {
@@ -584,21 +720,26 @@
     [self.albumBar.contentView addSubview:self.albumScroll];
 }
 
-- (void)layoutBarButtons {
-    UIView *top = self.topBar.contentView;
-    CGFloat w = self.topBar.bounds.size.width;
-    [top viewWithTag:1].frame = CGRectMake(4, 4, 44, 44);
-    self.albumButton.frame = CGRectMake(52, 4, w - 52 - 96, 44);
-    self.favButton.frame = CGRectMake(w - 92, 4, 44, 44);
-    [top viewWithTag:4].frame = CGRectMake(w - 48, 4, 44, 44);
 
-    UIView *bottom = self.bottomBar.contentView;
+- (void)layoutBarButtons {
+    CGFloat w = self.topBar.bounds.size.width;
+    self.topBar.subviews[0].frame = CGRectMake(0, 4, 44, 44);
+    UIView *capsule = [self.topBar viewWithTag:20];
+    CGFloat capW = MIN(220, w - 44 * 2 - 24);
+    capsule.frame = CGRectMake((w - capW) / 2, 4, capW, 44);
+    self.titleLabel.frame = CGRectMake(8, 3, capW - 16, 20);
+    self.subtitleLabel.frame = CGRectMake(8, 23, capW - 16, 16);
+    [self.topBar viewWithTag:21].frame = CGRectMake(w - 44, 4, 44, 44);
+
     CGFloat bw = self.bottomBar.bounds.size.width;
-    CGFloat slot = bw / 4;
-    for (NSInteger tag = 11; tag <= 14; tag++) {
-        [bottom viewWithTag:tag].frame =
-            CGRectMake((tag - 11) * slot + (slot - 44) / 2, 4, 44, 44);
-    }
+    self.bottomBar.subviews[0].frame = CGRectMake(0, 4, 44, 44);
+    UIView *mid = [self.bottomBar viewWithTag:30];
+    CGFloat midW = 44 * 3 + 16;
+    mid.frame = CGRectMake((bw - midW) / 2, 4, midW, 44);
+    self.favButton.frame = CGRectMake(8, 0, 44, 44);
+    [mid viewWithTag:31].frame = CGRectMake(52, 0, 44, 44);
+    [mid viewWithTag:32].frame = CGRectMake(96, 0, 44, 44);
+    [self.bottomBar viewWithTag:33].frame = CGRectMake(bw - 44, 4, 44, 44);
 }
 
 - (void)refreshChrome {
@@ -606,24 +747,64 @@
     if (!item) return;
     LAStore *store = [LAStore sharedStore];
     NSDictionary *album = [store albumWithID:item[@"albumId"]];
-    NSString *title = [NSString stringWithFormat:@"%@  ·  Add To",
-                       album[@"name"] ?: @"未分类"];
-    [self.albumButton setTitle:title forState:UIControlStateNormal];
+    self.titleLabel.text = LAFormatDate([item[@"createdAt"] doubleValue]);
+    self.subtitleLabel.text = [NSString stringWithFormat:@"%ld / %lu",
+        (long)(self.index + 1), (unsigned long)self.items.count];
+    [self.albumBadgeButton setTitle:
+        [NSString stringWithFormat:@"▸ %@", album[@"name"] ?: @"未分类"]
+                           forState:UIControlStateNormal];
+    BOOL isVideo = [item[@"kind"] isEqualToString:@"video"];
+    self.videoBadge.hidden = !isVideo || self.chromeHidden;
+    if (isVideo) {
+        self.videoBadgeLabel.text = [NSString stringWithFormat:@"▶ %@",
+            LAFormatDuration([item[@"duration"] doubleValue])];
+    }
     BOOL fav = [item[@"favorite"] boolValue];
     [self.favButton setImage:LASymbolImage(fav ? @"heart.fill" : @"heart", 20)
                     forState:UIControlStateNormal];
     self.favButton.tintColor = fav ? [UIColor systemRedColor] : [UIColor labelColor];
     if (self.albumBarVisible) [self rebuildAlbumBar];
+    [self syncFilmStrip];
 }
 
+- (void)syncFilmStrip {
+    if (self.filmCount != (NSInteger)self.items.count) {
+        self.filmCount = (NSInteger)self.items.count;
+        [self.filmStrip reloadData];
+        [self.filmStrip layoutIfNeeded];
+    } else {
+        for (UICollectionViewCell *cell in self.filmStrip.visibleCells) {
+            NSIndexPath *path = [self.filmStrip indexPathForCell:cell];
+            if (path && [cell isKindOfClass:[LAFilmCell class]]) {
+                [(LAFilmCell *)cell configureWithItem:self.items[path.item]
+                                              current:path.item == self.index];
+            }
+        }
+    }
+    if (self.items.count && self.filmStrip.bounds.size.width > 0) {
+        [self.filmStrip scrollToItemAtIndexPath:
+            [NSIndexPath indexPathForItem:self.index inSection:0]
+            atScrollPosition:UICollectionViewScrollPositionCenteredHorizontally
+            animated:YES];
+    }
+}
+
+// Single tap = immersive toggle (5.5): white + HUD <-> black, no HUD.
 - (void)setChromeHidden:(BOOL)hidden {
     _chromeHidden = hidden;
+    [self setNeedsStatusBarAppearanceUpdate];
     [UIView animateWithDuration:0.25 animations:^{
-        self.topBar.alpha = hidden ? 0 : 1;
-        self.bottomBar.alpha = hidden ? 0 : 1;
-        if (hidden) self.albumBar.alpha = 0;
-        else if (self.albumBarVisible) self.albumBar.alpha = 1;
+        self.view.backgroundColor = [self backdropColor];
+        for (UIView *v in [self chromeViews]) v.alpha = hidden ? 0 : 1;
+        self.albumBar.alpha = (!hidden && self.albumBarVisible) ? 1 : 0;
+    } completion:^(BOOL done) {
+        self.videoBadge.hidden = hidden ||
+            ![self.currentItem[@"kind"] isEqualToString:@"video"];
     }];
+}
+- (UIStatusBarStyle)preferredStatusBarStyle {
+    return self.chromeHidden ? UIStatusBarStyleLightContent
+                             : UIStatusBarStyleDefault;
 }
 
 #pragma mark Album Bar
@@ -843,8 +1024,29 @@
      numberOfItemsInSection:(NSInteger)section {
     return self.items.count;
 }
+- (void)collectionView:(UICollectionView *)collectionView
+    didSelectItemAtIndexPath:(NSIndexPath *)indexPath {
+    if (collectionView != self.filmStrip) return;
+    [self goToIndex:indexPath.item];
+}
+- (void)goToIndex:(NSInteger)index {
+    if (!self.items.count) return;
+    index = MAX(0, MIN(index, (NSInteger)self.items.count - 1));
+    self.index = index;
+    [self.collection setContentOffset:
+        CGPointMake(index * self.view.bounds.size.width, 0) animated:YES];
+    [self refreshChrome];
+    [self activateCurrentCell];
+}
 - (UICollectionViewCell *)collectionView:(UICollectionView *)collectionView
                   cellForItemAtIndexPath:(NSIndexPath *)indexPath {
+    if (collectionView == self.filmStrip) {
+        LAFilmCell *film = [collectionView dequeueReusableCellWithReuseIdentifier:@"film"
+                                                                     forIndexPath:indexPath];
+        [film configureWithItem:self.items[indexPath.item]
+                        current:indexPath.item == self.index];
+        return film;
+    }
     LAViewerCell *cell = [collectionView dequeueReusableCellWithReuseIdentifier:@"page"
                                                                    forIndexPath:indexPath];
     [cell configureWithItem:self.items[indexPath.item]];
@@ -855,8 +1057,11 @@
     // so the HUD never flickers on a zoom double-tap.
     cell.onTap = ^{
         if ([weakCell isVideo]) {
-            [weakCell togglePlayback];
-            [weakSelf setChromeHidden:NO];
+            // Video tap stays play/pause; if immersive was entered on
+            // a photo first, the tap exits immersive instead so the
+            // controls are reachable again.
+            if (weakSelf.chromeHidden) [weakSelf setChromeHidden:NO];
+            else [weakCell togglePlayback];
         } else {
             [weakSelf setChromeHidden:!weakSelf.chromeHidden];
         }
@@ -865,10 +1070,30 @@
     return cell;
 }
 - (void)scrollViewDidEndDecelerating:(UIScrollView *)scrollView {
-    [self settlePage];
+    if (scrollView == self.filmStrip) [self settleFilmStrip];
+    else [self settlePage];
 }
 - (void)scrollViewDidEndDragging:(UIScrollView *)scrollView willDecelerate:(BOOL)decelerate {
-    if (!decelerate) [self settlePage];
+    if (decelerate) return;
+    if (scrollView == self.filmStrip) [self settleFilmStrip];
+    else [self settlePage];
+}
+// Scrubbing the filmstrip: the item nearest the centre becomes current.
+- (void)settleFilmStrip {
+    CGPoint centre = CGPointMake(self.filmStrip.contentOffset.x +
+                                 self.filmStrip.bounds.size.width / 2,
+                                 self.filmStrip.bounds.size.height / 2);
+    NSIndexPath *path = [self.filmStrip indexPathForItemAtPoint:centre];
+    if (!path) {
+        // Centre fell in a gap: take the nearest visible cell.
+        CGFloat best = CGFLOAT_MAX;
+        for (UICollectionViewCell *cell in self.filmStrip.visibleCells) {
+            CGFloat d = fabs(cell.center.x - centre.x);
+            if (d < best) { best = d; path = [self.filmStrip indexPathForCell:cell]; }
+        }
+    }
+    if (path && path.item != self.index) [self goToIndex:path.item];
+    else [self syncFilmStrip];
 }
 - (void)settlePage {
     CGFloat w = self.view.bounds.size.width;
@@ -950,7 +1175,8 @@ static CGRect LAAspectFitRect(CGSize imageSize, CGRect bounds) {
     CGRect fitRect = LAAspectFitRect(image.size, container.bounds);
 
     UIView *backdrop = [[UIView alloc] initWithFrame:container.bounds];
-    backdrop.backgroundColor = [UIColor blackColor];
+    backdrop.backgroundColor = self.presenting ? [UIColor systemBackgroundColor]
+                                               : [viewer backdropColor];
     UIImageView *flyer = [[UIImageView alloc] initWithImage:image];
     flyer.contentMode = UIViewContentModeScaleAspectFill;
     flyer.clipsToBounds = YES;

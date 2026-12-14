@@ -20,6 +20,8 @@ NS_ASSUME_NONNULL_BEGIN
 // animation starts from the dragged frame / faded backdrop.
 @property (nonatomic, assign) CGRect dismissStartRect;   // window coords, zero = aspect-fit
 @property (nonatomic, assign) CGFloat dismissBackdropAlpha; // 0 = opaque
+@property (nonatomic, readonly) BOOL immersive;
+- (UIColor *)backdropColor;
 - (void)setContentHiddenForTransition:(BOOL)hidden;
 - (void)fadeChromeForDismiss:(void (^)(void))completion;
 @end

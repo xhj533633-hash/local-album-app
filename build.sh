@@ -44,6 +44,7 @@ FRAMEWORKS=(
   -framework PhotosUI
   -framework UniformTypeIdentifiers
   -framework LocalAuthentication
+  -framework ImageIO
 )
 CFLAGS=(
   -target arm64-apple-ios15.0

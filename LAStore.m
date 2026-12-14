@@ -1,10 +1,51 @@
 #import "LAStore.h"
 #import <AVFoundation/AVFoundation.h>
 #import <CommonCrypto/CommonDigest.h>
+#import <ImageIO/ImageIO.h>
 
 NSString * const LAStoreDidChangeNotification = @"LAStoreDidChange";
 NSString * const LAAppGroupID = @"group.com.jack.localalbum";
 NSString * const LAUncategorizedAlbumID = @"uncategorized";
+
+// Thumbnail sharpness (v1.5): grid cells are ~135pt at 3 columns and
+// ~205pt at 2 columns on a 440pt-wide @3x phone, i.e. 405-615 device
+// pixels. The old pipeline generated 400px thumbs and then decoded
+// them at 200x200, so 2-3 column grids upscaled ~2-3x and looked
+// soft. Thumbs are now generated/decoded at 800px max side.
+static const CGFloat LAThumbMaxPixel = 800;
+
+// ImageIO downsample: decodes straight to <=maxPixel without ever
+// materialising the full original. Returned image has scale 1, so
+// size == pixels; display code uses aspect-fill so this is fine.
+static UIImage *LADownsampledImage(NSURL *url, CGFloat maxPixel) {
+    if (!url) return nil;
+    CGImageSourceRef src = CGImageSourceCreateWithURL((__bridge CFURLRef)url, NULL);
+    if (!src) return nil;
+    NSDictionary *opts = @{
+        (id)kCGImageSourceCreateThumbnailFromImageAlways: @YES,
+        (id)kCGImageSourceCreateThumbnailWithTransform: @YES,
+        (id)kCGImageSourceThumbnailMaxPixelSize: @(maxPixel),
+        (id)kCGImageSourceShouldCacheImmediately: @YES,
+    };
+    CGImageRef cg = CGImageSourceCreateThumbnailAtIndex(src, 0,
+                                                        (__bridge CFDictionaryRef)opts);
+    CFRelease(src);
+    if (!cg) return nil;
+    UIImage *img = [UIImage imageWithCGImage:cg];
+    CGImageRelease(cg);
+    return img;
+}
+static CGFloat LAImageMaxPixel(NSURL *url) {
+    if (!url) return 0;
+    CGImageSourceRef src = CGImageSourceCreateWithURL((__bridge CFURLRef)url, NULL);
+    if (!src) return 0;
+    NSDictionary *props = (__bridge_transfer NSDictionary *)
+        CGImageSourceCopyPropertiesAtIndex(src, 0, NULL);
+    CFRelease(src);
+    CGFloat w = [props[(id)kCGImagePropertyPixelWidth] doubleValue];
+    CGFloat h = [props[(id)kCGImagePropertyPixelHeight] doubleValue];
+    return MAX(w, h);
+}
 
 @interface LAStore ()
 @property (nonatomic, strong) NSMutableArray<NSMutableDictionary *> *mutableAlbums;
@@ -460,7 +501,7 @@ static NSDictionary *LAAppGroupDiagnostics(void) {
         }
         AVAssetImageGenerator *gen = [AVAssetImageGenerator assetImageGeneratorWithAsset:asset];
         gen.appliesPreferredTrackTransform = YES;
-        gen.maximumSize = CGSizeMake(600, 600);
+        gen.maximumSize = CGSizeMake(800, 800);
         CGImageRef cg = [gen copyCGImageAtTime:CMTimeMakeWithSeconds(MIN(0.5, duration / 2), 600)
                                     actualTime:nil error:nil];
         if (cg) { thumbSource = [UIImage imageWithCGImage:cg]; CGImageRelease(cg); }
@@ -475,8 +516,8 @@ static NSDictionary *LAAppGroupDiagnostics(void) {
 
     NSString *thumbName = @"";
     if (thumbSource) {
-        UIImage *thumb = [self scaledImage:thumbSource maxSide:400];
-        NSData *jpeg = UIImageJPEGRepresentation(thumb, 0.8);
+        UIImage *thumb = [self scaledImage:thumbSource maxSide:LAThumbMaxPixel];
+        NSData *jpeg = UIImageJPEGRepresentation(thumb, 0.85);
         if (jpeg) {
             thumbName = [itemID stringByAppendingPathExtension:@"jpg"];
             [jpeg writeToURL:[self.thumbURL URLByAppendingPathComponent:thumbName] atomically:YES];
@@ -498,11 +539,19 @@ static NSDictionary *LAAppGroupDiagnostics(void) {
 }
 
 - (UIImage *)scaledImage:(UIImage *)image maxSide:(CGFloat)maxSide {
-    CGSize s = image.size;
+    // maxSide is in PIXELS: render at scale 1 so an 800px thumb is
+    // really 800px on disk (the default renderer would multiply by
+    // the screen scale).
+    CGSize s = CGSizeMake(image.size.width * image.scale,
+                          image.size.height * image.scale);
     CGFloat scale = MIN(1.0, maxSide / MAX(s.width, s.height));
-    if (scale >= 1.0) return image;
-    CGSize target = CGSizeMake(round(s.width * scale), round(s.height * scale));
-    UIGraphicsImageRenderer *renderer = [[UIGraphicsImageRenderer alloc] initWithSize:target];
+    CGSize target = CGSizeMake(MAX(1, round(s.width * scale)),
+                               MAX(1, round(s.height * scale)));
+    UIGraphicsImageRendererFormat *format =
+        [UIGraphicsImageRendererFormat preferredFormat];
+    format.scale = 1.0;
+    UIGraphicsImageRenderer *renderer =
+        [[UIGraphicsImageRenderer alloc] initWithSize:target format:format];
     return [renderer imageWithActions:^(UIGraphicsImageRendererContext *ctx) {
         [image drawInRect:CGRectMake(0, 0, target.width, target.height)];
     }];
@@ -521,8 +570,11 @@ static NSDictionary *LAAppGroupDiagnostics(void) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         cache = [[NSCache alloc] init];
-        cache.countLimit = 400;
-        cache.totalCostLimit = 64 * 1024 * 1024; // ~64 MB of decoded thumbs
+        cache.countLimit = 240;
+        // 800px thumbs decode to ~1-2.6 MB each; 96 MB keeps a few
+        // screens of 2-3 column grid resident without pressuring
+        // the viewer (NSCache still evicts under memory pressure).
+        cache.totalCostLimit = 96 * 1024 * 1024;
     });
     return cache;
 }
@@ -568,19 +620,32 @@ static NSDictionary *LAAppGroupDiagnostics(void) {
         return token;
     }
     NSURL *thumbURL = [self thumbURLForItem:item];
-    BOOL thumbExists = thumbURL &&
-        [[NSFileManager defaultManager] fileExistsAtPath:thumbURL.path];
-    NSURL *srcURL = thumbExists ? thumbURL : [self fileURLForItem:item];
+    NSURL *fileURL = [self fileURLForItem:item];
     NSString *key = item[@"id"];
-    // Downsample off the main thread; prepareThumbnailOfSize never
-    // fully decodes a multi-megapixel original into memory.
-    UIImage *src = [UIImage imageWithContentsOfFile:srcURL.path];
-    if (!src) {
-        dispatch_async(dispatch_get_main_queue(), ^{ completion(nil); });
-        return token;
-    }
-    [src prepareThumbnailOfSize:CGSizeMake(200, 200)
-              completionHandler:^(UIImage *thumb) {
+    BOOL isVideo = [item[@"kind"] isEqualToString:@"video"];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        BOOL thumbExists = thumbURL &&
+            [[NSFileManager defaultManager] fileExistsAtPath:thumbURL.path];
+        // Old thumbs (400px, or 200px healed files) are regenerated
+        // from the original once, in the background, the first time
+        // the item scrolls into view; scrolling never blocks on it.
+        BOOL stale = thumbExists &&
+            LAImageMaxPixel(thumbURL) < LAThumbMaxPixel - 1 &&
+            (isVideo || LAImageMaxPixel(fileURL) > LAImageMaxPixel(thumbURL) + 1);
+        UIImage *thumb = nil;
+        if (thumbExists && !stale) {
+            thumb = LADownsampledImage(thumbURL, LAThumbMaxPixel);
+        }
+        if (!thumb && !isVideo) {
+            thumb = LADownsampledImage(fileURL, LAThumbMaxPixel);
+            if (thumb && thumbURL && (!thumbExists || stale)) {
+                NSData *jpeg = UIImageJPEGRepresentation(thumb, 0.85);
+                [jpeg writeToURL:thumbURL atomically:YES];
+            }
+        }
+        if (!thumb && thumbExists) { // video poster fallback
+            thumb = LADownsampledImage(thumbURL, LAThumbMaxPixel);
+        }
         BOOL cancelled;
         @synchronized ([LAStore cancelledThumbLoads]) {
             cancelled = [[LAStore cancelledThumbLoads] containsObject:token];
@@ -589,15 +654,10 @@ static NSDictionary *LAAppGroupDiagnostics(void) {
         if (thumb && key) {
             [[LAStore thumbCache] setObject:thumb forKey:key
                                        cost:[LAStore thumbCost:thumb]];
-            // Heal a missing thumb file so later loads stay cheap.
-            if (!thumbExists && thumbURL) {
-                NSData *jpeg = UIImageJPEGRepresentation(thumb, 0.8);
-                [jpeg writeToURL:thumbURL atomically:YES];
-            }
         }
         if (cancelled) return;
         dispatch_async(dispatch_get_main_queue(), ^{ completion(thumb); });
-    }];
+    });
     return token;
 }
 
