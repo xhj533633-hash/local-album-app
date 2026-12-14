@@ -536,6 +536,8 @@
 @property (nonatomic, assign) BOOL chromeHidden;
 @property (nonatomic, assign) BOOL albumBarVisible;
 @property (nonatomic, strong) UIPanGestureRecognizer *dismissPan;
+@property (nonatomic, strong) UIVisualEffectView *deleteHint;
+@property (nonatomic, strong) UILabel *deleteHintLabel;
 @end
 
 @implementation LAViewerViewController
@@ -628,23 +630,37 @@
     self.dismissPan.delegate = self;
     self.dismissPan.maximumNumberOfTouches = 1;
     [self.view addGestureRecognizer:self.dismissPan];
+
+    // Swipe-up delete hint capsule (top centre, v2.3).
+    self.deleteHint = LAGlassView(18, NO);
+    self.deleteHint.alpha = 0;
+    self.deleteHint.hidden = YES;
+    self.deleteHintLabel = [[UILabel alloc] init];
+    self.deleteHintLabel.text = @"🗑 上滑删除";
+    self.deleteHintLabel.font = [UIFont systemFontOfSize:14
+                                                  weight:UIFontWeightSemibold];
+    self.deleteHintLabel.textColor = [UIColor systemRedColor];
+    self.deleteHintLabel.textAlignment = NSTextAlignmentCenter;
+    [self.deleteHint.contentView addSubview:self.deleteHintLabel];
+    [self.view addSubview:self.deleteHint];
 }
 
 #pragma mark Swipe-down dismiss (4.5.2)
 
 - (BOOL)gestureRecognizerShouldBegin:(UIGestureRecognizer *)gesture {
     if (gesture != self.dismissPan) return YES;
-    if (![LAAppSettings sharedSettings].swipeDownDismiss) return NO;
     LAViewerCell *cell = [self currentCell];
     if (cell && cell.zoomScale > 1.01) return NO; // zoomed: pan the image
     CGPoint v = [self.dismissPan velocityInView:self.view];
-    return v.y > 0 && fabs(v.y) > fabs(v.x) * 1.3;
+    if (fabs(v.y) <= fabs(v.x) * 1.3) return NO; // paging wins
+    if (v.y > 0) return [LAAppSettings sharedSettings].swipeDownDismiss;
+    return v.y < 0; // swipe-up delete (v2.3)
 }
 
 - (void)dismissPanned:(UIPanGestureRecognizer *)pan {
     CGPoint t = [pan translationInView:self.view];
-    CGFloat dy = MAX(0, t.y);
-    CGFloat progress = MIN(dy / 150.0, 1.0);
+    CGFloat dy = t.y; // down = dismiss, up = delete (v2.3)
+    CGFloat progress = MIN(fabs(dy) / 150.0, 1.0);
     if (pan.state == UIGestureRecognizerStateChanged) {
         CGFloat scale = 1.0 - 0.22 * progress; // floor 0.78
         CGAffineTransform transform =
@@ -661,9 +677,26 @@
         CGFloat chrome = (self.chromeHidden ? 0 : 1.0) * MAX(0, 1.0 - progress * 2.8);
         for (UIView *v in [self chromeViews]) v.alpha = chrome;
         self.albumBar.alpha = self.albumBarVisible ? chrome : 0;
+        if (dy < 0) {
+            self.deleteHint.hidden = NO;
+            self.deleteHint.alpha = MIN(1.0, progress * 1.6);
+            BOOL armed = dy < -110;
+            self.deleteHintLabel.text = armed ? @"🗑 松手删除" : @"🗑 上滑删除";
+        } else {
+            self.deleteHint.alpha = 0;
+            self.deleteHint.hidden = YES;
+        }
     } else if (pan.state == UIGestureRecognizerStateEnded ||
                pan.state == UIGestureRecognizerStateCancelled) {
         CGFloat vy = [pan velocityInView:self.view].y;
+        BOOL deleteFinish = pan.state == UIGestureRecognizerStateEnded &&
+                            dy < 0 && (dy < -110 || vy < -650);
+        if (deleteFinish) {
+            [self swipeUpDelete];
+            return;
+        }
+        self.deleteHint.alpha = 0;
+        self.deleteHint.hidden = YES;
         BOOL finish = pan.state == UIGestureRecognizerStateEnded &&
                       (dy > 110 || vy > 650);
         if (finish) {
@@ -685,6 +718,50 @@
             }, nil);
         }
     }
+}
+
+- (void)restoreAfterDrag {
+    self.deleteHint.alpha = 0;
+    self.deleteHint.hidden = YES;
+    LAAnimateSpring(0.4, 0.86, 0.35, ^{
+        self.collection.transform = CGAffineTransformIdentity;
+        self.collection.layer.cornerRadius = 0;
+        self.view.backgroundColor = [self backdropColor];
+        CGFloat chrome = self.chromeHidden ? 0 : 1.0;
+        for (UIView *v in [self chromeViews]) v.alpha = chrome;
+        self.albumBar.alpha = (self.albumBarVisible && !self.chromeHidden) ? chrome : 0;
+    }, nil);
+}
+
+// Swipe-up delete (v2.3): same confirm setting as the trash
+// button. Confirm on: spring back and show the confirm sheet.
+// Confirm off (or already-trashed still confirms permanent):
+// fly the page up and out, then remove and land on the next
+// item (previous if last, close if it was the only one).
+- (void)swipeUpDelete {
+    NSDictionary *item = self.currentItem;
+    if (!item) { [self restoreAfterDrag]; return; }
+    BOOL trashed = [item[@"deletedAt"] doubleValue] > 0;
+    if (trashed || [LAAppSettings sharedSettings].confirmDelete) {
+        [self restoreAfterDrag];
+        [self deleteTapped];
+        return;
+    }
+    self.deleteHint.alpha = 0;
+    self.deleteHint.hidden = YES;
+    [self pauseAllCells];
+    CGFloat h = self.view.bounds.size.height;
+    LAAnimateSpring(0.3, 0.9, 0.4, ^{
+        self.collection.transform =
+            CGAffineTransformMakeTranslation(0, -h * 0.7);
+    }, ^(BOOL done) {
+        self.collection.transform = CGAffineTransformIdentity;
+        self.collection.layer.cornerRadius = 0;
+        self.view.backgroundColor = [self backdropColor];
+        for (UIView *v in [self chromeViews])
+            v.alpha = self.chromeHidden ? 0 : 1;
+        [self deleteTapped]; // confirm off: straight to 最近删除
+    });
 }
 
 // Aspect-fit image rect after the drag transform, in window coords.
@@ -744,6 +821,9 @@
     self.filmStrip.contentInset = UIEdgeInsetsMake(0, filmInset, 0, filmInset);
     self.albumBar.frame = CGRectMake(12, bottomY - filmH - 84, b.size.width - 24, 68);
     self.albumScroll.frame = self.albumBar.bounds;
+    self.deleteHint.frame = CGRectMake((b.size.width - 140) / 2,
+                                       safe.top + 70, 140, 36);
+    self.deleteHintLabel.frame = self.deleteHint.bounds;
     [self layoutBarButtons];
 }
 
