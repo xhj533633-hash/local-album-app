@@ -26,16 +26,16 @@
         [self.contentView addSubview:self.iconView];
         self.nameLabel = [[UILabel alloc] init];
         LALabelDynamic(self.nameLabel, UIFontTextStyleBody);
-        self.nameLabel.textColor = [UIColor labelColor];
+        self.nameLabel.textColor = [UIColor whiteColor];
         self.nameLabel.lineBreakMode = NSLineBreakByTruncatingTail;
         [self.contentView addSubview:self.nameLabel];
         self.detailLabel = [[UILabel alloc] init];
         LALabelDynamic(self.detailLabel, UIFontTextStyleFootnote);
-        self.detailLabel.textColor = [UIColor secondaryLabelColor];
+        self.detailLabel.textColor = [UIColor colorWithWhite:1 alpha:0.55];
         [self.contentView addSubview:self.detailLabel];
         self.countLabel = [[UILabel alloc] init];
         LALabelDynamic(self.countLabel, UIFontTextStyleCallout);
-        self.countLabel.textColor = [UIColor secondaryLabelColor];
+        self.countLabel.textColor = [UIColor colorWithWhite:1 alpha:0.5];
         self.countLabel.textAlignment = NSTextAlignmentRight;
         [self.contentView addSubview:self.countLabel];
     }
@@ -53,13 +53,9 @@
     self.detailLabel.frame = CGRectMake(74, 34, b.size.width - 74 - 104, 20);
     self.detailLabel.hidden = !hasDetail;
     self.contentView.backgroundColor = self.rowSelected
-        ? [UIColor colorWithDynamicProvider:^UIColor *(UITraitCollection *tc) {
-              return tc.userInterfaceStyle == UIUserInterfaceStyleDark
-                  ? [UIColor colorWithWhite:1 alpha:0.12]
-                  : [UIColor colorWithWhite:0 alpha:0.07];
-          }]
+        ? [LAAccentColor() colorWithAlphaComponent:0.22]
         : [UIColor clearColor];
-    self.contentView.layer.cornerRadius = 14;
+    self.contentView.layer.cornerRadius = 12;
     self.contentView.layer.cornerCurve = kCACornerCurveContinuous;
 }
 @end
@@ -74,7 +70,10 @@
 
 - (void)viewDidLoad {
     [super viewDidLoad];
-    self.view.backgroundColor = [UIColor secondarySystemBackgroundColor];
+    // Dark drawer style, orange accent (v1.2); logic unchanged.
+    self.overrideUserInterfaceStyle = UIUserInterfaceStyleDark;
+    self.view.backgroundColor = LADrawerColor();
+    self.view.tintColor = LAAccentColor();
     self.title = self.pickerTitle ?: @"选择相册";
 
     if (self.showCancel) {
@@ -255,7 +254,7 @@
     title.text = self.sections[section][@"title"];
     title.font = LAFontWeighted(UIFontTextStyleHeadline, UIFontWeightSemibold);
     title.adjustsFontForContentSizeCategory = YES;
-    title.textColor = [UIColor secondaryLabelColor];
+    title.textColor = [UIColor colorWithWhite:1 alpha:0.55];
     [header addSubview:title];
     return header;
 }
@@ -274,7 +273,7 @@
 
     if (row[@"scopeType"] || row[@"destination"]) {
         cell.iconView.image = LASymbolImage(row[@"symbol"], 21);
-        cell.iconView.tintColor = [UIColor systemBlueColor];
+        cell.iconView.tintColor = [UIColor colorWithWhite:1 alpha:0.85];
         cell.iconView.contentMode = UIViewContentModeCenter;
         NSString *scopeType = row[@"scopeType"] ?: @"uncategorized";
         NSUInteger n = [[store itemsForScope:@{@"type": scopeType}
@@ -307,7 +306,7 @@
         } else {
             cell.iconView.image = LASymbolImage(priv ? @"lock" : @"folder", 20);
             cell.iconView.tintColor = priv ? [UIColor systemRedColor]
-                                           : [UIColor systemBlueColor];
+                                           : [UIColor colorWithWhite:1 alpha:0.85];
             cell.iconView.contentMode = UIViewContentModeCenter;
         }
     }

@@ -175,7 +175,9 @@
 }
 - (void)viewDidLoad {
     [super viewDidLoad];
-    self.view.backgroundColor = [UIColor systemGroupedBackgroundColor];
+    self.overrideUserInterfaceStyle = UIUserInterfaceStyleDark;
+    self.view.backgroundColor = LADrawerColor();
+    self.view.tintColor = LAAccentColor();
     self.title = @"信息";
     self.navigationItem.rightBarButtonItem =
         [[UIBarButtonItem alloc] initWithTitle:@"完成" style:UIBarButtonItemStyleDone
@@ -266,6 +268,7 @@
 @property (nonatomic, strong) UIVisualEffectView *albumBar;
 @property (nonatomic, strong) UIScrollView *albumScroll;
 @property (nonatomic, strong) UIButton *albumButton;
+@property (nonatomic, strong) UILabel *subtitleLabel;
 @property (nonatomic, strong) UIButton *favButton;
 @property (nonatomic, assign) BOOL chromeHidden;
 @property (nonatomic, assign) BOOL albumBarVisible;
@@ -349,7 +352,7 @@
 #pragma mark Chrome
 
 - (UIButton *)barButton:(NSString *)symbol action:(SEL)action in:(UIView *)parent {
-    UIButton *b = LAIconButton(symbol, [UIColor labelColor]);
+    UIButton *b = LAIconButton(symbol, [UIColor whiteColor]);
     NSDictionary *labels = @{@"chevron.left": @"返回", @"heart": @"收藏",
         @"info.circle": @"信息", @"square.and.arrow.up": @"分享",
         @"folder": @"移动到相册", @"trash": @"删除", @"ellipsis.circle": @"更多"};
@@ -360,7 +363,7 @@
 }
 
 - (void)buildTopBar {
-    self.topBar = LAGlassView(26, NO);
+    self.topBar = LADarkGlassView(26, NO);
     [self.view addSubview:self.topBar];
     UIView *c = self.topBar.contentView;
     [self barButton:@"chevron.left" action:@selector(closeTapped) in:c].tag = 1;
@@ -368,11 +371,16 @@
     self.albumButton = [UIButton buttonWithType:UIButtonTypeSystem];
     self.albumButton.titleLabel.font = LAFontWeighted(UIFontTextStyleSubheadline, UIFontWeightSemibold);
     self.albumButton.titleLabel.adjustsFontForContentSizeCategory = YES;
-    [self.albumButton setTitleColor:[UIColor labelColor] forState:UIControlStateNormal];
+    [self.albumButton setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
     [self.albumButton addTarget:self action:@selector(toggleAlbumBar)
                forControlEvents:UIControlEventTouchUpInside];
     self.albumButton.tag = 2;
     [c addSubview:self.albumButton];
+    self.subtitleLabel = [[UILabel alloc] init];
+    self.subtitleLabel.font = [UIFont systemFontOfSize:11];
+    self.subtitleLabel.textColor = [UIColor colorWithWhite:1 alpha:0.65];
+    self.subtitleLabel.textAlignment = NSTextAlignmentCenter;
+    [c addSubview:self.subtitleLabel];
 
     self.favButton = [self barButton:@"heart" action:@selector(favTapped) in:c];
     self.favButton.tag = 3;
@@ -380,7 +388,7 @@
 }
 
 - (void)buildBottomBar {
-    self.bottomBar = LAGlassView(26, NO);
+    self.bottomBar = LADarkGlassView(26, NO);
     [self.view addSubview:self.bottomBar];
     UIView *c = self.bottomBar.contentView;
     [self barButton:@"square.and.arrow.up" action:@selector(shareTapped) in:c].tag = 11;
@@ -399,7 +407,7 @@
 }
 
 - (void)buildAlbumBar {
-    self.albumBar = LAGlassView(20, NO);
+    self.albumBar = LADarkGlassView(20, NO);
     self.albumBar.alpha = 0;
     self.albumBar.hidden = YES;
     [self.view addSubview:self.albumBar];
@@ -412,7 +420,8 @@
     UIView *top = self.topBar.contentView;
     CGFloat w = self.topBar.bounds.size.width;
     [top viewWithTag:1].frame = CGRectMake(4, 4, 44, 44);
-    self.albumButton.frame = CGRectMake(52, 4, w - 52 - 96, 44);
+    self.albumButton.frame = CGRectMake(52, 0, w - 52 - 96, 32);
+    self.subtitleLabel.frame = CGRectMake(52, 32, w - 52 - 96, 16);
     self.favButton.frame = CGRectMake(w - 92, 4, 44, 44);
     [top viewWithTag:4].frame = CGRectMake(w - 48, 4, 44, 44);
 
@@ -433,10 +442,13 @@
     NSString *title = [NSString stringWithFormat:@"%@  ·  Add To",
                        album[@"name"] ?: @"未分类"];
     [self.albumButton setTitle:title forState:UIControlStateNormal];
+    self.subtitleLabel.text = [NSString stringWithFormat:@"%@  ·  %ld / %lu",
+        LAFormatDate([item[@"createdAt"] doubleValue]),
+        (long)(self.index + 1), (unsigned long)self.items.count];
     BOOL fav = [item[@"favorite"] boolValue];
     [self.favButton setImage:LASymbolImage(fav ? @"heart.fill" : @"heart", 20)
                     forState:UIControlStateNormal];
-    self.favButton.tintColor = fav ? [UIColor systemRedColor] : [UIColor labelColor];
+    self.favButton.tintColor = fav ? [UIColor systemRedColor] : [UIColor whiteColor];
     if (self.albumBarVisible) [self rebuildAlbumBar];
 }
 
@@ -491,8 +503,8 @@
     for (NSDictionary *album in albums) {
         UIButton *chip = [UIButton buttonWithType:UIButtonTypeCustom];
         BOOL current = [album[@"id"] isEqualToString:currentAlbumID];
-        chip.backgroundColor = current ? [UIColor systemBlueColor]
-                                       : [UIColor tertiarySystemFillColor];
+        chip.backgroundColor = current ? LAAccentColor()
+                                       : [UIColor colorWithWhite:1 alpha:0.14];
         chip.layer.cornerRadius = 14;
         chip.layer.cornerCurve = kCACornerCurveContinuous;
         chip.clipsToBounds = YES;
@@ -504,14 +516,25 @@
         NSDictionary *coverItem = [store coverItemForAlbumID:album[@"id"]];
         cover.image = coverItem ? [store thumbnailForItem:coverItem]
                                 : LASymbolImage([album[@"id"] length] ? @"folder" : @"rectangle.stack.badge.minus", 18);
-        cover.tintColor = current ? [UIColor whiteColor] : [UIColor systemBlueColor];
+        cover.tintColor = [UIColor whiteColor];
         [chip addSubview:cover];
+        if ([album[@"private"] boolValue]) {
+            UIImageView *lock = [[UIImageView alloc]
+                initWithImage:LASymbolImage(@"lock.fill", 11)];
+            lock.tintColor = [UIColor systemRedColor];
+            lock.frame = CGRectMake(30, 32, 14, 14);
+            lock.layer.shadowColor = [UIColor blackColor].CGColor;
+            lock.layer.shadowOpacity = 0.5;
+            lock.layer.shadowRadius = 2;
+            lock.layer.shadowOffset = CGSizeZero;
+            [chip addSubview:lock];
+        }
 
         UILabel *label = [[UILabel alloc] initWithFrame:CGRectMake(48, 8, 92, 36)];
         label.text = album[@"name"];
         label.font = LAFontWeighted(UIFontTextStyleFootnote, UIFontWeightMedium);
         label.adjustsFontForContentSizeCategory = YES;
-        label.textColor = current ? [UIColor whiteColor] : [UIColor labelColor];
+        label.textColor = [UIColor whiteColor];
         label.numberOfLines = 2;
         [chip addSubview:label];
 
