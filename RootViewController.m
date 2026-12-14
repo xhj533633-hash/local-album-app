@@ -1016,18 +1016,8 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     self.importGlass = [self glassCircleButton:@"tray"
                                         action:nil label:@"导入"];
     UIButton *add = self.importGlass.contentView.subviews.firstObject;
-    add.showsMenuAsPrimaryAction = YES;
-    __weak typeof(self) weakSelf = self;
-    add.menu = [UIMenu menuWithTitle:@"导入到本地图库" children:@[
-        [UIAction actionWithTitle:@"从系统相册导入" image:LASymbolImage(@"photo.on.rectangle", 18)
-                       identifier:nil handler:^(UIAction *a) { [weakSelf importFromPhotos]; }],
-        [UIAction actionWithTitle:@"从文件导入" image:LASymbolImage(@"folder", 18)
-                       identifier:nil handler:^(UIAction *a) { [weakSelf importFromFiles]; }],
-        [UIAction actionWithTitle:@"拍照存入" image:LASymbolImage(@"camera", 18)
-                       identifier:nil handler:^(UIAction *a) { [weakSelf importFromCamera]; }],
-        [UIAction actionWithTitle:@"粘贴剪贴板图片" image:LASymbolImage(@"doc.on.clipboard", 18)
-                       identifier:nil handler:^(UIAction *a) { [weakSelf importFromClipboard]; }],
-    ]];
+    [add addTarget:self action:@selector(importTapped:)
+  forControlEvents:UIControlEventTouchUpInside];
 
     self.selectGlass = [self glassCircleButton:@"checkmark.circle"
                                         action:@selector(selectTapped)
@@ -1045,6 +1035,19 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     [self.searchBarGlass.contentView addSubview:self.searchBar];
 }
 
+- (void)importTapped:(UIButton *)sender {
+    __weak typeof(self) weakSelf = self;
+    LAPresentAnchoredMenu(sender, self, @[
+        @{@"title": @"从系统相册导入", @"icon": @"photo.on.rectangle",
+          @"handler": ^{ [weakSelf importFromPhotos]; }},
+        @{@"title": @"从文件导入", @"icon": @"folder",
+          @"handler": ^{ [weakSelf importFromFiles]; }},
+        @{@"title": @"拍照存入", @"icon": @"camera",
+          @"handler": ^{ [weakSelf importFromCamera]; }},
+        @{@"title": @"粘贴剪贴板图片", @"icon": @"doc.on.clipboard",
+          @"handler": ^{ [weakSelf importFromClipboard]; }},
+    ]);
+}
 - (NSString *)scopeTitle {
     NSString *type = self.scope[@"type"];
     if ([type isEqualToString:@"uncategorized"]) return @"未分类";
@@ -2121,7 +2124,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     } else if ([key isEqualToString:@"paste"]) {
         [self importFromClipboard];
     } else if ([key isEqualToString:@"newAlbum"]) {
-        [self sidebarPlusTapped];
+        [self createAlbumFlow];
     } else if ([key isEqualToString:@"settings"]) {
         [self settingsTapped];
     } else if ([key hasPrefix:@"album"]) {
@@ -2433,17 +2436,9 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     UIButton *more = LAIconButtonSized(@"ellipsis", [UIColor labelColor], 18);
     LAIconButtonSetLabel(more, @"更多");
     more.tag = 37;
-    more.showsMenuAsPrimaryAction = YES;
     ((LAFeedbackButton *)more).hitSlop = 4;
-    __weak typeof(self) weakSelf = self;
-    more.menu = [UIMenu menuWithChildren:@[
-        [UIAction actionWithTitle:@"新建相册" image:LASymbolImage(@"folder.badge.plus", 18)
-                       identifier:nil handler:^(UIAction *a) { [weakSelf sidebarPlusTapped]; }],
-        [UIAction actionWithTitle:@"锁定/解锁私密相册" image:LASymbolImage(@"lock.fill", 18)
-                       identifier:nil handler:^(UIAction *a) { [weakSelf lockButtonTapped]; }],
-        [UIAction actionWithTitle:@"设置" image:LASymbolImage(@"gearshape", 18)
-                       identifier:nil handler:^(UIAction *a) { [weakSelf settingsTapped]; }],
-    ]];
+    [more addTarget:self action:@selector(sidebarMoreTapped:)
+   forControlEvents:UIControlEventTouchUpInside];
     [capsule.contentView addSubview:more];
     UIButton *plus = LAIconButtonSized(@"plus", [UIColor labelColor], 18);
     LAIconButtonSetLabel(plus, @"新建");
@@ -2751,8 +2746,9 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     // an oversized square and left a square ring (v2.2).
     dots.frame = CGRectMake(w - 84, 11, 22, 22);
     ((LAFeedbackButton *)dots).hitSlop = 11;
-    dots.showsMenuAsPrimaryAction = YES;
-    dots.menu = [self menuForSectionKey:sec[@"key"]];
+    dots.tag = 2000 + section;
+    [dots addTarget:self action:@selector(sectionDotsTapped:)
+   forControlEvents:UIControlEventTouchUpInside];
     [header addSubview:dots];
 
     if ([sec[@"key"] isEqualToString:@"private"]) {
@@ -2806,28 +2802,42 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     else
         apply();
 }
-- (UIMenu *)menuForSectionKey:(NSString *)key {
+- (void)sectionDotsTapped:(UIButton *)sender {
+    NSInteger section = sender.tag - 2000;
+    if (section < 0 || section >= (NSInteger)self.sidebarSections.count) return;
+    NSString *key = self.sidebarSections[section][@"key"];
     __weak typeof(self) weakSelf = self;
-    NSMutableArray *actions = [NSMutableArray array];
+    NSArray *items;
     if ([key isEqualToString:@"private"]) {
         BOOL locked = self.unlockMode == LAUnlockLocked;
-        [actions addObject:[UIAction actionWithTitle:locked ? @"解锁私密相册" : @"锁定私密相册"
-            image:LASymbolImage(locked ? @"lock.open.fill" : @"lock.fill", 18)
-            identifier:nil handler:^(UIAction *a) { [weakSelf lockButtonTapped]; }]];
-        [actions addObject:[UIAction actionWithTitle:@"新建私密相册"
-            image:LASymbolImage(@"lock.rectangle.stack", 18)
-            identifier:nil handler:^(UIAction *a) { [weakSelf createPrivateAlbumFlow]; }]];
+        items = @[
+            @{@"title": locked ? @"解锁私密相册" : @"锁定私密相册",
+              @"icon": locked ? @"lock.open.fill" : @"lock.fill",
+              @"handler": ^{ [weakSelf lockButtonTapped]; }},
+            @{@"title": @"新建私密相册", @"icon": @"lock.rectangle.stack",
+              @"handler": ^{ [weakSelf createPrivateAlbumFlow]; }},
+        ];
     } else {
-        [actions addObject:[UIAction actionWithTitle:@"新建相册"
-            image:LASymbolImage(@"folder.badge.plus", 18)
-            identifier:nil handler:^(UIAction *a) { [weakSelf sidebarPlusTapped]; }]];
-        [actions addObject:[UIAction actionWithTitle:@"新建文件夹"
-            image:LASymbolImage(@"folder", 18)
-            identifier:nil handler:^(UIAction *a) { [weakSelf sidebarPlusTapped]; }]];
+        items = @[
+            @{@"title": @"新建相册", @"icon": @"folder.badge.plus",
+              @"handler": ^{ [weakSelf createAlbumFlow]; }},
+            @{@"title": @"新建文件夹", @"icon": @"folder",
+              @"handler": ^{ [weakSelf createFolderFlow]; }},
+        ];
     }
-    return [UIMenu menuWithChildren:actions];
+    LAPresentAnchoredMenu(sender, self, items);
 }
-
+- (void)sidebarMoreTapped:(UIButton *)sender {
+    __weak typeof(self) weakSelf = self;
+    LAPresentAnchoredMenu(sender, self, @[
+        @{@"title": @"新建相册", @"icon": @"folder.badge.plus",
+          @"handler": ^{ [weakSelf createAlbumFlow]; }},
+        @{@"title": @"锁定/解锁私密相册", @"icon": @"lock.fill",
+          @"handler": ^{ [weakSelf lockButtonTapped]; }},
+        @{@"title": @"设置", @"icon": @"gearshape",
+          @"handler": ^{ [weakSelf settingsTapped]; }},
+    ]);
+}
 - (UITableViewCell *)tableView:(UITableView *)tableView
          cellForRowAtIndexPath:(NSIndexPath *)indexPath {
     LASidebarCell *cell = [tableView dequeueReusableCellWithIdentifier:@"side"
@@ -2984,6 +2994,27 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     [self presentViewController:alert animated:YES completion:nil];
 }
 
+// Direct create flows: a menu item that already names the type
+// goes straight to the name prompt, never a second type picker
+// (v2.3). sidebarPlusTapped (the + button, no type chosen yet)
+// is the only place the type sheet still appears.
+- (void)createAlbumFlow {
+    __weak typeof(self) weakSelf = self;
+    [self promptNameWithTitle:@"新建相册" placeholder:@"相册名称" initial:nil
+                   completion:^(NSString *name) {
+        NSString *albumID = [[LAStore sharedStore] createAlbumWithName:name
+                                                               private:NO space:@"real"
+                                                              folderID:nil];
+        [weakSelf switchToScope:@{@"type": @"album", @"albumId": albumID}];
+        [weakSelf closeSidebar];
+    }];
+}
+- (void)createFolderFlow {
+    [self promptNameWithTitle:@"新建文件夹" placeholder:@"文件夹名称" initial:nil
+                   completion:^(NSString *name) {
+        [[LAStore sharedStore] createFolderWithName:name private:NO space:@"real"];
+    }];
+}
 - (void)sidebarPlusTapped {
     UIAlertController *sheet = [UIAlertController alertControllerWithTitle:@"新建"
                                                                    message:nil
@@ -2991,21 +3022,11 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     __weak typeof(self) weakSelf = self;
     [sheet addAction:[UIAlertAction actionWithTitle:@"新建相册" style:UIAlertActionStyleDefault
                                             handler:^(UIAlertAction *a) {
-        [weakSelf promptNameWithTitle:@"新建相册" placeholder:@"相册名称" initial:nil
-                           completion:^(NSString *name) {
-            NSString *albumID = [[LAStore sharedStore] createAlbumWithName:name
-                                                                   private:NO space:@"real"
-                                                                  folderID:nil];
-            [weakSelf switchToScope:@{@"type": @"album", @"albumId": albumID}];
-            [weakSelf closeSidebar];
-        }];
+        [weakSelf createAlbumFlow];
     }]];
     [sheet addAction:[UIAlertAction actionWithTitle:@"新建文件夹" style:UIAlertActionStyleDefault
                                             handler:^(UIAlertAction *a) {
-        [weakSelf promptNameWithTitle:@"新建文件夹" placeholder:@"文件夹名称" initial:nil
-                           completion:^(NSString *name) {
-            [[LAStore sharedStore] createFolderWithName:name private:NO space:@"real"];
-        }];
+        [weakSelf createFolderFlow];
     }]];
     [sheet addAction:[UIAlertAction actionWithTitle:@"新建私密相册" style:UIAlertActionStyleDefault
                                             handler:^(UIAlertAction *a) {

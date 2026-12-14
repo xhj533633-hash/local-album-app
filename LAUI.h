@@ -50,6 +50,17 @@ void LAAnimateMenuOut(UIView *view, CGPoint anchorInSuperview,
 // interactive sheet transition instead of a custom pop.
 void LAConfigureSheet(UIViewController *vc);
 
+// Small anchored menu via system popover (official animation,
+// positioning controlled): card sits adjacent to the trigger
+// button (below it, or above near the screen bottom) and never
+// covers the button itself — UIMenu morphs out of the button and
+// covers it (v2.3 user report). Items: dictionaries with
+// title (NSString), icon (SF symbol, optional), destructive /
+// checked (NSNumber, optional), handler (void block).
+void LAPresentAnchoredMenu(UIButton *button,
+                           UIViewController *presenter,
+                           NSArray<NSDictionary *> *items);
+
 // Short toast pinned above the bottom bar.
 void LAShowToast(UIView *host, NSString *text);
 

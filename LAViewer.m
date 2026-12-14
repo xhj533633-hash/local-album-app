@@ -830,54 +830,41 @@
     self.slidersButton = [self barButton:@"slider.horizontal.3" action:nil
                                       in:slidersGlass.contentView];
     self.slidersButton.frame = CGRectMake(0, 0, 48, 48);
-    self.slidersButton.showsMenuAsPrimaryAction = YES;
+    [self.slidersButton addTarget:self action:@selector(slidersTapped:)
+                 forControlEvents:UIControlEventTouchUpInside];
     [self.topBar addSubview:slidersGlass];
-    [self rebuildSlidersMenu];
 }
 
 // Sliders = viewer options entry: real LAAppSettings toggles,
 // applied live; checkmarks rebuilt on every chrome refresh.
-- (void)rebuildSlidersMenu {
-    if (!self.slidersButton) return;
+- (void)slidersTapped:(UIButton *)sender {
     LAAppSettings *set = [LAAppSettings sharedSettings];
     __weak typeof(self) weakSelf = self;
-    NSMutableArray *film = [NSMutableArray array];
+    NSMutableArray *items = [NSMutableArray array];
     NSArray *names = @[@"胶片条：小", @"胶片条：中", @"胶片条：大"];
     for (NSInteger i = 0; i < 3; i++) {
-        UIAction *a = [UIAction actionWithTitle:names[i] image:nil identifier:nil
-            handler:^(UIAction *act) {
+        [items addObject:@{@"title": names[i],
+            @"checked": @(set.filmstripSize == i),
+            @"handler": ^{
                 [LAAppSettings sharedSettings].filmstripSize = i;
                 [weakSelf.view setNeedsLayout];
-                [weakSelf rebuildSlidersMenu];
-            }];
-        a.state = set.filmstripSize == i ? UIMenuElementStateOn
-                                         : UIMenuElementStateOff;
-        [film addObject:a];
+            }}];
     }
-    UIAction *(^toggle)(NSString *, BOOL, void (^)(BOOL)) =
-        ^UIAction *(NSString *title, BOOL on, void (^apply)(BOOL)) {
-            UIAction *a = [UIAction actionWithTitle:title image:nil identifier:nil
-                handler:^(UIAction *act) {
-                    apply(!on);
-                    [weakSelf rebuildSlidersMenu];
-                    [weakSelf refreshChrome];
-                }];
-            a.state = on ? UIMenuElementStateOn : UIMenuElementStateOff;
-            return a;
+    void (^addToggle)(NSString *, BOOL, void (^)(BOOL)) =
+        ^(NSString *title, BOOL on, void (^apply)(BOOL)) {
+            [items addObject:@{@"title": title, @"checked": @(on),
+                @"handler": ^{ apply(!on); [weakSelf refreshChrome]; }}];
         };
-    self.slidersButton.menu = [UIMenu menuWithTitle:@"查看器选项" children:@[
-        [UIMenu menuWithTitle:@"胶片条尺寸" children:film],
-        toggle(@"下滑关闭", set.swipeDownDismiss,
-               ^(BOOL v) { [LAAppSettings sharedSettings].swipeDownDismiss = v; }),
-        toggle(@"双击放大", set.doubleTapZoom,
-               ^(BOOL v) { [LAAppSettings sharedSettings].doubleTapZoom = v; }),
-        toggle(@"显示「添加到」", set.showAlbumBadge,
-               ^(BOOL v) { [LAAppSettings sharedSettings].showAlbumBadge = v; }),
-        toggle(@"打开默认沉浸", set.defaultImmersive,
-               ^(BOOL v) { [LAAppSettings sharedSettings].defaultImmersive = v; }),
-    ]];
+    addToggle(@"下滑关闭", set.swipeDownDismiss,
+              ^(BOOL v) { [LAAppSettings sharedSettings].swipeDownDismiss = v; });
+    addToggle(@"双击放大", set.doubleTapZoom,
+              ^(BOOL v) { [LAAppSettings sharedSettings].doubleTapZoom = v; });
+    addToggle(@"显示「添加到」", set.showAlbumBadge,
+              ^(BOOL v) { [LAAppSettings sharedSettings].showAlbumBadge = v; });
+    addToggle(@"打开默认沉浸", set.defaultImmersive,
+              ^(BOOL v) { [LAAppSettings sharedSettings].defaultImmersive = v; });
+    LAPresentAnchoredMenu(sender, self, items);
 }
-
 - (void)buildBadges {
     // Second row (figure 1): left LIVE capsule (Live only; video
     // shows duration, GIF shows GIF), right 添加到⌄ capsule opening
@@ -960,18 +947,8 @@
                                   in:moreGlass.contentView];
     more.frame = CGRectMake(0, 0, 48, 48);
     LAIconButtonSetLabel(more, @"更多");
-    more.showsMenuAsPrimaryAction = YES;
-    __weak typeof(self) weakSelf = self;
-    more.menu = [UIMenu menuWithChildren:@[
-        [UIAction actionWithTitle:@"存回系统相册" image:[UIImage systemImageNamed:@"photo.badge.plus"]
-                       identifier:nil handler:^(UIAction *a) { [weakSelf saveToPhotos]; }],
-        [UIAction actionWithTitle:@"移动到相册" image:[UIImage systemImageNamed:@"folder"]
-                       identifier:nil handler:^(UIAction *a) { [weakSelf moveTapped]; }],
-        [UIAction actionWithTitle:@"编辑备注" image:[UIImage systemImageNamed:@"note.text"]
-                       identifier:nil handler:^(UIAction *a) { [weakSelf infoTapped]; }],
-        [UIAction actionWithTitle:@"信息" image:[UIImage systemImageNamed:@"info.circle"]
-                       identifier:nil handler:^(UIAction *a) { [weakSelf infoTapped]; }],
-    ]];
+    [more addTarget:self action:@selector(moreTapped:)
+   forControlEvents:UIControlEventTouchUpInside];
     [capsule.contentView addSubview:moreGlass];
 
     UIVisualEffectView *del = [self glassCircle:@"trash"
@@ -981,6 +958,19 @@
     [self.bottomBar addSubview:del];
 }
 
+- (void)moreTapped:(UIButton *)sender {
+    __weak typeof(self) weakSelf = self;
+    LAPresentAnchoredMenu(sender, self, @[
+        @{@"title": @"存回系统相册", @"icon": @"photo.badge.plus",
+          @"handler": ^{ [weakSelf saveToPhotos]; }},
+        @{@"title": @"移动到相册", @"icon": @"folder",
+          @"handler": ^{ [weakSelf moveTapped]; }},
+        @{@"title": @"编辑备注", @"icon": @"note.text",
+          @"handler": ^{ [weakSelf infoTapped]; }},
+        @{@"title": @"信息", @"icon": @"info.circle",
+          @"handler": ^{ [weakSelf infoTapped]; }},
+    ]);
+}
 - (void)buildAlbumBar {
     self.albumBar = LAGlassView(20, NO);
     self.albumBar.alpha = 0;
@@ -1089,7 +1079,6 @@
     [self.favButton setImage:LASymbolImage(fav ? @"heart.fill" : @"heart", 20)
                     forState:UIControlStateNormal];
     self.favButton.tintColor = fav ? [UIColor systemRedColor] : [UIColor labelColor];
-    [self rebuildSlidersMenu];
     if (self.albumBarVisible) [self rebuildAlbumBar];
     [self syncFilmStrip];
 }
