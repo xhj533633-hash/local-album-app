@@ -471,18 +471,21 @@
 - (void)dismissPanned:(UIPanGestureRecognizer *)pan {
     CGPoint t = [pan translationInView:self.view];
     CGFloat dy = MAX(0, t.y);
-    CGFloat progress = MIN(dy / 140.0, 1.0);
+    CGFloat progress = MIN(dy / 150.0, 1.0);
     if (pan.state == UIGestureRecognizerStateChanged) {
-        CGFloat scale = 1.0 - 0.25 * progress; // floor 0.75
+        CGFloat scale = 1.0 - 0.22 * progress; // floor 0.78
         CGAffineTransform transform =
             CGAffineTransformScale(CGAffineTransformMakeTranslation(t.x * 0.4, dy),
                                    scale, scale);
         self.collection.transform = transform;
+        self.collection.layer.cornerRadius = 20 * progress;
+        self.collection.layer.cornerCurve = kCACornerCurveContinuous;
+        self.collection.clipsToBounds = YES;
         CGFloat baseWhite = self.chromeHidden ? 0
             : (self.traitCollection.userInterfaceStyle == UIUserInterfaceStyleDark ? 0 : 1);
         self.view.backgroundColor =
             [UIColor colorWithWhite:baseWhite alpha:1.0 - 0.75 * progress];
-        CGFloat chrome = (self.chromeHidden ? 0 : 1.0) * (1.0 - progress);
+        CGFloat chrome = (self.chromeHidden ? 0 : 1.0) * MAX(0, 1.0 - progress * 2.8);
         for (UIView *v in [self chromeViews]) v.alpha = chrome;
         self.albumBar.alpha = self.albumBarVisible ? chrome : 0;
     } else if (pan.state == UIGestureRecognizerStateEnded ||
@@ -495,14 +498,16 @@
             self.dismissStartRect = [self draggedImageRectWithTranslation:t
                                                                  progress:progress];
             self.dismissBackdropAlpha = 1.0 - 0.75 * progress;
+            self.dismissCornerRadius = 20 * progress;
             [self pauseAllCells];
             [self dismissViewControllerAnimated:YES completion:nil];
         } else {
-            [UIView animateWithDuration:0.32 delay:0
-                 usingSpringWithDamping:0.86 initialSpringVelocity:0
+            [UIView animateWithDuration:0.28 delay:0
+                 usingSpringWithDamping:0.85 initialSpringVelocity:0.35
                                 options:UIViewAnimationOptionAllowUserInteraction
                              animations:^{
                 self.collection.transform = CGAffineTransformIdentity;
+                self.collection.layer.cornerRadius = 0;
                 self.view.backgroundColor = [self backdropColor];
                 CGFloat chrome = self.chromeHidden ? 0 : 1.0;
                 for (UIView *v in [self chromeViews]) v.alpha = chrome;
@@ -523,7 +528,7 @@
     CGRect fit = CGRectMake((bounds.size.width - size.width) / 2,
                             (bounds.size.height - size.height) / 2,
                             size.width, size.height);
-    CGFloat dragScale = 1.0 - 0.25 * progress;
+    CGFloat dragScale = 1.0 - 0.22 * progress;
     CGPoint collCenter = CGPointMake(CGRectGetMidX(bounds), CGRectGetMidY(bounds));
     CGPoint center = CGPointMake(
         collCenter.x + (CGRectGetMidX(fit) - collCenter.x) * dragScale + t.x * 0.4,
@@ -574,6 +579,8 @@
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
     self.collection.transform = CGAffineTransformIdentity;
+    self.collection.layer.cornerRadius = 0;
+    self.dismissCornerRadius = 0;
     // Settings 查看器·打开默认沉浸： straight to black, HUD hidden.
     _chromeHidden = [LAAppSettings sharedSettings].defaultImmersive;
     self.view.backgroundColor = [self backdropColor];
@@ -789,13 +796,21 @@
         [self.filmStrip reloadData];
         [self.filmStrip layoutIfNeeded];
     } else {
-        for (UICollectionViewCell *cell in self.filmStrip.visibleCells) {
-            NSIndexPath *path = [self.filmStrip indexPathForCell:cell];
-            if (path && [cell isKindOfClass:[LAFilmCell class]]) {
-                [(LAFilmCell *)cell configureWithItem:self.items[path.item]
-                                              current:path.item == self.index];
+        // Animate the current-item emphasis (scale/alpha) instead
+        // of hard-cutting it; scroll-to-centre below is animated.
+        [UIView animateWithDuration:0.25 delay:0
+             usingSpringWithDamping:0.86 initialSpringVelocity:0.2
+                            options:UIViewAnimationOptionAllowUserInteraction |
+                                    UIViewAnimationOptionBeginFromCurrentState
+                         animations:^{
+            for (UICollectionViewCell *cell in self.filmStrip.visibleCells) {
+                NSIndexPath *path = [self.filmStrip indexPathForCell:cell];
+                if (path && [cell isKindOfClass:[LAFilmCell class]]) {
+                    [(LAFilmCell *)cell configureWithItem:self.items[path.item]
+                                                  current:path.item == self.index];
+                }
             }
-        }
+        } completion:nil];
     }
     if (self.items.count && self.filmStrip.bounds.size.width > 0) {
         [self.filmStrip scrollToItemAtIndexPath:
@@ -809,9 +824,25 @@
 - (void)setChromeHidden:(BOOL)hidden {
     _chromeHidden = hidden;
     [self setNeedsStatusBarAppearanceUpdate];
-    [UIView animateWithDuration:0.25 animations:^{
+    // Alpha + 6pt drift (top up, bottom down), never a hard cut.
+    NSArray<UIView *> *topViews = @[self.topBar, self.videoBadge, self.albumBadge];
+    NSArray<UIView *> *bottomViews = @[self.bottomBar, self.filmStrip, self.albumBar];
+    [UIView animateWithDuration:0.2 delay:0
+                        options:UIViewAnimationOptionCurveEaseInOut |
+                                UIViewAnimationOptionAllowUserInteraction
+                     animations:^{
         self.view.backgroundColor = [self backdropColor];
-        for (UIView *v in [self chromeViews]) v.alpha = hidden ? 0 : 1;
+        for (UIView *v in topViews) {
+            v.alpha = hidden ? 0 : 1;
+            v.transform = hidden ? CGAffineTransformMakeTranslation(0, -6)
+                                 : CGAffineTransformIdentity;
+        }
+        for (UIView *v in bottomViews) {
+            v.transform = hidden ? CGAffineTransformMakeTranslation(0, 6)
+                                 : CGAffineTransformIdentity;
+        }
+        self.bottomBar.alpha = hidden ? 0 : 1;
+        self.filmStrip.alpha = hidden ? 0 : 1;
         self.albumBar.alpha = (!hidden && self.albumBarVisible) ? 1 : 0;
     } completion:^(BOOL done) {
         self.videoBadge.hidden = hidden ||
@@ -1178,11 +1209,11 @@ static CGRect LAAspectFitRect(CGSize imageSize, CGRect bounds) {
 
 - (NSTimeInterval)transitionDuration:(id<UIViewControllerContextTransitioning>)ctx {
     if (UIAccessibilityIsReduceMotionEnabled()) return 0.25;
-    if (self.presenting) return 0.28;
+    if (self.presenting) return 0.30;
     LAViewerViewController *viewer =
         (LAViewerViewController *)[ctx viewControllerForKey:UITransitionContextFromViewControllerKey];
     // Button close fades the HUD first (0.12s); swipe-down already did.
-    return CGRectIsEmpty(viewer.dismissStartRect) ? 0.40 : 0.25;
+    return CGRectIsEmpty(viewer.dismissStartRect) ? 0.36 : 0.24;
 }
 
 - (void)animateTransition:(id<UIViewControllerContextTransitioning>)ctx {
@@ -1213,6 +1244,7 @@ static CGRect LAAspectFitRect(CGSize imageSize, CGRect bounds) {
     UIImageView *flyer = [[UIImageView alloc] initWithImage:image];
     flyer.contentMode = UIViewContentModeScaleAspectFill;
     flyer.clipsToBounds = YES;
+    flyer.layer.cornerCurve = kCACornerCurveContinuous;
 
     if (self.presenting) {
         toVC.view.frame = [ctx finalFrameForViewController:toVC];
@@ -1221,18 +1253,31 @@ static CGRect LAAspectFitRect(CGSize imageSize, CGRect bounds) {
         backdrop.alpha = 0;
         [container addSubview:backdrop];
         flyer.frame = cellInContainer;
+        flyer.layer.cornerRadius = 8; // grid cell radius -> 0
         [container addSubview:flyer];
         if (itemID && self.owner.willFlyForItemID) self.owner.willFlyForItemID(itemID);
-        [UIView animateWithDuration:0.28 delay:0
-             usingSpringWithDamping:0.88 initialSpringVelocity:0.3
-                            options:UIViewAnimationOptionAllowUserInteraction
+        [UIView animateWithDuration:0.30 delay:0
+             usingSpringWithDamping:0.88 initialSpringVelocity:0.25
+                            options:UIViewAnimationOptionAllowUserInteraction |
+                                    UIViewAnimationOptionCurveEaseOut
                          animations:^{
             flyer.frame = fitRect;
+            flyer.layer.cornerRadius = 0;
             backdrop.alpha = 1;
         } completion:^(BOOL done) {
             [flyer removeFromSuperview];
             [backdrop removeFromSuperview];
             [viewer setContentHiddenForTransition:NO];
+            // HUD floats in instead of popping.
+            if (!viewer.immersive) {
+                for (UIView *v in [viewer chromeViews]) v.alpha = 0;
+                [UIView animateWithDuration:0.2 delay:0
+                                    options:UIViewAnimationOptionCurveEaseOut |
+                                            UIViewAnimationOptionAllowUserInteraction
+                                 animations:^{
+                    for (UIView *v in [viewer chromeViews]) v.alpha = 1;
+                } completion:nil];
+            }
             if (itemID && self.owner.didFinishForItemID) {
                 self.owner.didFinishForItemID(itemID);
             }
@@ -1261,15 +1306,18 @@ static CGRect LAAspectFitRect(CGSize imageSize, CGRect bounds) {
             ? viewer.dismissBackdropAlpha : 1;
         [container addSubview:backdrop];
         flyer.frame = startRect;
+        flyer.layer.cornerRadius = fromPan ? viewer.dismissCornerRadius : 0;
         [container addSubview:flyer];
         if (itemID && self.owner.willFlyForItemID) self.owner.willFlyForItemID(itemID);
         void (^flyBack)(void) = ^{
             fromVC.view.alpha = 0;
-            [UIView animateWithDuration:fromPan ? 0.25 : 0.28 delay:0
-                 usingSpringWithDamping:0.88 initialSpringVelocity:0.3
-                                options:UIViewAnimationOptionAllowUserInteraction
+            [UIView animateWithDuration:0.24 delay:0
+                 usingSpringWithDamping:0.90 initialSpringVelocity:0.2
+                                options:UIViewAnimationOptionAllowUserInteraction |
+                                        UIViewAnimationOptionCurveEaseInOut
                              animations:^{
                 flyer.frame = cellInContainer;
+                flyer.layer.cornerRadius = 8; // back to grid radius
                 backdrop.alpha = 0;
             } completion:^(BOOL done) {
                 // Safety teardown on every path: no snapshot or

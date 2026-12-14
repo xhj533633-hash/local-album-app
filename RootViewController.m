@@ -712,11 +712,11 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     [super layoutSubviews];
     CGRect b = self.contentView.bounds;
     CGFloat x = 16 + (self.indentRow ? 20 : 0);
-    self.iconView.frame = CGRectMake(x, (b.size.height - 38) / 2, 38, 38);
+    self.iconView.frame = CGRectMake(x, (b.size.height - 36) / 2, 36, 36);
     self.chevView.frame = CGRectMake(b.size.width - 34, (b.size.height - 24) / 2, 24, 24);
     self.countLabel.frame = CGRectMake(b.size.width - 110, 0, 76, b.size.height);
-    self.nameLabel.frame = CGRectMake(x + 54, 0,
-                                      b.size.width - (x + 54) - 118, b.size.height);
+    self.nameLabel.frame = CGRectMake(x + 48, 0,
+                                      b.size.width - (x + 48) - 118, b.size.height);
     if (self.rowSelected) {
         self.contentView.backgroundColor =
             [UIColor colorWithDynamicProvider:^UIColor *(UITraitCollection *tc) {
@@ -911,8 +911,8 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     self.selectGlass.frame = CGRectMake(b.size.width - 64, topY, 48, 48);
 
     CGFloat bottomY = b.size.height - safe.bottom - 12 - 56;
-    self.moreGlass.frame = CGRectMake(16, bottomY, 56, 56);
-    self.searchGlass.frame = CGRectMake(b.size.width - 72, bottomY, 56, 56);
+    self.moreGlass.frame = CGRectMake(16, bottomY + 8, 48, 48);
+    self.searchGlass.frame = CGRectMake(b.size.width - 64, bottomY + 8, 48, 48);
     CGFloat barW = MIN(340.0, b.size.width - 32);
     self.selectBar.frame = CGRectMake((b.size.width - barW) / 2, bottomY, barW, 56);
     [self layoutSelectBar];
@@ -923,13 +923,18 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 
     // Floating glass sidebar panel: margins on every side, grid
     // visible (lightly dimmed) around it.
-    CGFloat sideW = MIN(320.0, b.size.width * 0.72);
+    CGFloat sideW = b.size.width * 0.65;
     CGFloat panelY = safe.top + 6;
     CGFloat panelH = b.size.height - panelY - safe.bottom - 12;
     CGFloat sideX = 8 - (sideW + 40) * (1.0 - self.sidebarProgress);
     self.sidebar.frame = CGRectMake(sideX, panelY, sideW, panelH);
     self.dimView.frame = b;
     self.dimView.alpha = MAX(0, MIN(1, self.sidebarProgress));
+    // Background grid micro-scales to 0.985 as the drawer opens
+    // (spatial depth; the grid is never pushed off-screen).
+    CGFloat bgP = MAX(0, MIN(1, self.sidebarProgress));
+    CGFloat bgScale = 1.0 - 0.015 * bgP;
+    self.collection.transform = CGAffineTransformMakeScale(bgScale, bgScale);
     [self layoutSidebar];
 }
 
@@ -962,7 +967,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     self.titleIcon.clipsToBounds = YES;
     [self.view addSubview:self.titleIcon];
     self.titleLabel = [[UILabel alloc] init];
-    self.titleLabel.font = [UIFont systemFontOfSize:22 weight:UIFontWeightBold];
+    self.titleLabel.font = [UIFont systemFontOfSize:20 weight:UIFontWeightBold];
     self.titleLabel.adjustsFontForContentSizeCategory = YES;
     self.titleLabel.textColor = [UIColor labelColor];
     self.titleLabel.lineBreakMode = NSLineBreakByTruncatingTail;
@@ -1494,20 +1499,20 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 - (void)buildBottomControls {
     // Reference bottom row: "…" circle bottom-left, search circle
     // bottom-right. Multi-select swaps in a floating glass capsule.
-    self.moreGlass = LAGlassView(28, YES);
+    self.moreGlass = LAGlassView(24, YES);
     [self.view addSubview:self.moreGlass];
     UIButton *more = LAIconButtonSized(@"ellipsis", [UIColor labelColor], 20);
     LAIconButtonSetLabel(more, @"更多操作");
-    more.frame = CGRectMake(6, 6, 44, 44);
+    more.frame = CGRectMake(2, 2, 44, 44);
     [more addTarget:self action:@selector(moreTapped)
         forControlEvents:UIControlEventTouchUpInside];
     [self.moreGlass.contentView addSubview:more];
 
-    self.searchGlass = LAGlassView(28, YES);
+    self.searchGlass = LAGlassView(24, YES);
     [self.view addSubview:self.searchGlass];
-    UIButton *search = LAIconButtonSized(@"magnifyingglass", [UIColor labelColor], 22);
+    UIButton *search = LAIconButtonSized(@"magnifyingglass", [UIColor labelColor], 20);
     LAIconButtonSetLabel(search, @"搜索");
-    search.frame = CGRectMake(6, 6, 44, 44);
+    search.frame = CGRectMake(2, 2, 44, 44);
     [search addTarget:self action:@selector(toggleSearch)
         forControlEvents:UIControlEventTouchUpInside];
     [self.searchGlass.contentView addSubview:search];
@@ -2232,7 +2237,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 
 - (void)buildSidebar {
     self.dimView = [[UIView alloc] init];
-    self.dimView.backgroundColor = [UIColor colorWithWhite:0 alpha:0.18];
+    self.dimView.backgroundColor = [UIColor colorWithWhite:0 alpha:0.25];
     self.dimView.alpha = 0;
     self.dimView.hidden = YES;
     [self.dimView addGestureRecognizer:
@@ -2280,7 +2285,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     UILabel *segLabel = [[UILabel alloc] init];
     segLabel.tag = 42;
     segLabel.text = @"本地图库";
-    segLabel.font = LAFontWeighted(UIFontTextStyleHeadline, UIFontWeightSemibold);
+    segLabel.font = LAFontWeighted(UIFontTextStyleSubheadline, UIFontWeightSemibold);
     segLabel.adjustsFontForContentSizeCategory = YES;
     segLabel.textColor = [UIColor labelColor];
     [pill addSubview:segLabel];
@@ -2289,7 +2294,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
                                                      style:UITableViewStylePlain];
     self.sidebarTable.dataSource = self;
     self.sidebarTable.delegate = self;
-    self.sidebarTable.rowHeight = 56;
+    self.sidebarTable.rowHeight = 48;
     // 5.3B: list background fully transparent so the glass and
     // the grid behind it show through (cells/headers clear too).
     self.sidebarTable.backgroundColor = [UIColor clearColor];
@@ -2302,18 +2307,18 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 
     // Bottom row: round gear (settings) left, … + ＋ capsule right.
     // Fill surfaces inside the glass panel, not a second material.
-    UIView *gearFill = LAFillView(28);
+    UIView *gearFill = LAFillView(24);
     gearFill.tag = 43;
     [panel addSubview:gearFill];
     UIButton *gear = LAIconButton(@"gearshape", [UIColor labelColor]);
     LAIconButtonSetLabel(gear, @"设置");
     gear.tag = 36;
-    gear.frame = CGRectMake(6, 6, 44, 44);
+    gear.frame = CGRectMake(2, 2, 44, 44);
     [gear addTarget:self action:@selector(settingsTapped)
    forControlEvents:UIControlEventTouchUpInside];
     [gearFill addSubview:gear];
 
-    UIView *capsule = LAFillView(28);
+    UIView *capsule = LAFillView(24);
     capsule.tag = 44;
     [panel addSubview:capsule];
     UIButton *more = LAIconButton(@"ellipsis", [UIColor labelColor]);
@@ -2379,18 +2384,22 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     [pill viewWithTag:41].frame = CGRectMake(18, 4, 32, 28);
     [pill viewWithTag:42].frame = CGRectMake(54, 0, pillW - 60, 36);
 
-    CGFloat bottomH = 84;
+    CGFloat bottomH = 76;
     self.sidebarTable.frame = CGRectMake(8, 76, b.size.width - 16,
                                          b.size.height - 76 - bottomH);
     UIView *gearFill = [panel viewWithTag:43];
-    gearFill.frame = CGRectMake(16, b.size.height - 72, 56, 56);
+    gearFill.frame = CGRectMake(16, b.size.height - 64, 48, 48);
     UIView *capsule = [panel viewWithTag:44];
-    capsule.frame = CGRectMake(b.size.width - 16 - 128, b.size.height - 72, 128, 56);
-    [capsule viewWithTag:37].frame = CGRectMake(10, 6, 44, 44);
-    [capsule viewWithTag:34].frame = CGRectMake(74, 6, 44, 44);
+    capsule.frame = CGRectMake(b.size.width - 16 - 112, b.size.height - 64, 112, 48);
+    [capsule viewWithTag:37].frame = CGRectMake(6, 2, 44, 44);
+    [capsule viewWithTag:34].frame = CGRectMake(62, 2, 44, 44);
 }
 
 - (void)setSidebarProgress:(CGFloat)progress animated:(BOOL)animated {
+    [self setSidebarProgress:progress animated:animated velocity:0];
+}
+- (void)setSidebarProgress:(CGFloat)progress animated:(BOOL)animated
+                  velocity:(CGFloat)velocityX {
     _sidebarProgress = progress;
     self.dimView.hidden = progress <= 0;
     // Invalidate layout BEFORE animating: viewDidLayoutSubviews
@@ -2413,8 +2422,12 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         }];
         return;
     }
-    [UIView animateWithDuration:0.38 delay:0 usingSpringWithDamping:0.86
-          initialSpringVelocity:0 options:UIViewAnimationOptionAllowUserInteraction
+    CGFloat sideW = self.view.bounds.size.width * 0.65;
+    CGFloat springVelocity = MIN(MAX(fabs(velocityX) / MAX(sideW, 1), 0.2), 3.0);
+    [UIView animateWithDuration:0.34 delay:0 usingSpringWithDamping:0.86
+          initialSpringVelocity:springVelocity
+          options:UIViewAnimationOptionAllowUserInteraction |
+                  UIViewAnimationOptionCurveEaseOut
         animations:^{ [self.view layoutIfNeeded]; }
         completion:^(BOOL done) {
             self.dimView.hidden = self.sidebarProgress <= 0;
@@ -2450,7 +2463,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 }
 
 - (void)sidebarPanned:(UIPanGestureRecognizer *)pan {
-    CGFloat sideW = MIN(320.0, self.view.bounds.size.width * 0.72);
+    CGFloat sideW = self.view.bounds.size.width * 0.65;
     if (sideW <= 0) return;
     if (pan.state == UIGestureRecognizerStateBegan) {
         self.panStartProgress = self.sidebarProgress;
@@ -2473,7 +2486,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         CGFloat vx = [pan velocityInView:self.view].x;
         BOOL open = vx > 500 || (vx >= -500 && self.sidebarProgress > 0.5);
         self.sidebarOpen = open;
-        [self setSidebarProgress:open ? 1 : 0 animated:YES];
+        [self setSidebarProgress:open ? 1 : 0 animated:YES velocity:vx];
     }
 }
 
@@ -2578,15 +2591,15 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     return [sec[@"rows"] count];
 }
 - (CGFloat)tableView:(UITableView *)tableView heightForHeaderInSection:(NSInteger)section {
-    return 48;
+    return 44;
 }
 - (UIView *)tableView:(UITableView *)tableView viewForHeaderInSection:(NSInteger)section {
     NSDictionary *sec = self.sidebarSections[section];
     UIView *header = [[UIView alloc] init];
     header.backgroundColor = [UIColor clearColor];
-    UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(16, 8, 160, 32)];
+    UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(16, 6, 160, 32)];
     title.text = sec[@"title"];
-    title.font = LAFontWeighted(UIFontTextStyleHeadline, UIFontWeightSemibold);
+    title.font = LAFontWeighted(UIFontTextStyleSubheadline, UIFontWeightSemibold);
     title.adjustsFontForContentSizeCategory = YES;
     title.textColor = [UIColor secondaryLabelColor];
     [header addSubview:title];
@@ -2671,7 +2684,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     cell.nameLabel.text = row[@"name"];
 
     if ([kind isEqualToString:@"scope"]) {
-        cell.iconView.image = LASymbolImage(row[@"symbol"], 21);
+        cell.iconView.image = LASymbolImage(row[@"symbol"], 20);
         cell.iconView.tintColor = [UIColor systemBlueColor];
         cell.iconView.contentMode = UIViewContentModeCenter;
         NSUInteger n = [[store itemsForScope:@{@"type": row[@"scopeType"]}
@@ -2685,7 +2698,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         cell.countLabel.hidden = YES;
     } else if ([kind isEqualToString:@"folder"]) {
         BOOL expanded = [self.expandedFolders containsObject:row[@"id"]];
-        cell.iconView.image = LASymbolImage(expanded ? @"folder.fill" : @"folder", 21);
+        cell.iconView.image = LASymbolImage(expanded ? @"folder.fill" : @"folder", 20);
         cell.iconView.tintColor = [UIColor systemBlueColor];
         cell.iconView.contentMode = UIViewContentModeCenter;
         cell.countLabel.hidden = YES;

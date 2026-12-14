@@ -44,13 +44,13 @@
 - (void)layoutSubviews {
     [super layoutSubviews];
     CGRect b = self.contentView.bounds;
-    self.iconView.frame = CGRectMake(16, (b.size.height - 44) / 2, 44, 44);
+    self.iconView.frame = CGRectMake(16, (b.size.height - 36) / 2, 36, 36);
     self.countLabel.frame = CGRectMake(b.size.width - 96, 0, 80, b.size.height);
     BOOL hasDetail = self.detailLabel.text.length > 0;
-    self.nameLabel.frame = CGRectMake(74, hasDetail ? 8 : 0,
-                                      b.size.width - 74 - 104,
+    self.nameLabel.frame = CGRectMake(64, hasDetail ? 4 : 0,
+                                      b.size.width - 64 - 104,
                                       hasDetail ? 26 : b.size.height);
-    self.detailLabel.frame = CGRectMake(74, 34, b.size.width - 74 - 104, 20);
+    self.detailLabel.frame = CGRectMake(64, 30, b.size.width - 64 - 104, 20);
     self.detailLabel.hidden = !hasDetail;
     self.contentView.backgroundColor = self.rowSelected
         ? [UIColor colorWithDynamicProvider:^UIColor *(UITraitCollection *tc) {
@@ -98,7 +98,7 @@
     self.table = [[UITableView alloc] initWithFrame:CGRectZero style:UITableViewStylePlain];
     self.table.dataSource = self;
     self.table.delegate = self;
-    self.table.rowHeight = 60;
+    self.table.rowHeight = 52;
     self.table.backgroundColor = [UIColor clearColor];
     self.table.separatorStyle = UITableViewCellSeparatorStyleNone;
     [self.table registerClass:[LAPickerCell class] forCellReuseIdentifier:@"album"];
@@ -273,7 +273,7 @@
     cell.nameLabel.text = row[@"name"];
 
     if (row[@"scopeType"] || row[@"destination"]) {
-        cell.iconView.image = LASymbolImage(row[@"symbol"], 21);
+        cell.iconView.image = LASymbolImage(row[@"symbol"], 20);
         cell.iconView.tintColor = [UIColor systemBlueColor];
         cell.iconView.contentMode = UIViewContentModeCenter;
         NSString *scopeType = row[@"scopeType"] ?: @"uncategorized";
