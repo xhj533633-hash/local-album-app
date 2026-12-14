@@ -1022,16 +1022,26 @@
     [self.view addSubview:self.dimView];
 
     // Floating Liquid Glass panel (regular variant: text-heavy
-    // sidebar, materials.md). Radius 36; inner capsule radius is
-    // concentric (36 - 16 inset = 20... capsule is pill, h/2).
-    self.sidebar = LAGlassView(36, NO);
+    // sidebar, materials.md). 5.3B card params: corner radius 32
+    // continuous, 0.6pt white 28% border. Material stays native
+    // UIGlassEffect (real refraction on iOS 27, more transparent
+    // than the doc's ultraThinMaterial + 42% white overlay, which
+    // would flatten the glass); ultraThinMaterial is the fallback
+    // inside LAGlassView for older systems.
+    self.sidebar = LAGlassView(32, NO);
+    self.sidebar.layer.borderWidth = 0.6;
+    self.sidebar.layer.borderColor =
+        [UIColor colorWithWhite:1 alpha:0.28].CGColor;
     [self.view addSubview:self.sidebar];
     UIView *panel = self.sidebar.contentView;
 
     // Top capsule: only the local library exists, so a single
     // selected segment with our own icon (no fake libraries, no
-    // HashPhotos/Apple Photos marks). Fill, not glass-on-glass.
-    self.segmentCapsule = LAFillView(24);
+    // HashPhotos/Apple Photos marks). 5.3B: systemGray5 at 65%,
+    // corner radius 22 continuous.
+    self.segmentCapsule = LAFillView(22);
+    self.segmentCapsule.backgroundColor =
+        [[UIColor systemGray5Color] colorWithAlphaComponent:0.65];
     [panel addSubview:self.segmentCapsule];
     UIView *pill = [[UIView alloc] init];
     pill.tag = 40;
@@ -1062,7 +1072,10 @@
     self.sidebarTable.dataSource = self;
     self.sidebarTable.delegate = self;
     self.sidebarTable.rowHeight = 56;
+    // 5.3B: list background fully transparent so the glass and
+    // the grid behind it show through (cells/headers clear too).
     self.sidebarTable.backgroundColor = [UIColor clearColor];
+    self.sidebarTable.backgroundView = nil;
     self.sidebarTable.separatorStyle = UITableViewCellSeparatorStyleNone;
     self.sidebarTable.showsVerticalScrollIndicator = NO;
     [self.sidebarTable registerClass:[LASidebarCell class]

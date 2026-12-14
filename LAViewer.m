@@ -984,8 +984,20 @@ static CGRect LAAspectFitRect(CGSize imageSize, CGRect bounds) {
         CGRect startRect = fromPan
             ? [container convertRect:viewer.dismissStartRect fromView:nil]
             : fitRect;
-        [container insertSubview:toVC.view belowSubview:fromVC.view];
+        // ROOT CAUSE of the v1.3 blank-screen bug: the viewer is
+        // presented OverFullScreen, so the presenting (grid) view
+        // was never removed from the window. Inserting toVC.view
+        // into the transition container REPARENTS it out of the
+        // window; when UIKit tears the container down after
+        // completeTransition, the grid view goes with it and the
+        // window is left blank and untouchable. Only add toVC.view
+        // when it is not already in a hierarchy (full-screen style).
+        if (!toVC.view.superview) {
+            [container insertSubview:toVC.view belowSubview:fromVC.view];
+        }
         toVC.view.frame = [ctx finalFrameForViewController:toVC];
+        toVC.view.alpha = 1;
+        toVC.view.userInteractionEnabled = YES;
         backdrop.alpha = viewer.dismissBackdropAlpha > 0
             ? viewer.dismissBackdropAlpha : 1;
         [container addSubview:backdrop];
@@ -1001,9 +1013,16 @@ static CGRect LAAspectFitRect(CGSize imageSize, CGRect bounds) {
                 flyer.frame = cellInContainer;
                 backdrop.alpha = 0;
             } completion:^(BOOL done) {
+                // Safety teardown on every path: no snapshot or
+                // backdrop left in the container, alphas and
+                // interaction restored, hidden grid cell shown.
                 [flyer removeFromSuperview];
                 [backdrop removeFromSuperview];
                 fromVC.view.alpha = 1;
+                fromVC.view.userInteractionEnabled = YES;
+                toVC.view.alpha = 1;
+                toVC.view.userInteractionEnabled = YES;
+                [viewer setContentHiddenForTransition:NO];
                 if (itemID && self.owner.didFinishForItemID) {
                     self.owner.didFinishForItemID(itemID);
                 }
@@ -1029,12 +1048,28 @@ static CGRect LAAspectFitRect(CGSize imageSize, CGRect bounds) {
             [ctx completeTransition:![ctx transitionWasCancelled]];
         }];
     } else {
-        [container insertSubview:toVC.view belowSubview:fromVC.view];
+        // Same OverFullScreen reparenting trap as the fly-back
+        // path: never move toVC.view if it is already on screen.
+        if (!toVC.view.superview) {
+            [container insertSubview:toVC.view belowSubview:fromVC.view];
+        }
         toVC.view.frame = [ctx finalFrameForViewController:toVC];
+        toVC.view.alpha = 1;
+        toVC.view.userInteractionEnabled = YES;
         [UIView animateWithDuration:0.25 animations:^{
             fromVC.view.alpha = 0;
         } completion:^(BOOL done) {
             fromVC.view.alpha = 1;
+            fromVC.view.userInteractionEnabled = YES;
+            toVC.view.alpha = 1;
+            toVC.view.userInteractionEnabled = YES;
+            LAViewerViewController *viewer =
+                (LAViewerViewController *)fromVC;
+            [viewer setContentHiddenForTransition:NO];
+            NSString *itemID = viewer.currentItemID;
+            if (itemID && self.owner.didFinishForItemID) {
+                self.owner.didFinishForItemID(itemID);
+            }
             [ctx completeTransition:![ctx transitionWasCancelled]];
         }];
     }
