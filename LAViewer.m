@@ -29,6 +29,8 @@
 @property (nonatomic, assign) NSUInteger gifIndex;
 @property (nonatomic, strong, nullable) AVPlayerItem *preloadedItem;
 @property (nonatomic, assign) CGRect chromeAvailRect;
+@property (nonatomic, assign) CGRect mediaRect;
+@property (nonatomic, assign) CGFloat mediaBottomY;
 @property (nonatomic, assign) CGSize chromeFitBoundsSize;
 - (void)configureWithItem:(NSDictionary *)item;
 - (void)setActive:(BOOL)active; // video: create/release AVPlayer (4.5.5)
@@ -109,12 +111,24 @@
     self.scrollView.center = CGPointMake(CGRectGetMidX(self.bounds),
                                          CGRectGetMidY(self.bounds));
     if (self.scrollView.zoomScale == 1.0) {
-        self.imageView.frame = self.bounds;
+        // Explicit media rect (v2.19): bottom-anchored above the
+        // chrome stack, full width growing upward; super-long
+        // media shrink to fit. No transform on the scroll view,
+        // so pinch zoom is measured against the full screen and
+        // can always fill it (v2.18 transform multiplied zoom,
+        // leaving side blanks on super-long video).
+        if (!CGRectIsEmpty(self.chromeAvailRect) && self.item)
+            [self applyChromeFitAvailRect:self.chromeAvailRect];
+        else if (!CGRectIsEmpty(self.mediaRect))
+            self.imageView.frame = self.mediaRect;
+        else
+            self.imageView.frame = self.bounds;
         self.scrollView.contentSize = self.bounds.size;
     }
     self.playerLayer.frame = self.imageView.bounds;
     if (self.liveView && self.scrollView.zoomScale == 1.0) {
-        self.liveView.frame = self.bounds;
+        self.liveView.frame = CGRectIsEmpty(self.mediaRect)
+            ? self.bounds : self.mediaRect;
     }
     self.playButton.frame = CGRectMake((self.bounds.size.width - 72) / 2,
                                        (self.bounds.size.height - 72) / 2, 72, 72);
@@ -143,31 +157,32 @@
     CGRect b = self.bounds;
     double mw = [self.item[@"width"] doubleValue];
     double mh = [self.item[@"height"] doubleValue];
-    if (CGRectIsEmpty(avail) || mw <= 0 || mh <= 0 ||
-        avail.size.height >= b.size.height - 1) {
-        self.scrollView.transform = CGAffineTransformIdentity;
-        return;
+    if (b.size.width <= 0 || mw <= 0 || mh <= 0) return;
+    if (CGRectIsEmpty(avail)) avail = b;
+    BOOL immersive = avail.size.height >= b.size.height - 1;
+    // Full screen width, growing upward from the bottom anchor
+    // (chrome stack top - 11pt, measured v2.19 screenshot:
+    // media bottom 775pt, player bar top 786pt on 428x926).
+    // Only super-long media (fit height beyond the anchor-to-top
+    // span) shrink proportionally to show in full.
+    CGFloat fitW = b.size.width;
+    CGFloat fitH = fitW * (CGFloat)(mh / mw);
+    CGFloat spanH = immersive ? b.size.height : CGRectGetMaxY(avail);
+    if (fitH > spanH) {
+        CGFloat k = spanH / fitH;
+        fitW *= k; fitH = spanH;
     }
-    // Aspect-fit height at full screen; only media taller than
-    // the chrome-free area shrink (normal photos stay full-bleed
-    // under the glass, long screenshots/videos pull in).
-    CGFloat fitH = MIN(b.size.height, b.size.width * (CGFloat)(mh / mw));
-    // v2.18: normal portrait media (aspect <= 2.0) always fill
-    // the screen width with controls shown, sliding under the
-    // glass bars; only very long media shrink into the
-    // chrome-free area so filename/controls stay clear.
-    if (fitH <= avail.size.height + 1 || mh / mw <= 2.0) {
-        self.scrollView.transform = CGAffineTransformIdentity;
-        return;
+    CGFloat x = (b.size.width - fitW) / 2;
+    CGFloat y = immersive ? (b.size.height - fitH) / 2
+                          : CGRectGetMaxY(avail) - fitH;
+    self.mediaRect = CGRectMake(x, y, fitW, fitH);
+    self.mediaBottomY = y + fitH;
+    self.scrollView.transform = CGAffineTransformIdentity;
+    if (self.scrollView.zoomScale == 1.0) {
+        self.imageView.frame = self.mediaRect;
+        if (self.liveView) self.liveView.frame = self.mediaRect;
+        self.playerLayer.frame = self.imageView.bounds;
     }
-    CGFloat s = avail.size.height / fitH;
-    // Transform is about the scroll view centre; the fitted media
-    // is centred there too, so translate the centre to avail's.
-    // Compose directly: CGAffineTransformScale(translation) also
-    // scales the translation, landing off-centre (v2.11).
-    CGFloat tx = CGRectGetMidX(avail) - CGRectGetMidX(b);
-    CGFloat ty = CGRectGetMidY(avail) - CGRectGetMidY(b);
-    self.scrollView.transform = CGAffineTransformMake(s, 0, 0, s, tx, ty);
 }
 - (void)longPressed:(UILongPressGestureRecognizer *)press {
     if ([self isLive]) {
@@ -186,7 +201,18 @@
 - (void)scrollViewDidZoom:(UIScrollView *)scrollView {
     CGFloat w = MAX(scrollView.bounds.size.width, scrollView.contentSize.width);
     CGFloat h = MAX(scrollView.bounds.size.height, scrollView.contentSize.height);
-    self.imageView.center = CGPointMake(w / 2, h / 2);
+    // While the zoomed media is still smaller than the screen,
+    // keep it centred horizontally and bottom-anchored, so
+    // pinching a super-long video grows it upward/outward until
+    // it fills the screen with no side blanks (v2.19). Once it
+    // exceeds the screen, standard content centring takes over.
+    UIView *zoomView = self.liveView ?: self.imageView;
+    CGFloat cx = w / 2;
+    CGFloat cy = h / 2;
+    if (zoomView.frame.size.height <= scrollView.bounds.size.height &&
+        self.mediaBottomY > 0)
+        cy = self.mediaBottomY - zoomView.frame.size.height / 2;
+    self.imageView.center = CGPointMake(cx, cy);
     if (self.liveView) self.liveView.center = self.imageView.center;
     // Below fit there is nothing to pan: hand horizontal drags
     // back to paging so a shrunk page still swipes to the next.
@@ -323,6 +349,8 @@
     self.loadToken = [NSUUID UUID];
     self.preloadedItem = nil;
     self.chromeAvailRect = CGRectZero;
+    self.mediaRect = CGRectZero;
+    self.mediaBottomY = 0;
     self.chromeFitBoundsSize = CGSizeZero;
     self.scrollView.transform = CGAffineTransformIdentity;
     [self.scrollView setZoomScale:1.0 animated:NO];
@@ -333,25 +361,49 @@
     // Poster/placeholder from the thumbnail first; the full image
     // decodes asynchronously, downsampled to ~2x screen size for
     // zoom headroom, so paging never blocks on a huge original.
-    self.imageView.image = [store thumbnailForItem:item];
+    // Memory-cache only on the open path: a synchronous file
+    // read + decode here (x3 cells) delayed tap-to-open (v2.19).
+    self.imageView.image = [store cachedThumbnailForItem:item];
+    if (!self.imageView.image) {
+        NSUUID *thumbToken = self.loadToken;
+        __weak typeof(self) weakCell = self;
+        [store loadThumbnailForItem:item completion:^(UIImage *img) {
+            if (img && [weakCell.loadToken isEqual:thumbToken] &&
+                !weakCell.imageView.image)
+                weakCell.imageView.image = img;
+        }];
+    }
     // Centre play icon only when autoplay is off; with autoplay
     // the video starts clean over the poster, no icon flash.
     self.playButton.hidden = !isVideo ||
         [LAAppSettings sharedSettings].autoPlayVideo;
     if (isVideo) {
-        // Preload the item (tracks/duration) while this page is
-        // still a neighbour, so becoming current plays at once.
-        AVURLAsset *asset = [AVURLAsset URLAssetWithURL:
-                             [store fileURLForItem:item] options:nil];
-        self.preloadedItem = [AVPlayerItem playerItemWithAsset:asset];
-        [asset loadValuesAsynchronouslyForKeys:@[@"playable", @"tracks",
-                                                 @"duration"]
-                             completionHandler:^{}];
+        // Preload off the open path: creating three AVURLAsset +
+        // AVPlayerItem on the main thread during configure stalled
+        // the fly-in first frame (v2.19). Neighbours preload a
+        // beat later; the current cell creates its item on
+        // activation if this has not landed yet.
+        NSUUID *preloadToken = self.loadToken;
+        NSURL *videoURL = [store fileURLForItem:item];
+        __weak typeof(self) weakCell2 = self;
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            AVURLAsset *asset = [AVURLAsset URLAssetWithURL:videoURL options:nil];
+            AVPlayerItem *preloaded =
+                [AVPlayerItem playerItemWithAsset:asset];
+            [asset loadValuesAsynchronouslyForKeys:@[@"playable", @"tracks",
+                                                     @"duration"]
+                                 completionHandler:^{}];
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if ([weakCell2.loadToken isEqual:preloadToken] &&
+                    !weakCell2.preloadedItem)
+                    weakCell2.preloadedItem = preloaded;
+            });
+        });
     }
     if ([self isLive]) {
         // PHLivePhotoView over the still; the still stays as the
         // poster until the live photo object is ready.
-        self.liveView = [[PHLivePhotoView alloc] initWithFrame:self.bounds];
+        self.liveView = [[PHLivePhotoView alloc] initWithFrame:CGRectIsEmpty(self.mediaRect) ? self.bounds : self.mediaRect];
         self.liveView.contentMode = UIViewContentModeScaleAspectFit;
         self.liveView.muted = NO;
         [self.scrollView addSubview:self.liveView];
@@ -670,6 +722,8 @@
 @property (nonatomic, strong) UILabel *titleLabel;
 @property (nonatomic, strong) UILabel *subtitleLabel;
 @property (nonatomic, assign) NSInteger filmCount;
+- (void)refreshChromeLight;
+- (void)refreshChromeHeavy;
 @property (nonatomic, strong) UIVisualEffectView *albumBar;
 @property (nonatomic, strong) UIScrollView *albumScroll;
 @property (nonatomic, strong) UIButton *favButton;
@@ -791,16 +845,27 @@
         }
         if (win) safe = win.safeAreaInsets;
     }
-    CGFloat top = safe.top + 68; // below filename + size lines
+    // Bottom anchor (v2.19, screenshot-measured): media bottom
+    // sits 11pt above the top of the bottom stack (filmstrip if
+    // shown, else player bar for video, else bottom bar) and
+    // grows upward to the very top of the screen; only
+    // super-long media shrink to fit that span in full.
     CGFloat bottomY = b.size.height - safe.bottom - 50;
     CGFloat filmSide = [LAAppSettings sharedSettings].filmstripItemSide;
     CGFloat filmH = [LAAppSettings sharedSettings].showFilmstrip
         ? filmSide + 12 : 0;
     BOOL isVideo = [item[@"kind"] isEqualToString:@"video"];
-    CGFloat playerExtra = isVideo ? [self playerBarHeightForItem:item] + 16 : 0;
-    CGFloat bottom = bottomY - playerExtra - filmH - 16;
-    if (bottom - top < 120) return b; // degenerate: do not shrink
-    return CGRectMake(0, top, b.size.width, bottom - top);
+    CGFloat playerH = isVideo ? [self playerBarHeightForItem:item] : 0;
+    CGFloat stackTop;
+    if (filmH > 0)
+        stackTop = bottomY - (isVideo ? playerH + 16 : 0) - filmH - 8;
+    else if (isVideo)
+        stackTop = bottomY - 8 - playerH;
+    else
+        stackTop = bottomY;
+    CGFloat anchorY = stackTop - 11;
+    if (anchorY < 120) return b; // degenerate: do not shrink
+    return CGRectMake(0, 0, b.size.width, anchorY);
 }
 - (CGRect)chromeAvailRect {
     return [self chromeAvailRectForItem:self.currentItem];
@@ -816,22 +881,24 @@
 // target / dismiss start), honouring the chrome-avoid shrink.
 - (CGRect)currentMediaDisplayRect {
     CGRect b = self.view.bounds;
+    if (b.size.width <= 0) b = [UIScreen mainScreen].bounds;
     NSDictionary *item = self.currentItem;
     double mw = [item[@"width"] doubleValue];
     double mh = [item[@"height"] doubleValue];
     if (mw <= 0 || mh <= 0) return b;
-    CGFloat fitH = MIN(b.size.height, b.size.width * (CGFloat)(mh / mw));
-    CGFloat fitW = MIN(b.size.width, b.size.height * (CGFloat)(mw / mh));
     CGRect avail = [self chromeAvailRect];
-    if (!self.chromeHidden && fitH > avail.size.height + 1 &&
-        mh / mw > 2.0) {
-        CGFloat s = avail.size.height / fitH;
-        fitW *= s; fitH *= s;
-        return CGRectMake(CGRectGetMidX(avail) - fitW / 2,
-                          CGRectGetMidY(avail) - fitH / 2, fitW, fitH);
+    BOOL immersive = avail.size.height >= b.size.height - 1;
+    CGFloat fitW = b.size.width;
+    CGFloat fitH = fitW * (CGFloat)(mh / mw);
+    CGFloat spanH = immersive ? b.size.height : CGRectGetMaxY(avail);
+    if (fitH > spanH) {
+        CGFloat k = spanH / fitH;
+        fitW *= k; fitH = spanH;
     }
-    return CGRectMake(CGRectGetMidX(b) - fitW / 2,
-                      CGRectGetMidY(b) - fitH / 2, fitW, fitH);
+    CGFloat x = (b.size.width - fitW) / 2;
+    CGFloat y = immersive ? (b.size.height - fitH) / 2
+                          : CGRectGetMaxY(avail) - fitH;
+    return CGRectMake(x, y, fitW, fitH);
 }
 - (void)setContentHiddenForTransition:(BOOL)hidden {
     // Chrome (filename/size + bottom controls) is visible from
@@ -873,7 +940,7 @@
     [self buildFilmStrip];
     [self buildBottomBar];
     [self buildPlayerBar];
-    [self refreshChrome];
+    [self refreshChromeLight]; // heavy chrome deferred (v2.19)
 
     // Swipe-down to dismiss (4.5.2). Delegate gates it to 1x zoom
     // and downward-dominant movement; paging/zoom win otherwise.
@@ -1248,13 +1315,20 @@
     self.dismissStartRect = CGRectZero;
     self.dismissBackdropAlpha = 0;
     [self.collection reloadData];
-    [self.collection layoutIfNeeded];
     [self.collection setContentOffset:
         CGPointMake(self.index * self.view.bounds.size.width, 0) animated:NO];
-    [self refreshChrome];
-    [self.view layoutIfNeeded]; // chrome frames ready pre-transition
-    [self applyMediaFit]; // shrunk from the first frame, not on landing
-    [self activateCurrentCell];
+    [self refreshChromeLight];
+    [self.view layoutIfNeeded]; // one layout pass pre-transition
+    [self applyMediaFit]; // anchored from the first frame
+    // Activation (AVPlayer creation) and heavy chrome (filmstrip
+    // reload/layout, thumb frames) wait until after the fly-in
+    // first frame is on screen: tap-to-open must be instant
+    // (v2.19). The poster thumbnail covers the gap.
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [weakSelf activateCurrentCell];
+        [weakSelf refreshChromeHeavy];
+    });
 }
 
 #pragma mark Chrome
@@ -1457,6 +1531,10 @@
 }
 
 - (void)refreshChrome {
+    [self refreshChromeLight];
+    [self refreshChromeHeavy];
+}
+- (void)refreshChromeLight {
     NSDictionary *item = self.currentItem;
     if (!item) return;
     NSString *place = item[@"placeName"];
@@ -1510,12 +1588,16 @@
     [self.favButton setImage:LASymbolImage(fav ? @"heart.fill" : @"heart", 20)
                     forState:UIControlStateNormal];
     self.favButton.tintColor = fav ? [UIColor systemRedColor] : [UIColor labelColor];
-    if (self.albumBarVisible) [self rebuildAlbumBar];
-    [self syncFilmStrip];
     if (!self.chromeAnimating) [self applyMediaFit];
-    LAHapticSelection();
     [self.view setNeedsLayout];
     [self layoutPlayerBar];
+}
+- (void)refreshChromeHeavy {
+    NSDictionary *item = self.currentItem;
+    if (!item) return;
+    BOOL isVideo = [item[@"kind"] isEqualToString:@"video"];
+    if (self.albumBarVisible) [self rebuildAlbumBar];
+    [self syncFilmStrip];
     [self attachPlayerObserver];
     if (isVideo) [self generateThumbFramesIfNeeded];
 }
