@@ -2417,8 +2417,9 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
               forCellReuseIdentifier:@"side"];
     [panel addSubview:self.sidebarTable];
 
-    // Bottom row: round gear (settings) left, … + ＋ capsule right,
-    // both native liquid glass (v1.9 figure 2), 48pt.
+    // Bottom row: round gear (settings) only — the … + ＋ capsule
+    // was removed per user (v2.3); create flows live in the
+    // section … menus, lock in the private section menu.
     UIVisualEffectView *gearFill = LAGlassView(22, YES);
     gearFill.tag = 43;
     [panel addSubview:gearFill];
@@ -2429,23 +2430,6 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     [gear addTarget:self action:@selector(settingsTapped)
    forControlEvents:UIControlEventTouchUpInside];
     [gearFill.contentView addSubview:gear];
-
-    UIVisualEffectView *capsule = LAGlassView(22, YES);
-    capsule.tag = 44;
-    [panel addSubview:capsule];
-    UIButton *more = LAIconButtonSized(@"ellipsis", [UIColor labelColor], 18);
-    LAIconButtonSetLabel(more, @"更多");
-    more.tag = 37;
-    ((LAFeedbackButton *)more).hitSlop = 4;
-    [more addTarget:self action:@selector(sidebarMoreTapped:)
-   forControlEvents:UIControlEventTouchUpInside];
-    [capsule.contentView addSubview:more];
-    UIButton *plus = LAIconButtonSized(@"plus", [UIColor labelColor], 18);
-    LAIconButtonSetLabel(plus, @"新建");
-    plus.tag = 34;
-    [plus addTarget:self action:@selector(sidebarPlusTapped)
-   forControlEvents:UIControlEventTouchUpInside];
-    [capsule.contentView addSubview:plus];
 
     // Edge + global horizontal swipe drives the floating panel
     // with the finger (damped overshoot); tap outside closes.
@@ -2497,10 +2481,6 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
                                          b.size.height - 70 - bottomH);
     UIView *gearFill = [panel viewWithTag:43];
     gearFill.frame = CGRectMake(16, b.size.height - 60, 44, 44);
-    UIView *capsule = [panel viewWithTag:44];
-    capsule.frame = CGRectMake(b.size.width - 16 - 104, b.size.height - 60, 104, 44);
-    [capsule viewWithTag:37].frame = CGRectMake(6, 2, 40, 40); // circular menu source
-    [capsule viewWithTag:34].frame = CGRectMake(56, 0, 44, 44);
 }
 
 - (void)setSidebarProgress:(CGFloat)progress animated:(BOOL)animated {
@@ -2817,6 +2797,11 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
             @{@"title": @"新建私密相册", @"icon": @"lock.rectangle.stack",
               @"handler": ^{ [weakSelf createPrivateAlbumFlow]; }},
         ];
+        if (!locked) {
+            items = [items arrayByAddingObject:
+                @{@"title": @"新建私密文件夹", @"icon": @"folder",
+                  @"handler": ^{ [weakSelf createPrivateFolderFlow]; }}];
+        }
     } else {
         items = @[
             @{@"title": @"新建相册", @"icon": @"folder.badge.plus",
@@ -2826,17 +2811,6 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         ];
     }
     LAPresentAnchoredMenu(sender, self, items);
-}
-- (void)sidebarMoreTapped:(UIButton *)sender {
-    __weak typeof(self) weakSelf = self;
-    LAPresentAnchoredMenu(sender, self, @[
-        @{@"title": @"新建相册", @"icon": @"folder.badge.plus",
-          @"handler": ^{ [weakSelf createAlbumFlow]; }},
-        @{@"title": @"锁定/解锁私密相册", @"icon": @"lock.fill",
-          @"handler": ^{ [weakSelf lockButtonTapped]; }},
-        @{@"title": @"设置", @"icon": @"gearshape",
-          @"handler": ^{ [weakSelf settingsTapped]; }},
-    ]);
 }
 - (UITableViewCell *)tableView:(UITableView *)tableView
          cellForRowAtIndexPath:(NSIndexPath *)indexPath {
@@ -2996,8 +2970,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 
 // Direct create flows: a menu item that already names the type
 // goes straight to the name prompt, never a second type picker
-// (v2.3). sidebarPlusTapped (the + button, no type chosen yet)
-// is the only place the type sheet still appears.
+// (v2.3).
 - (void)createAlbumFlow {
     __weak typeof(self) weakSelf = self;
     [self promptNameWithTitle:@"新建相册" placeholder:@"相册名称" initial:nil
@@ -3015,40 +2988,13 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         [[LAStore sharedStore] createFolderWithName:name private:NO space:@"real"];
     }];
 }
-- (void)sidebarPlusTapped {
-    UIAlertController *sheet = [UIAlertController alertControllerWithTitle:@"新建"
-                                                                   message:nil
-                                                            preferredStyle:UIAlertControllerStyleActionSheet];
-    __weak typeof(self) weakSelf = self;
-    [sheet addAction:[UIAlertAction actionWithTitle:@"新建相册" style:UIAlertActionStyleDefault
-                                            handler:^(UIAlertAction *a) {
-        [weakSelf createAlbumFlow];
-    }]];
-    [sheet addAction:[UIAlertAction actionWithTitle:@"新建文件夹" style:UIAlertActionStyleDefault
-                                            handler:^(UIAlertAction *a) {
-        [weakSelf createFolderFlow];
-    }]];
-    [sheet addAction:[UIAlertAction actionWithTitle:@"新建私密相册" style:UIAlertActionStyleDefault
-                                            handler:^(UIAlertAction *a) {
-        [weakSelf createPrivateAlbumFlow];
-    }]];
-    if (self.unlockMode != LAUnlockLocked) {
-        [sheet addAction:[UIAlertAction actionWithTitle:@"新建私密文件夹"
-                                                  style:UIAlertActionStyleDefault
-                                                handler:^(UIAlertAction *a) {
-            NSString *space = weakSelf.unlockMode == LAUnlockDecoy ? @"decoy" : @"real";
-            [weakSelf promptNameWithTitle:@"新建私密文件夹" placeholder:@"文件夹名称" initial:nil
-                               completion:^(NSString *name) {
-                [[LAStore sharedStore] createFolderWithName:name private:YES space:space];
-            }];
-        }]];
-    }
-    [sheet addAction:[UIAlertAction actionWithTitle:@"取消"
-                                              style:UIAlertActionStyleCancel handler:nil]];
-    sheet.popoverPresentationController.sourceView = self.sidebar;
-    [self presentViewController:sheet animated:YES completion:nil];
+- (void)createPrivateFolderFlow {
+    NSString *space = self.unlockMode == LAUnlockDecoy ? @"decoy" : @"real";
+    [self promptNameWithTitle:@"新建私密文件夹" placeholder:@"文件夹名称" initial:nil
+                   completion:^(NSString *name) {
+        [[LAStore sharedStore] createFolderWithName:name private:YES space:space];
+    }];
 }
-
 - (void)createPrivateAlbumFlow {
     LAStore *store = [LAStore sharedStore];
     __weak typeof(self) weakSelf = self;

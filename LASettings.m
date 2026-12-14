@@ -60,6 +60,8 @@
                                         UIDocumentPickerDelegate>
 @property (nonatomic, strong) UITableView *table;
 @property (nonatomic, strong) NSArray<NSDictionary *> *sections;
+@property (nonatomic, strong) NSDictionary *cachedBreakdown;
+@property (nonatomic) BOOL appearedOnce;
 @end
 
 @implementation LASettingsViewController
@@ -96,8 +98,32 @@
 
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
-    [self rebuild];
-    [self.table reloadData];
+    // First appearance: viewDidLoad already built everything;
+    // rebuilding again here doubled the first-frame work and
+    // made the sheet pop in late (v2.3).
+    if (self.appearedOnce) {
+        [self rebuild];
+        [self.table reloadData];
+    }
+    self.appearedOnce = YES;
+    [self refreshBreakdownAsync];
+}
+
+// storageBreakdown scans the whole thumbnail directory with a
+// stat per file — synchronous on the main thread it blocked the
+// sheet's first frame. Compute off-main after presentation and
+// fill the 数据 rows in when ready (placeholder until then).
+- (void)refreshBreakdownAsync {
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        NSDictionary *bd = [[LAStore sharedStore] storageBreakdown];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (!weakSelf) return;
+            weakSelf.cachedBreakdown = bd;
+            [weakSelf rebuild];
+            [weakSelf.table reloadData];
+        });
+    });
 }
 
 - (void)doneTapped {
@@ -126,7 +152,8 @@
 
 - (void)rebuild {
     LAStore *store = [LAStore sharedStore];
-    NSDictionary *bd = [store storageBreakdown];
+    NSDictionary *bd = self.cachedBreakdown ?: @{@"photoBytes": @0,
+        @"videoBytes": @0, @"thumbBytes": @0, @"photos": @0, @"videos": @0};
     NSString *storage = store.groupAvailable
         ? [NSString stringWithFormat:@"App Group 共享容器（与共享扩展共用）\n%@\n%@",
                                      store.resolvedGroupID ?: @"",
