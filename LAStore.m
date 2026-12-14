@@ -1,0 +1,542 @@
+#import "LAStore.h"
+#import <AVFoundation/AVFoundation.h>
+#import <CommonCrypto/CommonDigest.h>
+
+NSString * const LAStoreDidChangeNotification = @"LAStoreDidChange";
+NSString * const LAAppGroupID = @"group.com.jack.localalbum";
+NSString * const LAUncategorizedAlbumID = @"uncategorized";
+
+@interface LAStore ()
+@property (nonatomic, strong) NSMutableArray<NSMutableDictionary *> *mutableAlbums;
+@property (nonatomic, strong) NSMutableArray<NSMutableDictionary *> *mutableFolders;
+@property (nonatomic, strong) NSMutableArray<NSMutableDictionary *> *mutableItems;
+@property (nonatomic, strong) NSMutableDictionary *security;
+@property (nonatomic, strong) NSURL *baseURL;
+@property (nonatomic, assign) BOOL groupAvailable;
+@end
+
+@implementation LAStore
+
++ (instancetype)sharedStore {
+    static LAStore *store;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ store = [[LAStore alloc] init]; });
+    return store;
+}
+
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        NSFileManager *fm = [NSFileManager defaultManager];
+        NSURL *groupURL = [fm containerURLForSecurityApplicationGroupIdentifier:LAAppGroupID];
+        if (groupURL) {
+            _groupAvailable = YES;
+            _baseURL = [groupURL URLByAppendingPathComponent:@"LocalAlbum" isDirectory:YES];
+        } else {
+            // Main-app fallback only. The extension checks groupAvailable
+            // and refuses to save, so imports never vanish silently.
+            _groupAvailable = NO;
+            NSURL *docs = [[fm URLsForDirectory:NSDocumentDirectory
+                                       inDomains:NSUserDomainMask] firstObject];
+            _baseURL = [docs URLByAppendingPathComponent:@"LocalAlbum" isDirectory:YES];
+        }
+        [fm createDirectoryAtURL:self.mediaURL withIntermediateDirectories:YES attributes:nil error:nil];
+        [fm createDirectoryAtURL:self.thumbURL withIntermediateDirectories:YES attributes:nil error:nil];
+        [self reload];
+    }
+    return self;
+}
+
+- (NSURL *)mediaURL { return [self.baseURL URLByAppendingPathComponent:@"Media" isDirectory:YES]; }
+- (NSURL *)thumbURL { return [self.baseURL URLByAppendingPathComponent:@"Thumbs" isDirectory:YES]; }
+- (NSURL *)metaURL { return [self.baseURL URLByAppendingPathComponent:@"library.json"]; }
+
+- (void)reload {
+    NSData *data = [NSData dataWithContentsOfURL:[self metaURL]];
+    NSDictionary *root = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
+    if (![root isKindOfClass:[NSDictionary class]]) root = @{};
+    self.mutableAlbums = [self mutableCopies:root[@"albums"]];
+    self.mutableFolders = [self mutableCopies:root[@"folders"]];
+    self.mutableItems = [self mutableCopies:root[@"items"]];
+    id sec = root[@"security"];
+    self.security = [sec isKindOfClass:[NSDictionary class]] ? [sec mutableCopy] : [NSMutableDictionary dictionary];
+    // 未分类 is not an album record: uncategorized items carry an
+    // empty albumId. Migrate v1 data that used a pseudo-album id.
+    BOOL migrated = NO;
+    NSMutableArray *keptAlbums = [NSMutableArray array];
+    for (NSMutableDictionary *a in self.mutableAlbums) {
+        if ([a[@"id"] isEqualToString:LAUncategorizedAlbumID]) { migrated = YES; continue; }
+        [keptAlbums addObject:a];
+    }
+    self.mutableAlbums = keptAlbums;
+    for (NSMutableDictionary *i in self.mutableItems) {
+        NSString *aid = i[@"albumId"];
+        if (!aid || [aid isEqualToString:LAUncategorizedAlbumID]) {
+            i[@"albumId"] = @"";
+            migrated = YES;
+        }
+    }
+    if (migrated) [self save];
+}
+
+- (NSMutableArray<NSMutableDictionary *> *)mutableCopies:(id)array {
+    NSMutableArray *out = [NSMutableArray array];
+    if ([array isKindOfClass:[NSArray class]]) {
+        for (id entry in array) {
+            if ([entry isKindOfClass:[NSDictionary class]]) [out addObject:[entry mutableCopy]];
+        }
+    }
+    return out;
+}
+
+- (void)save {
+    NSDictionary *root = @{
+        @"version": @1,
+        @"albums": self.mutableAlbums ?: @[],
+        @"folders": self.mutableFolders ?: @[],
+        @"items": self.mutableItems ?: @[],
+        @"security": self.security ?: @{},
+    };
+    NSData *data = [NSJSONSerialization dataWithJSONObject:root
+                                                   options:NSJSONWritingPrettyPrinted
+                                                     error:nil];
+    if (data) [data writeToURL:[self metaURL] atomically:YES];
+    [[NSNotificationCenter defaultCenter] postNotificationName:LAStoreDidChangeNotification object:self];
+}
+
+- (NSArray<NSDictionary *> *)albums { return [self.mutableAlbums copy]; }
+- (NSArray<NSDictionary *> *)folders { return [self.mutableFolders copy]; }
+- (NSArray<NSDictionary *> *)items { return [self.mutableItems copy]; }
+
+- (NSDictionary *)albumWithID:(NSString *)albumID {
+    for (NSDictionary *a in self.mutableAlbums) if ([a[@"id"] isEqualToString:albumID]) return a;
+    return nil;
+}
+- (NSDictionary *)itemWithID:(NSString *)itemID {
+    for (NSDictionary *i in self.mutableItems) if ([i[@"id"] isEqualToString:itemID]) return i;
+    return nil;
+}
+- (NSMutableDictionary *)mutableAlbumWithID:(NSString *)albumID {
+    for (NSMutableDictionary *a in self.mutableAlbums) if ([a[@"id"] isEqualToString:albumID]) return a;
+    return nil;
+}
+- (NSMutableDictionary *)mutableItemWithID:(NSString *)itemID {
+    for (NSMutableDictionary *i in self.mutableItems) if ([i[@"id"] isEqualToString:itemID]) return i;
+    return nil;
+}
+
+- (NSArray<NSDictionary *> *)albumsPrivate:(BOOL)isPrivate space:(NSString *)space {
+    NSMutableArray *out = [NSMutableArray array];
+    for (NSDictionary *a in self.mutableAlbums) {
+        if ([a[@"private"] boolValue] != isPrivate) continue;
+        if (isPrivate && ![a[@"space"] isEqualToString:space]) continue;
+        [out addObject:a];
+    }
+    return out;
+}
+- (NSArray<NSDictionary *> *)foldersPrivate:(BOOL)isPrivate space:(NSString *)space {
+    NSMutableArray *out = [NSMutableArray array];
+    for (NSDictionary *f in self.mutableFolders) {
+        if ([f[@"private"] boolValue] != isPrivate) continue;
+        if (isPrivate && ![f[@"space"] isEqualToString:space]) continue;
+        [out addObject:f];
+    }
+    return out;
+}
+
+- (BOOL)isPrivateAlbumID:(NSString *)albumID {
+    return [[self albumWithID:albumID][@"private"] boolValue];
+}
+
+- (NSUInteger)countForAlbumID:(NSString *)albumID {
+    albumID = albumID ?: @"";
+    NSUInteger n = 0;
+    for (NSDictionary *i in self.mutableItems) {
+        if ([i[@"albumId"] isEqualToString:albumID] && ![i[@"deletedAt"] doubleValue]) n++;
+    }
+    return n;
+}
+- (NSDictionary *)coverItemForAlbumID:(NSString *)albumID {
+    albumID = albumID ?: @"";
+    NSDictionary *best = nil;
+    for (NSDictionary *i in self.mutableItems) {
+        if (![i[@"albumId"] isEqualToString:albumID] || [i[@"deletedAt"] doubleValue]) continue;
+        if (!best || [i[@"importedAt"] doubleValue] > [best[@"importedAt"] doubleValue]) best = i;
+    }
+    return best;
+}
+- (void)touchAlbumID:(NSString *)albumID {
+    NSMutableDictionary *a = [self mutableAlbumWithID:albumID];
+    if (a) { a[@"lastUsedAt"] = @([[NSDate date] timeIntervalSince1970]); [self save]; }
+}
+
+- (NSArray<NSDictionary *> *)itemsForScope:(NSDictionary *)scope
+                                    search:(NSString *)search
+                                      sort:(NSString *)sortKey {
+    NSString *type = scope[@"type"] ?: @"all";
+    NSMutableArray *out = [NSMutableArray array];
+    for (NSDictionary *i in self.mutableItems) {
+        BOOL trashed = [i[@"deletedAt"] doubleValue] > 0;
+        BOOL priv = [self isPrivateAlbumID:i[@"albumId"]];
+        if ([type isEqualToString:@"trash"]) {
+            if (!trashed) continue;
+        } else {
+            if (trashed) continue;
+            if ([type isEqualToString:@"album"]) {
+                if (![i[@"albumId"] isEqualToString:scope[@"albumId"]]) continue;
+            } else if ([type isEqualToString:@"uncategorized"]) {
+                if ([i[@"albumId"] length]) continue; // empty albumId only
+            } else {
+                if (priv) continue; // all / favorites never leak private items
+                if ([type isEqualToString:@"favorites"] && ![i[@"favorite"] boolValue]) continue;
+            }
+        }
+        if (search.length) {
+            NSString *hay = [NSString stringWithFormat:@"%@ %@",
+                             i[@"originalName"] ?: @"", i[@"note"] ?: @""];
+            if ([hay rangeOfString:search options:NSCaseInsensitiveSearch].location == NSNotFound) continue;
+        }
+        [out addObject:i];
+    }
+    NSComparator cmp;
+    if ([sortKey isEqualToString:@"dateAsc"]) {
+        cmp = ^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+            return [@([a[@"createdAt"] doubleValue]) compare:@([b[@"createdAt"] doubleValue])];
+        };
+    } else if ([sortKey isEqualToString:@"name"]) {
+        cmp = ^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+            return [(a[@"originalName"] ?: @"") localizedStandardCompare:(b[@"originalName"] ?: @"")];
+        };
+    } else if ([sortKey isEqualToString:@"size"]) {
+        cmp = ^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+            return [@([b[@"fileSize"] longLongValue]) compare:@([a[@"fileSize"] longLongValue])];
+        };
+    } else { // dateDesc default
+        cmp = ^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+            return [@([b[@"createdAt"] doubleValue]) compare:@([a[@"createdAt"] doubleValue])];
+        };
+    }
+    [out sortUsingComparator:cmp];
+    return out;
+}
+
+#pragma mark - Albums & folders
+
+- (NSString *)createAlbumWithName:(NSString *)name
+                          private:(BOOL)isPrivate
+                            space:(NSString *)space
+                         folderID:(NSString *)folderID {
+    NSString *albumID = [[NSUUID UUID] UUIDString];
+    NSMutableDictionary *a = [@{
+        @"id": albumID, @"name": name.length ? name : @"未命名相册",
+        @"private": @(isPrivate), @"space": space ?: @"real",
+        @"pinned": @NO,
+        @"createdAt": @([[NSDate date] timeIntervalSince1970]),
+        @"lastUsedAt": @([[NSDate date] timeIntervalSince1970]),
+    } mutableCopy];
+    if (folderID) a[@"folderId"] = folderID;
+    [self.mutableAlbums addObject:a];
+    [self save];
+    return albumID;
+}
+- (void)renameAlbumID:(NSString *)albumID name:(NSString *)name {
+    NSMutableDictionary *a = [self mutableAlbumWithID:albumID];
+    if (a && name.length) { a[@"name"] = name; [self save]; }
+}
+- (void)setAlbumID:(NSString *)albumID pinned:(BOOL)pinned {
+    NSMutableDictionary *a = [self mutableAlbumWithID:albumID];
+    if (a) { a[@"pinned"] = @(pinned); [self save]; }
+}
+- (void)setAlbumID:(NSString *)albumID folderID:(NSString *)folderID {
+    NSMutableDictionary *a = [self mutableAlbumWithID:albumID];
+    if (!a) return;
+    if (folderID) a[@"folderId"] = folderID; else [a removeObjectForKey:@"folderId"];
+    [self save];
+}
+- (void)deleteAlbumID:(NSString *)albumID {
+    if ([albumID isEqualToString:LAUncategorizedAlbumID]) return;
+    NSDictionary *album = [self albumWithID:albumID];
+    if (!album) return;
+    BOOL priv = [album[@"private"] boolValue];
+    double now = [[NSDate date] timeIntervalSince1970];
+    for (NSMutableDictionary *i in self.mutableItems) {
+        if (![i[@"albumId"] isEqualToString:albumID]) continue;
+        if (priv) { i[@"deletedAt"] = @(now); }
+        else { i[@"albumId"] = @""; }
+    }
+    [self.mutableAlbums removeObject:(id)album];
+    [self save];
+}
+
+- (NSString *)createFolderWithName:(NSString *)name
+                           private:(BOOL)isPrivate
+                             space:(NSString *)space {
+    NSString *folderID = [[NSUUID UUID] UUIDString];
+    [self.mutableFolders addObject:[@{
+        @"id": folderID, @"name": name.length ? name : @"未命名文件夹",
+        @"private": @(isPrivate), @"space": space ?: @"real",
+        @"createdAt": @([[NSDate date] timeIntervalSince1970]),
+    } mutableCopy]];
+    [self save];
+    return folderID;
+}
+- (void)renameFolderID:(NSString *)folderID name:(NSString *)name {
+    for (NSMutableDictionary *f in self.mutableFolders) {
+        if ([f[@"id"] isEqualToString:folderID] && name.length) { f[@"name"] = name; [self save]; return; }
+    }
+}
+- (void)deleteFolderID:(NSString *)folderID {
+    for (NSMutableDictionary *a in self.mutableAlbums) {
+        if ([a[@"folderId"] isEqualToString:folderID]) [a removeObjectForKey:@"folderId"];
+    }
+    NSMutableArray *keep = [NSMutableArray array];
+    for (NSDictionary *f in self.mutableFolders) if (![f[@"id"] isEqualToString:folderID]) [keep addObject:f];
+    self.mutableFolders = keep;
+    [self save];
+}
+
+#pragma mark - Import
+
+- (BOOL)isVideoExtension:(NSString *)ext {
+    return [@[@"mov", @"mp4", @"m4v", @"avi", @"mkv", @"webm"] containsObject:ext.lowercaseString];
+}
+
+- (NSString *)importFileAtURL:(NSURL *)srcURL
+                      albumID:(NSString *)albumID
+                 originalName:(NSString *)originalName {
+    albumID = albumID ?: @"";
+    if (!srcURL || (albumID.length && ![self albumWithID:albumID])) return nil;
+    NSString *ext = srcURL.pathExtension.lowercaseString;
+    if (!ext.length) ext = @"jpg";
+    NSString *itemID = [[NSUUID UUID] UUIDString];
+    NSString *fileName = [NSString stringWithFormat:@"%@.%@", itemID, ext];
+    NSURL *dest = [self.mediaURL URLByAppendingPathComponent:fileName];
+    NSError *err = nil;
+    BOOL scoped = [srcURL startAccessingSecurityScopedResource];
+    BOOL ok = [[NSFileManager defaultManager] copyItemAtURL:srcURL toURL:dest error:&err];
+    if (scoped) [srcURL stopAccessingSecurityScopedResource];
+    if (!ok) return nil;
+    return [self registerItemID:itemID fileName:fileName albumID:albumID
+                   originalName:originalName ?: srcURL.lastPathComponent];
+}
+
+- (NSString *)importImageData:(NSData *)data
+                      albumID:(NSString *)albumID
+                 originalName:(NSString *)originalName {
+    albumID = albumID ?: @"";
+    if (!data.length || (albumID.length && ![self albumWithID:albumID])) return nil;
+    NSString *itemID = [[NSUUID UUID] UUIDString];
+    NSString *fileName = [itemID stringByAppendingPathExtension:@"jpg"];
+    NSURL *dest = [self.mediaURL URLByAppendingPathComponent:fileName];
+    if (![data writeToURL:dest atomically:YES]) return nil;
+    return [self registerItemID:itemID fileName:fileName albumID:albumID
+                   originalName:originalName ?: @"粘贴的图片.jpg"];
+}
+
+- (NSString *)registerItemID:(NSString *)itemID
+                    fileName:(NSString *)fileName
+                     albumID:(NSString *)albumID
+                originalName:(NSString *)originalName {
+    NSURL *fileURL = [self.mediaURL URLByAppendingPathComponent:fileName];
+    BOOL isVideo = [self isVideoExtension:fileName.pathExtension];
+    double now = [[NSDate date] timeIntervalSince1970];
+    double createdAt = now;
+    NSDictionary *attrs = [[NSFileManager defaultManager] attributesOfItemAtPath:fileURL.path error:nil];
+    if (attrs[NSFileCreationDate]) createdAt = [attrs[NSFileCreationDate] timeIntervalSince1970];
+    long long size = [attrs[NSFileSize] longLongValue];
+
+    CGFloat w = 0, h = 0;
+    double duration = 0;
+    UIImage *thumbSource = nil;
+    if (isVideo) {
+        AVURLAsset *asset = [AVURLAsset URLAssetWithURL:fileURL options:nil];
+        duration = CMTimeGetSeconds(asset.duration);
+        if (!isfinite(duration)) duration = 0;
+        AVAssetTrack *track = [asset tracksWithMediaType:AVMediaTypeVideo].firstObject;
+        if (track) {
+            CGSize s = CGSizeApplyAffineTransform(track.naturalSize, track.preferredTransform);
+            w = fabs(s.width); h = fabs(s.height);
+        }
+        AVAssetImageGenerator *gen = [AVAssetImageGenerator assetImageGeneratorWithAsset:asset];
+        gen.appliesPreferredTrackTransform = YES;
+        gen.maximumSize = CGSizeMake(600, 600);
+        CGImageRef cg = [gen copyCGImageAtTime:CMTimeMakeWithSeconds(MIN(0.5, duration / 2), 600)
+                                    actualTime:nil error:nil];
+        if (cg) { thumbSource = [UIImage imageWithCGImage:cg]; CGImageRelease(cg); }
+    } else {
+        UIImage *img = [UIImage imageWithContentsOfFile:fileURL.path];
+        if (img) {
+            w = img.size.width * img.scale;
+            h = img.size.height * img.scale;
+            thumbSource = img;
+        }
+    }
+
+    NSString *thumbName = @"";
+    if (thumbSource) {
+        UIImage *thumb = [self scaledImage:thumbSource maxSide:400];
+        NSData *jpeg = UIImageJPEGRepresentation(thumb, 0.8);
+        if (jpeg) {
+            thumbName = [itemID stringByAppendingPathExtension:@"jpg"];
+            [jpeg writeToURL:[self.thumbURL URLByAppendingPathComponent:thumbName] atomically:YES];
+        }
+    }
+
+    [self.mutableItems addObject:[@{
+        @"id": itemID, @"albumId": albumID, @"fileName": fileName,
+        @"thumbName": thumbName, @"kind": isVideo ? @"video" : @"image",
+        @"originalName": originalName ?: fileName, @"note": @"",
+        @"favorite": @NO, @"createdAt": @(createdAt), @"importedAt": @(now),
+        @"deletedAt": @0, @"width": @(w), @"height": @(h),
+        @"duration": @(duration), @"fileSize": @(size),
+    } mutableCopy]];
+    NSMutableDictionary *album = [self mutableAlbumWithID:albumID];
+    if (album) album[@"lastUsedAt"] = @(now);
+    [self save];
+    return itemID;
+}
+
+- (UIImage *)scaledImage:(UIImage *)image maxSide:(CGFloat)maxSide {
+    CGSize s = image.size;
+    CGFloat scale = MIN(1.0, maxSide / MAX(s.width, s.height));
+    if (scale >= 1.0) return image;
+    CGSize target = CGSizeMake(round(s.width * scale), round(s.height * scale));
+    UIGraphicsImageRenderer *renderer = [[UIGraphicsImageRenderer alloc] initWithSize:target];
+    return [renderer imageWithActions:^(UIGraphicsImageRendererContext *ctx) {
+        [image drawInRect:CGRectMake(0, 0, target.width, target.height)];
+    }];
+}
+
+- (NSURL *)fileURLForItem:(NSDictionary *)item {
+    return [self.mediaURL URLByAppendingPathComponent:item[@"fileName"] ?: @""];
+}
+- (NSURL *)thumbURLForItem:(NSDictionary *)item {
+    NSString *name = item[@"thumbName"];
+    if (!name.length) return nil;
+    return [self.thumbURL URLByAppendingPathComponent:name];
+}
+- (UIImage *)thumbnailForItem:(NSDictionary *)item {
+    static NSCache *cache;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        cache = [[NSCache alloc] init];
+        cache.countLimit = 400;
+    });
+    NSString *key = item[@"id"];
+    UIImage *cached = key ? [cache objectForKey:key] : nil;
+    if (cached) return cached;
+    UIImage *img = nil;
+    NSURL *url = [self thumbURLForItem:item];
+    if (url) img = [UIImage imageWithContentsOfFile:url.path];
+    if (!img && [item[@"kind"] isEqualToString:@"image"]) {
+        img = [UIImage imageWithContentsOfFile:[self fileURLForItem:item].path];
+    }
+    if (img && key) [cache setObject:img forKey:key];
+    return img;
+}
+
+#pragma mark - Item operations
+
+- (void)moveItemIDs:(NSArray<NSString *> *)itemIDs toAlbumID:(NSString *)albumID {
+    albumID = albumID ?: @"";
+    if (albumID.length && ![self albumWithID:albumID]) return;
+    for (NSString *itemID in itemIDs) {
+        NSMutableDictionary *i = [self mutableItemWithID:itemID];
+        if (i) { i[@"albumId"] = albumID; i[@"deletedAt"] = @0; }
+    }
+    NSMutableDictionary *album = [self mutableAlbumWithID:albumID];
+    if (album) album[@"lastUsedAt"] = @([[NSDate date] timeIntervalSince1970]);
+    [self save];
+}
+- (void)setItemIDs:(NSArray<NSString *> *)itemIDs favorite:(BOOL)favorite {
+    for (NSString *itemID in itemIDs) {
+        NSMutableDictionary *i = [self mutableItemWithID:itemID];
+        if (i) i[@"favorite"] = @(favorite);
+    }
+    [self save];
+}
+- (void)trashItemIDs:(NSArray<NSString *> *)itemIDs {
+    double now = [[NSDate date] timeIntervalSince1970];
+    for (NSString *itemID in itemIDs) {
+        NSMutableDictionary *i = [self mutableItemWithID:itemID];
+        if (i) i[@"deletedAt"] = @(now);
+    }
+    [self save];
+}
+- (void)restoreItemIDs:(NSArray<NSString *> *)itemIDs {
+    for (NSString *itemID in itemIDs) {
+        NSMutableDictionary *i = [self mutableItemWithID:itemID];
+        if (!i) continue;
+        i[@"deletedAt"] = @0;
+        if ([i[@"albumId"] length] && ![self albumWithID:i[@"albumId"]]) i[@"albumId"] = @"";
+    }
+    [self save];
+}
+- (void)purgeItemIDs:(NSArray<NSString *> *)itemIDs {
+    NSFileManager *fm = [NSFileManager defaultManager];
+    for (NSString *itemID in itemIDs) {
+        NSMutableDictionary *i = [self mutableItemWithID:itemID];
+        if (!i) continue;
+        [fm removeItemAtURL:[self fileURLForItem:i] error:nil];
+        NSURL *thumb = [self thumbURLForItem:i];
+        if (thumb) [fm removeItemAtURL:thumb error:nil];
+        [self.mutableItems removeObject:i];
+    }
+    [self save];
+}
+- (void)setItemID:(NSString *)itemID note:(NSString *)note {
+    NSMutableDictionary *i = [self mutableItemWithID:itemID];
+    if (i) { i[@"note"] = note ?: @""; [self save]; }
+}
+- (unsigned long long)totalMediaBytes {
+    unsigned long long total = 0;
+    for (NSDictionary *i in self.mutableItems) total += [i[@"fileSize"] unsignedLongLongValue];
+    return total;
+}
+
+#pragma mark - Security
+
+- (NSString *)hashPassword:(NSString *)password salt:(NSString *)salt {
+    NSString *input = [NSString stringWithFormat:@"%@:%@", salt, password ?: @""];
+    NSData *data = [input dataUsingEncoding:NSUTF8StringEncoding];
+    unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256(data.bytes, (CC_LONG)data.length, digest);
+    NSMutableString *hex = [NSMutableString string];
+    for (int i = 0; i < CC_SHA256_DIGEST_LENGTH; i++) [hex appendFormat:@"%02x", digest[i]];
+    return hex;
+}
+- (BOOL)hasPassword { return [self.security[@"passwordHash"] length] > 0; }
+- (BOOL)hasDecoyPassword { return [self.security[@"decoyHash"] length] > 0; }
+- (BOOL)faceIDEnabled {
+    id v = self.security[@"faceIDEnabled"];
+    return v ? [v boolValue] : YES;
+}
+- (void)setFaceIDEnabled:(BOOL)enabled {
+    self.security[@"faceIDEnabled"] = @(enabled);
+    [self save];
+}
+- (void)setPassword:(NSString *)password {
+    NSString *salt = [[NSUUID UUID] UUIDString];
+    self.security[@"passwordSalt"] = salt;
+    self.security[@"passwordHash"] = [self hashPassword:password salt:salt];
+    [self save];
+}
+- (void)setDecoyPassword:(NSString *)password {
+    NSString *salt = [[NSUUID UUID] UUIDString];
+    self.security[@"decoySalt"] = salt;
+    self.security[@"decoyHash"] = [self hashPassword:password salt:salt];
+    [self save];
+}
+- (LAUnlockMode)verifyPassword:(NSString *)password {
+    if (self.hasPassword) {
+        NSString *hash = [self hashPassword:password salt:self.security[@"passwordSalt"] ?: @""];
+        if ([hash isEqualToString:self.security[@"passwordHash"]]) return LAUnlockReal;
+    }
+    if (self.hasDecoyPassword) {
+        NSString *hash = [self hashPassword:password salt:self.security[@"decoySalt"] ?: @""];
+        if ([hash isEqualToString:self.security[@"decoyHash"]]) return LAUnlockDecoy;
+    }
+    return LAUnlockLocked;
+}
+
+@end

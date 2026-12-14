@@ -1,0 +1,47 @@
+# 本地相册 LocalAlbum
+
+只做 HashPhotos 的 Local Library（本地图库）：照片/视频副本存 App 自己的
+本地图库，不进系统相册。相册像文件夹，一张照片同时只属于一个相册
+（移动 = 换相册）。核心用法：从其他 App / 系统相册分享图片或视频到
+「本地相册」，在相册选择器里选相册即存入。
+
+- Objective-C / UIKit，部署目标 iOS 15.0
+- Bundle ID `com.jack.localalbum`，共享扩展 `com.jack.localalbum.share`
+- App Group `group.com.jack.localalbum`（主 App 与扩展共用容器）
+- 界面布局与操作逻辑参考 HashPhotos 本地图库，原创实现，
+  不含其图标/素材/商标
+
+## ⚠️ 数据警告
+
+本地图库数据只存在本 App 的容器里。**删除 App = 删除本地图库全部数据，
+无法恢复。** 重要内容请先分享出去或存回系统相册。
+
+## ⚠️ 签名注意（头号真机验证项）
+
+自签工具必须保留主 App 与共享扩展的 App Group 权限
+（`LocalAlbum.entitlements` / `ShareExtension/LocalAlbumShare.entitlements`），
+否则扩展拿不到共享容器：扩展会明确报错、拒绝存入（不会假装成功）；
+主 App 会回退到私有目录并在设置页提示。
+
+## 云端编译
+
+GitHub Actions（macos-latest，官方 Xcode + iPhoneOS SDK）自动编译：
+push 到 main 或手动 Run workflow，`build.sh` 产物固定为
+`LocalAlbum-unsigned.ipa`，workflow 同时上传 Artifacts 并把 IPA 以
+base64 分片发布到 `dist` 分支（`ipa.b64.*` + `sha256.txt` + `list.txt`）。
+
+图标以 base64 文本存放在 `Resources/*.png.b64`，构建时解码。
+
+## 功能（v1）
+
+- 侧边栏抽屉：全部照片 / 收藏 / 最近删除、固定、本地相册、私密相册、
+  文件夹（一级）、底部 + 新建、红色锁、设置
+- 缩略图网格：捏合改列数（记住）、排序（日期/名称/大小）、搜索文件名/备注、
+  视频时长与收藏徽标、多选批量分享/移动/删除
+- 全屏查看器：左右滑、双指缩放、双击还原、视频播放、相册栏点选移动、
+  信息面板（备注可搜索）、收藏、删除、分享、存回系统相册
+- 相册管理：新建/重命名/删除、长按菜单、固定、最近使用、相册选择器
+  （封面/数量/搜索/新建）
+- 导入：系统相册多选（PHPicker）、文件、剪贴板、共享扩展（图片+视频多选）
+- 私密相册：密码 + Face ID、手动锁、进后台自动锁、伪密码空间
+- 最近删除：恢复 / 永久删除

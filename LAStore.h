@@ -1,0 +1,109 @@
+#import <Foundation/Foundation.h>
+#import <UIKit/UIKit.h>
+
+NS_ASSUME_NONNULL_BEGIN
+
+// Unlock space for private albums. Real password -> LAUnlockReal,
+// decoy password -> LAUnlockDecoy (only decoy private albums visible).
+typedef NS_ENUM(NSInteger, LAUnlockMode) {
+    LAUnlockLocked = 0,
+    LAUnlockReal = 1,
+    LAUnlockDecoy = 2,
+};
+
+extern NSString * const LAStoreDidChangeNotification;
+extern NSString * const LAAppGroupID;
+extern NSString * const LAUncategorizedAlbumID; // legacy v1 pseudo-id, migration only
+
+// Shared store used by both the main app and the share extension.
+// Metadata lives in one JSON file inside the App Group container;
+// media files and thumbnail cache live in separate subfolders.
+// If the App Group container is unavailable the main app falls back to
+// Documents (groupAvailable == NO, surfaced in Settings); the share
+// extension must check groupAvailable and fail loudly instead of
+// pretending the save succeeded.
+@interface LAStore : NSObject
+
++ (instancetype)sharedStore;
+
+@property (nonatomic, readonly) BOOL groupAvailable;
+@property (nonatomic, readonly) NSURL *baseURL;      // container root
+@property (nonatomic, readonly) NSURL *mediaURL;     // original files
+@property (nonatomic, readonly) NSURL *thumbURL;     // thumbnail cache
+
+- (void)reload;
+- (void)save;
+
+// Raw records (dictionaries). Albums: id,name,private,space,folderId,
+// pinned,createdAt,lastUsedAt. Folders: id,name,private,space.
+// Items: id,albumId,fileName,thumbName,kind,originalName,note,favorite,
+// createdAt,importedAt,deletedAt,width,height,duration,fileSize.
+@property (nonatomic, readonly) NSArray<NSDictionary *> *albums;
+@property (nonatomic, readonly) NSArray<NSDictionary *> *folders;
+@property (nonatomic, readonly) NSArray<NSDictionary *> *items;
+
+- (nullable NSDictionary *)albumWithID:(NSString *)albumID;
+- (nullable NSDictionary *)itemWithID:(NSString *)itemID;
+- (NSArray<NSDictionary *> *)albumsPrivate:(BOOL)isPrivate space:(NSString *)space;
+- (NSArray<NSDictionary *> *)foldersPrivate:(BOOL)isPrivate space:(NSString *)space;
+- (NSUInteger)countForAlbumID:(NSString *)albumID;
+- (nullable NSDictionary *)coverItemForAlbumID:(NSString *)albumID;
+- (void)touchAlbumID:(NSString *)albumID;
+
+// scope: @{@"type": @"all"|@"favorites"|@"trash"|@"album", @"albumId": ...}
+// Private items never appear in all/favorites; they only show inside
+// their own private album while unlocked.
+- (NSArray<NSDictionary *> *)itemsForScope:(NSDictionary *)scope
+                                    search:(nullable NSString *)search
+                                      sort:(NSString *)sortKey;
+
+- (NSString *)createAlbumWithName:(NSString *)name
+                          private:(BOOL)isPrivate
+                            space:(NSString *)space
+                         folderID:(nullable NSString *)folderID;
+- (void)renameAlbumID:(NSString *)albumID name:(NSString *)name;
+- (void)setAlbumID:(NSString *)albumID pinned:(BOOL)pinned;
+- (void)setAlbumID:(NSString *)albumID folderID:(nullable NSString *)folderID;
+// Normal album: items move to 未分类. Private album: items go to 最近删除
+// (never leak into a visible album).
+- (void)deleteAlbumID:(NSString *)albumID;
+
+- (NSString *)createFolderWithName:(NSString *)name
+                           private:(BOOL)isPrivate
+                             space:(NSString *)space;
+- (void)renameFolderID:(NSString *)folderID name:(NSString *)name;
+- (void)deleteFolderID:(NSString *)folderID; // albums inside become ungrouped
+
+// Import. Copies the file into the media folder, builds a thumbnail,
+// records metadata. Returns the new item id or nil.
+- (nullable NSString *)importFileAtURL:(NSURL *)srcURL
+                               albumID:(NSString *)albumID
+                          originalName:(nullable NSString *)originalName;
+- (nullable NSString *)importImageData:(NSData *)data
+                               albumID:(NSString *)albumID
+                          originalName:(nullable NSString *)originalName;
+
+- (NSURL *)fileURLForItem:(NSDictionary *)item;
+- (NSURL *)thumbURLForItem:(NSDictionary *)item;
+- (nullable UIImage *)thumbnailForItem:(NSDictionary *)item;
+
+- (void)moveItemIDs:(NSArray<NSString *> *)itemIDs toAlbumID:(NSString *)albumID;
+- (void)setItemIDs:(NSArray<NSString *> *)itemIDs favorite:(BOOL)favorite;
+- (void)trashItemIDs:(NSArray<NSString *> *)itemIDs;    // -> 最近删除
+- (void)restoreItemIDs:(NSArray<NSString *> *)itemIDs;  // 最近删除 -> 原相册
+- (void)purgeItemIDs:(NSArray<NSString *> *)itemIDs;    // permanent, deletes files
+- (void)setItemID:(NSString *)itemID note:(NSString *)note;
+
+- (unsigned long long)totalMediaBytes;
+
+// Security. Passwords are stored as salted SHA-256, never in plain text.
+@property (nonatomic, readonly) BOOL hasPassword;
+@property (nonatomic, readonly) BOOL hasDecoyPassword;
+@property (nonatomic) BOOL faceIDEnabled;
+- (void)setPassword:(NSString *)password;
+- (void)setDecoyPassword:(NSString *)password;
+- (LAUnlockMode)verifyPassword:(NSString *)password;
+
+@end
+
+NS_ASSUME_NONNULL_END
