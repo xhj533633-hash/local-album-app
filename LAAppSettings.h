@@ -14,7 +14,11 @@ extern NSString * const LAAppSettingsDidChangeNotification;
 + (instancetype)sharedSettings;
 
 // 缩略图
-@property (nonatomic, assign) NSInteger columns;        // 2..6, default 3
+@property (nonatomic, assign) NSInteger columns;        // 1..8, default 4 (大)
+@property (nonatomic, assign) NSInteger layoutStyle;    // 0 网格 1 马赛克 2 自然 3 瀑布流
+@property (nonatomic, assign) NSInteger thumbSize;      // 0适应 1完整 2一半 3超大 4大 5中 6小 7超小 -1自定义
+@property (nonatomic, assign) BOOL squareView;          // 正方形裁切
+@property (nonatomic, assign) NSInteger thumbInfo;      // 0文件大小 1无 2日期 3文件名
 @property (nonatomic, copy) NSString *sortKey;          // dateDesc/dateAsc/name/size
 @property (nonatomic, assign) NSInteger gridSpacing;    // 0 紧 1 中(default) 2 宽
 @property (nonatomic, assign) BOOL badgeFileSize;       // default YES

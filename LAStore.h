@@ -109,6 +109,13 @@ extern NSString * const LAUncategorizedAlbumID; // legacy v1 pseudo-id, migratio
                       completion:(void (^)(UIImage * _Nullable image))completion;
 - (void)cancelThumbnailLoad:(NSUUID *)token;
 
+// v1.7 natural-aspect grid: fill width/height for records that
+// lack them (derived from the thumbnail file header, else the
+// original / video track) and persist once.
+- (void)backfillMissingDimensions;
+// SHA-256 of the original file, streamed (duplicate detection).
+- (nullable NSString *)contentHashForItem:(NSDictionary *)item;
+
 - (void)moveItemIDs:(NSArray<NSString *> *)itemIDs toAlbumID:(NSString *)albumID;
 - (void)setItemIDs:(NSArray<NSString *> *)itemIDs favorite:(BOOL)favorite;
 - (void)trashItemIDs:(NSArray<NSString *> *)itemIDs;    // -> 最近删除

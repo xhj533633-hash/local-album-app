@@ -8,6 +8,9 @@
 #import <PhotosUI/PhotosUI.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import <LocalAuthentication/LocalAuthentication.h>
+#import <AVFoundation/AVFoundation.h>
+#import <ImageIO/ImageIO.h>
+#import <objc/runtime.h>
 
 #pragma mark - Grid cell
 
@@ -17,10 +20,11 @@
 @property (nonatomic, strong) UILabel *durationLabel;
 @property (nonatomic, strong) UIImageView *favBadge;
 @property (nonatomic, strong) UIImageView *checkBadge;
-@property (nonatomic, strong) UIImageView *playBadge;
 @property (nonatomic, strong, nullable) NSUUID *thumbToken;
 @property (nonatomic, copy, nullable) NSString *itemID;
+@property (nonatomic, assign) CGFloat aspect; // height / width
 - (void)configureWithItem:(NSDictionary *)item selecting:(BOOL)selecting selected:(BOOL)selected;
+- (CGRect)imageRect;
 @end
 
 @implementation LAGridCell
@@ -33,27 +37,29 @@
     l.layer.cornerCurve = kCACornerCurveContinuous;
     l.clipsToBounds = YES;
     l.textAlignment = NSTextAlignmentCenter;
+    l.lineBreakMode = NSLineBreakByTruncatingTail;
     return l;
 }
 - (instancetype)initWithFrame:(CGRect)frame {
     self = [super initWithFrame:frame];
     if (self) {
+        self.aspect = 1;
         self.backgroundColor = [UIColor clearColor];
-        self.contentView.layer.cornerRadius = 12;
-        self.contentView.layer.cornerCurve = kCACornerCurveContinuous;
-        self.contentView.clipsToBounds = YES;
-        self.contentView.backgroundColor = [UIColor tertiarySystemBackgroundColor];
-        self.imageView = [[UIImageView alloc] initWithFrame:self.bounds];
+        self.contentView.backgroundColor = [UIColor clearColor];
+        self.imageView = [[UIImageView alloc] init];
         self.imageView.contentMode = UIViewContentModeScaleAspectFill;
         self.imageView.clipsToBounds = YES;
-        self.imageView.autoresizingMask = UIViewAutoresizingFlexibleWidth |
-                                          UIViewAutoresizingFlexibleHeight;
+        self.imageView.layer.cornerRadius = 8;
+        self.imageView.layer.cornerCurve = kCACornerCurveContinuous;
+        self.imageView.backgroundColor = [UIColor tertiarySystemBackgroundColor];
         [self.contentView addSubview:self.imageView];
-        // File-size badge bottom-left, duration bottom-right
-        // (HashPhotos grid style from the reference screenshot).
+        // Info badge bottom-left (file size / date / filename);
+        // video badge top-left white capsule "▶ 0:04" (reference).
         self.sizeLabel = [self badgeLabel];
         [self.contentView addSubview:self.sizeLabel];
         self.durationLabel = [self badgeLabel];
+        self.durationLabel.backgroundColor = [UIColor colorWithWhite:1 alpha:0.92];
+        self.durationLabel.textColor = [UIColor blackColor];
         [self.contentView addSubview:self.durationLabel];
 
         self.favBadge = [[UIImageView alloc] initWithImage:LASymbolImage(@"heart.fill", 14)];
@@ -64,38 +70,45 @@
         self.favBadge.layer.shadowOffset = CGSizeZero;
         [self.contentView addSubview:self.favBadge];
 
-        self.playBadge = [[UIImageView alloc] initWithImage:LASymbolImage(@"play.circle.fill", 16)];
-        self.playBadge.tintColor = [UIColor colorWithWhite:1 alpha:0.92];
-        self.playBadge.layer.shadowColor = [UIColor blackColor].CGColor;
-        self.playBadge.layer.shadowOpacity = 0.35;
-        self.playBadge.layer.shadowRadius = 2;
-        self.playBadge.layer.shadowOffset = CGSizeZero;
-        [self.contentView addSubview:self.playBadge];
-
         self.checkBadge = [[UIImageView alloc] init];
         [self.contentView addSubview:self.checkBadge];
     }
     return self;
 }
+// The actual photo rect inside the cell box. Natural layouts fit
+// the whole photo in (centered, never cropped); square view and
+// mosaic fill the box and crop.
+- (CGRect)imageRect {
+    CGRect b = self.bounds;
+    LAAppSettings *settings = [LAAppSettings sharedSettings];
+    if (settings.squareView || settings.layoutStyle == 1) return b;
+    CGFloat aspect = self.aspect > 0 ? self.aspect : 1;
+    CGFloat h = MIN(b.size.height, b.size.width * aspect);
+    CGFloat w = h / aspect;
+    if (w > b.size.width) { w = b.size.width; h = w * aspect; }
+    return CGRectMake((b.size.width - w) / 2, (b.size.height - h) / 2, w, h);
+}
 - (void)layoutSubviews {
     [super layoutSubviews];
-    CGRect b = self.bounds;
-    self.imageView.frame = b;
-    CGSize sizeFit = [self.sizeLabel sizeThatFits:CGSizeMake(120, 18)];
-    self.sizeLabel.frame = CGRectMake(6, b.size.height - 24, sizeFit.width + 12, 18);
+    CGRect r = [self imageRect];
+    self.imageView.frame = r;
+    CGSize sizeFit = [self.sizeLabel sizeThatFits:CGSizeMake(r.size.width - 12, 18)];
+    CGFloat sizeW = MIN(sizeFit.width + 12, MAX(24, r.size.width - 12));
+    self.sizeLabel.frame = CGRectMake(r.origin.x + 6,
+                                      CGRectGetMaxY(r) - 24, sizeW, 18);
     CGSize durFit = [self.durationLabel sizeThatFits:CGSizeMake(90, 18)];
-    self.durationLabel.frame = CGRectMake(b.size.width - durFit.width - 18,
-                                          b.size.height - 24, durFit.width + 12, 18);
-    self.favBadge.frame = CGRectMake(b.size.width - 24, 6, 18, 18);
-    self.checkBadge.frame = CGRectMake(b.size.width - 30, 6, 24, 24);
-    self.playBadge.frame = CGRectMake(6, 6, 18, 18);
+    self.durationLabel.frame = CGRectMake(r.origin.x + 6, r.origin.y + 6,
+                                          durFit.width + 12, 18);
+    self.favBadge.frame = CGRectMake(CGRectGetMaxX(r) - 24, r.origin.y + 6, 18, 18);
+    self.checkBadge.frame = CGRectMake(CGRectGetMaxX(r) - 30, r.origin.y + 6, 24, 24);
 }
 - (void)configureWithItem:(NSDictionary *)item selecting:(BOOL)selecting selected:(BOOL)selected {
     LAStore *store = [LAStore sharedStore];
-    // 4.5.5: memory cache synchronously, disk decode off-thread,
-    // cancelled on reuse so fast scrolling never decodes stale cells.
     if (self.thumbToken) [store cancelThumbnailLoad:self.thumbToken];
     self.itemID = item[@"id"];
+    double w = [item[@"width"] doubleValue];
+    double h = [item[@"height"] doubleValue];
+    self.aspect = (w > 0 && h > 0) ? (CGFloat)(h / w) : 1;
     self.imageView.image = [store cachedThumbnailForItem:item];
     if (!self.imageView.image) {
         NSString *itemID = self.itemID;
@@ -104,16 +117,43 @@
                                            completion:^(UIImage *image) {
             if ([weakSelf.itemID isEqualToString:itemID]) {
                 weakSelf.imageView.image = image;
+                if ((weakSelf.aspect == 1) && image.size.width > 0) {
+                    weakSelf.aspect = image.size.height / image.size.width;
+                    [weakSelf setNeedsLayout];
+                }
             }
         }];
+    } else if (self.aspect == 1 && self.imageView.image.size.width > 0) {
+        self.aspect = self.imageView.image.size.height / self.imageView.image.size.width;
     }
     BOOL isVideo = [item[@"kind"] isEqualToString:@"video"];
     LAAppSettings *settings = [LAAppSettings sharedSettings];
-    self.sizeLabel.hidden = !settings.badgeFileSize;
-    self.sizeLabel.text = LAFormatBytes([item[@"fileSize"] longLongValue]);
+    // 缩略图信息： 文件大小 / 无 / 日期 / 文件名.
+    switch (settings.thumbInfo) {
+        case 1: self.sizeLabel.hidden = YES; break;
+        case 2: {
+            self.sizeLabel.hidden = NO;
+            double ts = [item[@"createdAt"] doubleValue];
+            NSDateFormatter *f = [[NSDateFormatter alloc] init];
+            f.dateFormat = @"yyyy-MM-dd";
+            self.sizeLabel.text = ts > 0
+                ? [f stringFromDate:[NSDate dateWithTimeIntervalSince1970:ts]] : @"—";
+            break;
+        }
+        case 3:
+            self.sizeLabel.hidden = NO;
+            self.sizeLabel.text = item[@"originalName"] ?: @"";
+            break;
+        default:
+            self.sizeLabel.hidden = !settings.badgeFileSize;
+            self.sizeLabel.text = LAFormatBytes([item[@"fileSize"] longLongValue]);
+            break;
+    }
     self.durationLabel.hidden = !isVideo || !settings.badgeDuration;
-    self.playBadge.hidden = !isVideo;
-    if (isVideo) self.durationLabel.text = LAFormatDuration([item[@"duration"] doubleValue]);
+    if (isVideo) {
+        self.durationLabel.text =
+            [NSString stringWithFormat:@"▶ %@", LAFormatDuration([item[@"duration"] doubleValue])];
+    }
     self.favBadge.hidden = ![item[@"favorite"] boolValue] || selecting ||
         !settings.badgeFavorite;
     self.checkBadge.hidden = !selecting;
@@ -140,10 +180,495 @@
 }
 @end
 
+#pragma mark - Natural grid layout + count footer
+
+@interface LAGridFooterView : UICollectionReusableView
+@property (nonatomic, strong) UILabel *label;
+@end
+@implementation LAGridFooterView
+- (instancetype)initWithFrame:(CGRect)frame {
+    self = [super initWithFrame:frame];
+    if (self) {
+        self.label = [[UILabel alloc] init];
+        self.label.textAlignment = NSTextAlignmentCenter;
+        self.label.textColor = [UIColor secondaryLabelColor];
+        self.label.font = [UIFont systemFontOfSize:15];
+        [self addSubview:self.label];
+    }
+    return self;
+}
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    self.label.frame = self.bounds;
+}
+@end
+
+// Four layout styles (查看选项·布局样式）:
+//  0 网格   row-wise, fixed column width, height = width x aspect,
+//           row height = tallest item, top-aligned (reference fig).
+//  1 马赛克 mosaic tiles on a unit grid (2x2 / 1x2 / 2x1 / 1x1),
+//           photos aspect-fill their tile.
+//  2 自然   fixed-height box per column, photo aspect-fits centered
+//           inside it with large whitespace (素材待用 fig).
+//  3 瀑布流 waterfall: shortest column first, tight stacking.
+// Square view forces aspect 1 (crop) in every style.
+@interface LANaturalGridLayout : UICollectionViewLayout
+@property (nonatomic, assign) NSInteger columns;
+@property (nonatomic, assign) NSInteger style;
+@property (nonatomic, assign) BOOL square;
+@property (nonatomic, assign) CGFloat spacing;
+@property (nonatomic, assign) CGFloat inset;
+@property (nonatomic, strong) NSArray<NSNumber *> *aspects; // h/w
+@property (nonatomic, strong) NSMutableArray<UICollectionViewLayoutAttributes *> *attrs;
+@property (nonatomic, assign) CGSize contentSize;
+@property (nonatomic, assign) CGRect footerFrame;
+@end
+
+@implementation LANaturalGridLayout
+- (instancetype)init {
+    self = [super init];
+    if (self) { _columns = 4; _spacing = 8; _inset = 12; _aspects = @[]; }
+    return self;
+}
+- (CGFloat)aspectAt:(NSInteger)i {
+    if (self.square) return 1;
+    CGFloat a = i < (NSInteger)self.aspects.count
+        ? [self.aspects[i] doubleValue] : 1;
+    if (!(a > 0) || !isfinite(a)) a = 1;
+    return MAX(0.3, MIN(2.6, a));
+}
+- (void)prepareLayout {
+    [super prepareLayout];
+    self.attrs = [NSMutableArray array];
+    CGFloat width = self.collectionView.bounds.size.width;
+    NSInteger cols = MAX(1, self.columns);
+    NSInteger count = [self.collectionView numberOfItemsInSection:0];
+    CGFloat colW = floor((width - self.inset * 2 - self.spacing * (cols - 1)) / cols);
+    if (colW < 10) colW = 10;
+    CGFloat y = 4;
+    if (self.style == 3) { // 瀑布流
+        NSMutableArray<NSNumber *> *colY = [NSMutableArray array];
+        for (NSInteger c = 0; c < cols; c++) [colY addObject:@(y)];
+        for (NSInteger i = 0; i < count; i++) {
+            NSInteger col = 0;
+            for (NSInteger c = 1; c < cols; c++)
+                if ([colY[c] doubleValue] < [colY[col] doubleValue]) col = c;
+            CGFloat h = floor(colW * [self aspectAt:i]);
+            UICollectionViewLayoutAttributes *a =
+                [UICollectionViewLayoutAttributes layoutAttributesForCellWithIndexPath:
+                    [NSIndexPath indexPathForItem:i inSection:0]];
+            a.frame = CGRectMake(self.inset + col * (colW + self.spacing),
+                                 [colY[col] doubleValue], colW, h);
+            [self.attrs addObject:a];
+            colY[col] = @([colY[col] doubleValue] + h + self.spacing);
+        }
+        y = 4;
+        for (NSNumber *v in colY) y = MAX(y, [v doubleValue]);
+    } else if (self.style == 1) { // 马赛克
+        NSInteger unitCols = MAX(3, cols);
+        CGFloat unit = floor((width - self.inset * 2 -
+                              self.spacing * (unitCols - 1)) / unitCols);
+        // Occupancy rows of unit cells; pattern gives big tiles to
+        // every few items so the collage reads as mosaic, not grid.
+        NSMutableArray<NSMutableArray<NSNumber *> *> *grid = [NSMutableArray array];
+        NSArray *pattern = @[@[@2,@2], @[@1,@1], @[@1,@1], @[@1,@2],
+                             @[@1,@1], @[@2,@1], @[@1,@1], @[@1,@1],
+                             @[@1,@1], @[@2,@2], @[@1,@1], @[@1,@1]];
+        for (NSInteger i = 0; i < count; i++) {
+            NSArray *span = pattern[i % pattern.count];
+            NSInteger sw = MIN([span[0] integerValue], unitCols);
+            NSInteger sh = [span[1] integerValue];
+            if (self.square) { sw = 1; sh = 1; }
+            NSInteger placedRow = -1, placedCol = 0;
+            for (NSInteger r = 0; placedRow < 0; r++) {
+                while ((NSInteger)grid.count < r + sh) {
+                    NSMutableArray *row = [NSMutableArray array];
+                    for (NSInteger c = 0; c < unitCols; c++) [row addObject:@NO];
+                    [grid addObject:row];
+                }
+                for (NSInteger c = 0; c + sw <= unitCols && placedRow < 0; c++) {
+                    BOOL free = YES;
+                    for (NSInteger dr = 0; dr < sh && free; dr++)
+                        for (NSInteger dc = 0; dc < sw && free; dc++)
+                            if ([grid[r + dr][c + dc] boolValue]) free = NO;
+                    if (free) { placedRow = r; placedCol = c; }
+                }
+            }
+            for (NSInteger dr = 0; dr < sh; dr++)
+                for (NSInteger dc = 0; dc < sw; dc++)
+                    grid[placedRow + dr][placedCol + dc] = @YES;
+            UICollectionViewLayoutAttributes *a =
+                [UICollectionViewLayoutAttributes layoutAttributesForCellWithIndexPath:
+                    [NSIndexPath indexPathForItem:i inSection:0]];
+            a.frame = CGRectMake(self.inset + placedCol * (unit + self.spacing),
+                                 4 + placedRow * (unit + self.spacing),
+                                 sw * unit + (sw - 1) * self.spacing,
+                                 sh * unit + (sh - 1) * self.spacing);
+            [self.attrs addObject:a];
+        }
+        y = 4 + grid.count * (unit + self.spacing);
+    } else { // 网格 (0) / 自然 (2): row-wise
+        CGFloat rowY = y;
+        for (NSInteger start = 0; start < count; start += cols) {
+            NSInteger n = MIN(cols, count - start);
+            CGFloat rowH = 0;
+            NSMutableArray<NSNumber *> *heights = [NSMutableArray array];
+            for (NSInteger j = 0; j < n; j++) {
+                CGFloat h;
+                if (self.style == 2) {
+                    h = floor(colW * 1.08); // fixed box, photo fits inside
+                } else {
+                    h = floor(colW * [self aspectAt:start + j]);
+                }
+                [heights addObject:@(h)];
+                rowH = MAX(rowH, h);
+            }
+            for (NSInteger j = 0; j < n; j++) {
+                UICollectionViewLayoutAttributes *a =
+                    [UICollectionViewLayoutAttributes layoutAttributesForCellWithIndexPath:
+                        [NSIndexPath indexPathForItem:start + j inSection:0]];
+                a.frame = CGRectMake(self.inset + j * (colW + self.spacing),
+                                     rowY, colW, [heights[j] doubleValue]);
+                [self.attrs addObject:a];
+            }
+            rowY += rowH + MAX(self.spacing, 14);
+        }
+        y = rowY;
+    }
+    CGFloat footerH = count ? 64 : 0;
+    self.footerFrame = CGRectMake(0, y + 8, width, footerH);
+    self.contentSize = CGSizeMake(width, y + 8 + footerH + 12);
+}
+- (CGSize)collectionViewContentSize { return self.contentSize; }
+- (NSArray<UICollectionViewLayoutAttributes *> *)layoutAttributesForElementsInRect:(CGRect)rect {
+    NSMutableArray *result = [NSMutableArray array];
+    for (UICollectionViewLayoutAttributes *a in self.attrs)
+        if (CGRectIntersectsRect(a.frame, rect)) [result addObject:a];
+    if (CGRectIntersectsRect(self.footerFrame, rect) && self.footerFrame.size.height > 0) {
+        UICollectionViewLayoutAttributes *f =
+            [UICollectionViewLayoutAttributes layoutAttributesForSupplementaryViewOfKind:
+                UICollectionElementKindSectionFooter
+                withIndexPath:[NSIndexPath indexPathForItem:0 inSection:0]];
+        f.frame = self.footerFrame;
+        [result addObject:f];
+    }
+    return result;
+}
+- (UICollectionViewLayoutAttributes *)layoutAttributesForItemAtIndexPath:(NSIndexPath *)indexPath {
+    if (indexPath.item < (NSInteger)self.attrs.count) return self.attrs[indexPath.item];
+    return nil;
+}
+- (UICollectionViewLayoutAttributes *)layoutAttributesForSupplementaryViewOfKind:(NSString *)kind
+                                                                      atIndexPath:(NSIndexPath *)indexPath {
+    UICollectionViewLayoutAttributes *f =
+        [UICollectionViewLayoutAttributes layoutAttributesForSupplementaryViewOfKind:kind
+                                                                      withIndexPath:indexPath];
+    f.frame = self.footerFrame;
+    return f;
+}
+- (BOOL)shouldInvalidateLayoutForBoundsChange:(CGRect)newBounds {
+    return newBounds.size.width != self.collectionView.bounds.size.width;
+}
+@end
+
+#pragma mark - Slideshow
+
+static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
+    CGImageSourceRef src = CGImageSourceCreateWithURL((__bridge CFURLRef)url, NULL);
+    if (!src) return nil;
+    NSDictionary *opts = @{
+        (id)kCGImageSourceCreateThumbnailFromImageAlways: @YES,
+        (id)kCGImageSourceCreateThumbnailWithTransform: @YES,
+        (id)kCGImageSourceThumbnailMaxPixelSize: @(maxPixel),
+        (id)kCGImageSourceShouldCacheImmediately: @YES,
+    };
+    CGImageRef cg = CGImageSourceCreateThumbnailAtIndex(
+        src, 0, (__bridge CFDictionaryRef)opts);
+    CFRelease(src);
+    if (!cg) return nil;
+    UIImage *img = [UIImage imageWithCGImage:cg];
+    CGImageRelease(cg);
+    return img;
+}
+
+@interface LASlideshowViewController : UIViewController
+@property (nonatomic, strong) NSArray<NSDictionary *> *items;
+@property (nonatomic, assign) NSInteger index;
+@property (nonatomic, strong) UIImageView *imageView;
+@property (nonatomic, strong, nullable) AVPlayer *player;
+@property (nonatomic, strong, nullable) AVPlayerLayer *playerLayer;
+@property (nonatomic, strong, nullable) NSTimer *timer;
+@property (nonatomic, assign) BOOL paused;
+@property (nonatomic, strong) UILabel *pauseLabel;
+- (instancetype)initWithItems:(NSArray<NSDictionary *> *)items;
+@end
+
+@implementation LASlideshowViewController
+- (instancetype)initWithItems:(NSArray<NSDictionary *> *)items {
+    self = [super init];
+    if (self) {
+        _items = items;
+        self.modalPresentationStyle = UIModalPresentationFullScreen;
+    }
+    return self;
+}
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.view.backgroundColor = [UIColor blackColor];
+    self.imageView = [[UIImageView alloc] initWithFrame:self.view.bounds];
+    self.imageView.contentMode = UIViewContentModeScaleAspectFit;
+    self.imageView.autoresizingMask =
+        UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    [self.view addSubview:self.imageView];
+
+    UIVisualEffectView *closeGlass = LAGlassView(22, YES);
+    closeGlass.frame = CGRectMake(self.view.bounds.size.width - 64,
+                                  self.view.safeAreaInsets.top + 12, 44, 44);
+    closeGlass.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin;
+    closeGlass.tag = 55;
+    UIButton *close = LAIconButton(@"xmark", [UIColor whiteColor]);
+    LAIconButtonSetLabel(close, @"退出幻灯片");
+    close.frame = closeGlass.bounds;
+    [close addTarget:self action:@selector(closeTapped)
+        forControlEvents:UIControlEventTouchUpInside];
+    [closeGlass.contentView addSubview:close];
+    [self.view addSubview:closeGlass];
+
+    self.pauseLabel = [[UILabel alloc] init];
+    self.pauseLabel.text = @"已暂停";
+    self.pauseLabel.textColor = [UIColor whiteColor];
+    self.pauseLabel.font = [UIFont systemFontOfSize:15 weight:UIFontWeightSemibold];
+    self.pauseLabel.backgroundColor = [UIColor colorWithWhite:0 alpha:0.45];
+    self.pauseLabel.layer.cornerRadius = 14;
+    self.pauseLabel.clipsToBounds = YES;
+    self.pauseLabel.textAlignment = NSTextAlignmentCenter;
+    self.pauseLabel.hidden = YES;
+    [self.view addSubview:self.pauseLabel];
+
+    [self.view addGestureRecognizer:[[UITapGestureRecognizer alloc]
+        initWithTarget:self action:@selector(tapped)]];
+    UISwipeGestureRecognizer *left = [[UISwipeGestureRecognizer alloc]
+        initWithTarget:self action:@selector(swipedLeft)];
+    left.direction = UISwipeGestureRecognizerDirectionLeft;
+    [self.view addGestureRecognizer:left];
+    UISwipeGestureRecognizer *right = [[UISwipeGestureRecognizer alloc]
+        initWithTarget:self action:@selector(swipedRight)];
+    right.direction = UISwipeGestureRecognizerDirectionRight;
+    [self.view addGestureRecognizer:right];
+    UISwipeGestureRecognizer *down = [[UISwipeGestureRecognizer alloc]
+        initWithTarget:self action:@selector(closeTapped)];
+    down.direction = UISwipeGestureRecognizerDirectionDown;
+    [self.view addGestureRecognizer:down];
+    [[NSNotificationCenter defaultCenter] addObserver:self
+        selector:@selector(videoEnded:)
+        name:AVPlayerItemDidPlayToEndTimeNotification object:nil];
+    [self showIndex:0 animated:NO];
+}
+- (void)viewDidLayoutSubviews {
+    [super viewDidLayoutSubviews];
+    self.playerLayer.frame = self.view.bounds;
+    UIView *closeGlass = [self.view viewWithTag:55];
+    closeGlass.frame = CGRectMake(self.view.bounds.size.width - 64,
+                                  self.view.safeAreaInsets.top + 12, 44, 44);
+    self.pauseLabel.frame = CGRectMake((self.view.bounds.size.width - 88) / 2,
+        self.view.bounds.size.height - self.view.safeAreaInsets.bottom - 64, 88, 28);
+}
+- (void)closeTapped {
+    [self.timer invalidate];
+    [self.player pause];
+    [self dismissViewControllerAnimated:YES completion:nil];
+}
+- (void)tapped {
+    self.paused = !self.paused;
+    self.pauseLabel.hidden = !self.paused;
+    if (self.paused) {
+        [self.timer invalidate]; self.timer = nil;
+        [self.player pause];
+    } else {
+        [self.player play];
+        [self scheduleNext];
+    }
+}
+- (void)swipedLeft { [self showIndex:self.index + 1 animated:YES]; }
+- (void)swipedRight { [self showIndex:self.index - 1 animated:YES]; }
+- (void)videoEnded:(NSNotification *)note {
+    if (note.object == self.player.currentItem && !self.paused)
+        [self showIndex:self.index + 1 animated:YES];
+}
+- (void)scheduleNext {
+    [self.timer invalidate];
+    if (self.paused) return;
+    NSDictionary *item = self.items[self.index];
+    if ([item[@"kind"] isEqualToString:@"video"]) return; // ends -> next
+    __weak typeof(self) weakSelf = self;
+    self.timer = [NSTimer scheduledTimerWithTimeInterval:3.0 repeats:NO
+        block:^(NSTimer *t) { [weakSelf showIndex:weakSelf.index + 1 animated:YES]; }];
+}
+- (void)showIndex:(NSInteger)index animated:(BOOL)animated {
+    if (!self.items.count) return;
+    self.index = (index + (NSInteger)self.items.count) % (NSInteger)self.items.count;
+    NSDictionary *item = self.items[self.index];
+    LAStore *store = [LAStore sharedStore];
+    [self.player pause];
+    [self.playerLayer removeFromSuperlayer];
+    self.player = nil; self.playerLayer = nil;
+    BOOL isVideo = [item[@"kind"] isEqualToString:@"video"];
+    UIImage *poster = [store thumbnailForItem:item];
+    if (animated && !UIAccessibilityIsReduceMotionEnabled()) {
+        CATransition *fade = [CATransition animation];
+        fade.type = kCATransitionFade;
+        fade.duration = 0.5;
+        [self.imageView.layer addAnimation:fade forKey:@"slideshowFade"];
+    }
+    self.imageView.image = poster;
+    if (isVideo) {
+        self.player = [AVPlayer playerWithURL:[store fileURLForItem:item]];
+        self.playerLayer = [AVPlayerLayer playerLayerWithPlayer:self.player];
+        self.playerLayer.videoGravity = AVLayerVideoGravityResizeAspect;
+        self.playerLayer.frame = self.view.bounds;
+    UIView *closeGlass = [self.view viewWithTag:55];
+    closeGlass.frame = CGRectMake(self.view.bounds.size.width - 64,
+                                  self.view.safeAreaInsets.top + 12, 44, 44);
+        [self.view.layer insertSublayer:self.playerLayer
+                                  above:self.imageView.layer];
+        if (!self.paused) [self.player play];
+    } else {
+        NSURL *url = [store fileURLForItem:item];
+        NSInteger shown = self.index;
+        __weak typeof(self) weakSelf = self;
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            UIImage *full = LADownsampleFile(url, 1800);
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (full && weakSelf.index == shown)
+                    weakSelf.imageView.image = full;
+            });
+        });
+    }
+    [self scheduleNext];
+}
+- (void)dealloc {
+    [_timer invalidate];
+    [[NSNotificationCenter defaultCenter] removeObserver:self];
+}
+@end
+
+#pragma mark - Duplicate finder results
+
+@interface LADuplicatesViewController : UITableViewController
+@property (nonatomic, strong) NSArray<NSArray<NSDictionary *> *> *groups;
+@property (nonatomic, strong) NSMutableSet<NSString *> *keepIDs;
+@property (nonatomic, copy) void (^onDelete)(NSArray<NSString *> *ids);
+@end
+
+@implementation LADuplicatesViewController
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.title = @"重复照片";
+    self.view.backgroundColor = [UIColor systemBackgroundColor];
+    self.keepIDs = [NSMutableSet set];
+    for (NSArray *group in self.groups) {
+        // Default keep: a favorite if any, else the earliest import.
+        NSDictionary *keep = group.firstObject;
+        for (NSDictionary *item in group)
+            if ([item[@"favorite"] boolValue]) { keep = item; break; }
+        [self.keepIDs addObject:keep[@"id"]];
+    }
+    self.navigationItem.rightBarButtonItem =
+        [[UIBarButtonItem alloc] initWithTitle:@"关闭" style:UIBarButtonItemStyleDone
+                                        target:self action:@selector(closeTapped)];
+    UIButton *del = [UIButton buttonWithType:UIButtonTypeSystem];
+    [del setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    del.backgroundColor = [UIColor systemRedColor];
+    del.layer.cornerRadius = 14;
+    del.titleLabel.font = [UIFont systemFontOfSize:16 weight:UIFontWeightSemibold];
+    [del addTarget:self action:@selector(deleteTapped)
+        forControlEvents:UIControlEventTouchUpInside];
+    del.tag = 77;
+    UIView *footer = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 0, 76)];
+    del.frame = CGRectMake(20, 12, self.view.bounds.size.width - 40, 50);
+    del.autoresizingMask = UIViewAutoresizingFlexibleWidth;
+    [footer addSubview:del];
+    self.tableView.tableFooterView = footer;
+    [self refreshDeleteTitle];
+}
+- (void)refreshDeleteTitle {
+    NSInteger extra = 0;
+    for (NSArray *g in self.groups) extra += (NSInteger)g.count - 1;
+    UIButton *del = [self.tableView.tableFooterView viewWithTag:77];
+    [del setTitle:[NSString stringWithFormat:@"保留每组一张，其余 %ld 项移入最近删除",
+                   (long)extra] forState:UIControlStateNormal];
+}
+- (void)closeTapped { [self dismissViewControllerAnimated:YES completion:nil]; }
+- (void)deleteTapped {
+    NSMutableArray *ids = [NSMutableArray array];
+    for (NSArray *group in self.groups)
+        for (NSDictionary *item in group)
+            if (![self.keepIDs containsObject:item[@"id"]]) [ids addObject:item[@"id"]];
+    UIAlertController *alert = [UIAlertController
+        alertControllerWithTitle:[NSString stringWithFormat:@"删除 %lu 项重复内容？",
+                                  (unsigned long)ids.count]
+                         message:@"将移到「最近删除」，可在侧边栏恢复。每组保留打勾的一张。"
+                  preferredStyle:UIAlertControllerStyleAlert];
+    __weak typeof(self) weakSelf = self;
+    [alert addAction:[UIAlertAction actionWithTitle:@"取消"
+                                              style:UIAlertActionStyleCancel handler:nil]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"移到最近删除"
+                                              style:UIAlertActionStyleDestructive
+                                            handler:^(UIAlertAction *a) {
+        if (weakSelf.onDelete) weakSelf.onDelete(ids);
+        [weakSelf dismissViewControllerAnimated:YES completion:nil];
+    }]];
+    [self presentViewController:alert animated:YES completion:nil];
+}
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
+    return self.groups.count;
+}
+- (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
+    NSArray *group = self.groups[section];
+    return [NSString stringWithFormat:@"重复组 %ld · %lu 项 · 每张 %@",
+            (long)section + 1, (unsigned long)group.count,
+            LAFormatBytes([group.firstObject[@"fileSize"] longLongValue])];
+}
+- (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
+    return self.groups[section].count;
+}
+- (UITableViewCell *)tableView:(UITableView *)tableView
+         cellForRowAtIndexPath:(NSIndexPath *)indexPath {
+    UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"dup"];
+    if (!cell) cell = [[UITableViewCell alloc]
+        initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"dup"];
+    NSDictionary *item = self.groups[indexPath.section][indexPath.row];
+    LAStore *store = [LAStore sharedStore];
+    UIImage *thumb = [store thumbnailForItem:item];
+    cell.imageView.image = thumb ? LAResizedImage(thumb, CGSizeMake(96, 96)) : nil;
+    cell.imageView.layer.cornerRadius = 6;
+    cell.imageView.clipsToBounds = YES;
+    cell.textLabel.text = item[@"originalName"] ?: @"未命名";
+    NSDictionary *album = [item[@"albumId"] length]
+        ? [store albumWithID:item[@"albumId"]] : nil;
+    cell.detailTextLabel.text = [NSString stringWithFormat:@"%@ · %@%@",
+        album[@"name"] ?: @"未分类",
+        LAFormatDate([item[@"importedAt"] doubleValue]),
+        [item[@"favorite"] boolValue] ? @" · 收藏" : @""];
+    BOOL keep = [self.keepIDs containsObject:item[@"id"]];
+    cell.accessoryType = keep ? UITableViewCellAccessoryCheckmark
+                              : UITableViewCellAccessoryNone;
+    cell.textLabel.textColor = keep ? [UIColor labelColor]
+                                    : [UIColor secondaryLabelColor];
+    return cell;
+}
+- (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
+    [tableView deselectRowAtIndexPath:indexPath animated:YES];
+    NSArray *group = self.groups[indexPath.section];
+    for (NSDictionary *item in group) [self.keepIDs removeObject:item[@"id"]];
+    [self.keepIDs addObject:group[indexPath.row][@"id"]];
+    [tableView reloadSections:[NSIndexSet indexSetWithIndex:indexPath.section]
+             withRowAnimation:UITableViewRowAnimationNone];
+}
+@end
+
 #pragma mark - Sidebar cell
 
-// Screenshot row style: blue SF Symbol or small rounded cover on the
-// left, 17pt name, gray count on the right, folder chevron.
 @interface LASidebarCell : UITableViewCell
 @property (nonatomic, strong) UIImageView *iconView;
 @property (nonatomic, strong) UILabel *nameLabel;
@@ -209,11 +734,13 @@
 
 #pragma mark - Root
 
-@interface RootViewController () <UICollectionViewDataSource, UICollectionViewDelegateFlowLayout,
+@interface RootViewController () <UICollectionViewDataSource, UICollectionViewDelegate,
                                   UITableViewDataSource, UITableViewDelegate,
                                   UISearchBarDelegate, PHPickerViewControllerDelegate,
-                                  UIDocumentPickerDelegate, UIGestureRecognizerDelegate>
-@property (nonatomic, strong) NSDictionary *scope; // all/favorites/trash/album
+                                  UIDocumentPickerDelegate, UIGestureRecognizerDelegate,
+                                  UIImagePickerControllerDelegate,
+                                  UINavigationControllerDelegate>
+@property (nonatomic, strong) NSDictionary *scope;
 @property (nonatomic, strong) NSArray<NSDictionary *> *items;
 @property (nonatomic, strong) NSMutableSet<NSString *> *selectedIDs;
 @property (nonatomic, assign) BOOL selecting;
@@ -224,20 +751,24 @@
 @property (nonatomic, strong) NSMutableSet<NSString *> *collapsedSections;
 
 @property (nonatomic, strong) UIVisualEffectView *sidebarButtonGlass;
-@property (nonatomic, strong) UIVisualEffectView *titleGlass;
+@property (nonatomic, strong) UIImageView *titleIcon;
+@property (nonatomic, strong) UILabel *titleLabel;
 @property (nonatomic, strong) UIButton *titleButton;
 @property (nonatomic, strong) UIVisualEffectView *importGlass;
 @property (nonatomic, strong) UIVisualEffectView *selectGlass;
 @property (nonatomic, strong) UIButton *selectButton;
 @property (nonatomic, strong) UIVisualEffectView *searchGlass;
+@property (nonatomic, strong) UIVisualEffectView *moreGlass;
 @property (nonatomic, strong) UIVisualEffectView *searchBarGlass;
 @property (nonatomic, strong) UISearchBar *searchBar;
-@property (nonatomic, strong) UIButton *sortButton;
 @property (nonatomic, assign) BOOL searchVisible;
 @property (nonatomic, strong) UICollectionView *collection;
-@property (nonatomic, strong) UIVisualEffectView *bottomBar;
+@property (nonatomic, strong) LANaturalGridLayout *gridLayout;
+@property (nonatomic, strong) UIVisualEffectView *selectBar;
 @property (nonatomic, strong) UILabel *emptyLabel;
-@property (nonatomic, strong) UILabel *countLabel;
+@property (nonatomic, weak, nullable) LAGridFooterView *countFooter;
+@property (nonatomic, strong, nullable) UIView *menuDim;
+@property (nonatomic, strong, nullable) UIVisualEffectView *menuPanel;
 
 @property (nonatomic, strong) UIView *dimView;
 @property (nonatomic, strong) UIVisualEffectView *sidebar;
@@ -245,13 +776,12 @@
 @property (nonatomic, strong) UITableView *sidebarTable;
 @property (nonatomic, strong) NSArray<NSDictionary *> *sidebarSections;
 @property (nonatomic, assign) BOOL sidebarOpen;
-@property (nonatomic, assign) CGFloat sidebarProgress; // 0 closed, 1 open
+@property (nonatomic, assign) CGFloat sidebarProgress;
 @property (nonatomic, assign) CGFloat panStartProgress;
 @property (nonatomic, strong) LAViewerTransition *viewerTransition;
 @property (nonatomic, weak, nullable) LAGridCell *hiddenFlyCell;
-// Drag-to-select state (4.5.4)
 @property (nonatomic, strong) UIPanGestureRecognizer *dragSelectPan;
-@property (nonatomic, assign) NSInteger dragAnchor;    // -1 = inactive
+@property (nonatomic, assign) NSInteger dragAnchor;
 @property (nonatomic, assign) NSInteger dragLastIndex;
 @property (nonatomic, assign) BOOL dragTargetSelected;
 @property (nonatomic, assign) CGPoint dragTouchInView;
@@ -265,7 +795,7 @@
 
 - (void)viewDidLoad {
     [super viewDidLoad];
-    self.view.backgroundColor = [UIColor secondarySystemBackgroundColor];
+    self.view.backgroundColor = [UIColor systemBackgroundColor];
     self.scope = @{@"type": @"all"};
     self.selectedIDs = [NSMutableSet set];
     self.dragAnchor = -1;
@@ -277,9 +807,6 @@
     LAAppSettings *settings = [LAAppSettings sharedSettings];
     self.columns = settings.columns;
     self.sortKey = settings.sortKey;
-    // Settings 一般·启动目的地： last album when it still exists and
-    // is not private (private stays locked at launch, so landing
-    // there would leak its name/grid before unlock).
     if (settings.launchDestination == 1 && settings.lastAlbumID.length) {
         NSDictionary *album = [[LAStore sharedStore] albumWithID:settings.lastAlbumID];
         if (album && ![album[@"private"] boolValue]) {
@@ -287,9 +814,10 @@
         }
     }
 
+    [[LAStore sharedStore] backfillMissingDimensions];
     [self buildTopBar];
     [self buildGrid];
-    [self buildBottomBar];
+    [self buildBottomControls];
     [self buildSidebar];
 
     [[NSNotificationCenter defaultCenter] addObserver:self
@@ -318,7 +846,6 @@
 }
 
 - (void)storeChanged {
-    // Coalesce bursts (bulk import saves once per item).
     static BOOL pending = NO;
     if (pending) return;
     pending = YES;
@@ -329,9 +856,6 @@
 }
 
 - (void)appDidEnterBackground {
-    // Settings 安全·自动锁定： immediate (default) locks now; timed
-    //档位 lock on return once the interval has elapsed; never
-    // leaves the manual red lock as the only way.
     self.backgroundedAt = [[NSDate date] timeIntervalSince1970];
     if ([LAAppSettings sharedSettings].autoLockInterval == 0 &&
         self.unlockMode != LAUnlockLocked) {
@@ -348,7 +872,7 @@
     self.backgroundedAt = 0;
 }
 - (void)settingsChanged {
-    if (self.applyingLocalChange) return; // pinch/menu already applied it
+    if (self.applyingLocalChange) return;
     LAAppSettings *settings = [LAAppSettings sharedSettings];
     self.columns = settings.columns;
     self.sortKey = settings.sortKey;
@@ -360,48 +884,48 @@
 
 #pragma mark Layout
 
-- (CGFloat)bottomBarHeight { return 52; }
-
 - (void)viewDidLayoutSubviews {
     [super viewDidLayoutSubviews];
     CGRect b = self.view.bounds;
     UIEdgeInsets safe = self.view.safeAreaInsets;
 
-    // Grid extends under the floating glass controls (HIG layout.md:
-    // extend content beneath bars); insets keep the first/last rows
-    // clear of the glass at rest.
+    // Grid extends under the floating glass controls; insets keep
+    // the first/last rows clear of the glass at rest.
     self.collection.frame = b;
-    CGFloat searchH = self.searchVisible ? 56 : 0;
+    CGFloat searchH = self.searchVisible ? 64 : 0;
     self.collection.contentInset = UIEdgeInsetsMake(safe.top + 66, 0,
-                                                    safe.bottom + 176 + searchH, 0);
+                                                    safe.bottom + 84 + searchH, 0);
     self.collection.verticalScrollIndicatorInsets = self.collection.contentInset;
     self.emptyLabel.frame = CGRectInset(b, 32, 220);
 
     CGFloat topY = safe.top + 8;
     self.sidebarButtonGlass.frame = CGRectMake(16, topY, 48, 48);
-    CGFloat titleW = MIN(230.0, b.size.width - 72 - 124);
-    self.titleGlass.frame = CGRectMake(72, topY, titleW, 48);
-    self.titleButton.frame = self.titleGlass.bounds;
+    CGFloat titleX = 76;
+    CGFloat titleMaxX = b.size.width - 128;
+    self.titleIcon.frame = CGRectMake(titleX, topY + 11, 26, 26);
+    self.titleLabel.frame = CGRectMake(titleX + 34, topY,
+                                       MAX(40, titleMaxX - titleX - 34), 48);
+    self.titleButton.frame = CGRectMake(titleX, topY,
+                                        MAX(74, titleMaxX - titleX), 48);
     self.importGlass.frame = CGRectMake(b.size.width - 120, topY, 48, 48);
     self.selectGlass.frame = CGRectMake(b.size.width - 64, topY, 48, 48);
 
-    CGFloat bottomY = b.size.height - safe.bottom - 12 - [self bottomBarHeight];
-    self.bottomBar.frame = CGRectMake(16, bottomY, b.size.width - 32, [self bottomBarHeight]);
-    [self layoutBottomBar];
-    self.searchGlass.frame = CGRectMake(b.size.width - 76, bottomY - 72, 60, 60);
-    self.searchBarGlass.frame = CGRectMake(16, bottomY - 68, b.size.width - 108, 52);
+    CGFloat bottomY = b.size.height - safe.bottom - 12 - 56;
+    self.moreGlass.frame = CGRectMake(16, bottomY, 56, 56);
+    self.searchGlass.frame = CGRectMake(b.size.width - 72, bottomY, 56, 56);
+    CGFloat barW = MIN(340.0, b.size.width - 32);
+    self.selectBar.frame = CGRectMake((b.size.width - barW) / 2, bottomY, barW, 56);
+    [self layoutSelectBar];
+    self.searchBarGlass.frame = CGRectMake(16, bottomY - 64, b.size.width - 32, 52);
     self.searchBarGlass.hidden = !self.searchVisible;
     self.searchBar.frame = self.searchBarGlass.bounds;
+    if (self.menuDim) self.menuDim.frame = b;
 
     // Floating glass sidebar panel: margins on every side, grid
     // visible (lightly dimmed) around it.
     CGFloat sideW = MIN(320.0, b.size.width * 0.72);
     CGFloat panelY = safe.top + 6;
     CGFloat panelH = b.size.height - panelY - safe.bottom - 12;
-    // Progress-driven frame so pan + spring share one source of
-    // truth (v1.2 drawer bug: progress changed without invalidating
-    // layout, so layoutIfNeeded in the animation block was a no-op
-    // and the panel stayed at its last pan position).
     CGFloat sideX = 8 - (sideW + 40) * (1.0 - self.sidebarProgress);
     self.sidebar.frame = CGRectMake(sideX, panelY, sideW, panelH);
     self.dimView.frame = b;
@@ -426,29 +950,30 @@
 }
 
 - (void)buildTopBar {
-    // Floating glass controls over the grid (screenshot style):
-    // sidebar circle + title capsule on the left, import and
-    // select circles top-right, search circle bottom-right.
+    // Reference top bar: sidebar circle + album icon & big title
+    // (plain on white, no capsule), tray import + select circles.
     self.sidebarButtonGlass = [self glassCircleButton:@"sidebar.left"
                                                action:@selector(openSidebar)
                                                 label:@"打开侧边栏"];
-    self.titleGlass = LAGlassView(24, YES);
-    [self.view addSubview:self.titleGlass];
+    self.titleIcon = [[UIImageView alloc] init];
+    self.titleIcon.contentMode = UIViewContentModeScaleAspectFill;
+    self.titleIcon.layer.cornerRadius = 7;
+    self.titleIcon.layer.cornerCurve = kCACornerCurveContinuous;
+    self.titleIcon.clipsToBounds = YES;
+    [self.view addSubview:self.titleIcon];
+    self.titleLabel = [[UILabel alloc] init];
+    self.titleLabel.font = [UIFont systemFontOfSize:22 weight:UIFontWeightBold];
+    self.titleLabel.adjustsFontForContentSizeCategory = YES;
+    self.titleLabel.textColor = [UIColor labelColor];
+    self.titleLabel.lineBreakMode = NSLineBreakByTruncatingTail;
+    [self.view addSubview:self.titleLabel];
     self.titleButton = [UIButton buttonWithType:UIButtonTypeSystem];
-    self.titleButton.titleLabel.font = LAFontWeighted(UIFontTextStyleHeadline, UIFontWeightSemibold);
-    self.titleButton.titleLabel.adjustsFontForContentSizeCategory = YES;
-    self.titleButton.titleLabel.lineBreakMode = NSLineBreakByTruncatingTail;
-    [self.titleButton setTitleColor:[UIColor labelColor] forState:UIControlStateNormal];
-    [self.titleButton setImage:LASymbolImage(@"chevron.down", 12)
-                      forState:UIControlStateNormal];
-    self.titleButton.tintColor = [UIColor secondaryLabelColor];
-    self.titleButton.semanticContentAttribute = UISemanticContentAttributeForceRightToLeft;
     self.titleButton.accessibilityLabel = @"切换相册";
     [self.titleButton addTarget:self action:@selector(titleTapped)
                forControlEvents:UIControlEventTouchUpInside];
-    [self.titleGlass.contentView addSubview:self.titleButton];
+    [self.view addSubview:self.titleButton];
 
-    self.importGlass = [self glassCircleButton:@"tray.and.arrow.down"
+    self.importGlass = [self glassCircleButton:@"tray"
                                         action:nil label:@"导入"];
     UIButton *add = self.importGlass.contentView.subviews.firstObject;
     add.showsMenuAsPrimaryAction = YES;
@@ -458,6 +983,8 @@
                        identifier:nil handler:^(UIAction *a) { [weakSelf importFromPhotos]; }],
         [UIAction actionWithTitle:@"从文件导入" image:LASymbolImage(@"folder", 18)
                        identifier:nil handler:^(UIAction *a) { [weakSelf importFromFiles]; }],
+        [UIAction actionWithTitle:@"拍照存入" image:LASymbolImage(@"camera", 18)
+                       identifier:nil handler:^(UIAction *a) { [weakSelf importFromCamera]; }],
         [UIAction actionWithTitle:@"粘贴剪贴板图片" image:LASymbolImage(@"doc.on.clipboard", 18)
                        identifier:nil handler:^(UIAction *a) { [weakSelf importFromClipboard]; }],
     ]];
@@ -466,15 +993,6 @@
                                         action:@selector(selectTapped)
                                          label:@"选择"];
     self.selectButton = self.selectGlass.contentView.subviews.firstObject;
-
-    self.searchGlass = LAGlassView(30, YES);
-    [self.view addSubview:self.searchGlass];
-    UIButton *search = LAIconButtonSized(@"magnifyingglass", [UIColor labelColor], 22);
-    LAIconButtonSetLabel(search, @"搜索");
-    search.frame = CGRectMake(8, 8, 44, 44);
-    [search addTarget:self action:@selector(toggleSearch)
-     forControlEvents:UIControlEventTouchUpInside];
-    [self.searchGlass.contentView addSubview:search];
 
     self.searchBarGlass = LAGlassView(26, NO);
     self.searchBarGlass.hidden = YES;
@@ -500,53 +1018,37 @@
 }
 
 - (void)refreshTopBar {
-    if (self.selecting) {
-        [self.titleButton setTitle:[NSString stringWithFormat:@"已选 %lu 项",
-                                    (unsigned long)self.selectedIDs.count]
-                          forState:UIControlStateNormal];
+    NSString *type = self.scope[@"type"];
+    LAStore *store = [LAStore sharedStore];
+    self.titleIcon.tintColor = [UIColor systemBlueColor];
+    self.titleIcon.contentMode = UIViewContentModeScaleAspectFill;
+    if ([type isEqualToString:@"album"]) {
+        NSDictionary *album = [store albumWithID:self.scope[@"albumId"]];
+        NSDictionary *cover = [store coverItemForAlbumID:self.scope[@"albumId"]];
+        UIImage *thumb = cover ? [store thumbnailForItem:cover] : nil;
+        if (thumb) {
+            self.titleIcon.image = LAResizedImage(thumb, CGSizeMake(78, 78));
+        } else {
+            self.titleIcon.image = LASymbolImage(
+                [album[@"private"] boolValue] ? @"lock.fill" : @"folder.fill", 20);
+            self.titleIcon.contentMode = UIViewContentModeCenter;
+            if ([album[@"private"] boolValue])
+                self.titleIcon.tintColor = [UIColor systemRedColor];
+        }
     } else {
-        [self.titleButton setTitle:[self scopeTitle]
-                          forState:UIControlStateNormal];
+        NSString *symbol = @"photo.on.rectangle";
+        if ([type isEqualToString:@"uncategorized"]) symbol = @"rectangle.stack.badge.minus";
+        else if ([type isEqualToString:@"favorites"]) symbol = @"heart.fill";
+        else if ([type isEqualToString:@"trash"]) symbol = @"trash";
+        self.titleIcon.image = LASymbolImage(symbol, 20);
+        self.titleIcon.contentMode = UIViewContentModeCenter;
+        if ([type isEqualToString:@"favorites"])
+            self.titleIcon.tintColor = [UIColor systemRedColor];
     }
-    // Rebuild sort menu so checkmarks reflect current state.
-    UIButton *sort = self.sortButton;
-    __weak typeof(self) weakSelf = self;
-    NSArray *sortOptions = @[
-        @[@"dateDesc", @"日期（新到旧）"], @[@"dateAsc", @"日期（旧到新）"],
-        @[@"name", @"名称"], @[@"size", @"大小"],
-    ];
-    NSMutableArray *children = [NSMutableArray array];
-    for (NSArray *opt in sortOptions) {
-        NSString *key = opt[0];
-        UIAction *action = [UIAction actionWithTitle:opt[1] image:nil identifier:nil
-                                             handler:^(UIAction *a) {
-            weakSelf.sortKey = key;
-            weakSelf.applyingLocalChange = YES;
-            [LAAppSettings sharedSettings].sortKey = key;
-            weakSelf.applyingLocalChange = NO;
-            [weakSelf reloadGrid];
-            [weakSelf refreshTopBar];
-        }];
-        if ([self.sortKey isEqualToString:key]) action.state = UIMenuElementStateOn;
-        [children addObject:action];
-    }
-    NSMutableArray *colChildren = [NSMutableArray array];
-    for (NSInteger c = 2; c <= 6; c++) {
-        UIAction *action = [UIAction actionWithTitle:[NSString stringWithFormat:@"%ld 列", (long)c]
-                                               image:nil identifier:nil
-                                             handler:^(UIAction *a) {
-            weakSelf.columns = c;
-            weakSelf.applyingLocalChange = YES;
-            [LAAppSettings sharedSettings].columns = c;
-            weakSelf.applyingLocalChange = NO;
-            [weakSelf.collection.collectionViewLayout invalidateLayout];
-            [weakSelf refreshTopBar];
-        }];
-        if (self.columns == c) action.state = UIMenuElementStateOn;
-        [colChildren addObject:action];
-    }
-    [children addObject:[UIMenu menuWithTitle:@"列数" children:colChildren]];
-    sort.menu = [UIMenu menuWithTitle:@"排序与视图" children:children];
+    self.titleLabel.text = self.selecting
+        ? [NSString stringWithFormat:@"已选 %lu 项",
+           (unsigned long)self.selectedIDs.count]
+        : [self scopeTitle];
     [self.selectButton setImage:LASymbolImage(
         self.selecting ? @"xmark.circle" : @"checkmark.circle", 20)
                        forState:UIControlStateNormal];
@@ -600,15 +1102,18 @@
 #pragma mark Grid
 
 - (void)buildGrid {
-    UICollectionViewFlowLayout *layout = [[UICollectionViewFlowLayout alloc] init];
+    self.gridLayout = [[LANaturalGridLayout alloc] init];
     self.collection = [[UICollectionView alloc] initWithFrame:CGRectZero
-                                         collectionViewLayout:layout];
+                                         collectionViewLayout:self.gridLayout];
     self.collection.dataSource = self;
     self.collection.delegate = self;
-    self.collection.backgroundColor = [UIColor secondarySystemBackgroundColor];
+    self.collection.backgroundColor = [UIColor systemBackgroundColor];
     self.collection.alwaysBounceVertical = YES;
     [self applyGridSpacing];
     [self.collection registerClass:[LAGridCell class] forCellWithReuseIdentifier:@"cell"];
+    [self.collection registerClass:[LAGridFooterView class]
+        forSupplementaryViewOfKind:UICollectionElementKindSectionFooter
+               withReuseIdentifier:@"countFooter"];
     [self.view addSubview:self.collection];
 
     UIPinchGestureRecognizer *pinch =
@@ -638,21 +1143,28 @@
 }
 
 - (void)applyGridSpacing {
-    // Settings 缩略图·间距： 紧 2/4, 中 8/12 (pre-1.6), 宽 16/16.
     LAAppSettings *settings = [LAAppSettings sharedSettings];
-    UICollectionViewFlowLayout *layout =
-        (UICollectionViewFlowLayout *)self.collection.collectionViewLayout;
-    layout.minimumLineSpacing = settings.gridSpacingPoints;
-    layout.minimumInteritemSpacing = settings.gridSpacingPoints;
-    CGFloat inset = settings.gridInsetPoints;
-    layout.sectionInset = UIEdgeInsetsMake(4, inset, 12, inset);
+    self.gridLayout.columns = self.columns;
+    self.gridLayout.style = settings.layoutStyle;
+    self.gridLayout.square = settings.squareView;
+    self.gridLayout.spacing = settings.gridSpacingPoints;
+    self.gridLayout.inset = settings.gridInsetPoints;
+}
+- (void)syncLayoutAspects {
+    NSMutableArray *aspects = [NSMutableArray arrayWithCapacity:self.items.count];
+    for (NSDictionary *item in self.items) {
+        double w = [item[@"width"] doubleValue];
+        double h = [item[@"height"] doubleValue];
+        [aspects addObject:@((w > 0 && h > 0) ? h / w : 1)];
+    }
+    self.gridLayout.aspects = aspects;
 }
 - (void)pinched:(UIPinchGestureRecognizer *)pinch {
     if (pinch.state != UIGestureRecognizerStateChanged) return;
-    if (pinch.scale > 1.25 && self.columns > 2) {
+    if (pinch.scale > 1.25 && self.columns > 1) {
         self.columns--;
         pinch.scale = 1.0;
-    } else if (pinch.scale < 0.8 && self.columns < 6) {
+    } else if (pinch.scale < 0.8 && self.columns < 8) {
         self.columns++;
         pinch.scale = 1.0;
     } else {
@@ -661,6 +1173,7 @@
     self.applyingLocalChange = YES;
     [LAAppSettings sharedSettings].columns = self.columns; // pinch writes back
     self.applyingLocalChange = NO;
+    [self applyGridSpacing];
     [UIView animateWithDuration:0.25 animations:^{
         [self.collection.collectionViewLayout invalidateLayout];
         [self.collection layoutIfNeeded];
@@ -787,14 +1300,27 @@
                    selected:[self.selectedIDs containsObject:item[@"id"]]];
     return cell;
 }
-- (CGSize)collectionView:(UICollectionView *)collectionView
-                  layout:(UICollectionViewLayout *)layout
-  sizeForItemAtIndexPath:(NSIndexPath *)indexPath {
-    LAAppSettings *settings = [LAAppSettings sharedSettings];
-    CGFloat spacing = settings.gridInsetPoints * 2 +
-        settings.gridSpacingPoints * (self.columns - 1);
-    CGFloat side = floor((collectionView.bounds.size.width - spacing) / self.columns);
-    return CGSizeMake(side, side);
+- (UICollectionReusableView *)collectionView:(UICollectionView *)collectionView
+    viewForSupplementaryElementOfKind:(NSString *)kind
+                          atIndexPath:(NSIndexPath *)indexPath {
+    LAGridFooterView *footer = [collectionView
+        dequeueReusableSupplementaryViewOfKind:kind
+                           withReuseIdentifier:@"countFooter"
+                                  forIndexPath:indexPath];
+    footer.label.text = [self countText];
+    self.countFooter = footer;
+    return footer;
+}
+- (NSString *)countText {
+    NSUInteger photos = 0, videos = 0;
+    for (NSDictionary *item in self.items) {
+        if ([item[@"kind"] isEqualToString:@"video"]) videos++;
+        else photos++;
+    }
+    if (!videos) return [NSString stringWithFormat:@"%@ 张照片", LAFormatCount(photos)];
+    if (!photos) return [NSString stringWithFormat:@"%@ 个视频", LAFormatCount(videos)];
+    return [NSString stringWithFormat:@"%@ 张照片 · %@ 个视频",
+            LAFormatCount(photos), LAFormatCount(videos)];
 }
 - (void)collectionView:(UICollectionView *)collectionView
     didSelectItemAtIndexPath:(NSIndexPath *)indexPath {
@@ -859,7 +1385,9 @@
     }
     UICollectionViewCell *cell = [self.collection cellForItemAtIndexPath:path];
     if (!cell) return CGRectZero;
-    return [cell convertRect:cell.bounds toView:nil]; // window coords
+    CGRect rect = [cell isKindOfClass:[LAGridCell class]]
+        ? [(LAGridCell *)cell imageRect] : cell.bounds;
+    return [cell convertRect:rect toView:nil]; // window coords, photo only
 }
 - (void)hideGridCellForItemID:(NSString *)itemID {
     NSInteger index = [self gridIndexForItemID:itemID];
@@ -928,7 +1456,10 @@
     NSMutableSet *valid = [NSMutableSet set];
     for (NSDictionary *i in self.items) [valid addObject:i[@"id"]];
     [self.selectedIDs intersectSet:valid];
+    [self applyGridSpacing];
+    [self syncLayoutAspects];
     [self.collection reloadData];
+    self.countFooter.label.text = [self countText];
     BOOL empty = self.items.count == 0;
     self.emptyLabel.hidden = !empty;
     if (empty) {
@@ -960,56 +1491,80 @@
 
 #pragma mark Bottom bar
 
-- (void)buildBottomBar {
-    self.bottomBar = LAGlassView(26, NO);
-    [self.view addSubview:self.bottomBar];
-    UIView *c = self.bottomBar.contentView;
+- (void)buildBottomControls {
+    // Reference bottom row: "…" circle bottom-left, search circle
+    // bottom-right. Multi-select swaps in a floating glass capsule.
+    self.moreGlass = LAGlassView(28, YES);
+    [self.view addSubview:self.moreGlass];
+    UIButton *more = LAIconButtonSized(@"ellipsis", [UIColor labelColor], 20);
+    LAIconButtonSetLabel(more, @"更多操作");
+    more.frame = CGRectMake(6, 6, 44, 44);
+    [more addTarget:self action:@selector(moreTapped)
+        forControlEvents:UIControlEventTouchUpInside];
+    [self.moreGlass.contentView addSubview:more];
+
+    self.searchGlass = LAGlassView(28, YES);
+    [self.view addSubview:self.searchGlass];
+    UIButton *search = LAIconButtonSized(@"magnifyingglass", [UIColor labelColor], 22);
+    LAIconButtonSetLabel(search, @"搜索");
+    search.frame = CGRectMake(6, 6, 44, 44);
+    [search addTarget:self action:@selector(toggleSearch)
+        forControlEvents:UIControlEventTouchUpInside];
+    [self.searchGlass.contentView addSubview:search];
+
+    self.selectBar = LAGlassView(28, NO);
+    self.selectBar.hidden = YES;
+    [self.view addSubview:self.selectBar];
+    UIView *c = self.selectBar.contentView;
     NSArray *defs = @[
         @[@"square.and.arrow.up", @"shareTapped", @"分享"],
-        @[@"folder", @"moveTapped", @"移动到相册"],
+        @[@"folder", @"moveTapped", @"移动"],
         @[@"trash", @"deleteTapped", @"删除"],
-        @[@"arrow.up.arrow.down", @"", @"排序与视图"],
+        @[@"xmark", @"selectTapped", @"取消"],
     ];
     NSInteger tag = 21;
     for (NSArray *def in defs) {
-        UIButton *b = LAIconButton(def[0], [UIColor labelColor]);
-        LAIconButtonSetLabel(b, def[2]);
+        UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
+        [b setImage:LASymbolImage(def[0], 19) forState:UIControlStateNormal];
+        [b setTitle:def[2] forState:UIControlStateNormal];
+        b.titleLabel.font = [UIFont systemFontOfSize:11 weight:UIFontWeightMedium];
+        b.tintColor = [UIColor labelColor];
+        [b setTitleColor:[UIColor labelColor] forState:UIControlStateNormal];
         b.tag = tag++;
-        if ([def[1] length]) {
-            [b addTarget:self action:NSSelectorFromString(def[1])
-                forControlEvents:UIControlEventTouchUpInside];
-        }
+        b.accessibilityLabel = def[2];
+        [b addTarget:self action:NSSelectorFromString(def[1])
+            forControlEvents:UIControlEventTouchUpInside];
         [c addSubview:b];
     }
-    self.sortButton = [c viewWithTag:24];
-    self.sortButton.showsMenuAsPrimaryAction = YES;
-    self.countLabel = [[UILabel alloc] init];
-    LALabelDynamic(self.countLabel, UIFontTextStyleCaption1);
-    self.countLabel.textColor = [UIColor secondaryLabelColor];
-    self.countLabel.textAlignment = NSTextAlignmentCenter;
-    [c addSubview:self.countLabel];
 }
 
-- (void)layoutBottomBar {
-    UIView *c = self.bottomBar.contentView;
-    CGFloat w = self.bottomBar.bounds.size.width;
+- (void)layoutSelectBar {
+    UIView *c = self.selectBar.contentView;
+    CGFloat w = self.selectBar.bounds.size.width;
     CGFloat slot = w / 4;
     for (NSInteger tag = 21; tag <= 24; tag++) {
-        [c viewWithTag:tag].frame = CGRectMake((tag - 21) * slot + (slot - 44) / 2, 2, 44, 44);
+        UIButton *b = [c viewWithTag:tag];
+        b.frame = CGRectMake((tag - 21) * slot, 4, slot, 48);
+        // Icon above label.
+        b.titleEdgeInsets = UIEdgeInsetsMake(30, -28, 0, 0);
+        b.imageEdgeInsets = UIEdgeInsetsMake(-14, 0, 0, -28);
     }
-    self.countLabel.frame = CGRectMake(0, 40, w, 12);
 }
 
 - (void)refreshBottomBar {
     BOOL trash = [self.scope[@"type"] isEqualToString:@"trash"];
     BOOL hasSelection = self.selecting && self.selectedIDs.count > 0;
-    UIView *c = self.bottomBar.contentView;
+    self.moreGlass.hidden = self.selecting;
+    self.searchGlass.hidden = self.selecting;
+    self.selectBar.hidden = !self.selecting;
+    UIView *c = self.selectBar.contentView;
     UIButton *share = [c viewWithTag:21];
     UIButton *move = [c viewWithTag:22];
     UIButton *del = [c viewWithTag:23];
-    [move setImage:LASymbolImage(trash ? @"arrow.uturn.backward" : @"folder", 20)
+    [move setImage:LASymbolImage(trash ? @"arrow.uturn.backward" : @"folder", 19)
           forState:UIControlStateNormal];
-    LAIconButtonSetLabel(move, trash ? @"恢复" : @"移动到相册");
+    [move setTitle:trash ? @"恢复" : @"移动" forState:UIControlStateNormal];
+    move.accessibilityLabel = trash ? @"恢复" : @"移动到相册";
     share.enabled = hasSelection && !trash;
     move.enabled = hasSelection;
     del.enabled = hasSelection;
@@ -1017,10 +1572,583 @@
     move.alpha = move.enabled ? 1 : 0.3;
     del.alpha = del.enabled ? 1 : 0.3;
     del.tintColor = trash ? [UIColor systemRedColor] : [UIColor labelColor];
-    self.countLabel.text = self.selecting
-        ? [NSString stringWithFormat:@"%@ / %@",
-           LAFormatCount(self.selectedIDs.count), LAFormatCount(self.items.count)]
-        : [NSString stringWithFormat:@"%@ 项", LAFormatCount(self.items.count)];
+    [del setTitleColor:del.tintColor forState:UIControlStateNormal];
+    self.countFooter.label.text = [self countText];
+}
+
+#pragma mark More menu (reference stacked glass cards)
+
+- (NSDictionary *)menuItem:(NSString *)title icon:(NSString *)icon
+                       key:(NSString *)key subtitle:(NSString *)subtitle
+                     check:(BOOL)check chevron:(BOOL)chevron
+                 separator:(BOOL)separator {
+    return @{@"title": title ?: @"", @"icon": icon ?: @"", @"key": key ?: @"",
+             @"subtitle": subtitle ?: @"", @"check": @(check),
+             @"chevron": @(chevron), @"separator": @(separator)};
+}
+
+- (NSString *)layoutStyleName {
+    return @[@"网格", @"马赛克", @"自然", @"瀑布流"][
+        MAX(0, MIN(3, [LAAppSettings sharedSettings].layoutStyle))];
+}
+- (NSString *)thumbSizeName {
+    NSInteger v = [LAAppSettings sharedSettings].thumbSize;
+    if (v < 0) return @"自定义";
+    return @[@"适应屏幕", @"完整宽度", @"一半宽度", @"超大",
+             @"大", @"中", @"小", @"超小"][MIN(7, v)];
+}
+- (NSString *)thumbInfoName {
+    return @[@"文件大小", @"无", @"日期", @"文件名"][
+        MAX(0, MIN(3, [LAAppSettings sharedSettings].thumbInfo))];
+}
+- (NSString *)sortName {
+    NSDictionary *names = @{@"dateDesc": @"日期（新到旧）", @"dateAsc": @"日期（旧到新）",
+                            @"name": @"名称", @"size": @"大小"};
+    return names[self.sortKey] ?: @"日期（新到旧）";
+}
+
+- (NSArray<NSDictionary *> *)menuItemsForLevel:(NSString *)level {
+    LAAppSettings *settings = [LAAppSettings sharedSettings];
+    NSMutableArray *items = [NSMutableArray array];
+    if ([level isEqualToString:@"root"]) {
+        [items addObject:[self menuItem:@"刷新" icon:@"arrow.clockwise"
+            key:@"refresh" subtitle:nil check:NO chevron:NO separator:NO]];
+        [items addObject:[self menuItem:@"查看选项" icon:@"slider.horizontal.3"
+            key:@"viewOptions" subtitle:nil check:NO chevron:YES separator:NO]];
+        [items addObject:[self menuItem:@"幻灯片" icon:@"play.rectangle"
+            key:@"slideshow" subtitle:nil check:NO chevron:NO separator:YES]];
+        [items addObject:[self menuItem:@"查找重复照片" icon:@"doc.on.doc"
+            key:@"duplicates" subtitle:nil check:NO chevron:NO separator:NO]];
+        [items addObject:[self menuItem:@"添加" icon:@"plus"
+            key:@"add" subtitle:nil check:NO chevron:YES separator:YES]];
+        [items addObject:[self menuItem:@"相机" icon:@"camera"
+            key:@"camera" subtitle:nil check:NO chevron:NO separator:NO]];
+        [items addObject:[self menuItem:@"粘贴" icon:@"doc.on.clipboard"
+            key:@"paste" subtitle:nil check:NO chevron:NO separator:NO]];
+    } else if ([level isEqualToString:@"viewOptions"]) {
+        [items addObject:[self menuItem:@"布局样式" icon:@"square.grid.3x3.fill"
+            key:@"layoutStyle" subtitle:[self layoutStyleName]
+            check:NO chevron:YES separator:NO]];
+        [items addObject:[self menuItem:@"缩略图尺寸" icon:@"square.grid.2x2"
+            key:@"thumbSize" subtitle:[self thumbSizeName]
+            check:NO chevron:YES separator:NO]];
+        [items addObject:[self menuItem:@"正方形视图" icon:@"square.dashed"
+            key:@"squareView" subtitle:nil check:settings.squareView
+            chevron:NO separator:NO]];
+        [items addObject:[self menuItem:@"排序方式" icon:@"arrow.up.arrow.down"
+            key:@"sort" subtitle:[self sortName]
+            check:NO chevron:YES separator:YES]];
+        [items addObject:[self menuItem:@"缩略图信息" icon:@"info.circle"
+            key:@"thumbInfo" subtitle:[self thumbInfoName]
+            check:NO chevron:YES separator:NO]];
+        [items addObject:[self menuItem:@"显示收藏标记" icon:@"star"
+            key:@"badgeFavorite" subtitle:nil check:settings.badgeFavorite
+            chevron:NO separator:NO]];
+        [items addObject:[self menuItem:@"相册选项" icon:@"gearshape"
+            key:@"albumOptions" subtitle:[self scopeTitle]
+            check:NO chevron:YES separator:YES]];
+    } else if ([level isEqualToString:@"layoutStyle"]) {
+        NSArray *names = @[@"网格", @"马赛克", @"自然", @"瀑布流"];
+        NSArray *icons = @[@"square.grid.3x3.fill", @"rectangle.3.group",
+                           @"square.grid.2x2", @"rectangle.split.2x1"];
+        for (NSInteger i = 0; i < 4; i++) {
+            [items addObject:[self menuItem:names[i] icon:icons[i]
+                key:[NSString stringWithFormat:@"layout:%ld", (long)i]
+                subtitle:nil check:settings.layoutStyle == i
+                chevron:NO separator:NO]];
+        }
+    } else if ([level isEqualToString:@"thumbSize"]) {
+        NSArray *names = @[@"适应屏幕", @"完整宽度", @"一半宽度", @"超大",
+                           @"大", @"中", @"小", @"超小"];
+        for (NSInteger i = 0; i < 8; i++) {
+            [items addObject:[self menuItem:names[i] icon:nil
+                key:[NSString stringWithFormat:@"size:%ld", (long)i]
+                subtitle:nil check:settings.thumbSize == i
+                chevron:NO separator:NO]];
+        }
+    } else if ([level isEqualToString:@"thumbInfo"]) {
+        NSArray *names = @[@"文件大小", @"无", @"日期", @"文件名"];
+        for (NSInteger i = 0; i < 4; i++) {
+            [items addObject:[self menuItem:names[i] icon:nil
+                key:[NSString stringWithFormat:@"info:%ld", (long)i]
+                subtitle:nil check:settings.thumbInfo == i
+                chevron:NO separator:NO]];
+        }
+    } else if ([level isEqualToString:@"sort"]) {
+        NSArray *opts = @[@[@"dateDesc", @"日期（新到旧）"],
+                          @[@"dateAsc", @"日期（旧到新）"],
+                          @[@"name", @"名称"], @[@"size", @"大小"]];
+        for (NSArray *opt in opts) {
+            [items addObject:[self menuItem:opt[1] icon:nil
+                key:[NSString stringWithFormat:@"sort:%@", opt[0]]
+                subtitle:nil check:[self.sortKey isEqualToString:opt[0]]
+                chevron:NO separator:NO]];
+        }
+    } else if ([level isEqualToString:@"add"]) {
+        [items addObject:[self menuItem:@"从系统相册" icon:@"photo.on.rectangle"
+            key:@"addPhotos" subtitle:nil check:NO chevron:NO separator:NO]];
+        [items addObject:[self menuItem:@"从文件" icon:@"folder"
+            key:@"addFiles" subtitle:nil check:NO chevron:NO separator:NO]];
+        [items addObject:[self menuItem:@"新建相册" icon:@"folder.badge.plus"
+            key:@"newAlbum" subtitle:nil check:NO chevron:NO separator:YES]];
+    } else if ([level isEqualToString:@"albumOptions"]) {
+        if ([self.scope[@"type"] isEqualToString:@"album"]) {
+            NSDictionary *album = [[LAStore sharedStore] albumWithID:self.scope[@"albumId"]];
+            BOOL pinned = [album[@"pinned"] boolValue];
+            [items addObject:[self menuItem:@"重命名相册" icon:@"pencil"
+                key:@"albumRename" subtitle:nil check:NO chevron:NO separator:NO]];
+            [items addObject:[self menuItem:pinned ? @"取消固定" : @"固定相册"
+                icon:pinned ? @"pin.slash" : @"pin"
+                key:@"albumPin" subtitle:nil check:NO chevron:NO separator:NO]];
+            [items addObject:[self menuItem:@"移到文件夹" icon:@"folder"
+                key:@"albumFolder" subtitle:nil check:NO chevron:NO separator:NO]];
+            [items addObject:[self menuItem:@"删除相册" icon:@"trash"
+                key:@"albumDelete" subtitle:nil check:NO chevron:NO separator:YES]];
+        } else {
+            [items addObject:[self menuItem:@"新建相册" icon:@"folder.badge.plus"
+                key:@"newAlbum" subtitle:nil check:NO chevron:NO separator:NO]];
+            [items addObject:[self menuItem:@"设置" icon:@"gearshape"
+                key:@"settings" subtitle:nil check:NO chevron:NO separator:NO]];
+        }
+    }
+    return items;
+}
+
+- (NSString *)menuTitleForLevel:(NSString *)level {
+    NSDictionary *titles = @{@"viewOptions": @"查看选项", @"layoutStyle": @"布局样式",
+        @"thumbSize": @"缩略图尺寸", @"thumbInfo": @"缩略图信息",
+        @"sort": @"排序方式", @"add": @"添加", @"albumOptions": @"相册选项"};
+    return titles[level];
+}
+- (NSString *)menuSubtitleForLevel:(NSString *)level {
+    if ([level isEqualToString:@"layoutStyle"]) return [self layoutStyleName];
+    if ([level isEqualToString:@"thumbSize"]) return [self thumbSizeName];
+    if ([level isEqualToString:@"thumbInfo"]) return [self thumbInfoName];
+    if ([level isEqualToString:@"sort"]) return [self sortName];
+    return nil;
+}
+
+- (void)moreTapped {
+    if (self.menuDim) { [self dismissMoreMenu]; return; }
+    UIView *dim = [[UIView alloc] initWithFrame:self.view.bounds];
+    dim.backgroundColor = [UIColor colorWithWhite:0 alpha:0.08];
+    [dim addGestureRecognizer:[[UITapGestureRecognizer alloc]
+        initWithTarget:self action:@selector(dismissMoreMenu)]];
+    [self.view addSubview:dim];
+    self.menuDim = dim;
+    [self showMenuLevel:@"root" stack:@[]];
+}
+- (void)dismissMoreMenu {
+    [[self.view viewWithTag:991] removeFromSuperview];
+    [self.menuDim removeFromSuperview];
+    [self.menuPanel removeFromSuperview];
+    self.menuDim = nil;
+    self.menuPanel = nil;
+}
+
+// Stacked-card menu: each submenu level is a new glass card laid
+// over the previous one (previous card peeks out at the bottom),
+// header carries title + current value, tap header to go back.
+- (void)showMenuLevel:(NSString *)level stack:(NSArray<NSString *> *)stack {
+    [self.menuPanel removeFromSuperview];
+    NSArray<NSDictionary *> *items = [self menuItemsForLevel:level];
+    NSString *title = [self menuTitleForLevel:level];
+    CGFloat rowH = 54;
+    CGFloat headerH = title ? 76 : 12;
+    CGFloat height = headerH + items.count * rowH + 16;
+    for (NSDictionary *item in items)
+        if ([item[@"separator"] boolValue]) height += 13;
+    CGRect b = self.view.bounds;
+    CGFloat panelW = MIN(290.0, b.size.width - 90);
+    CGFloat bottom = b.size.height - self.view.safeAreaInsets.bottom - 80;
+    // Cap height so long submenus (sizes) still fit on screen.
+    height = MIN(height, bottom - self.view.safeAreaInsets.top - 70);
+    UIVisualEffectView *panel = LAGlassView(32, NO);
+    panel.frame = CGRectMake(16, bottom - height, panelW, height);
+    [self.view addSubview:panel];
+    self.menuPanel = panel;
+    UIView *c = panel.contentView;
+
+    // Peek of the parent card under the bottom edge.
+    if (stack.count) {
+        UIVisualEffectView *peek = LAGlassView(32, NO);
+        peek.frame = CGRectMake(24, bottom - 14, panelW - 16, 28);
+        [self.view insertSubview:peek belowSubview:panel];
+        peek.tag = 991;
+    }
+
+    UIScrollView *scroll = [[UIScrollView alloc] initWithFrame:c.bounds];
+    scroll.autoresizingMask = UIViewAutoresizingFlexibleWidth |
+                              UIViewAutoresizingFlexibleHeight;
+    [c addSubview:scroll];
+    CGFloat y = 6;
+    if (title) {
+        UIButton *header = [UIButton buttonWithType:UIButtonTypeSystem];
+        header.frame = CGRectMake(0, y, panelW, 64);
+        header.accessibilityLabel = stack.count ? @"返回上一级菜单" : title;
+        [header addTarget:self action:@selector(menuHeaderTapped:)
+            forControlEvents:UIControlEventTouchUpInside];
+        header.tag = 900;
+        objc_setAssociatedObject(header, "laStack", stack,
+                                 OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        [scroll addSubview:header];
+        UIImageView *icon = [[UIImageView alloc] initWithImage:
+            LASymbolImage(@"slider.horizontal.3", 19)];
+        icon.tintColor = [UIColor labelColor];
+        icon.contentMode = UIViewContentModeCenter;
+        icon.frame = CGRectMake(24, 14, 28, 28);
+        [header addSubview:icon];
+        UILabel *t = [[UILabel alloc] initWithFrame:CGRectMake(66, 8, panelW - 110, 30)];
+        t.text = title;
+        t.font = [UIFont systemFontOfSize:19 weight:UIFontWeightSemibold];
+        t.textColor = [UIColor labelColor];
+        [header addSubview:t];
+        NSString *subtitle = [self menuSubtitleForLevel:level];
+        if (subtitle) {
+            UILabel *st = [[UILabel alloc] initWithFrame:CGRectMake(66, 38, panelW - 110, 22)];
+            st.text = subtitle;
+            st.font = [UIFont systemFontOfSize:15];
+            st.textColor = [UIColor secondaryLabelColor];
+            [header addSubview:st];
+        }
+        UIImageView *chev = [[UIImageView alloc] initWithImage:
+            LASymbolImage(@"chevron.down", 14)];
+        chev.tintColor = [UIColor secondaryLabelColor];
+        chev.contentMode = UIViewContentModeCenter;
+        chev.frame = CGRectMake(panelW - 44, 20, 24, 24);
+        [header addSubview:chev];
+        UIView *line = [[UIView alloc] initWithFrame:
+            CGRectMake(24, 70, panelW - 48, 0.5)];
+        line.backgroundColor = [UIColor separatorColor];
+        [scroll addSubview:line];
+        y += headerH;
+    }
+    for (NSDictionary *item in items) {
+        if ([item[@"separator"] boolValue]) {
+            UIView *line = [[UIView alloc] initWithFrame:
+                CGRectMake(24, y + 6, panelW - 48, 0.5)];
+            line.backgroundColor = [UIColor separatorColor];
+            [scroll addSubview:line];
+            y += 13;
+        }
+        UIButton *row = [UIButton buttonWithType:UIButtonTypeSystem];
+        row.frame = CGRectMake(0, y, panelW, rowH);
+        row.accessibilityLabel = item[@"title"];
+        objc_setAssociatedObject(row, "laKey", item[@"key"],
+                                 OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        objc_setAssociatedObject(row, "laLevel", level,
+                                 OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        objc_setAssociatedObject(row, "laStack", stack,
+                                 OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        [row addTarget:self action:@selector(menuRowTapped:)
+            forControlEvents:UIControlEventTouchUpInside];
+        [scroll addSubview:row];
+        if ([item[@"check"] boolValue]) {
+            UIImageView *check = [[UIImageView alloc] initWithImage:
+                LASymbolImage(@"checkmark", 15)];
+            check.tintColor = [UIColor labelColor];
+            check.contentMode = UIViewContentModeCenter;
+            check.frame = CGRectMake(14, (rowH - 24) / 2, 24, 24);
+            [row addSubview:check];
+        }
+        CGFloat textX = 66;
+        if ([item[@"icon"] length]) {
+            UIImageView *icon = [[UIImageView alloc] initWithImage:
+                LASymbolImage(item[@"icon"], 19)];
+            icon.tintColor = [item[@"key"] isEqualToString:@"albumDelete"]
+                ? [UIColor systemRedColor] : [UIColor labelColor];
+            icon.contentMode = UIViewContentModeCenter;
+            icon.frame = CGRectMake(28, (rowH - 28) / 2, 28, 28);
+            [row addSubview:icon];
+        } else {
+            textX = 66; // align with icon rows, check sits left
+        }
+        BOOL hasSub = [item[@"subtitle"] length] > 0;
+        UILabel *label = [[UILabel alloc] initWithFrame:
+            CGRectMake(textX, hasSub ? 6 : 0, panelW - textX - 44,
+                       hasSub ? 26 : rowH)];
+        label.text = item[@"title"];
+        label.font = [UIFont systemFontOfSize:17];
+        label.textColor = [item[@"key"] isEqualToString:@"albumDelete"]
+            ? [UIColor systemRedColor] : [UIColor labelColor];
+        [row addSubview:label];
+        if (hasSub) {
+            UILabel *st = [[UILabel alloc] initWithFrame:
+                CGRectMake(textX, 32, panelW - textX - 44, 20)];
+            st.text = item[@"subtitle"];
+            st.font = [UIFont systemFontOfSize:14];
+            st.textColor = [UIColor secondaryLabelColor];
+            [row addSubview:st];
+        }
+        if ([item[@"chevron"] boolValue]) {
+            UIImageView *chev = [[UIImageView alloc] initWithImage:
+                LASymbolImage(@"chevron.right", 13)];
+            chev.tintColor = [UIColor tertiaryLabelColor];
+            chev.contentMode = UIViewContentModeCenter;
+            chev.frame = CGRectMake(panelW - 40, (rowH - 24) / 2, 24, 24);
+            [row addSubview:chev];
+        }
+        y += rowH;
+    }
+    scroll.contentSize = CGSizeMake(panelW, y + 10);
+    if (!UIAccessibilityIsReduceMotionEnabled()) {
+        panel.alpha = 0;
+        panel.transform = CGAffineTransformMakeTranslation(0, 16);
+        [UIView animateWithDuration:0.28 delay:0
+             usingSpringWithDamping:0.9 initialSpringVelocity:0.4
+                            options:0 animations:^{
+            panel.alpha = 1;
+            panel.transform = CGAffineTransformIdentity;
+        } completion:nil];
+    }
+}
+- (void)menuHeaderTapped:(UIButton *)sender {
+    NSArray *stack = objc_getAssociatedObject(sender, "laStack");
+    if (!stack.count) { [self dismissMoreMenu]; return; }
+    [self.view viewWithTag:991].hidden = YES;
+    [[self.view viewWithTag:991] removeFromSuperview];
+    [self showMenuLevel:stack.lastObject
+                  stack:[stack subarrayWithRange:NSMakeRange(0, stack.count - 1)]];
+}
+
+- (void)applyViewSettingChange {
+    LAAppSettings *settings = [LAAppSettings sharedSettings];
+    self.columns = settings.columns;
+    self.sortKey = settings.sortKey;
+    [self applyGridSpacing];
+    [self syncLayoutAspects];
+    [self.collection reloadData];
+    [self.collection.collectionViewLayout invalidateLayout];
+}
+
+- (void)menuRowTapped:(UIButton *)sender {
+    NSString *key = objc_getAssociatedObject(sender, "laKey");
+    NSString *level = objc_getAssociatedObject(sender, "laLevel");
+    NSArray *stack = objc_getAssociatedObject(sender, "laStack") ?: @[];
+    LAAppSettings *settings = [LAAppSettings sharedSettings];
+    // Submenu navigation keeps the menu open (stacked cards).
+    NSArray *submenus = @[@"viewOptions", @"layoutStyle", @"thumbSize",
+                          @"thumbInfo", @"sort", @"add", @"albumOptions"];
+    if ([submenus containsObject:key]) {
+        [[self.view viewWithTag:991] removeFromSuperview];
+        [self showMenuLevel:key stack:[stack arrayByAddingObject:level]];
+        return;
+    }
+    // Toggle / choice rows refresh the current card in place.
+    BOOL stayOpen = NO;
+    if ([key hasPrefix:@"layout:"]) {
+        settings.layoutStyle = [[key substringFromIndex:7] integerValue];
+        stayOpen = YES;
+    } else if ([key hasPrefix:@"size:"]) {
+        NSInteger size = [[key substringFromIndex:5] integerValue];
+        NSInteger cols;
+        switch (size) {
+            case 0: // 适应屏幕： ~110pt target width
+                cols = MAX(2, MIN(6, (NSInteger)llround(
+                    self.view.bounds.size.width / 110.0)));
+                break;
+            case 1: cols = 1; break;
+            case 2: cols = 2; break;
+            case 3: cols = 3; break;
+            case 5: cols = 5; break;
+            case 6: cols = 6; break;
+            case 7: cols = 8; break;
+            default: cols = 4; break;
+        }
+        self.applyingLocalChange = YES;
+        settings.columns = cols;      // syncs档位 (fit may differ)
+        settings.thumbSize = size;    // keep the chosen档位 label
+        self.applyingLocalChange = NO;
+        stayOpen = YES;
+    } else if ([key hasPrefix:@"info:"]) {
+        settings.thumbInfo = [[key substringFromIndex:5] integerValue];
+        stayOpen = YES;
+    } else if ([key hasPrefix:@"sort:"]) {
+        self.sortKey = [key substringFromIndex:5];
+        self.applyingLocalChange = YES;
+        settings.sortKey = self.sortKey;
+        self.applyingLocalChange = NO;
+        [self reloadGrid];
+        stayOpen = YES;
+    } else if ([key isEqualToString:@"squareView"]) {
+        settings.squareView = !settings.squareView;
+        stayOpen = YES;
+    } else if ([key isEqualToString:@"badgeFavorite"]) {
+        settings.badgeFavorite = !settings.badgeFavorite;
+        stayOpen = YES;
+    }
+    if (stayOpen) {
+        [self applyViewSettingChange];
+        [[self.view viewWithTag:991] removeFromSuperview];
+        [self showMenuLevel:level stack:stack];
+        return;
+    }
+    [self dismissMoreMenu];
+    [[self.view viewWithTag:991] removeFromSuperview];
+    if ([key isEqualToString:@"refresh"]) {
+        [[LAStore sharedStore] reload];
+        [self reloadAll];
+        LAShowToast(self.view, @"已刷新");
+    } else if ([key isEqualToString:@"slideshow"]) {
+        [self startSlideshow];
+    } else if ([key isEqualToString:@"duplicates"]) {
+        [self findDuplicates];
+    } else if ([key isEqualToString:@"addPhotos"]) {
+        [self importFromPhotos];
+    } else if ([key isEqualToString:@"addFiles"]) {
+        [self importFromFiles];
+    } else if ([key isEqualToString:@"camera"]) {
+        [self importFromCamera];
+    } else if ([key isEqualToString:@"paste"]) {
+        [self importFromClipboard];
+    } else if ([key isEqualToString:@"newAlbum"]) {
+        [self sidebarPlusTapped];
+    } else if ([key isEqualToString:@"settings"]) {
+        [self settingsTapped];
+    } else if ([key hasPrefix:@"album"]) {
+        NSDictionary *album = [[LAStore sharedStore] albumWithID:self.scope[@"albumId"]];
+        if (!album) return;
+        NSDictionary *row = [self rowForAlbum:album indent:NO];
+        if ([key isEqualToString:@"albumRename"]) [self renameRow:row];
+        else if ([key isEqualToString:@"albumPin"]) {
+            [[LAStore sharedStore] setAlbumID:row[@"id"]
+                                       pinned:![album[@"pinned"] boolValue]];
+            LAShowToast(self.view, [album[@"pinned"] boolValue]
+                        ? @"已取消固定" : @"已固定相册");
+        }
+        else if ([key isEqualToString:@"albumFolder"]) [self moveAlbumToFolder:row];
+        else if ([key isEqualToString:@"albumDelete"]) [self deleteAlbumRow:row];
+    }
+}
+
+- (void)startSlideshow {
+    if (!self.items.count) {
+        LAShowToast(self.view, @"当前相册没有可播放的内容");
+        return;
+    }
+    LASlideshowViewController *show =
+        [[LASlideshowViewController alloc] initWithItems:self.items];
+    [self presentViewController:show animated:YES completion:nil];
+}
+
+- (void)findDuplicates {
+    LAStore *store = [LAStore sharedStore];
+    // Whole visible library: private items only when that space is
+    // unlocked, trash excluded.
+    NSMutableArray *candidates = [NSMutableArray array];
+    for (NSDictionary *item in store.items) {
+        if ([item[@"deletedAt"] doubleValue] > 0) continue;
+        NSString *albumID = item[@"albumId"];
+        if (albumID.length) {
+            NSDictionary *album = [store albumWithID:albumID];
+            if ([album[@"private"] boolValue]) {
+                NSString *space = album[@"space"] ?: @"real";
+                BOOL visible = (self.unlockMode == LAUnlockReal &&
+                                [space isEqualToString:@"real"]) ||
+                               (self.unlockMode == LAUnlockDecoy &&
+                                [space isEqualToString:@"decoy"]);
+                if (!visible) continue;
+            }
+        }
+        [candidates addObject:item];
+    }
+    UIAlertController *progress = [UIAlertController
+        alertControllerWithTitle:@"正在查找重复照片"
+                         message:@"按文件大小和内容哈希比对…"
+                  preferredStyle:UIAlertControllerStyleAlert];
+    [self presentViewController:progress animated:YES completion:nil];
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSMutableDictionary<NSNumber *, NSMutableArray *> *bySize =
+            [NSMutableDictionary dictionary];
+        for (NSDictionary *item in candidates) {
+            NSNumber *size = item[@"fileSize"] ?: @0;
+            if (!bySize[size]) bySize[size] = [NSMutableArray array];
+            [bySize[size] addObject:item];
+        }
+        NSMutableDictionary<NSString *, NSMutableArray *> *byHash =
+            [NSMutableDictionary dictionary];
+        for (NSNumber *size in bySize) {
+            if (bySize[size].count < 2) continue;
+            for (NSDictionary *item in bySize[size]) {
+                NSString *hash = [store contentHashForItem:item];
+                if (!hash) continue;
+                if (!byHash[hash]) byHash[hash] = [NSMutableArray array];
+                [byHash[hash] addObject:item];
+            }
+        }
+        NSMutableArray *groups = [NSMutableArray array];
+        for (NSString *hash in byHash) {
+            if (byHash[hash].count < 2) continue;
+            NSArray *sorted = [byHash[hash] sortedArrayUsingComparator:
+                ^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+                    return [@([a[@"importedAt"] doubleValue])
+                        compare:@([b[@"importedAt"] doubleValue])];
+                }];
+            [groups addObject:sorted];
+        }
+        [groups sortUsingComparator:^NSComparisonResult(NSArray *a, NSArray *b) {
+            return [@(b.count) compare:@(a.count)];
+        }];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [progress dismissViewControllerAnimated:YES completion:^{
+                if (!groups.count) {
+                    UIAlertController *none = [UIAlertController
+                        alertControllerWithTitle:@"没有重复照片"
+                                         message:@"本地图库里没有内容完全相同的文件。"
+                                  preferredStyle:UIAlertControllerStyleAlert];
+                    [none addAction:[UIAlertAction actionWithTitle:@"好"
+                        style:UIAlertActionStyleDefault handler:nil]];
+                    [weakSelf presentViewController:none animated:YES completion:nil];
+                    return;
+                }
+                LADuplicatesViewController *vc =
+                    [[LADuplicatesViewController alloc] initWithStyle:UITableViewStyleInsetGrouped];
+                vc.groups = groups;
+                vc.onDelete = ^(NSArray<NSString *> *ids) {
+                    [[LAStore sharedStore] trashItemIDs:ids];
+                    LAShowToast(weakSelf.view,
+                        [NSString stringWithFormat:@"%lu 项已移到最近删除",
+                         (unsigned long)ids.count]);
+                };
+                UINavigationController *nav = [[UINavigationController alloc]
+                    initWithRootViewController:vc];
+                nav.modalPresentationStyle = UIModalPresentationPageSheet;
+                [weakSelf presentViewController:nav animated:YES completion:nil];
+            }];
+        });
+    });
+}
+
+- (void)importFromCamera {
+    if (![UIImagePickerController isSourceTypeAvailable:
+            UIImagePickerControllerSourceTypeCamera]) {
+        LAShowToast(self.view, @"这台设备没有可用相机");
+        return;
+    }
+    UIImagePickerController *picker = [[UIImagePickerController alloc] init];
+    picker.sourceType = UIImagePickerControllerSourceTypeCamera;
+    picker.delegate = self;
+    [self presentViewController:picker animated:YES completion:nil];
+}
+- (void)imagePickerController:(UIImagePickerController *)picker
+    didFinishPickingMediaWithInfo:(NSDictionary<UIImagePickerControllerInfoKey, id> *)info {
+    UIImage *image = info[UIImagePickerControllerOriginalImage];
+    [picker dismissViewControllerAnimated:YES completion:nil];
+    if (!image) return;
+    NSData *jpeg = UIImageJPEGRepresentation(image, 0.95);
+    NSDateFormatter *f = [[NSDateFormatter alloc] init];
+    f.dateFormat = @"yyyyMMdd-HHmmss";
+    NSString *name = [NSString stringWithFormat:@"相机-%@.jpg",
+                      [f stringFromDate:[NSDate date]]];
+    NSString *itemID = [[LAStore sharedStore] importImageData:jpeg
+                                                      albumID:[self importTargetAlbumID]
+                                                 originalName:name];
+    LAShowToast(self.view, itemID ? @"已存入本地图库" : @"存入失败");
+    if (itemID) [self afterImport];
+}
+- (void)imagePickerControllerDidCancel:(UIImagePickerController *)picker {
+    [picker dismissViewControllerAnimated:YES completion:nil];
 }
 
 - (void)selectTapped {
@@ -1039,7 +2167,7 @@
     if (!urls.count) return;
     UIActivityViewController *share =
         [[UIActivityViewController alloc] initWithActivityItems:urls applicationActivities:nil];
-    share.popoverPresentationController.sourceView = self.bottomBar;
+    share.popoverPresentationController.sourceView = self.selectBar;
     [self presentViewController:share animated:YES completion:nil];
 }
 - (void)moveTapped {
@@ -1096,7 +2224,7 @@
     }]];
     [alert addAction:[UIAlertAction actionWithTitle:@"取消"
                                               style:UIAlertActionStyleCancel handler:nil]];
-    alert.popoverPresentationController.sourceView = self.bottomBar;
+    alert.popoverPresentationController.sourceView = self.selectBar;
     [self presentViewController:alert animated:YES completion:nil];
 }
 

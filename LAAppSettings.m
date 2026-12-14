@@ -67,12 +67,65 @@ NSString * const LAAppSettingsDidChangeNotification = @"LAAppSettingsDidChange";
 #pragma mark 缩略图
 
 - (NSInteger)columns {
-    NSInteger c = [self intForKey:@"la_columns" default:3];
-    return MAX(2, MIN(6, c));
+    NSInteger c = [self intForKey:@"la_columns" default:4];
+    return MAX(1, MIN(8, c));
 }
 - (void)setColumns:(NSInteger)columns {
-    [self setInt:MAX(2, MIN(6, columns)) forKey:@"la_columns"];
+    NSInteger c = MAX(1, MIN(8, columns));
+    [self.defaults setInteger:c forKey:@"la_columns"];
+    // Keep 缩略图尺寸档位 in sync when the column count matches a
+    //档位 exactly; otherwise it becomes 自定义 (pinch/menu changes).
+    NSInteger size = -1;
+    switch (c) {
+        case 1: size = 1; break; // 完整宽度
+        case 2: size = 2; break; // 一半宽度
+        case 3: size = 3; break; // 超大
+        case 4: size = 4; break; // 大
+        case 5: size = 5; break; // 中
+        case 6: size = 6; break; // 小
+        case 8: size = 7; break; // 超小
+        default: size = -1; break;
+    }
+    [self.defaults setInteger:size forKey:@"la_thumb_size"];
+    [self changed];
 }
+- (NSInteger)layoutStyle { return [self intForKey:@"la_layout_style" default:0]; }
+- (void)setLayoutStyle:(NSInteger)v { [self setInt:MAX(0, MIN(3, v)) forKey:@"la_layout_style"]; }
+- (NSInteger)thumbSize {
+    id v = [self.defaults objectForKey:@"la_thumb_size"];
+    if (v) return [v integerValue];
+    // Unset: derive from the stored column count (大 = 4 default).
+    switch (self.columns) {
+        case 1: return 1; case 2: return 2; case 3: return 3;
+        case 5: return 5; case 6: return 6; case 8: return 7;
+        case 4: return 4; default: return -1;
+    }
+}
+- (void)setThumbSize:(NSInteger)v {
+    [self.defaults setInteger:v forKey:@"la_thumb_size"];
+    //档位 drives column count (settings centre and 查看选项 share
+    // this): 完整1 一半2 超大3 大4 中5 小6 超小8; 适应屏幕 fits
+    // ~110pt-wide thumbnails to the screen; 自定义 leaves columns.
+    NSInteger cols = 0;
+    switch (v) {
+        case 0: cols = MAX(2, MIN(6, (NSInteger)llround(
+                    [UIScreen mainScreen].bounds.size.width / 110.0))); break;
+        case 1: cols = 1; break;
+        case 2: cols = 2; break;
+        case 3: cols = 3; break;
+        case 4: cols = 4; break;
+        case 5: cols = 5; break;
+        case 6: cols = 6; break;
+        case 7: cols = 8; break;
+        default: break;
+    }
+    if (cols) [self.defaults setInteger:cols forKey:@"la_columns"];
+    [self changed];
+}
+- (BOOL)squareView { return [self boolForKey:@"la_square_view" default:NO]; }
+- (void)setSquareView:(BOOL)v { [self setBool:v forKey:@"la_square_view"]; }
+- (NSInteger)thumbInfo { return [self intForKey:@"la_thumb_info" default:0]; }
+- (void)setThumbInfo:(NSInteger)v { [self setInt:MAX(0, MIN(3, v)) forKey:@"la_thumb_info"]; }
 - (NSString *)sortKey {
     return [self.defaults stringForKey:@"la_sort"] ?: @"dateDesc";
 }

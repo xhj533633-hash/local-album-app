@@ -669,6 +669,74 @@ static NSDictionary *LAAppGroupDiagnostics(void) {
     return token;
 }
 
+
+- (void)backfillMissingDimensions {
+    BOOL changed = NO;
+    for (NSMutableDictionary *item in self.mutableItems) {
+        if ([item[@"width"] doubleValue] > 0 &&
+            [item[@"height"] doubleValue] > 0) continue;
+        CGFloat w = 0, h = 0;
+        NSURL *thumbURL = [self thumbURLForItem:item];
+        NSURL *fileURL = [self fileURLForItem:item];
+        for (NSURL *url in @[thumbURL ?: [NSNull null], fileURL]) {
+            if (![url isKindOfClass:[NSURL class]]) continue;
+            CGImageSourceRef src =
+                CGImageSourceCreateWithURL((__bridge CFURLRef)url, NULL);
+            if (!src) continue;
+            NSDictionary *props = (__bridge_transfer NSDictionary *)
+                CGImageSourceCopyPropertiesAtIndex(src, 0, NULL);
+            CFRelease(src);
+            w = [props[(id)kCGImagePropertyPixelWidth] doubleValue];
+            h = [props[(id)kCGImagePropertyPixelHeight] doubleValue];
+            NSInteger orientation =
+                [props[(id)kCGImagePropertyOrientation] integerValue];
+            if (orientation >= 5 && orientation <= 8) {
+                CGFloat t = w; w = h; h = t;
+            }
+            if (w > 0 && h > 0) break;
+        }
+        if ((w <= 0 || h <= 0) &&
+            [item[@"kind"] isEqualToString:@"video"]) {
+            AVURLAsset *asset = [AVURLAsset URLAssetWithURL:fileURL options:nil];
+            AVAssetTrack *track =
+                [asset tracksWithMediaType:AVMediaTypeVideo].firstObject;
+            if (track) {
+                CGSize sz = CGSizeApplyAffineTransform(track.naturalSize,
+                                                       track.preferredTransform);
+                w = fabs(sz.width); h = fabs(sz.height);
+            }
+        }
+        if (w > 0 && h > 0) {
+            item[@"width"] = @(w);
+            item[@"height"] = @(h);
+            changed = YES;
+        }
+    }
+    if (changed) [self save];
+}
+
+- (NSString *)contentHashForItem:(NSDictionary *)item {
+    NSURL *url = [self fileURLForItem:item];
+    NSFileHandle *handle = [NSFileHandle fileHandleForReadingFromURL:url error:nil];
+    if (!handle) return nil;
+    CC_SHA256_CTX ctx;
+    CC_SHA256_Init(&ctx);
+    while (YES) {
+        @autoreleasepool {
+            NSData *chunk = [handle readDataOfLength:1024 * 1024];
+            if (!chunk.length) break;
+            CC_SHA256_Update(&ctx, chunk.bytes, (CC_LONG)chunk.length);
+        }
+    }
+    [handle closeFile];
+    unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256_Final(digest, &ctx);
+    NSMutableString *hex = [NSMutableString stringWithCapacity:64];
+    for (int i = 0; i < CC_SHA256_DIGEST_LENGTH; i++)
+        [hex appendFormat:@"%02x", digest[i]];
+    return hex;
+}
+
 #pragma mark - Item operations
 
 - (void)moveItemIDs:(NSArray<NSString *> *)itemIDs toAlbumID:(NSString *)albumID {
