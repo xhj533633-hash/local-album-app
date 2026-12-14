@@ -90,19 +90,47 @@ UIView *LAFillView(CGFloat radius) {
         }
         return;
     }
+    if (self.highlightOnly) {
+        // Native menu/list row: instant highlight platter, no
+        // scale, no spring — response lands on touch-down.
+        self.backgroundColor = highlighted
+            ? [UIColor tertiarySystemFillColor] : [UIColor clearColor];
+        return;
+    }
+    if (highlighted) LAHapticLight();
     if (UIAccessibilityIsReduceMotionEnabled()) {
         self.alpha = highlighted ? 0.6 : 1.0;
         return;
     }
-    LAAnimateSpring(highlighted ? 0.18 : 0.32, highlighted ? 0.92 : 0.86,
+    // Press: fast critically-damped shrink on touch-down;
+    // release: spring back with restrained bounce (~0.18).
+    LAAnimateSpring(highlighted ? 0.12 : 0.28, highlighted ? 1.0 : 0.82,
                     0, ^{
         self.transform = highlighted
             ? CGAffineTransformMakeScale(0.97, 0.97)
             : CGAffineTransformIdentity;
-        self.alpha = highlighted ? 0.75 : 1.0;
+        self.alpha = highlighted ? 0.85 : 1.0;
     }, nil);
 }
 @end
+
+void LAHapticLight(void) {
+    static NSTimeInterval last = 0;
+    NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
+    if (now - last < 0.08) return; // one tick per action
+    last = now;
+    static UIImpactFeedbackGenerator *gen = nil;
+    if (!gen) gen = [[UIImpactFeedbackGenerator alloc]
+        initWithStyle:UIImpactFeedbackStyleLight];
+    [gen prepare];
+    [gen impactOccurredWithIntensity:0.6];
+}
+void LAHapticSelection(void) {
+    static UISelectionFeedbackGenerator *gen = nil;
+    if (!gen) gen = [[UISelectionFeedbackGenerator alloc] init];
+    [gen prepare];
+    [gen selectionChanged];
+}
 
 UIViewPropertyAnimator *LAAnimateSpringVelocity(NSTimeInterval duration,
                      CGFloat damping, CGVector velocity,
@@ -176,7 +204,7 @@ void LAAnimateMenuIn(UIView *view, CGPoint anchorInSuperview) {
     view.alpha = 1;
     if (UIAccessibilityIsReduceMotionEnabled()) return;
     view.transform = CGAffineTransformMakeTranslation(0, 12);
-    LAAnimateSpring(0.32, 0.9, 0.2, ^{
+    LAAnimateSpring(0.28, 0.86, 0.2, ^{
         view.transform = CGAffineTransformIdentity;
     }, nil);
 }
@@ -188,7 +216,7 @@ void LAAnimateMenuOut(UIView *view, CGPoint anchorInSuperview,
         if (completion) completion();
         return;
     }
-    LAAnimateSpring(0.22, 0.92, 0, ^{
+    LAAnimateSpring(0.2, 0.92, 0, ^{
         view.transform = CGAffineTransformMakeTranslation(0, 10);
     }, ^(BOOL done) {
         view.transform = CGAffineTransformIdentity;
@@ -207,11 +235,19 @@ void LAConfigureSheet(UIViewController *vc) {
 }
 
 UIImage *LASymbolImage(NSString *symbol, CGFloat pointSize) {
+    // Cached: menu rebuilds asked the system for the same symbols
+    // on every level switch, a visible hitch source (v2.11).
+    static NSCache<NSString *, UIImage *> *cache = nil;
+    if (!cache) cache = [[NSCache alloc] init];
+    NSString *key = [NSString stringWithFormat:@"%@|%.1f", symbol, pointSize];
+    UIImage *img = [cache objectForKey:key];
+    if (img) return img;
     UIImageSymbolConfiguration *cfg =
         [UIImageSymbolConfiguration configurationWithPointSize:pointSize
                                                         weight:UIImageSymbolWeightMedium];
-    UIImage *img = [UIImage systemImageNamed:symbol withConfiguration:cfg];
+    img = [UIImage systemImageNamed:symbol withConfiguration:cfg];
     if (!img) img = [UIImage systemImageNamed:@"photo.on.rectangle" withConfiguration:cfg];
+    if (img) [cache setObject:img forKey:key];
     return img;
 }
 
@@ -260,7 +296,10 @@ void LALabelDynamic(UILabel *label, UIFontTextStyle style) {
     CGFloat y = 6;
     for (NSUInteger i = 0; i < self.items.count; i++) {
         NSDictionary *item = self.items[i];
-        UIButton *row = [[UIButton alloc] initWithFrame:CGRectMake(6, y, w - 12, 44)];
+        LAFeedbackButton *row = [[LAFeedbackButton alloc] initWithFrame:CGRectMake(6, y, w - 12, 44)];
+        row.highlightOnly = YES;
+        row.layer.cornerRadius = 10;
+        row.layer.cornerCurve = kCACornerCurveContinuous;
         row.tag = (NSInteger)i;
         row.contentHorizontalAlignment = UIControlContentHorizontalAlignmentLeft;
         BOOL destructive = [item[@"destructive"] boolValue];
@@ -414,12 +453,12 @@ void LAShowToast(UIView *host, NSString *text) {
     label.frame = glass.bounds;
     glass.transform = CGAffineTransformMakeTranslation(0, 12);
     [host addSubview:glass];
-    LAAnimateSpring(0.38, 0.86, 0.3, ^{
+    LAAnimateSpring(0.3, 0.84, 0.3, ^{
         glass.transform = CGAffineTransformIdentity;
     }, nil);
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.6 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
-        LAAnimateSpring(0.28, 0.92, 0, ^{
+        LAAnimateSpring(0.22, 0.92, 0, ^{
             glass.transform = CGAffineTransformMakeTranslation(0, 10);
         }, ^(BOOL done) { [glass removeFromSuperview]; });
     });

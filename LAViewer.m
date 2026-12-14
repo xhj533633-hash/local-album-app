@@ -99,7 +99,14 @@
 
 - (void)layoutSubviews {
     [super layoutSubviews];
-    self.scrollView.frame = self.bounds;
+    // Writing frame while the chrome-avoid transform is active
+    // is undefined and shifted long media left on open (v2.11:
+    // centred only after a double-tap re-centred the zoom).
+    // Size via bounds + centre, which compose with transform.
+    self.scrollView.bounds = CGRectMake(0, 0, self.bounds.size.width,
+                                        self.bounds.size.height);
+    self.scrollView.center = CGPointMake(CGRectGetMidX(self.bounds),
+                                         CGRectGetMidY(self.bounds));
     if (self.scrollView.zoomScale == 1.0) {
         self.imageView.frame = self.bounds;
         self.scrollView.contentSize = self.bounds.size;
@@ -141,10 +148,11 @@
     CGFloat s = avail.size.height / fitH;
     // Transform is about the scroll view centre; the fitted media
     // is centred there too, so translate the centre to avail's.
+    // Compose directly: CGAffineTransformScale(translation) also
+    // scales the translation, landing off-centre (v2.11).
     CGFloat tx = CGRectGetMidX(avail) - CGRectGetMidX(b);
     CGFloat ty = CGRectGetMidY(avail) - CGRectGetMidY(b);
-    self.scrollView.transform =
-        CGAffineTransformScale(CGAffineTransformMakeTranslation(tx, ty), s, s);
+    self.scrollView.transform = CGAffineTransformMake(s, 0, 0, s, tx, ty);
 }
 - (void)longPressed:(UILongPressGestureRecognizer *)press {
     if ([self isLive]) {
@@ -1458,6 +1466,7 @@
     if (self.albumBarVisible) [self rebuildAlbumBar];
     [self syncFilmStrip];
     if (!self.chromeAnimating) [self applyMediaFit];
+    LAHapticSelection();
     [self.view setNeedsLayout];
     [self layoutPlayerBar];
     [self attachPlayerObserver];
@@ -2375,7 +2384,7 @@
         initWithTarget:self action:@selector(dismissPlayerMenu)]];
     [self.view addSubview:dim];
     self.playerMenuDim = dim;
-    LAAnimateSpring(0.3, 0.92, 0, ^{ dim.alpha = 1; }, nil);
+    LAAnimateSpring(0.2, 0.92, 0, ^{ dim.alpha = 1; }, nil);
     [self showPlayerMenuLevel:@"root" stack:@[]];
 }
 - (void)dismissPlayerMenu {
@@ -2384,7 +2393,7 @@
     UIView *peek = [self.view viewWithTag:992];
     self.playerMenuDim = nil; self.playerMenuPanel = nil;
     if (!panel && !dim) { [peek removeFromSuperview]; return; }
-    LAAnimateSpring(0.26, 0.92, 0, ^{ dim.alpha = 0; peek.alpha = 0; }, nil);
+    LAAnimateSpring(0.2, 0.92, 0, ^{ dim.alpha = 0; }, nil);
     if (!panel || UIAccessibilityIsReduceMotionEnabled()) {
         [peek removeFromSuperview]; [dim removeFromSuperview];
         [panel removeFromSuperview]; return;
@@ -2397,7 +2406,7 @@
     CGFloat pw = panel.bounds.size.width, ph = panel.bounds.size.height;
     CGFloat bottom = panel.frame.origin.y + ph;
     panel.clipsToBounds = YES;
-    LAAnimateSpring(0.28, 0.9, 0, ^{
+    LAAnimateSpring(0.22, 0.9, 0, ^{
         panel.frame = CGRectMake(self.view.bounds.size.width - 16 - 48,
                                  bottom - 48, 48, 48);
         scroll.frame = CGRectMake(48 - pw, 48 - ph, pw, ph);
@@ -2432,8 +2441,17 @@
     CGRect finalFrame = CGRectMake(b.size.width - 16 - panelW,
                                    bottom - height, panelW, height);
     UIVisualEffectView *panel;
-    if (mode == 3 && oldPanel) {
+    CGRect startFrame = finalFrame;
+    if (mode != 0 && oldPanel) {
+        // One glass card for every level (v2.11, as grid menu):
+        // second glass card + transforming glass = switch jank.
+        UIScrollView *oldScroll = oldPanel.contentView.subviews.firstObject;
+        LACapturePresentation(self.playerMenuAnimator,
+                              oldScroll ? @[oldPanel, oldScroll] : @[oldPanel]);
+        self.playerMenuAnimator = nil;
         panel = oldPanel;
+        panel.transform = CGAffineTransformIdentity;
+        startFrame = panel.frame;
         for (UIView *v in [panel.contentView.subviews copy])
             [v removeFromSuperview];
     } else {
@@ -2448,8 +2466,7 @@
                                 panelW - 16, 28);
         peek.tag = 992;
         [self.view insertSubview:peek belowSubview:panel];
-        peek.alpha = 0;
-        LAAnimateSpring(0.3, 0.92, 0, ^{ peek.alpha = 1; }, nil);
+        // Glass peek: no alpha animation (refraction re-render).
     }
     UIScrollView *scroll = [[UIScrollView alloc]
         initWithFrame:panel.contentView.bounds];
@@ -2460,8 +2477,9 @@
     const CGFloat chevX = panelW - 40;
     CGFloat y = 6;
     if (title) {
-        UIButton *header = [[LAFeedbackButton alloc]
+        LAFeedbackButton *header = [[LAFeedbackButton alloc]
             initWithFrame:CGRectMake(0, y, panelW, 52)];
+        header.highlightOnly = YES;
         header.accessibilityLabel = @"返回上一级菜单";
         header.tag = 910;
         objc_setAssociatedObject(header, "laStack", stack,
@@ -2512,8 +2530,9 @@
             continue;
         }
         CGFloat thisH = [item[@"subtitle"] length] ? 56 : rowH;
-        UIButton *row = [[LAFeedbackButton alloc]
+        LAFeedbackButton *row = [[LAFeedbackButton alloc]
             initWithFrame:CGRectMake(0, y, panelW, thisH)];
+        row.highlightOnly = YES;
         row.accessibilityLabel = item[@"title"];
         objc_setAssociatedObject(row, "laKey", item[@"key"],
                                  OBJC_ASSOCIATION_RETAIN_NONATOMIC);
@@ -2572,27 +2591,18 @@
         if (oldPanel && oldPanel != panel) [oldPanel removeFromSuperview];
     } else if (mode == 1 || mode == 2) {
         CGFloat dir = mode == 1 ? -1 : 1; // anchored right: fwd from right
-        panel.transform = CGAffineTransformMakeTranslation(28 * dir, 0);
+        panel.frame = startFrame;
+        scroll.transform = CGAffineTransformMakeTranslation(24 * dir, 0);
         scroll.alpha = 0;
-        UIScrollView *oldScroll = oldPanel.contentView.subviews.firstObject;
-        self.playerMenuAnimator = LAAnimateSpring(0.32, 0.9, 0, ^{
-            panel.transform = CGAffineTransformIdentity;
-            scroll.alpha = 1;
-            if (oldPanel && oldPanel != panel) {
-                oldPanel.transform =
-                    CGAffineTransformMakeTranslation(-14 * dir, 0);
-                oldScroll.alpha = 0;
-            }
-        }, ^(BOOL done) {
-            (void)done;
-            if (oldPanel && oldPanel != panel)
-                [oldPanel removeFromSuperview];
-        });
-    } else if (mode == 3 && oldPanel == panel) {
-        scroll.alpha = 0;
-        self.playerMenuAnimator = LAAnimateSpring(0.28, 0.92, 0, ^{
+        self.playerMenuAnimator = LAAnimateSpring(0.26, 0.88, 0, ^{
             panel.frame = finalFrame;
+            scroll.transform = CGAffineTransformIdentity;
             scroll.alpha = 1;
+        }, nil);
+    } else if (mode == 3 && oldPanel == panel) {
+        panel.frame = startFrame;
+        self.playerMenuAnimator = LAAnimateSpring(0.22, 0.92, 0, ^{
+            panel.frame = finalFrame;
         }, nil);
     } else {
         scroll.autoresizingMask = UIViewAutoresizingNone;
@@ -2601,7 +2611,7 @@
         panel.clipsToBounds = YES;
         panel.frame = CGRectMake(b.size.width - 16 - 48, bottom - 48, 48, 48);
         [panel layoutIfNeeded];
-        self.playerMenuAnimator = LAAnimateSpring(0.38, 0.86, 0.25, ^{
+        self.playerMenuAnimator = LAAnimateSpring(0.3, 0.86, 0.25, ^{
             panel.frame = finalFrame;
             scroll.frame = CGRectMake(0, 0, panelW, finalFrame.size.height);
         }, ^(BOOL done) { (void)done; panel.clipsToBounds = NO; });

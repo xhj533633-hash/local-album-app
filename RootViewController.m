@@ -810,6 +810,8 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 @property (nonatomic, strong, nullable) UIVisualEffectView *menuPanel;
 @property (nonatomic, strong, nullable) UIViewPropertyAnimator *menuAnimator;
 @property (nonatomic, assign) NSInteger menuMode; // 0 grow 1 fwd 2 back 3 refresh
+@property (nonatomic, assign) BOOL menuApplyPending;
+@property (nonatomic, assign) NSUInteger menuApplyGen;
 @property (nonatomic, strong, nullable) UIViewPropertyAnimator *sidebarAnimator;
 @property (nonatomic, assign) NSInteger pinchStartColumns;
 @property (nonatomic, assign) CGFloat pinchStartColW;
@@ -1955,10 +1957,16 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         initWithTarget:self action:@selector(dismissMoreMenu)]];
     [self.view addSubview:dim];
     self.menuDim = dim;
-    LAAnimateSpring(0.3, 0.92, 0, ^{ dim.alpha = 1; }, nil);
+    LAAnimateSpring(0.2, 0.92, 0, ^{ dim.alpha = 1; }, nil);
     [self showMenuLevel:@"root" stack:@[]];
 }
 - (void)dismissMoreMenu {
+    if (self.menuApplyPending) {
+        self.menuApplyPending = NO;
+        self.menuApplyGen++;
+        [self reloadGrid];
+        [self applyViewSettingChange];
+    }
     UIView *peek = [self.view viewWithTag:991];
     UIView *dim = self.menuDim;
     UIVisualEffectView *panel = self.menuPanel;
@@ -1967,7 +1975,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     if (!panel && !dim) { [peek removeFromSuperview]; return; }
     // Shrink back into the … button that opened it (system
     // context-menu dismissal), dim fades with it.
-    LAAnimateSpring(0.26, 0.92, 0, ^{ dim.alpha = 0; peek.alpha = 0; }, nil);
+    LAAnimateSpring(0.2, 0.92, 0, ^{ dim.alpha = 0; }, nil);
     if (!panel || UIAccessibilityIsReduceMotionEnabled()) {
         [peek removeFromSuperview];
         [dim removeFromSuperview];
@@ -1985,7 +1993,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     CGFloat panelH = panel.bounds.size.height;
     CGFloat bottom = panel.frame.origin.y + panelH;
     panel.clipsToBounds = YES;
-    LAAnimateSpring(0.28, 0.9, 0, ^{
+    LAAnimateSpring(0.22, 0.9, 0, ^{
         panel.frame = CGRectMake(16, bottom - 48, 48, 48);
         scroll.frame = CGRectMake(0, 48 - panelH, panelW, panelH);
     }, ^(BOOL done) {
@@ -2023,8 +2031,19 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     height = MIN(height, bottom - self.view.safeAreaInsets.top - 70);
     UIVisualEffectView *panel;
     CGRect finalFrame = CGRectMake(16, bottom - height, panelW, height);
-    if (mode == 3 && oldPanel) {
-        panel = oldPanel; // refresh in place, same glass card
+    CGRect startFrame = finalFrame;
+    if (mode != 0 && oldPanel) {
+        // One glass card for every level (v2.11): creating a
+        // second UIGlassEffect card and transforming both glass
+        // surfaces during crossfade was the switch jank. Capture
+        // the visible frame so rapid taps interrupt cleanly.
+        UIScrollView *oldScroll = oldPanel.contentView.subviews.firstObject;
+        LACapturePresentation(self.menuAnimator,
+                              oldScroll ? @[oldPanel, oldScroll] : @[oldPanel]);
+        self.menuAnimator = nil;
+        panel = oldPanel;
+        panel.transform = CGAffineTransformIdentity;
+        startFrame = panel.frame;
         for (UIView *v in [panel.contentView.subviews copy])
             [v removeFromSuperview];
     } else {
@@ -2059,7 +2078,8 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     const CGFloat chevX = panelW - 40; // 24 wide, right edge panelW-16
     CGFloat y = 6;
     if (title) {
-        UIButton *header = [[LAFeedbackButton alloc] initWithFrame:CGRectZero];
+        LAFeedbackButton *header = [[LAFeedbackButton alloc] initWithFrame:CGRectZero];
+        ((LAFeedbackButton *)header).highlightOnly = YES;
         header.frame = CGRectMake(0, y, panelW, 64);
         header.accessibilityLabel = stack.count ? @"返回上一级菜单" : title;
         [header addTarget:self action:@selector(menuHeaderTapped:)
@@ -2112,7 +2132,8 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
             y += 13;
         }
         CGFloat thisRowH = [item[@"subtitle"] length] ? 58 : rowH;
-        UIButton *row = [[LAFeedbackButton alloc] initWithFrame:CGRectZero];
+        LAFeedbackButton *row = [[LAFeedbackButton alloc] initWithFrame:CGRectZero];
+        row.highlightOnly = YES;
         row.frame = CGRectMake(0, y, panelW, thisRowH);
         row.accessibilityLabel = item[@"title"];
         objc_setAssociatedObject(row, "laKey", item[@"key"],
@@ -2179,28 +2200,21 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         panel.frame = finalFrame;
         if (oldPanel && oldPanel != panel) [oldPanel removeFromSuperview];
     } else if (mode == 1 || mode == 2) {
+        // Content slides inside the stable glass card; the card
+        // only glides its height. Fast, restrained bounce.
         CGFloat dir = mode == 1 ? 1 : -1;
-        panel.transform = CGAffineTransformMakeTranslation(28 * dir, 0);
+        panel.frame = startFrame;
+        scroll.transform = CGAffineTransformMakeTranslation(24 * dir, 0);
         scroll.alpha = 0;
-        UIScrollView *oldScroll = oldPanel.contentView.subviews.firstObject;
-        self.menuAnimator = LAAnimateSpring(0.32, 0.9, 0, ^{
-            panel.transform = CGAffineTransformIdentity;
-            scroll.alpha = 1;
-            if (oldPanel && oldPanel != panel) {
-                oldPanel.transform =
-                    CGAffineTransformMakeTranslation(-14 * dir, 0);
-                oldScroll.alpha = 0;
-            }
-        }, ^(BOOL done) {
-            (void)done;
-            if (oldPanel && oldPanel != panel)
-                [oldPanel removeFromSuperview];
-        });
-    } else if (mode == 3 && oldPanel == panel) {
-        scroll.alpha = 0;
-        self.menuAnimator = LAAnimateSpring(0.28, 0.92, 0, ^{
+        self.menuAnimator = LAAnimateSpring(0.26, 0.88, 0, ^{
             panel.frame = finalFrame;
+            scroll.transform = CGAffineTransformIdentity;
             scroll.alpha = 1;
+        }, nil);
+    } else if (mode == 3 && oldPanel == panel) {
+        panel.frame = startFrame;
+        self.menuAnimator = LAAnimateSpring(0.22, 0.92, 0, ^{
+            panel.frame = finalFrame;
         }, nil);
     } else {
         scroll.autoresizingMask = UIViewAutoresizingNone;
@@ -2209,7 +2223,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         panel.clipsToBounds = YES;
         panel.frame = CGRectMake(16, bottom - 48, 48, 48);
         [panel layoutIfNeeded];
-        self.menuAnimator = LAAnimateSpring(0.38, 0.86, 0.25, ^{
+        self.menuAnimator = LAAnimateSpring(0.3, 0.86, 0.25, ^{
             panel.frame = finalFrame;
             scroll.frame = CGRectMake(0, 0, panelW, finalFrame.size.height);
         }, ^(BOOL done) {
@@ -2217,11 +2231,8 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
             panel.clipsToBounds = NO;
         });
     }
-    if (stack.count) {
-        UIView *peek = [self.view viewWithTag:991];
-        peek.alpha = 0;
-        LAAnimateSpring(0.3, 0.92, 0, ^{ peek.alpha = 1; }, nil);
-    }
+    // Peek is glass: never animate its alpha (refraction
+    // re-render); it simply appears under the card.
 }
 - (void)menuHeaderTapped:(UIButton *)sender {
     NSArray *stack = objc_getAssociatedObject(sender, "laStack");
@@ -2289,25 +2300,38 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         self.applyingLocalChange = YES;
         settings.sortKey = self.sortKey;
         self.applyingLocalChange = NO;
-        [self reloadGrid];
-        stayOpen = YES;
+        stayOpen = YES; // reloadGrid deferred with apply below
     } else if ([key isEqualToString:@"squareView"]) {
         settings.squareView = !settings.squareView;
         stayOpen = YES;
     } else if ([key isEqualToString:@"favFilter"]) {
         self.favFilter = !self.favFilter;
         if (self.selecting) [self setSelecting:NO];
-        [self reloadGrid];
         [self refreshTopBar];
-        stayOpen = YES;
+        stayOpen = YES; // reloadGrid deferred with apply below
     } else if ([key isEqualToString:@"badgeFavorite"]) {
         settings.badgeFavorite = !settings.badgeFavorite;
         stayOpen = YES;
     }
     if (stayOpen) {
-        [self applyViewSettingChange];
-        self.menuMode = 3; // refresh checkmarks in place
+        LAHapticSelection();
+        self.menuMode = 3; // refresh checkmarks in place first
         [self showMenuLevel:level stack:stack];
+        // Full grid reload/layout behind the menu blocked the
+        // switch animation (v2.11): coalesce and apply after
+        // the card settles, or immediately on dismiss.
+        self.menuApplyPending = YES;
+        NSUInteger gen = ++self.menuApplyGen;
+        __weak typeof(self) weakSelf = self;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                       (int64_t)(0.32 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            if (weakSelf.menuApplyPending && weakSelf.menuApplyGen == gen) {
+                weakSelf.menuApplyPending = NO;
+                [weakSelf reloadGrid];
+                [weakSelf applyViewSettingChange];
+            }
+        });
         return;
     }
     [self dismissMoreMenu];

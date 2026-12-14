@@ -24,7 +24,12 @@ UIImage * _Nullable LASymbolImage(NSString *symbol, CGFloat pointSize);
 // menu morph uses the oversized square bounds as its source
 // rect and leaves a square ring after dismissal (v2.2).
 @property (nonatomic) CGFloat hitSlop;
+// Menu/list rows: native highlight background, no scale (HIG:
+// rows highlight, buttons shrink).
+@property (nonatomic) BOOL highlightOnly;
 @end
+void LAHapticLight(void);
+void LAHapticSelection(void);
 UIButton *LAIconButton(NSString *symbol, UIColor *tint);
 UIButton *LAIconButtonSized(NSString *symbol, UIColor *tint, CGFloat pointSize);
 void LAIconButtonSetLabel(UIButton *button, NSString *label);
