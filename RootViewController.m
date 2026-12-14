@@ -806,13 +806,9 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 @property (nonatomic, strong) UIVisualEffectView *selectBar;
 @property (nonatomic, strong) UILabel *emptyLabel;
 @property (nonatomic, weak, nullable) LAGridFooterView *countFooter;
-@property (nonatomic, strong, nullable) UIView *menuDim;
-@property (nonatomic, strong, nullable) UIVisualEffectView *menuPanel;
-@property (nonatomic, strong, nullable) UIViewPropertyAnimator *menuAnimator;
-@property (nonatomic, assign) NSInteger menuMode;
-@property (nonatomic, assign) CGRect menuAnchorRect; // … button frame the card morphs from/to // 0 grow 1 fwd 2 back 3 refresh
-@property (nonatomic, assign) BOOL menuApplyPending;
-@property (nonatomic, assign) NSUInteger menuApplyGen;
+@property (nonatomic, strong) UIButton *moreButton;
+@property (nonatomic, strong) UIButton *importButton;
+@property (nonatomic, copy, nullable) NSString *moreMenuSignature;
 @property (nonatomic, strong, nullable) UIViewPropertyAnimator *sidebarAnimator;
 @property (nonatomic, assign) NSInteger pinchStartColumns;
 @property (nonatomic, assign) CGFloat pinchStartColW;
@@ -929,6 +925,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     self.backgroundedAt = 0;
 }
 - (void)settingsChanged {
+    [self refreshMoreMenu];
     if (self.applyingLocalChange) return;
     LAAppSettings *settings = [LAAppSettings sharedSettings];
     self.columns = settings.columns;
@@ -978,7 +975,8 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     self.searchBarGlass.frame = CGRectMake(16, bottomY - 64, b.size.width - 32, 52);
     self.searchBarGlass.hidden = !self.searchVisible;
     self.searchBar.frame = self.searchBarGlass.bounds;
-    if (self.menuDim) self.menuDim.frame = b;
+    self.importButton.frame = self.importGlass.frame;
+    self.moreButton.frame = self.moreGlass.frame;
 
     // Floating glass sidebar panel: margins on every side, grid
     // visible (lightly dimmed) around it.
@@ -1046,8 +1044,11 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     self.importGlass = [self glassCircleButton:@"tray"
                                         action:nil label:@"导入"];
     UIButton *add = self.importGlass.contentView.subviews.firstObject;
-    [add addTarget:self action:@selector(importTapped:)
-  forControlEvents:UIControlEventTouchUpInside];
+    // Menu anchor lives OUTSIDE the glass container (v2.1 lesson):
+    // the system menu morphs from the button frame itself.
+    [self.view addSubview:add];
+    self.importButton = add;
+    [self refreshImportMenu];
 
     self.selectGlass = [self glassCircleButton:@"checkmark.circle"
                                         action:@selector(selectTapped)
@@ -1065,18 +1066,19 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     [self.searchBarGlass.contentView addSubview:self.searchBar];
 }
 
-- (void)importTapped:(UIButton *)sender {
+- (void)refreshImportMenu {
     __weak typeof(self) weakSelf = self;
-    LAPresentAnchoredMenu(sender, self, @[
-        @{@"title": @"从系统相册导入", @"icon": @"photo.on.rectangle",
-          @"handler": ^{ [weakSelf importFromPhotos]; }},
-        @{@"title": @"从文件导入", @"icon": @"folder",
-          @"handler": ^{ [weakSelf importFromFiles]; }},
-        @{@"title": @"拍照存入", @"icon": @"camera",
-          @"handler": ^{ [weakSelf importFromCamera]; }},
-        @{@"title": @"粘贴剪贴板图片", @"icon": @"doc.on.clipboard",
-          @"handler": ^{ [weakSelf importFromClipboard]; }},
-    ]);
+    LAAttachSystemMenu(self.importButton, [UIMenu menuWithTitle:@""
+        children:@[
+        LAMenuAction(@"从系统相册导入", @"photo.on.rectangle", nil, NO, NO,
+                     ^{ [weakSelf importFromPhotos]; }),
+        LAMenuAction(@"从文件导入", @"folder", nil, NO, NO,
+                     ^{ [weakSelf importFromFiles]; }),
+        LAMenuAction(@"拍照存入", @"camera", nil, NO, NO,
+                     ^{ [weakSelf importFromCamera]; }),
+        LAMenuAction(@"粘贴剪贴板图片", @"doc.on.clipboard", nil, NO, NO,
+                     ^{ [weakSelf importFromClipboard]; }),
+    ]]);
 }
 - (NSString *)scopeTitle {
     NSString *type = self.scope[@"type"];
@@ -1094,6 +1096,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 }
 
 - (void)refreshTopBar {
+    [self refreshMoreMenu];
     NSString *type = self.scope[@"type"];
     LAStore *store = [LAStore sharedStore];
     self.titleIcon.tintColor = [UIColor systemBlueColor];
@@ -1135,6 +1138,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     self.titleIcon.hidden = !titleBar;
     self.favGlass.hidden = !favVisible || !titleBar;
     self.importGlass.hidden = !titleBar;
+    self.importButton.hidden = !titleBar;
     self.selectGlass.hidden = !titleBar;
     [self.favButton setImage:LASymbolImage(
         self.favFilter ? @"heart.fill" : @"heart", 20)
@@ -1716,10 +1720,13 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     [self.view addSubview:self.moreGlass];
     UIButton *more = LAIconButtonSized(@"ellipsis", [UIColor labelColor], 20);
     LAIconButtonSetLabel(more, @"更多操作");
-    more.frame = CGRectMake(2, 2, 44, 44);
-    [more addTarget:self action:@selector(moreTapped)
-        forControlEvents:UIControlEventTouchUpInside];
-    [self.moreGlass.contentView addSubview:more];
+    // Frame == the 48pt glass circle, sibling above the glass (not
+    // inside its contentView) so the system UIMenu morphs from the
+    // visible circle with no square ring (v2.1/v2.2 lessons).
+    more.frame = CGRectMake(16, 0, 48, 48);
+    [self.view addSubview:more];
+    self.moreButton = more;
+    [self refreshMoreMenu];
 
     // v2.4: bottom-right search circle removed at user request.
     // Search bar machinery stays but is unreachable (no entry).
@@ -1779,9 +1786,10 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     if (self.selectBar.hidden == selecting) {
         // state actually changed (or first layout): animate
         if (!selecting) self.selectBar.hidden = NO;
-        else { self.moreGlass.hidden = NO; }
+        else { self.moreGlass.hidden = NO; self.moreButton.hidden = NO; }
         LAAnimateSpring(0.36, 0.88, 0.2, ^{
             self.moreGlass.alpha = selecting ? 0 : 1;
+            self.moreButton.alpha = selecting ? 0 : 1;
             self.moreGlass.transform = selecting
                 ? CGAffineTransformMakeScale(0.8, 0.8) : CGAffineTransformIdentity;
             if (!selecting) {
@@ -1793,6 +1801,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         }, ^(BOOL done) {
             (void)done;
             self.moreGlass.hidden = selecting;
+            self.moreButton.hidden = selecting;
             self.selectBar.hidden = !selecting;
         });
         if (selecting) {
@@ -1826,7 +1835,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     self.countFooter.label.text = [self countText];
 }
 
-#pragma mark More menu (reference stacked glass cards)
+#pragma mark More menu (system UIMenu)
 
 - (NSDictionary *)menuItem:(NSString *)title icon:(NSString *)icon
                        key:(NSString *)key subtitle:(NSString *)subtitle
@@ -1948,336 +1957,50 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     return nil;
 }
 
-- (void)moreTapped {
-    if (self.menuDim) { [self dismissMoreMenu]; return; }
-    self.menuMode = 0;
-    // The card IS the … button morphing (benchmark): the button
-    // glass disappears into the card, restored on close.
-    self.menuAnchorRect = self.moreGlass.frame;
-    self.moreGlass.hidden = YES;
-    UIView *dim = [[UIView alloc] initWithFrame:self.view.bounds];
-    dim.backgroundColor = [UIColor colorWithWhite:0 alpha:0.08];
-    dim.alpha = 0;
-    [dim addGestureRecognizer:[[UITapGestureRecognizer alloc]
-        initWithTarget:self action:@selector(dismissMoreMenu)]];
-    [self.view addSubview:dim];
-    self.menuDim = dim;
-    LAAnimateSpring(0.2, 0.92, 0, ^{ dim.alpha = 1; }, nil);
-    [self showMenuLevel:@"root" stack:@[]];
-}
-- (void)dismissMoreMenu {
-    if (self.menuApplyPending) {
-        self.menuApplyPending = NO;
-        self.menuApplyGen++;
-        [self reloadGrid];
-        [self applyViewSettingChange];
-    }
-    UIView *peek = [self.view viewWithTag:991];
-    UIView *dim = self.menuDim;
-    UIVisualEffectView *panel = self.menuPanel;
-    self.menuDim = nil;
-    self.menuPanel = nil;
-    if (!panel && !dim) { [peek removeFromSuperview]; return; }
-    // Shrink back into the … button that opened it (system
-    // context-menu dismissal), dim fades with it.
-    LAAnimateSpring(0.2, 0.92, 0, ^{ dim.alpha = 0; }, nil);
-    if (!panel || UIAccessibilityIsReduceMotionEnabled()) {
-        [peek removeFromSuperview];
-        [dim removeFromSuperview];
-        [panel removeFromSuperview];
-        self.moreGlass.hidden = NO;
-        return;
-    }
-    UIScrollView *scroll = panel.contentView.subviews.firstObject;
-    // Closing mid-grow: capture the visible frame first so the
-    // shrink starts where the card actually is, no jump.
-    LACapturePresentation(self.menuAnimator,
-                          scroll ? @[panel, scroll] : @[panel]);
-    self.menuAnimator = nil;
-    panel.transform = CGAffineTransformIdentity;
-    CGFloat panelW = panel.bounds.size.width;
-    CGFloat panelH = panel.bounds.size.height;
-    CGFloat bottom = panel.frame.origin.y + panelH;
-    panel.clipsToBounds = YES;
-    // Reverse morph: the card shrinks back into the … circle
-    // (oval mid-state), then the button glass reappears in the
-    // exact same frame — one piece of glass throughout.
-    CGRect anchor = CGRectIsEmpty(self.menuAnchorRect)
-        ? CGRectMake(16, bottom - 48, 48, 48) : self.menuAnchorRect;
-    LAMorphCornerRadius(panel, 28, 70, 24, 0.26);
-    LAAnimateSpring(0.26, 0.88, 0, ^{
-        panel.frame = anchor;
-        scroll.frame = CGRectMake(0, 48 - panelH, panelW, panelH);
-    }, ^(BOOL done) {
-        (void)done;
-        self.moreGlass.hidden = NO;
-        [peek removeFromSuperview];
-        [dim removeFromSuperview];
-        [panel removeFromSuperview];
-    });
-}
-
-// Stacked-card menu: each submenu level is a new glass card laid
-// over the previous one (previous card peeks out at the bottom),
-// header carries title + current value, tap header to go back.
-- (void)showMenuLevel:(NSString *)level stack:(NSArray<NSString *> *)stack {
-    // Emil: submenu/switch rows never regrow the whole card from
-    // 48x48. Forward/back slide+crossfade between cards; a switch
-    // row refreshes checkmarks in place inside the same panel.
-    UIVisualEffectView *oldPanel = self.menuPanel;
-    NSInteger mode = self.menuMode;
-    self.menuMode = 0;
-    if (mode == 0) { [oldPanel removeFromSuperview]; oldPanel = nil; }
-    NSArray<NSDictionary *> *items = [self menuItemsForLevel:level];
-    NSString *title = [self menuTitleForLevel:level];
-    CGFloat rowH = 44; // measured from reference video
-    CGFloat headerH = title ? 76 : 12;
-    CGFloat height = headerH + 16;
-    for (NSDictionary *item in items)
-        height += [item[@"subtitle"] length] ? 58 : rowH;
-    for (NSDictionary *item in items)
-        if ([item[@"separator"] boolValue]) height += 13;
-    CGRect b = self.view.bounds;
-    CGFloat panelW = MIN(280.0, round(b.size.width * 0.56)); // v2.6 measured ~56% of screen
-    CGFloat bottom = b.size.height - self.view.safeAreaInsets.bottom - 80;
-    // Cap height so long submenus (sizes) still fit on screen.
-    height = MIN(height, bottom - self.view.safeAreaInsets.top - 70);
-    UIVisualEffectView *panel;
-    CGRect finalFrame = CGRectMake(16, bottom - height, panelW, height);
-    CGRect startFrame = finalFrame;
-    if (mode != 0 && oldPanel) {
-        // One glass card for every level (v2.11): creating a
-        // second UIGlassEffect card and transforming both glass
-        // surfaces during crossfade was the switch jank. Capture
-        // the visible frame so rapid taps interrupt cleanly.
-        UIScrollView *oldScroll = oldPanel.contentView.subviews.firstObject;
-        LACapturePresentation(self.menuAnimator,
-                              oldScroll ? @[oldPanel, oldScroll] : @[oldPanel]);
-        self.menuAnimator = nil;
-        panel = oldPanel;
-        panel.transform = CGAffineTransformIdentity;
-        startFrame = panel.frame;
-        for (UIView *v in [panel.contentView.subviews copy])
-            [v removeFromSuperview];
-    } else {
-        panel = LAGlassView(28, NO);
-        panel.frame = finalFrame;
-        [self.view addSubview:panel];
-    }
-    self.menuPanel = panel;
-    UIView *c = panel.contentView;
-
-    // Peek of the parent card under the bottom edge.
-    if (stack.count && ![self.view viewWithTag:991]) {
-        UIVisualEffectView *peek = LAGlassView(24, NO);
-        peek.frame = CGRectMake(24, bottom - 14, panelW - 16, 28);
-        [self.view insertSubview:peek belowSubview:panel];
-        peek.tag = 991;
-    }
-
-    UIScrollView *scroll = [[UIScrollView alloc] initWithFrame:c.bounds];
-    scroll.autoresizingMask = UIViewAutoresizingFlexibleWidth |
-                              UIViewAutoresizingFlexibleHeight;
-    [c addSubview:scroll];
-    // v2.5 row grid, shared by every menu level: checkmark gets
-    // its own column (it used to overlap the icon), icons sit
-    // centred in a fixed-width column so differing symbol widths
-    // never shift the text, text left edge is one line for all
-    // rows, header icon/title use the same columns, and the
-    // right chevron right edge is common.
-    const CGFloat checkX = 12, checkW = 18;
-    const CGFloat iconX = 36, iconW = 26;
-    const CGFloat textX = 74;
-    const CGFloat chevX = panelW - 40; // 24 wide, right edge panelW-16
-    CGFloat y = 6;
-    if (title) {
-        LAFeedbackButton *header = [[LAFeedbackButton alloc] initWithFrame:CGRectZero];
-        ((LAFeedbackButton *)header).highlightOnly = YES;
-        header.frame = CGRectMake(0, y, panelW, 64);
-        header.accessibilityLabel = stack.count ? @"返回上一级菜单" : title;
-        [header addTarget:self action:@selector(menuHeaderTapped:)
-            forControlEvents:UIControlEventTouchUpInside];
-        header.tag = 900;
-        objc_setAssociatedObject(header, "laStack", stack,
-                                 OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        [scroll addSubview:header];
-        UIImageView *icon = [[UIImageView alloc] initWithImage:
-            LASymbolImage(@"slider.horizontal.3", 19)];
-        icon.tintColor = [UIColor labelColor];
-        icon.contentMode = UIViewContentModeCenter;
-        // Icon, title (+subtitle group) and chevron all share the
-        // header's vertical centre (32) — v1.9 fix for the title
-        // sitting high next to its icon (figure 3).
-        NSString *subtitle = [self menuSubtitleForLevel:level];
-        icon.frame = CGRectMake(iconX, 18, iconW, 28);
-        [header addSubview:icon];
-        UILabel *t = [[UILabel alloc] initWithFrame:
-            CGRectMake(textX, subtitle ? 8 : 17, panelW - textX - 44, subtitle ? 26 : 30)];
-        t.text = title;
-        t.font = [UIFont systemFontOfSize:19 weight:UIFontWeightSemibold];
-        t.textColor = [UIColor labelColor];
-        [header addSubview:t];
-        if (subtitle) {
-            UILabel *st = [[UILabel alloc] initWithFrame:CGRectMake(textX, 36, panelW - textX - 44, 20)];
-            st.text = subtitle;
-            st.font = [UIFont systemFontOfSize:15];
-            st.textColor = [UIColor secondaryLabelColor];
-            [header addSubview:st];
-        }
-        UIImageView *chev = [[UIImageView alloc] initWithImage:
-            LASymbolImage(@"chevron.down", 14)];
-        chev.tintColor = [UIColor secondaryLabelColor];
-        chev.contentMode = UIViewContentModeCenter;
-        chev.frame = CGRectMake(chevX, 20, 24, 24);
-        [header addSubview:chev];
-        UIView *line = [[UIView alloc] initWithFrame:
-            CGRectMake(24, 70, panelW - 48, 0.5)];
-        line.backgroundColor = [UIColor separatorColor];
-        [scroll addSubview:line];
-        y += headerH;
-    }
-    for (NSDictionary *item in items) {
-        if ([item[@"separator"] boolValue]) {
-            UIView *line = [[UIView alloc] initWithFrame:
-                CGRectMake(24, y + 6, panelW - 48, 0.5)];
-            line.backgroundColor = [UIColor separatorColor];
-            [scroll addSubview:line];
-            y += 13;
-        }
-        CGFloat thisRowH = [item[@"subtitle"] length] ? 58 : rowH;
-        LAFeedbackButton *row = [[LAFeedbackButton alloc] initWithFrame:CGRectZero];
-        row.highlightOnly = YES;
-        row.frame = CGRectMake(0, y, panelW, thisRowH);
-        row.accessibilityLabel = item[@"title"];
-        objc_setAssociatedObject(row, "laKey", item[@"key"],
-                                 OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        objc_setAssociatedObject(row, "laLevel", level,
-                                 OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        objc_setAssociatedObject(row, "laStack", stack,
-                                 OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        [row addTarget:self action:@selector(menuRowTapped:)
-            forControlEvents:UIControlEventTouchUpInside];
-        [scroll addSubview:row];
-        if ([item[@"check"] boolValue]) {
-            UIImageView *check = [[UIImageView alloc] initWithImage:
-                LASymbolImage(@"checkmark", 15)];
-            check.tintColor = [UIColor labelColor];
-            check.contentMode = UIViewContentModeCenter;
-            check.frame = CGRectMake(checkX, (thisRowH - 24) / 2, checkW, 24);
-            [row addSubview:check];
-        }
-        if ([item[@"icon"] length]) {
-            UIImageView *icon = [[UIImageView alloc] initWithImage:
-                LASymbolImage(item[@"icon"], 18)];
-            icon.tintColor = [item[@"key"] isEqualToString:@"albumDelete"]
-                ? [UIColor systemRedColor] : [UIColor labelColor];
-            icon.contentMode = UIViewContentModeCenter;
-            icon.frame = CGRectMake(iconX, (thisRowH - 26) / 2, iconW, 26);
-            [row addSubview:icon];
-        }
-        BOOL hasSub = [item[@"subtitle"] length] > 0;
-        UILabel *label = [[UILabel alloc] initWithFrame:
-            CGRectMake(textX, hasSub ? 5 : 0, panelW - textX - 44,
-                       hasSub ? 25 : thisRowH)];
-        label.text = item[@"title"];
-        label.font = [UIFont systemFontOfSize:16];
-        label.textColor = [item[@"key"] isEqualToString:@"albumDelete"]
-            ? [UIColor systemRedColor] : [UIColor labelColor];
-        [row addSubview:label];
-        if (hasSub) {
-            UILabel *st = [[UILabel alloc] initWithFrame:
-                CGRectMake(textX, 32, panelW - textX - 44, 20)];
-            st.text = item[@"subtitle"];
-            st.font = [UIFont systemFontOfSize:14];
-            st.textColor = [UIColor secondaryLabelColor];
-            [row addSubview:st];
-        }
+// System UIMenu built from the same item data the old hand-drawn
+// card used: chevron rows become nested UIMenus, check = state,
+// current value = subtitle, separator row starts an inline group.
+- (NSArray<UIMenuElement *> *)systemMenuElementsForLevel:(NSString *)level {
+    NSMutableArray<UIMenuElement *> *out = [NSMutableArray array];
+    NSMutableArray<UIMenuElement *> *group = nil;
+    __weak typeof(self) weakSelf = self;
+    for (NSDictionary *item in [self menuItemsForLevel:level]) {
+        NSString *key = item[@"key"];
+        UIMenuElement *el;
         if ([item[@"chevron"] boolValue]) {
-            UIImageView *chev = [[UIImageView alloc] initWithImage:
-                LASymbolImage(@"chevron.right", 13)];
-            chev.tintColor = [UIColor tertiaryLabelColor];
-            chev.contentMode = UIViewContentModeCenter;
-            chev.frame = CGRectMake(chevX, (thisRowH - 24) / 2, 24, 24);
-            [row addSubview:chev];
+            el = LAMenuSubmenu(item[@"title"], item[@"icon"],
+                               item[@"subtitle"],
+                               [self systemMenuElementsForLevel:key]);
+        } else {
+            el = LAMenuAction(item[@"title"], item[@"icon"], nil,
+                              [item[@"check"] boolValue], NO,
+                              ^{ [weakSelf applyMenuKey:key]; });
         }
-        y += thisRowH;
+        if ([item[@"separator"] boolValue]) {
+            group = [NSMutableArray arrayWithObject:el];
+            [out addObject:LAMenuGroup(group)];
+        } else if (group) {
+            // Rebuild the trailing inline group with the new row.
+            [group addObject:el];
+            out[out.count - 1] = LAMenuGroup([group copy]);
+        } else {
+            [out addObject:el];
+        }
     }
-    scroll.contentSize = CGSizeMake(panelW, y + 10);
-    // Grow out of the … button like the reference video: the card
-    // frame expands up/right from the button with content anchored
-    // bottom-left and clipped — no scale transform on the glass
-    // (corner radius/refraction stay true, no square-card bug).
-    // Submenu levels instead slide/crossfade; switch rows refresh
-    // in place (mode 3) with only a height glide if needed.
-    if (UIAccessibilityIsReduceMotionEnabled()) {
-        panel.frame = finalFrame;
-        if (oldPanel && oldPanel != panel) [oldPanel removeFromSuperview];
-    } else if (mode == 1 || mode == 2) {
-        // Content slides inside the stable glass card; the card
-        // only glides its height. Fast, restrained bounce.
-        CGFloat dir = mode == 1 ? 1 : -1;
-        panel.frame = startFrame;
-        scroll.transform = CGAffineTransformMakeTranslation(24 * dir, 0);
-        scroll.alpha = 0;
-        self.menuAnimator = LAAnimateSpring(0.26, 0.88, 0, ^{
-            panel.frame = finalFrame;
-            scroll.transform = CGAffineTransformIdentity;
-            scroll.alpha = 1;
-        }, nil);
-    } else if (mode == 3 && oldPanel == panel) {
-        panel.frame = startFrame;
-        self.menuAnimator = LAAnimateSpring(0.22, 0.92, 0, ^{
-            panel.frame = finalFrame;
-        }, nil);
-    } else {
-        // Liquid-glass morph (benchmark video): the same glass
-        // starts exactly as the … circle (trigger hidden) and
-        // springs into the card — frame + corner radius together,
-        // tall-oval mid-state, content clipped-revealed anchored
-        // bottom-left, rows fading in staggered. No transform
-        // scale on glass (easeout skill: spring for growth,
-        // large-surface bounce ~0.14).
-        scroll.autoresizingMask = UIViewAutoresizingNone;
-        scroll.frame = CGRectMake(0, 48 - finalFrame.size.height,
-                                  panelW, finalFrame.size.height);
-        panel.clipsToBounds = YES;
-        CGRect anchor = CGRectIsEmpty(self.menuAnchorRect)
-            ? CGRectMake(16, bottom - 48, 48, 48) : self.menuAnchorRect;
-        panel.frame = anchor;
-        panel.layer.cornerRadius = 24;
-        [panel layoutIfNeeded];
-        NSArray<UIView *> *rows = scroll.subviews;
-        for (UIView *row in rows) row.alpha = 0;
-        LAMorphCornerRadius(panel, 24, 90, 28, 0.34);
-        self.menuAnimator = LAAnimateSpring(0.34, 0.84, 0.3, ^{
-            panel.frame = finalFrame;
-            scroll.frame = CGRectMake(0, 0, panelW, finalFrame.size.height);
-        }, ^(BOOL done) {
-            (void)done;
-            panel.clipsToBounds = NO;
-            for (UIView *row in rows) row.alpha = 1;
-        });
-        [rows enumerateObjectsUsingBlock:^(UIView *row, NSUInteger i, BOOL *stop) {
-            [UIView animateWithDuration:0.18
-                                  delay:0.06 + i * 0.025
-                                options:UIViewAnimationOptionCurveEaseOut |
-                                        UIViewAnimationOptionAllowUserInteraction
-                             animations:^{ row.alpha = 1; }
-                             completion:nil];
-        }];
-    }
-    // Peek is glass: never animate its alpha (refraction
-    // re-render); it simply appears under the card.
+    return out;
 }
-- (void)menuHeaderTapped:(UIButton *)sender {
-    NSArray *stack = objc_getAssociatedObject(sender, "laStack");
-    if (!stack.count) { [self dismissMoreMenu]; return; }
-    if (stack.count == 1) [[self.view viewWithTag:991] removeFromSuperview];
-    self.menuMode = 2;
-    [self showMenuLevel:stack.lastObject
-                  stack:[stack subarrayWithRange:NSMakeRange(0, stack.count - 1)]];
+- (void)refreshMoreMenu {
+    if (!self.moreButton) return;
+    LAAppSettings *st = [LAAppSettings sharedSettings];
+    NSString *sig = [NSString stringWithFormat:@"%ld|%d|%@|%ld|%d",
+        (long)st.layoutStyle, st.squareView, self.sortKey,
+        (long)st.thumbInfo, self.favFilter];
+    if ([sig isEqualToString:self.moreMenuSignature]) return;
+    self.moreMenuSignature = sig;
+    LAAttachSystemMenu(self.moreButton,
+        [UIMenu menuWithTitle:@"" children:
+            [self systemMenuElementsForLevel:@"root"]]);
 }
-
 - (void)applyViewSettingChange {
     LAAppSettings *settings = [LAAppSettings sharedSettings];
     self.columns = settings.columns;
@@ -2288,29 +2011,17 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     [self.collection.collectionViewLayout invalidateLayout];
 }
 
-- (void)menuRowTapped:(UIButton *)sender {
-    NSString *key = objc_getAssociatedObject(sender, "laKey");
-    NSString *level = objc_getAssociatedObject(sender, "laLevel");
-    NSArray *stack = objc_getAssociatedObject(sender, "laStack") ?: @[];
+- (void)applyMenuKey:(NSString *)key {
     LAAppSettings *settings = [LAAppSettings sharedSettings];
-    // Submenu navigation keeps the menu open (stacked cards).
-    NSArray *submenus = @[@"layoutStyle", @"thumbSize",
-                          @"thumbInfo", @"sort", @"add"];
-    if ([submenus containsObject:key]) {
-        self.menuMode = 1;
-        [self showMenuLevel:key stack:[stack arrayByAddingObject:level]];
-        return;
-    }
-    // Toggle / choice rows refresh the current card in place.
-    BOOL stayOpen = NO;
+    BOOL viewChange = NO;
     if ([key hasPrefix:@"layout:"]) {
         settings.layoutStyle = [[key substringFromIndex:7] integerValue];
-        stayOpen = YES;
+        viewChange = YES;
     } else if ([key hasPrefix:@"size:"]) {
         NSInteger size = [[key substringFromIndex:5] integerValue];
         NSInteger cols;
         switch (size) {
-            case 0: // 适应屏幕： ~110pt target width
+            case 0:
                 cols = MAX(2, MIN(6, (NSInteger)llround(
                     self.view.bounds.size.width / 110.0)));
                 break;
@@ -2323,54 +2034,38 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
             default: cols = 4; break;
         }
         self.applyingLocalChange = YES;
-        settings.columns = cols;      // syncs档位 (fit may differ)
-        settings.thumbSize = size;    // keep the chosen档位 label
+        settings.columns = cols;
+        settings.thumbSize = size;
         self.applyingLocalChange = NO;
-        stayOpen = YES;
+        viewChange = YES;
     } else if ([key hasPrefix:@"info:"]) {
         settings.thumbInfo = [[key substringFromIndex:5] integerValue];
-        stayOpen = YES;
+        viewChange = YES;
     } else if ([key hasPrefix:@"sort:"]) {
         self.sortKey = [key substringFromIndex:5];
         self.applyingLocalChange = YES;
         settings.sortKey = self.sortKey;
         self.applyingLocalChange = NO;
-        stayOpen = YES; // reloadGrid deferred with apply below
+        viewChange = YES;
     } else if ([key isEqualToString:@"squareView"]) {
         settings.squareView = !settings.squareView;
-        stayOpen = YES;
+        viewChange = YES;
     } else if ([key isEqualToString:@"favFilter"]) {
         self.favFilter = !self.favFilter;
         if (self.selecting) [self setSelecting:NO];
         [self refreshTopBar];
-        stayOpen = YES; // reloadGrid deferred with apply below
+        viewChange = YES;
     } else if ([key isEqualToString:@"badgeFavorite"]) {
         settings.badgeFavorite = !settings.badgeFavorite;
-        stayOpen = YES;
+        viewChange = YES;
     }
-    if (stayOpen) {
+    if (viewChange) {
         LAHapticSelection();
-        self.menuMode = 3; // refresh checkmarks in place first
-        [self showMenuLevel:level stack:stack];
-        // Full grid reload/layout behind the menu blocked the
-        // switch animation (v2.11): coalesce and apply after
-        // the card settles, or immediately on dismiss.
-        self.menuApplyPending = YES;
-        NSUInteger gen = ++self.menuApplyGen;
-        __weak typeof(self) weakSelf = self;
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
-                       (int64_t)(0.32 * NSEC_PER_SEC)),
-                       dispatch_get_main_queue(), ^{
-            if (weakSelf.menuApplyPending && weakSelf.menuApplyGen == gen) {
-                weakSelf.menuApplyPending = NO;
-                [weakSelf reloadGrid];
-                [weakSelf applyViewSettingChange];
-            }
-        });
+        [self reloadGrid];
+        [self applyViewSettingChange];
+        [self refreshMoreMenu];
         return;
     }
-    [self dismissMoreMenu];
-    [[self.view viewWithTag:991] removeFromSuperview];
     if ([key isEqualToString:@"refresh"]) {
         [[LAStore sharedStore] reload];
         [self reloadAll];
@@ -3033,9 +2728,8 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     dots.frame = CGRectMake(w - 84, 11, 22, 22);
     ((LAFeedbackButton *)dots).hitSlop = 11;
     dots.tag = 2000 + section;
-    [dots addTarget:self action:@selector(sectionDotsTapped:)
-   forControlEvents:UIControlEventTouchUpInside];
     [header addSubview:dots];
+    [self attachSectionMenu:dots section:section];
 
     if ([sec[@"key"] isEqualToString:@"private"]) {
         BOOL locked = self.unlockMode == LAUnlockLocked;
@@ -3089,35 +2783,30 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     else
         apply();
 }
-- (void)sectionDotsTapped:(UIButton *)sender {
-    NSInteger section = sender.tag - 2000;
+- (void)attachSectionMenu:(UIButton *)dots section:(NSInteger)section {
     if (section < 0 || section >= (NSInteger)self.sidebarSections.count) return;
     NSString *key = self.sidebarSections[section][@"key"];
     __weak typeof(self) weakSelf = self;
-    NSArray *items;
+    NSMutableArray<UIMenuElement *> *items = [NSMutableArray array];
     if ([key isEqualToString:@"private"]) {
         BOOL locked = self.unlockMode == LAUnlockLocked;
-        items = @[
-            @{@"title": locked ? @"解锁私密相册" : @"锁定私密相册",
-              @"icon": locked ? @"lock.open.fill" : @"lock.fill",
-              @"handler": ^{ [weakSelf lockButtonTapped]; }},
-            @{@"title": @"新建私密相册", @"icon": @"lock.rectangle.stack",
-              @"handler": ^{ [weakSelf createPrivateAlbumFlow]; }},
-        ];
-        if (!locked) {
-            items = [items arrayByAddingObject:
-                @{@"title": @"新建私密文件夹", @"icon": @"folder",
-                  @"handler": ^{ [weakSelf createPrivateFolderFlow]; }}];
-        }
+        [items addObject:LAMenuAction(
+            locked ? @"解锁私密相册" : @"锁定私密相册",
+            locked ? @"lock.open.fill" : @"lock.fill", nil, NO, NO,
+            ^{ [weakSelf lockButtonTapped]; })];
+        [items addObject:LAMenuAction(@"新建私密相册",
+            @"lock.rectangle.stack", nil, NO, NO,
+            ^{ [weakSelf createPrivateAlbumFlow]; })];
+        if (!locked)
+            [items addObject:LAMenuAction(@"新建私密文件夹", @"folder",
+                nil, NO, NO, ^{ [weakSelf createPrivateFolderFlow]; })];
     } else {
-        items = @[
-            @{@"title": @"新建相册", @"icon": @"folder.badge.plus",
-              @"handler": ^{ [weakSelf createAlbumFlow]; }},
-            @{@"title": @"新建文件夹", @"icon": @"folder",
-              @"handler": ^{ [weakSelf createFolderFlow]; }},
-        ];
+        [items addObject:LAMenuAction(@"新建相册", @"folder.badge.plus",
+            nil, NO, NO, ^{ [weakSelf createAlbumFlow]; })];
+        [items addObject:LAMenuAction(@"新建文件夹", @"folder",
+            nil, NO, NO, ^{ [weakSelf createFolderFlow]; })];
     }
-    LAPresentAnchoredMenu(sender, self, items);
+    LAAttachSystemMenu(dots, [UIMenu menuWithTitle:@"" children:items]);
 }
 - (UITableViewCell *)tableView:(UITableView *)tableView
          cellForRowAtIndexPath:(NSIndexPath *)indexPath {

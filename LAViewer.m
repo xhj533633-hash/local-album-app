@@ -697,11 +697,8 @@
 @property (nonatomic, assign) BOOL chromeAnimating;
 @property (nonatomic, assign) CGFloat pinchCloseStartZoom;
 @property (nonatomic, copy, nullable) NSString *thumbItemID;
-@property (nonatomic, strong, nullable) UIView *playerMenuDim;
-@property (nonatomic, strong, nullable) UIVisualEffectView *playerMenuPanel;
-@property (nonatomic, strong, nullable) UIViewPropertyAnimator *playerMenuAnimator;
-@property (nonatomic, assign) NSInteger playerMenuMode;
-@property (nonatomic, assign) CGRect playerMenuAnchorRect; // 0 grow 1 fwd 2 back 3 refresh
+@property (nonatomic, strong) UIButton *moreButton;
+@property (nonatomic, copy, nullable) NSString *playerMenuSignature;
 @property (nonatomic, strong, nullable) UIViewPropertyAnimator *dismissAnimator;
 @property (nonatomic, assign) CGFloat dismissBaseTX;
 @property (nonatomic, assign) CGFloat dismissBaseTY;
@@ -1257,7 +1254,8 @@
         @"photo.badge.plus": @"存回系统相册",
         @"slider.horizontal.3": @"查看器选项"};
     if (labels[symbol]) LAIconButtonSetLabel(b, labels[symbol]);
-    [b addTarget:self action:action forControlEvents:UIControlEventTouchUpInside];
+    if (action) [b addTarget:self action:action
+            forControlEvents:UIControlEventTouchUpInside];
     [parent addSubview:b];
     return b;
 }
@@ -1378,8 +1376,8 @@
                                   in:capsule.contentView];
     more.tag = 35;
     LAIconButtonSetLabel(more, @"更多");
-    [more addTarget:self action:@selector(moreTapped:)
-   forControlEvents:UIControlEventTouchUpInside];
+    self.moreButton = more;
+    [self refreshViewerMenu];
 
     UIVisualEffectView *del = [self glassCircle:@"trash"
                                          action:@selector(deleteTapped)
@@ -1389,14 +1387,16 @@
     [self.bottomBar addSubview:del];
 }
 
-- (void)moreTapped:(UIButton *)sender {
+- (void)refreshViewerMenu {
+    if (!self.moreButton) return;
     __weak typeof(self) weakSelf = self;
-    LAPresentAnchoredMenu(sender, self, @[
-        @{@"title": @"存回系统相册", @"icon": @"photo.badge.plus",
-          @"handler": ^{ [weakSelf saveToPhotos]; }},
-        @{@"title": @"移动到相册", @"icon": @"folder",
-          @"handler": ^{ [weakSelf moveTapped]; }},
-    ]);
+    LAAttachSystemMenu(self.moreButton, [UIMenu menuWithTitle:@""
+        children:@[
+        LAMenuAction(@"存回系统相册", @"photo.badge.plus", nil, NO, NO,
+                     ^{ [weakSelf saveToPhotos]; }),
+        LAMenuAction(@"移动到相册", @"folder", nil, NO, NO,
+                     ^{ [weakSelf moveTapped]; }),
+    ]]);
 }
 - (void)buildAlbumBar {
     self.albumBar = LAGlassView(20, NO);
@@ -1950,7 +1950,8 @@
 - (UIButton *)playerButton:(NSString *)symbol action:(SEL)action label:(NSString *)label {
     UIButton *b = LAIconButtonSized(symbol, [UIColor labelColor], 18);
     LAIconButtonSetLabel(b, label);
-    [b addTarget:self action:action forControlEvents:UIControlEventTouchUpInside];
+    if (action) [b addTarget:self action:action
+            forControlEvents:UIControlEventTouchUpInside];
     [self.playerBar.contentView addSubview:b];
     return b;
 }
@@ -1972,7 +1973,8 @@
     self.backBtn = [self playerButton:@"gobackward" action:@selector(playerBackTapped) label:@"快退"];
     self.fwdBtn = [self playerButton:@"goforward" action:@selector(playerFwdTapped) label:@"快进"];
     self.muteBtn = [self playerButton:@"speaker.wave.2.fill" action:@selector(playerMuteTapped) label:@"静音"];
-    self.playerMoreBtn = [self playerButton:@"ellipsis.circle" action:@selector(playerMoreTapped) label:@"播放器选项"];
+    self.playerMoreBtn = [self playerButton:@"ellipsis.circle" action:nil label:@"播放器选项"];
+    [self refreshPlayerMenu];
     self.progressSlider = [[UISlider alloc] init];
     self.progressSlider.minimumValue = 0; self.progressSlider.maximumValue = 1;
     self.progressSlider.minimumTrackTintColor = [UIColor labelColor];
@@ -2367,7 +2369,7 @@
     });
 }
 
-#pragma mark Player options menu (stacked glass cards, v2.6)
+#pragma mark Player options menu (system UIMenu)
 
 - (NSDictionary *)pItem:(NSString *)title icon:(NSString *)icon key:(NSString *)key
                subtitle:(NSString *)sub check:(BOOL)check chevron:(BOOL)chev
@@ -2423,304 +2425,70 @@
     }
     return items;
 }
-- (void)playerMoreTapped {
-    if (self.playerMenuDim) { [self dismissPlayerMenu]; return; }
-    // Same liquid-glass morph as the grid menu: the card is the
-    // … button becoming the card; hide the button meanwhile.
-    self.playerMenuAnchorRect =
-        [self.playerMoreBtn convertRect:self.playerMoreBtn.bounds
-                                 toView:self.view];
-    self.playerMoreBtn.hidden = YES;
-    UIView *dim = [[UIView alloc] initWithFrame:self.view.bounds];
-    dim.backgroundColor = [UIColor colorWithWhite:0 alpha:0.08];
-    dim.alpha = 0;
-    [dim addGestureRecognizer:[[UITapGestureRecognizer alloc]
-        initWithTarget:self action:@selector(dismissPlayerMenu)]];
-    [self.view addSubview:dim];
-    self.playerMenuDim = dim;
-    LAAnimateSpring(0.2, 0.92, 0, ^{ dim.alpha = 1; }, nil);
-    [self showPlayerMenuLevel:@"root" stack:@[]];
-}
-- (void)dismissPlayerMenu {
-    UIView *dim = self.playerMenuDim;
-    UIVisualEffectView *panel = self.playerMenuPanel;
-    UIView *peek = [self.view viewWithTag:992];
-    self.playerMenuDim = nil; self.playerMenuPanel = nil;
-    if (!panel && !dim) { [peek removeFromSuperview]; return; }
-    LAAnimateSpring(0.2, 0.92, 0, ^{ dim.alpha = 0; }, nil);
-    if (!panel || UIAccessibilityIsReduceMotionEnabled()) {
-        [peek removeFromSuperview]; [dim removeFromSuperview];
-        [panel removeFromSuperview];
-        self.playerMoreBtn.hidden = NO;
-        return;
-    }
-    UIScrollView *scroll = panel.contentView.subviews.firstObject;
-    LACapturePresentation(self.playerMenuAnimator,
-                          scroll ? @[panel, scroll] : @[panel]);
-    self.playerMenuAnimator = nil;
-    panel.transform = CGAffineTransformIdentity;
-    CGFloat pw = panel.bounds.size.width, ph = panel.bounds.size.height;
-    CGFloat bottom = panel.frame.origin.y + ph;
-    panel.clipsToBounds = YES;
-    CGRect anchor = CGRectIsEmpty(self.playerMenuAnchorRect)
-        ? CGRectMake(self.view.bounds.size.width - 16 - 48, bottom - 48, 48, 48)
-        : self.playerMenuAnchorRect;
-    LAMorphCornerRadius(panel, 28, 70, anchor.size.height / 2, 0.26);
-    LAAnimateSpring(0.26, 0.88, 0, ^{
-        panel.frame = anchor;
-        scroll.frame = CGRectMake(anchor.size.width - pw,
-                                  anchor.size.height - ph, pw, ph);
-    }, ^(BOOL done) {
-        (void)done;
-        self.playerMoreBtn.hidden = NO;
-        [peek removeFromSuperview]; [dim removeFromSuperview];
-        [panel removeFromSuperview];
-    });
-}
-- (void)showPlayerMenuLevel:(NSString *)level stack:(NSArray<NSString *> *)stack {
-    UIVisualEffectView *oldPanel = self.playerMenuPanel;
-    NSInteger mode = self.playerMenuMode;
-    self.playerMenuMode = 0;
-    if (mode == 0) { [oldPanel removeFromSuperview]; oldPanel = nil; }
-    if (mode != 3 && stack.count == 0)
-        [[self.view viewWithTag:992] removeFromSuperview];
-    NSArray<NSDictionary *> *items = [self playerMenuItems:level];
-    NSDictionary *titles = @{@"options": @"选项", @"skip": @"跳过秒数",
-                             @"speed": @"播放速度"};
-    NSString *title = titles[level];
-    CGFloat rowH = 44, headerH = title ? 64 : 12;
-    CGFloat height = headerH + 16;
-    for (NSDictionary *it in items) {
-        if ([it[@"key"] isEqualToString:@"section"]) height += 30;
-        else height += [it[@"subtitle"] length] ? 56 : rowH;
-        if ([it[@"separator"] boolValue]) height += 13;
-    }
-    CGRect b = self.view.bounds;
-    CGFloat panelW = MIN(280.0, round(b.size.width * 0.56));
-    CGFloat bottom = CGRectGetMinY(self.playerWrap.frame) - 8;
-    height = MIN(height, bottom - self.view.safeAreaInsets.top - 60);
-    CGRect finalFrame = CGRectMake(b.size.width - 16 - panelW,
-                                   bottom - height, panelW, height);
-    UIVisualEffectView *panel;
-    CGRect startFrame = finalFrame;
-    if (mode != 0 && oldPanel) {
-        // One glass card for every level (v2.11, as grid menu):
-        // second glass card + transforming glass = switch jank.
-        UIScrollView *oldScroll = oldPanel.contentView.subviews.firstObject;
-        LACapturePresentation(self.playerMenuAnimator,
-                              oldScroll ? @[oldPanel, oldScroll] : @[oldPanel]);
-        self.playerMenuAnimator = nil;
-        panel = oldPanel;
-        panel.transform = CGAffineTransformIdentity;
-        startFrame = panel.frame;
-        for (UIView *v in [panel.contentView.subviews copy])
-            [v removeFromSuperview];
-    } else {
-        panel = LAGlassView(28, NO);
-        panel.frame = finalFrame;
-        [self.view addSubview:panel];
-    }
-    self.playerMenuPanel = panel;
-    if (stack.count && ![self.view viewWithTag:992]) {
-        UIVisualEffectView *peek = LAGlassView(28, NO);
-        peek.frame = CGRectMake(b.size.width - 16 - panelW + 8, bottom - 14,
-                                panelW - 16, 28);
-        peek.tag = 992;
-        [self.view insertSubview:peek belowSubview:panel];
-        // Glass peek: no alpha animation (refraction re-render).
-    }
-    UIScrollView *scroll = [[UIScrollView alloc]
-        initWithFrame:panel.contentView.bounds];
-    scroll.autoresizingMask = UIViewAutoresizingFlexibleWidth |
-                              UIViewAutoresizingFlexibleHeight;
-    [panel.contentView addSubview:scroll];
-    const CGFloat checkX = 12, checkW = 18, iconX = 36, iconW = 26, textX = 74;
-    const CGFloat chevX = panelW - 40;
-    CGFloat y = 6;
-    if (title) {
-        LAFeedbackButton *header = [[LAFeedbackButton alloc]
-            initWithFrame:CGRectMake(0, y, panelW, 52)];
-        header.highlightOnly = YES;
-        header.accessibilityLabel = @"返回上一级菜单";
-        header.tag = 910;
-        objc_setAssociatedObject(header, "laStack", stack,
-                                 OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        [header addTarget:self action:@selector(playerMenuHeaderTapped:)
-         forControlEvents:UIControlEventTouchUpInside];
-        [scroll addSubview:header];
-        UIImageView *icon = [[UIImageView alloc] initWithImage:
-            LASymbolImage(@"slider.horizontal.3", 17)];
-        icon.tintColor = [UIColor labelColor];
-        icon.contentMode = UIViewContentModeCenter;
-        icon.frame = CGRectMake(iconX, 12, iconW, 28);
-        [header addSubview:icon];
-        UILabel *t = [[UILabel alloc] initWithFrame:
-            CGRectMake(textX, 11, panelW - textX - 44, 30)];
-        t.text = title;
-        t.font = [UIFont systemFontOfSize:17 weight:UIFontWeightSemibold];
-        t.textColor = [UIColor labelColor];
-        [header addSubview:t];
-        UIImageView *chev = [[UIImageView alloc] initWithImage:
-            LASymbolImage(@"chevron.down", 13)];
-        chev.tintColor = [UIColor secondaryLabelColor];
-        chev.contentMode = UIViewContentModeCenter;
-        chev.frame = CGRectMake(chevX, 14, 24, 24);
-        [header addSubview:chev];
-        UIView *line = [[UIView alloc] initWithFrame:
-            CGRectMake(24, 58, panelW - 48, 0.5)];
-        line.backgroundColor = [UIColor separatorColor];
-        [scroll addSubview:line];
-        y += headerH;
-    }
-    for (NSDictionary *item in items) {
-        if ([item[@"separator"] boolValue]) {
-            UIView *line = [[UIView alloc] initWithFrame:
-                CGRectMake(24, y + 6, panelW - 48, 0.5)];
-            line.backgroundColor = [UIColor separatorColor];
-            [scroll addSubview:line];
-            y += 13;
-        }
-        if ([item[@"key"] isEqualToString:@"section"]) {
-            UILabel *l = [[UILabel alloc] initWithFrame:
-                CGRectMake(textX, y + 4, panelW - textX - 16, 22)];
-            l.text = item[@"title"];
-            l.font = [UIFont systemFontOfSize:12];
-            l.textColor = [UIColor secondaryLabelColor];
-            [scroll addSubview:l];
-            y += 30;
+// System UIMenu from the same item data: chevron rows nest,
+// check = state, current value = subtitle, separator = inline
+// group, the old "section" label row becomes an inline group
+// title. Anchor button frame is its 44pt slot in the glass bar;
+// the system owns morph/size/position.
+- (NSArray<UIMenuElement *> *)playerMenuElementsForLevel:(NSString *)level {
+    NSMutableArray<UIMenuElement *> *out = [NSMutableArray array];
+    NSMutableArray<UIMenuElement *> *group = nil;
+    NSString *groupTitle = nil;
+    __weak typeof(self) weakSelf = self;
+    for (NSDictionary *item in [self playerMenuItems:level]) {
+        NSString *key = item[@"key"];
+        if ([key isEqualToString:@"section"]) {
+            groupTitle = item[@"title"];
+            group = [NSMutableArray array];
             continue;
         }
-        CGFloat thisH = [item[@"subtitle"] length] ? 56 : rowH;
-        LAFeedbackButton *row = [[LAFeedbackButton alloc]
-            initWithFrame:CGRectMake(0, y, panelW, thisH)];
-        row.highlightOnly = YES;
-        row.accessibilityLabel = item[@"title"];
-        objc_setAssociatedObject(row, "laKey", item[@"key"],
-                                 OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        objc_setAssociatedObject(row, "laLevel", level,
-                                 OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        objc_setAssociatedObject(row, "laStack", stack,
-                                 OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        [row addTarget:self action:@selector(playerMenuRowTapped:)
-      forControlEvents:UIControlEventTouchUpInside];
-        [scroll addSubview:row];
-        if ([item[@"check"] boolValue]) {
-            UIImageView *check = [[UIImageView alloc] initWithImage:
-                LASymbolImage(@"checkmark", 14)];
-            check.tintColor = [UIColor labelColor];
-            check.contentMode = UIViewContentModeCenter;
-            check.frame = CGRectMake(checkX, (thisH - 24) / 2, checkW, 24);
-            [row addSubview:check];
-        }
-        if ([item[@"icon"] length]) {
-            UIImageView *icon = [[UIImageView alloc] initWithImage:
-                LASymbolImage(item[@"icon"], 17)];
-            icon.tintColor = [UIColor labelColor];
-            icon.contentMode = UIViewContentModeCenter;
-            icon.frame = CGRectMake(iconX, (thisH - 26) / 2, iconW, 26);
-            [row addSubview:icon];
-        }
-        BOOL hasSub = [item[@"subtitle"] length] > 0;
-        UILabel *label = [[UILabel alloc] initWithFrame:
-            CGRectMake(textX, hasSub ? 4 : 0, panelW - textX - 44,
-                       hasSub ? 25 : thisH)];
-        label.text = item[@"title"];
-        label.font = [UIFont systemFontOfSize:16];
-        label.textColor = [UIColor labelColor];
-        [row addSubview:label];
-        if (hasSub) {
-            UILabel *st = [[UILabel alloc] initWithFrame:
-                CGRectMake(textX, 30, panelW - textX - 44, 20)];
-            st.text = item[@"subtitle"];
-            st.font = [UIFont systemFontOfSize:13];
-            st.textColor = [UIColor secondaryLabelColor];
-            [row addSubview:st];
-        }
+        UIMenuElement *el;
         if ([item[@"chevron"] boolValue]) {
-            UIImageView *chev = [[UIImageView alloc] initWithImage:
-                LASymbolImage(@"chevron.right", 12)];
-            chev.tintColor = [UIColor tertiaryLabelColor];
-            chev.contentMode = UIViewContentModeCenter;
-            chev.frame = CGRectMake(chevX, (thisH - 24) / 2, 24, 24);
-            [row addSubview:chev];
+            el = LAMenuSubmenu(item[@"title"], item[@"icon"],
+                               item[@"subtitle"],
+                               [self playerMenuElementsForLevel:key]);
+        } else {
+            el = LAMenuAction(item[@"title"], item[@"icon"], nil,
+                              [item[@"check"] boolValue], NO,
+                              ^{ [weakSelf applyPlayerMenuKey:key]; });
         }
-        y += thisH;
+        if ([item[@"separator"] boolValue] && !group) {
+            group = [NSMutableArray arrayWithObject:el];
+            groupTitle = nil;
+            [out addObject:LAMenuGroup(group)];
+        } else if (group) {
+            [group addObject:el];
+            UIMenu *g = [UIMenu menuWithTitle:groupTitle ?: @""
+                                        image:nil identifier:nil
+                                      options:UIMenuOptionsDisplayInline
+                                     children:[group copy]];
+            if (out.count && [out.lastObject isKindOfClass:[UIMenu class]] &&
+                ((UIMenu *)out.lastObject).options & UIMenuOptionsDisplayInline)
+                out[out.count - 1] = g;
+            else
+                [out addObject:g];
+        } else {
+            [out addObject:el];
+        }
     }
-    scroll.contentSize = CGSizeMake(panelW, y + 10);
-    if (UIAccessibilityIsReduceMotionEnabled()) {
-        panel.frame = finalFrame;
-        if (oldPanel && oldPanel != panel) [oldPanel removeFromSuperview];
-    } else if (mode == 1 || mode == 2) {
-        CGFloat dir = mode == 1 ? -1 : 1; // anchored right: fwd from right
-        panel.frame = startFrame;
-        scroll.transform = CGAffineTransformMakeTranslation(24 * dir, 0);
-        scroll.alpha = 0;
-        self.playerMenuAnimator = LAAnimateSpring(0.26, 0.88, 0, ^{
-            panel.frame = finalFrame;
-            scroll.transform = CGAffineTransformIdentity;
-            scroll.alpha = 1;
-        }, nil);
-    } else if (mode == 3 && oldPanel == panel) {
-        panel.frame = startFrame;
-        self.playerMenuAnimator = LAAnimateSpring(0.22, 0.92, 0, ^{
-            panel.frame = finalFrame;
-        }, nil);
-    } else {
-        // Liquid-glass morph from the … button (as grid menu):
-        // same glass, frame + corner radius spring together,
-        // oval mid-state, content clipped-revealed bottom-right,
-        // rows staggered in. No transform scale on glass.
-        CGRect anchor = CGRectIsEmpty(self.playerMenuAnchorRect)
-            ? CGRectMake(b.size.width - 16 - 48, bottom - 48, 48, 48)
-            : self.playerMenuAnchorRect;
-        scroll.autoresizingMask = UIViewAutoresizingNone;
-        scroll.frame = CGRectMake(anchor.size.width - panelW,
-                                  anchor.size.height - finalFrame.size.height,
-                                  panelW, finalFrame.size.height);
-        panel.clipsToBounds = YES;
-        panel.frame = anchor;
-        panel.layer.cornerRadius = anchor.size.height / 2;
-        [panel layoutIfNeeded];
-        NSArray<UIView *> *rows = scroll.subviews;
-        for (UIView *row in rows) row.alpha = 0;
-        LAMorphCornerRadius(panel, anchor.size.height / 2, 90, 28, 0.34);
-        self.playerMenuAnimator = LAAnimateSpring(0.34, 0.84, 0.3, ^{
-            panel.frame = finalFrame;
-            scroll.frame = CGRectMake(0, 0, panelW, finalFrame.size.height);
-        }, ^(BOOL done) {
-            (void)done;
-            panel.clipsToBounds = NO;
-            for (UIView *row in rows) row.alpha = 1;
-        });
-        [rows enumerateObjectsUsingBlock:^(UIView *row, NSUInteger i, BOOL *stop) {
-            [UIView animateWithDuration:0.18
-                                  delay:0.06 + i * 0.025
-                                options:UIViewAnimationOptionCurveEaseOut |
-                                        UIViewAnimationOptionAllowUserInteraction
-                             animations:^{ row.alpha = 1; }
-                             completion:nil];
-        }];
-    }
+    return out;
 }
-- (void)playerMenuHeaderTapped:(UIButton *)sender {
-    NSArray *stack = objc_getAssociatedObject(sender, "laStack");
-    if (!stack.count) { [self dismissPlayerMenu]; return; }
-    self.playerMenuMode = 2;
-    [self showPlayerMenuLevel:stack.lastObject
-        stack:[stack subarrayWithRange:NSMakeRange(0, stack.count - 1)]];
+- (void)refreshPlayerMenu {
+    if (!self.playerMoreBtn) return;
+    LAAppSettings *st = [LAAppSettings sharedSettings];
+    NSString *sig = [NSString stringWithFormat:@"%ld|%d|%d|%d|%d|%ld|%g",
+        (long)st.playerControlStyle, st.playerSwapControls,
+        st.playerThumbSlider, st.playerAlwaysShowTime, st.playerLoop,
+        (long)st.playerSkipSeconds, st.playerRate];
+    if ([sig isEqualToString:self.playerMenuSignature]) return;
+    self.playerMenuSignature = sig;
+    LAAttachSystemMenu(self.playerMoreBtn,
+        [UIMenu menuWithTitle:@"" children:
+            [self playerMenuElementsForLevel:@"root"]]);
 }
-- (void)playerMenuRowTapped:(UIButton *)sender {
-    NSString *key = objc_getAssociatedObject(sender, "laKey");
-    NSString *level = objc_getAssociatedObject(sender, "laLevel");
-    NSArray *stack = objc_getAssociatedObject(sender, "laStack") ?: @[];
+- (void)applyPlayerMenuKey:(NSString *)key {
     LAAppSettings *s = [LAAppSettings sharedSettings];
-    if ([@[@"options", @"skip", @"speed"] containsObject:key]) {
-        self.playerMenuMode = 1;
-        [self showPlayerMenuLevel:key stack:[stack arrayByAddingObject:level]];
-        return;
-    }
     if ([key isEqualToString:@"saveFrame"]) {
-        [self dismissPlayerMenu];
         [self saveCurrentFrame];
         return;
     }
@@ -2732,14 +2500,14 @@
     else if ([key hasPrefix:@"skip:"]) s.playerSkipSeconds = [[key substringFromIndex:5] integerValue];
     else if ([key hasPrefix:@"rate:"]) {
         s.playerRate = [[key substringFromIndex:5] doubleValue];
-        AVPlayer *p = [self currentCell].player;
-        if (p && p.rate > 0) p.rate = s.playerRate;
+        AVPlayer *pl = [self currentCell].player;
+        if (pl && pl.rate > 0) pl.rate = s.playerRate;
     }
+    LAHapticSelection();
     [self.view setNeedsLayout];
     [self layoutPlayerBar];
     [self generateThumbFramesIfNeeded];
-    self.playerMenuMode = 3;
-    [self showPlayerMenuLevel:level stack:stack];
+    [self refreshPlayerMenu];
 }
 
 - (void)pauseAllCells {

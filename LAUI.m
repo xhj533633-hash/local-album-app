@@ -185,24 +185,6 @@ UIViewPropertyAnimator *LAAnimateSpring(NSTimeInterval duration, CGFloat damping
                                    CGVectorMake(velocity, 0),
                                    animations, completion);
 }
-void LAMorphCornerRadius(UIView *view, CGFloat from, CGFloat peak,
-                         CGFloat to, NSTimeInterval duration) {
-    if (UIAccessibilityIsReduceMotionEnabled()) {
-        view.layer.cornerRadius = to;
-        return;
-    }
-    CAKeyframeAnimation *anim =
-        [CAKeyframeAnimation animationWithKeyPath:@"cornerRadius"];
-    anim.values = @[@(from), @(peak), @(to)];
-    anim.keyTimes = @[@0, @0.45, @1];
-    anim.duration = duration;
-    anim.timingFunctions = @[
-        [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseOut],
-        [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseInEaseOut],
-    ];
-    view.layer.cornerRadius = to;
-    [view.layer addAnimation:anim forKey:@"laMorphRadius"];
-}
 void LACapturePresentation(UIViewPropertyAnimator *animator,
                            NSArray<UIView *> *views) {
     if (!animator || animator.state != UIViewAnimatingStateActive) return;
@@ -234,38 +216,6 @@ CGFloat LAProjectedValue(CGFloat current, CGFloat velocityPerSecond) {
     return current + (velocityPerSecond / 1000.0) * 99.0;
 }
 
-void LAAnimateMenuIn(UIView *view, CGPoint anchorInSuperview) {
-    (void)anchorInSuperview;
-    [view.layer removeAllAnimations];
-    view.transform = CGAffineTransformIdentity;
-    // Layout the final frame BEFORE animating, then translation
-    // only: never animate alpha/scale on a glass surface — it
-    // deforms corner radius/refraction mid-flight (square-card
-    // bug) and re-renders glass offscreen (jank). User rule
-    // 2026-12-14: system animation first; glass stays put.
-    [view layoutIfNeeded];
-    view.alpha = 1;
-    if (UIAccessibilityIsReduceMotionEnabled()) return;
-    view.transform = CGAffineTransformMakeTranslation(0, 12);
-    LAAnimateSpring(0.28, 0.86, 0.2, ^{
-        view.transform = CGAffineTransformIdentity;
-    }, nil);
-}
-void LAAnimateMenuOut(UIView *view, CGPoint anchorInSuperview,
-                      void (^completion)(void)) {
-    (void)anchorInSuperview;
-    [view.layer removeAllAnimations];
-    if (UIAccessibilityIsReduceMotionEnabled()) {
-        if (completion) completion();
-        return;
-    }
-    LAAnimateSpring(0.2, 0.92, 0, ^{
-        view.transform = CGAffineTransformMakeTranslation(0, 10);
-    }, ^(BOOL done) {
-        view.transform = CGAffineTransformIdentity;
-        if (completion) completion();
-    });
-}
 void LAConfigureSheet(UIViewController *vc) {
     vc.modalPresentationStyle = UIModalPresentationPageSheet;
     UISheetPresentationController *sheet = vc.sheetPresentationController;
@@ -324,93 +274,43 @@ void LALabelDynamic(UILabel *label, UIFontTextStyle style) {
     label.adjustsFontForContentSizeCategory = YES;
 }
 
-@interface LAAnchoredMenuVC : UIViewController <UIPopoverPresentationControllerDelegate>
-@property (nonatomic, strong) NSArray<NSDictionary *> *items;
-@end
-@implementation LAAnchoredMenuVC
-- (UIModalPresentationStyle)adaptivePresentationStyleForPresentationController:
-    (UIPresentationController *)controller {
-    return UIModalPresentationNone; // popover even on iPhone
-}
-- (void)viewDidLoad {
-    [super viewDidLoad];
-    self.view.backgroundColor = [UIColor clearColor];
-    CGFloat w = self.preferredContentSize.width;
-    CGFloat y = 6;
-    for (NSUInteger i = 0; i < self.items.count; i++) {
-        NSDictionary *item = self.items[i];
-        LAFeedbackButton *row = [[LAFeedbackButton alloc] initWithFrame:CGRectMake(6, y, w - 12, 44)];
-        row.highlightOnly = YES;
-        row.layer.cornerRadius = 10;
-        row.layer.cornerCurve = kCACornerCurveContinuous;
-        row.tag = (NSInteger)i;
-        row.contentHorizontalAlignment = UIControlContentHorizontalAlignmentLeft;
-        BOOL destructive = [item[@"destructive"] boolValue];
-        UIColor *tint = destructive ? [UIColor systemRedColor]
-                                    : [UIColor labelColor];
-        [row setTitle:item[@"title"] forState:UIControlStateNormal];
-        [row setTitleColor:tint forState:UIControlStateNormal];
-        row.titleLabel.font = [UIFont systemFontOfSize:16];
-        row.tintColor = tint;
-        if (item[@"icon"]) {
-            [row setImage:LASymbolImage(item[@"icon"], 17)
-                 forState:UIControlStateNormal];
-            row.imageEdgeInsets = UIEdgeInsetsMake(0, 10, 0, 0);
-            row.titleEdgeInsets = UIEdgeInsetsMake(0, 20, 0, 0);
-        } else {
-            row.titleEdgeInsets = UIEdgeInsetsMake(0, 10, 0, 0);
-        }
-        if ([item[@"checked"] boolValue]) {
-            UILabel *check = [[UILabel alloc] initWithFrame:
-                CGRectMake(w - 40, y, 24, 44)];
-            check.text = @"✓";
-            check.font = [UIFont systemFontOfSize:16 weight:UIFontWeightSemibold];
-            check.textColor = [UIColor systemBlueColor];
-            check.textAlignment = NSTextAlignmentCenter;
-            [self.view addSubview:check];
-        }
-        [row addTarget:self action:@selector(rowTapped:)
-              forControlEvents:UIControlEventTouchUpInside];
-        [self.view addSubview:row];
-        y += 44;
-        if (i + 1 < self.items.count) {
-            UIView *sep = [[UIView alloc] initWithFrame:
-                CGRectMake(16, y, w - 32, 0.5)];
-            sep.backgroundColor = [UIColor separatorColor];
-            [self.view addSubview:sep];
-        }
-    }
-}
-- (void)rowTapped:(UIButton *)sender {
-    void (^handler)(void) = self.items[sender.tag][@"handler"];
-    [self dismissViewControllerAnimated:YES completion:^{
+
+#pragma mark System-native menus (UIMenu; no hand-drawn cards)
+
+UIMenuElement *LAMenuAction(NSString *title, NSString *icon,
+                            NSString *subtitle, BOOL checked,
+                            BOOL destructive, void (^handler)(void)) {
+    UIImage *img = icon.length ? [UIImage systemImageNamed:icon] : nil;
+    UIAction *a = [UIAction actionWithTitle:title ?: @""
+                                      image:img
+                                 identifier:nil
+                                    handler:^(__kindof UIAction *act) {
+        (void)act;
         if (handler) handler();
     }];
+    if (subtitle.length) a.subtitle = subtitle;
+    a.state = checked ? UIMenuElementStateOn : UIMenuElementStateOff;
+    if (destructive) a.attributes = UIMenuElementAttributesDestructive;
+    return a;
 }
-@end
-
-void LAPresentAnchoredMenu(UIButton *button, UIViewController *presenter,
-                           NSArray<NSDictionary *> *items) {
-    if (!button || !presenter || !items.count) return;
-    LAAnchoredMenuVC *vc = [[LAAnchoredMenuVC alloc] init];
-    vc.items = items;
-    CGFloat w = 220;
-    for (NSDictionary *item in items) {
-        CGFloat tw = [item[@"title"] sizeWithAttributes:
-            @{NSFontAttributeName: [UIFont systemFontOfSize:16]}].width;
-        w = MAX(w, MIN(300, tw + 96));
-    }
-    vc.preferredContentSize = CGSizeMake(w, items.count * 44 + 12);
-    vc.modalPresentationStyle = UIModalPresentationPopover;
-    UIPopoverPresentationController *pop = vc.popoverPresentationController;
-    pop.sourceView = button;
-    pop.sourceRect = button.bounds;
-    // Adjacent to the button (below normally, above near the
-    // bottom edge); the card never covers the trigger.
-    pop.permittedArrowDirections =
-        UIPopoverArrowDirectionUp | UIPopoverArrowDirectionDown;
-    pop.delegate = vc;
-    [presenter presentViewController:vc animated:YES completion:nil];
+UIMenu *LAMenuSubmenu(NSString *title, NSString *icon,
+                      NSString *subtitle,
+                      NSArray<UIMenuElement *> *children) {
+    UIImage *img = icon.length ? [UIImage systemImageNamed:icon] : nil;
+    UIMenu *m = [UIMenu menuWithTitle:title ?: @"" image:img
+                           identifier:nil options:0 children:children];
+    if (subtitle.length) m.subtitle = subtitle;
+    return m;
+}
+UIMenu *LAMenuGroup(NSArray<UIMenuElement *> *children) {
+    return [UIMenu menuWithTitle:@"" image:nil identifier:nil
+                         options:UIMenuOptionsDisplayInline
+                        children:children];
+}
+void LAAttachSystemMenu(UIButton *button, UIMenu *menu) {
+    if (!button || !menu) return;
+    button.menu = menu;
+    button.showsMenuAsPrimaryAction = YES;
 }
 
 @interface LAAnchoredConfirmVC : UIViewController <UIPopoverPresentationControllerDelegate>

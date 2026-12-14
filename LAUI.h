@@ -64,31 +64,26 @@ void LACapturePresentation(UIViewPropertyAnimator * _Nullable animator,
 // and momentum projection for snap-target decisions.
 CGFloat LARubberband(CGFloat overshoot, CGFloat dimension);
 CGFloat LAProjectedValue(CGFloat current, CGFloat velocityPerSecond);
-// Liquid-glass morph corner radius (benchmark menu: the …
-// circle becomes the card, passing through a tall oval with a
-// very large radius before settling at the card radius).
-// Keyframed on the layer; frame itself springs separately —
-// never a transform scale on glass (easeout skill).
-void LAMorphCornerRadius(UIView *view, CGFloat from, CGFloat peak,
-                         CGFloat to, NSTimeInterval duration);
-void LAAnimateMenuIn(UIView *view, CGPoint anchorInSuperview);
-void LAAnimateMenuOut(UIView *view, CGPoint anchorInSuperview,
-                      void (^ _Nullable completion)(void));
+// System-native menus only (user rule 2026-12-15: no hand-drawn
+// menu cards). Build UIAction/UIMenu trees and attach them to the
+// trigger button; the system owns the liquid-glass morph, size,
+// position, checkmarks (state), subtitles and submenu navigation.
+UIMenuElement *LAMenuAction(NSString *title,
+                            NSString * _Nullable icon,
+                            NSString * _Nullable subtitle,
+                            BOOL checked, BOOL destructive,
+                            void (^handler)(void));
+UIMenu *LAMenuSubmenu(NSString *title, NSString * _Nullable icon,
+                      NSString * _Nullable subtitle,
+                      NSArray<UIMenuElement *> *children);
+// Inline group (separator-delimited section inside a menu).
+UIMenu *LAMenuGroup(NSArray<UIMenuElement *> *children);
+void LAAttachSystemMenu(UIButton *button, UIMenu *menu);
 // System sheet presentation: page sheet + medium/large detents +
 // grabber, so settings/picker/info/dupes ride the official
 // interactive sheet transition instead of a custom pop.
 void LAConfigureSheet(UIViewController *vc);
 
-// Small anchored menu via system popover (official animation,
-// positioning controlled): card sits adjacent to the trigger
-// button (below it, or above near the screen bottom) and never
-// covers the button itself — UIMenu morphs out of the button and
-// covers it (v2.3 user report). Items: dictionaries with
-// title (NSString), icon (SF symbol, optional), destructive /
-// checked (NSNumber, optional), handler (void block).
-void LAPresentAnchoredMenu(UIButton *button,
-                           UIViewController *presenter,
-                           NSArray<NSDictionary *> *items);
 // Destructive confirmation as a system popover anchored to its
 // trigger button (arrow points at the button, card grows from it,
 // tap outside cancels) instead of a centred alert.
