@@ -182,6 +182,20 @@ NSString * const LAAppSettingsDidChangeNotification = @"LAAppSettingsDidChange";
 - (void)setDefaultImmersive:(BOOL)v { [self setBool:v forKey:@"la_default_immersive"]; }
 - (BOOL)showAlbumBadge { return [self boolForKey:@"la_album_badge" default:YES]; }
 - (void)setShowAlbumBadge:(BOOL)v { [self setBool:v forKey:@"la_album_badge"]; }
+- (NSInteger)playerControlStyle { return [self intForKey:@"la_player_style" default:0]; }
+- (void)setPlayerControlStyle:(NSInteger)v { [self setInt:MAX(0,MIN(2,v)) forKey:@"la_player_style"]; }
+- (BOOL)playerSwapControls { return [self boolForKey:@"la_player_swap" default:NO]; }
+- (void)setPlayerSwapControls:(BOOL)v { [self setBool:v forKey:@"la_player_swap"]; }
+- (BOOL)playerThumbSlider { return [self boolForKey:@"la_player_thumb" default:NO]; }
+- (void)setPlayerThumbSlider:(BOOL)v { [self setBool:v forKey:@"la_player_thumb"]; }
+- (BOOL)playerAlwaysShowTime { return [self boolForKey:@"la_player_time" default:YES]; }
+- (void)setPlayerAlwaysShowTime:(BOOL)v { [self setBool:v forKey:@"la_player_time"]; }
+- (NSInteger)playerSkipSeconds { return [self intForKey:@"la_player_skip" default:10]; }
+- (void)setPlayerSkipSeconds:(NSInteger)v { [self setInt:v forKey:@"la_player_skip"]; }
+- (double)playerRate { id v=[self.defaults objectForKey:@"la_player_rate"]; return v?[v doubleValue]:1.0; }
+- (void)setPlayerRate:(double)v { [self.defaults setDouble:v forKey:@"la_player_rate"]; [self changed]; }
+- (BOOL)playerLoop { return [self boolForKey:@"la_player_loop" default:NO]; }
+- (void)setPlayerLoop:(BOOL)v { [self setBool:v forKey:@"la_player_loop"]; }
 
 #pragma mark 侧边栏
 

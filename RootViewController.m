@@ -1313,7 +1313,6 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     if (!path) return;
     if (path.item != self.dragLastIndex) {
         self.dragLastIndex = path.item;
-        [self.selectionFeedback selectionChanged];
         [self applyDragRangeToIndex:path.item];
     }
 }
@@ -1330,6 +1329,13 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         [changed addObject:[NSIndexPath indexPathForItem:i inSection:0]];
     }
     if (changed.count) {
+        // v2.6: one tick per item newly swept in/out; rapid
+        // consecutive ticks are allowed (prepare keeps the
+        // generator warm so none are swallowed).
+        for (NSUInteger i = 0; i < changed.count; i++) {
+            [self.selectionFeedback prepare];
+            [self.selectionFeedback selectionChanged];
+        }
         [self.collection reloadItemsAtIndexPaths:changed];
         [self refreshTopBar];
         [self refreshBottomBar];
@@ -1487,6 +1493,8 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     NSString *itemID = self.items[indexPath.item][@"id"];
     if ([self.selectedIDs containsObject:itemID]) [self.selectedIDs removeObject:itemID];
     else [self.selectedIDs addObject:itemID];
+    [self.selectionFeedback prepare];
+    [self.selectionFeedback selectionChanged]; // v2.6 tap haptic
     [self.collection reloadItemsAtIndexPaths:@[indexPath]];
     [self refreshTopBar];
     [self refreshBottomBar];
@@ -1652,9 +1660,16 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     for (NSInteger tag = 21; tag <= 24; tag++) {
         UIButton *b = [c viewWithTag:tag];
         b.frame = CGRectMake((tag - 21) * slot, 4, slot, 48);
-        // Icon above label.
-        b.titleEdgeInsets = UIEdgeInsetsMake(30, -28, 0, 0);
-        b.imageEdgeInsets = UIEdgeInsetsMake(-14, 0, 0, -28);
+        // v2.6 alignment grid: every slot equal width, icon centred
+        // on one baseline, label centred under it at one size.
+        // Insets derive from the actual image/title sizes so
+        // differing symbol widths never shift a column.
+        CGSize img = b.currentImage.size;
+        CGSize txt = [b.currentTitle sizeWithAttributes:
+            @{NSFontAttributeName: b.titleLabel.font}];
+        b.imageEdgeInsets = UIEdgeInsetsMake(-16, (txt.width) / 2, 0, -txt.width / 2);
+        b.titleEdgeInsets = UIEdgeInsetsMake(22, -img.width / 2, 0, img.width / 2);
+        b.contentHorizontalAlignment = UIControlContentHorizontalAlignmentCenter;
     }
 }
 
@@ -1753,13 +1768,11 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         // everything in one level (no 查看选项/添加 first step).
         // 新建相册 row and 相册选项 row removed (album rename /
         // pin / move / delete live on the sidebar long-press menu).
-        [items addObject:[self menuItem:@"从系统相册" icon:@"photo.on.rectangle"
-            key:@"addPhotos" subtitle:nil check:NO chevron:NO separator:NO]];
-        [items addObject:[self menuItem:@"从文件" icon:@"folder"
-            key:@"addFiles" subtitle:nil check:NO chevron:NO separator:NO]];
+        // v2.6: 添加 is one row at the BOTTOM, expanding to its
+        // own stacked card （从系统相册/从文件）.
         [items addObject:[self menuItem:@"布局样式" icon:@"square.grid.3x3.fill"
             key:@"layoutStyle" subtitle:[self layoutStyleName]
-            check:NO chevron:YES separator:YES]];
+            check:NO chevron:YES separator:NO]];
         // v1.9: 缩略图尺寸 row removed from this menu (settings
         // centre + pinch-to-change-columns still cover it).
         [items addObject:[self menuItem:@"正方形视图" icon:@"square.dashed"
@@ -1767,12 +1780,19 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
             chevron:NO separator:NO]];
         [items addObject:[self menuItem:@"排序方式" icon:@"arrow.up.arrow.down"
             key:@"sort" subtitle:[self sortName]
-            check:NO chevron:YES separator:YES]];
+            check:NO chevron:YES separator:NO]];
         [items addObject:[self menuItem:@"缩略图信息" icon:@"info.circle"
             key:@"thumbInfo" subtitle:[self thumbInfoName]
             check:NO chevron:YES separator:NO]];
+        [items addObject:[self menuItem:@"添加" icon:@"plus"
+            key:@"add" subtitle:nil check:NO chevron:YES separator:YES]];
         // v1.9: 显示收藏标记 row removed from this menu (settings
         // centre switch remains).
+    } else if ([level isEqualToString:@"add"]) {
+        [items addObject:[self menuItem:@"从系统相册" icon:@"photo.on.rectangle"
+            key:@"addPhotos" subtitle:nil check:NO chevron:NO separator:NO]];
+        [items addObject:[self menuItem:@"从文件" icon:@"folder"
+            key:@"addFiles" subtitle:nil check:NO chevron:NO separator:NO]];
     } else if ([level isEqualToString:@"layoutStyle"]) {
         NSArray *names = @[@"网格", @"马赛克", @"自然", @"瀑布流"];
         NSArray *icons = @[@"square.grid.3x3.fill", @"rectangle.3.group",
@@ -1817,7 +1837,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 - (NSString *)menuTitleForLevel:(NSString *)level {
     NSDictionary *titles = @{@"layoutStyle": @"布局样式",
         @"thumbSize": @"缩略图尺寸", @"thumbInfo": @"缩略图信息",
-        @"sort": @"排序方式"};
+        @"sort": @"排序方式", @"add": @"添加"};
     return titles[level];
 }
 - (NSString *)menuSubtitleForLevel:(NSString *)level {
@@ -1887,11 +1907,11 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     for (NSDictionary *item in items)
         if ([item[@"separator"] boolValue]) height += 13;
     CGRect b = self.view.bounds;
-    CGFloat panelW = MIN(300.0, round(b.size.width * 0.63)); // ~63% per video
+    CGFloat panelW = MIN(280.0, round(b.size.width * 0.56)); // v2.6 measured ~56% of screen
     CGFloat bottom = b.size.height - self.view.safeAreaInsets.bottom - 80;
     // Cap height so long submenus (sizes) still fit on screen.
     height = MIN(height, bottom - self.view.safeAreaInsets.top - 70);
-    UIVisualEffectView *panel = LAGlassView(24, NO);
+    UIVisualEffectView *panel = LAGlassView(28, NO);
     panel.frame = CGRectMake(16, bottom - height, panelW, height);
     [self.view addSubview:panel];
     self.menuPanel = panel;
@@ -2085,7 +2105,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     LAAppSettings *settings = [LAAppSettings sharedSettings];
     // Submenu navigation keeps the menu open (stacked cards).
     NSArray *submenus = @[@"layoutStyle", @"thumbSize",
-                          @"thumbInfo", @"sort"];
+                          @"thumbInfo", @"sort", @"add"];
     if ([submenus containsObject:key]) {
         [[self.view viewWithTag:991] removeFromSuperview];
         [self showMenuLevel:key stack:[stack arrayByAddingObject:level]];

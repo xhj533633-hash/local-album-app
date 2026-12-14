@@ -44,6 +44,14 @@ extern NSString * const LAAppSettingsDidChangeNotification;
 @property (nonatomic, assign) BOOL doubleTapZoom;       // default YES
 @property (nonatomic, assign) BOOL defaultImmersive;    // default NO
 @property (nonatomic, assign) BOOL showAlbumBadge;      // default YES
+// 视频播放器 (v2.6)
+@property (nonatomic, assign) NSInteger playerControlStyle; // 0自动 1紧凑 2全部
+@property (nonatomic, assign) BOOL playerSwapControls;  // 交换控制位置
+@property (nonatomic, assign) BOOL playerThumbSlider;   // 缩略图滑动条 vs 进度条
+@property (nonatomic, assign) BOOL playerAlwaysShowTime;// default YES
+@property (nonatomic, assign) NSInteger playerSkipSeconds; // default 10
+@property (nonatomic, assign) double playerRate;        // default 1.0
+@property (nonatomic, assign) BOOL playerLoop;          // 循环 vs 播放一次
 
 // 侧边栏
 @property (nonatomic, assign) BOOL showLocalSection;    // default YES

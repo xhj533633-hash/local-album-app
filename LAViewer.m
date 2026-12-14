@@ -7,6 +7,7 @@
 #import <PhotosUI/PhotosUI.h>
 #import <ImageIO/ImageIO.h>
 #import <CoreLocation/CoreLocation.h>
+#import <objc/runtime.h>
 
 #pragma mark - Viewer cell
 
@@ -110,7 +111,7 @@
             self.player.rate = 2.0;
         else if (press.state == UIGestureRecognizerStateEnded ||
                  press.state == UIGestureRecognizerStateCancelled)
-            self.player.rate = 1.0;
+            self.player.rate = [LAAppSettings sharedSettings].playerRate;
     }
 }
 - (void)scrollViewDidZoom:(UIScrollView *)scrollView {
@@ -357,7 +358,7 @@
 }
 - (void)play {
     if (!self.player) return;
-    [self.player play];
+    [self.player setRate:[LAAppSettings sharedSettings].playerRate];
     [self setPlayIcon:@"pause.circle.fill"];
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
@@ -552,6 +553,26 @@
 @property (nonatomic, strong) UILabel *deleteHintLabel;
 @property (nonatomic, strong) UIVisualEffectView *deleteButtonGlass;
 @property (nonatomic) NSUInteger deleteButtonToken;
+// v2.6 video player bar + options menu
+@property (nonatomic, strong) UIView *playerWrap;
+@property (nonatomic, strong) UIVisualEffectView *playerBar;
+@property (nonatomic, strong) UIButton *playBtn;
+@property (nonatomic, strong) UIButton *backBtn;
+@property (nonatomic, strong) UIButton *fwdBtn;
+@property (nonatomic, strong) UIButton *muteBtn;
+@property (nonatomic, strong) UIButton *playerMoreBtn;
+@property (nonatomic, strong) UISlider *progressSlider;
+@property (nonatomic, strong) UIView *thumbStrip;
+@property (nonatomic, strong) UIView *thumbPlayhead;
+@property (nonatomic, strong) UILabel *curTimeLabel;
+@property (nonatomic, strong) UILabel *remTimeLabel;
+@property (nonatomic, strong, nullable) AVPlayer *observedPlayer;
+@property (nonatomic, strong, nullable) id timeObserver;
+@property (nonatomic, assign) BOOL scrubbing;
+@property (nonatomic, assign) CGFloat scrubFraction;
+@property (nonatomic, copy, nullable) NSString *thumbItemID;
+@property (nonatomic, strong, nullable) UIView *playerMenuDim;
+@property (nonatomic, strong, nullable) UIVisualEffectView *playerMenuPanel;
 @end
 
 @implementation LAViewerViewController
@@ -601,7 +622,7 @@
 }
 - (NSArray<UIView *> *)chromeViews {
     return @[self.topBar, self.bottomBar, self.filmStrip,
-             self.videoBadge, self.albumBadge];
+             self.videoBadge, self.albumBadge, self.playerWrap];
 }
 - (void)setContentHiddenForTransition:(BOOL)hidden {
     self.collection.alpha = hidden ? 0 : 1;
@@ -639,6 +660,7 @@
     [self buildAlbumBar];
     [self buildFilmStrip];
     [self buildBottomBar];
+    [self buildPlayerBar];
     [self refreshChrome];
 
     // Swipe-down to dismiss (4.5.2). Delegate gates it to 1x zoom
@@ -949,19 +971,24 @@
     }
     CGFloat filmH = filmSide + 12;
     self.filmStrip.hidden = ![LAAppSettings sharedSettings].showFilmstrip;
-    self.filmStrip.frame = CGRectMake(0, bottomY - filmH - 8, b.size.width, filmH);
+    CGFloat playerExtra = [self playerBarVisible]
+        ? [self playerBarHeight] + 16 +
+          (([LAAppSettings sharedSettings].playerAlwaysShowTime || self.scrubbing) ? 20 : 0)
+        : 0;
+    self.filmStrip.frame = CGRectMake(0, bottomY - playerExtra - filmH - 8, b.size.width, filmH);
     CGFloat filmInset = MAX(0, (b.size.width - filmSide) / 2);
     self.filmStrip.contentInset = UIEdgeInsetsMake(0, filmInset, 0, filmInset);
-    self.albumBar.frame = CGRectMake(12, bottomY - filmH - 84, b.size.width - 24, 68);
+    self.albumBar.frame = CGRectMake(12, bottomY - playerExtra - filmH - 84, b.size.width - 24, 68);
     self.albumScroll.frame = self.albumBar.bounds;
     self.deleteHint.frame = CGRectMake((b.size.width - 140) / 2,
                                        safe.top + 70, 140, 36);
     self.deleteHintLabel.frame = self.deleteHint.bounds;
     self.deleteButtonGlass.frame =
-        CGRectMake((b.size.width - 160) / 2, bottomY - filmH - 72, 160, 52);
+        CGRectMake((b.size.width - 160) / 2, bottomY - playerExtra - filmH - 72, 160, 52);
     [self.deleteButtonGlass viewWithTag:61].frame =
         self.deleteButtonGlass.bounds;
     [self layoutBarButtons];
+    [self layoutPlayerBar];
 }
 
 - (void)viewWillAppear:(BOOL)animated {
@@ -1301,6 +1328,10 @@
     self.favButton.tintColor = fav ? [UIColor systemRedColor] : [UIColor labelColor];
     if (self.albumBarVisible) [self rebuildAlbumBar];
     [self syncFilmStrip];
+    [self.view setNeedsLayout];
+    [self layoutPlayerBar];
+    [self attachPlayerObserver];
+    if (isVideo) [self generateThumbFramesIfNeeded];
 }
 
 - (void)syncFilmStrip {
@@ -1335,7 +1366,7 @@
     [self setNeedsStatusBarAppearanceUpdate];
     // Alpha + 6pt drift (top up, bottom down), never a hard cut.
     NSArray<UIView *> *topViews = @[self.topBar, self.videoBadge, self.albumBadge];
-    NSArray<UIView *> *bottomViews = @[self.bottomBar, self.filmStrip, self.albumBar];
+    NSArray<UIView *> *bottomViews = @[self.bottomBar, self.filmStrip, self.albumBar, self.playerWrap];
     LAAnimateSpring(0.34, 0.9, 0, ^{
         self.view.backgroundColor = [self backdropColor];
         for (UIView *v in topViews) {
@@ -1349,6 +1380,7 @@
         }
         self.bottomBar.alpha = hidden ? 0 : 1;
         self.filmStrip.alpha = hidden ? 0 : 1;
+        self.playerWrap.alpha = hidden ? 0 : 1;
         self.albumBar.alpha = (!hidden && self.albumBarVisible) ? 1 : 0;
     }, ^(BOOL done) {
         NSDictionary *cur = self.currentItem;
@@ -1720,7 +1752,628 @@
         NSIndexPath *path = [self.collection indexPathForCell:cell];
         [(LAViewerCell *)cell setActive:(path && path.item == self.index)];
     }
+    [self attachPlayerObserver];
+    [self layoutPlayerBar];
 }
+
+#pragma mark Video player bar (v2.6)
+
+- (BOOL)playerIsFull {
+    NSInteger style = [LAAppSettings sharedSettings].playerControlStyle;
+    if (style == 1) return NO;
+    if (style == 2) return YES;
+    NSDictionary *item = self.currentItem; // 自动： long or landscape -> 全部
+    return [item[@"duration"] doubleValue] >= 60 ||
+           [item[@"width"] doubleValue] > [item[@"height"] doubleValue];
+}
+- (CGFloat)playerBarHeight { return [self playerIsFull] ? 88 : 48; }
+- (BOOL)playerBarVisible {
+    return [self.currentItem[@"kind"] isEqualToString:@"video"] &&
+           !self.chromeHidden;
+}
+- (UIButton *)playerButton:(NSString *)symbol action:(SEL)action label:(NSString *)label {
+    UIButton *b = LAIconButtonSized(symbol, [UIColor labelColor], 18);
+    LAIconButtonSetLabel(b, label);
+    [b addTarget:self action:action forControlEvents:UIControlEventTouchUpInside];
+    [self.playerBar.contentView addSubview:b];
+    return b;
+}
+- (void)buildPlayerBar {
+    self.playerWrap = [[UIView alloc] init];
+    self.playerWrap.hidden = YES;
+    [self.view addSubview:self.playerWrap];
+    self.curTimeLabel = [[UILabel alloc] init];
+    self.remTimeLabel = [[UILabel alloc] init];
+    for (UILabel *l in @[self.curTimeLabel, self.remTimeLabel]) {
+        l.font = [UIFont monospacedDigitSystemFontOfSize:12 weight:UIFontWeightMedium];
+        l.textColor = [UIColor labelColor];
+        [self.playerWrap addSubview:l];
+    }
+    self.remTimeLabel.textAlignment = NSTextAlignmentRight;
+    self.playerBar = LAGlassView(24, NO);
+    [self.playerWrap addSubview:self.playerBar];
+    self.playBtn = [self playerButton:@"play.fill" action:@selector(playerPlayTapped) label:@"播放或暂停"];
+    self.backBtn = [self playerButton:@"gobackward" action:@selector(playerBackTapped) label:@"快退"];
+    self.fwdBtn = [self playerButton:@"goforward" action:@selector(playerFwdTapped) label:@"快进"];
+    self.muteBtn = [self playerButton:@"speaker.wave.2.fill" action:@selector(playerMuteTapped) label:@"静音"];
+    self.playerMoreBtn = [self playerButton:@"ellipsis.circle" action:@selector(playerMoreTapped) label:@"播放器选项"];
+    self.progressSlider = [[UISlider alloc] init];
+    self.progressSlider.minimumValue = 0; self.progressSlider.maximumValue = 1;
+    self.progressSlider.minimumTrackTintColor = [UIColor labelColor];
+    self.progressSlider.maximumTrackTintColor = [UIColor tertiaryLabelColor];
+    [self.progressSlider setThumbImage:LASymbolImage(@"circle.fill", 13)
+                              forState:UIControlStateNormal];
+    self.progressSlider.tintColor = [UIColor labelColor];
+    [self.progressSlider addTarget:self action:@selector(sliderChanged:)
+                  forControlEvents:UIControlEventValueChanged];
+    [self.progressSlider addTarget:self action:@selector(sliderEnded:)
+                  forControlEvents:UIControlEventTouchUpInside |
+                                   UIControlEventTouchUpOutside |
+                                   UIControlEventTouchCancel];
+    [self.playerBar.contentView addSubview:self.progressSlider];
+    // Thumbnail scrub strip: frame thumbnails + playhead line.
+    self.thumbStrip = [[UIView alloc] init];
+    self.thumbStrip.layer.cornerRadius = 8;
+    self.thumbStrip.layer.cornerCurve = kCACornerCurveContinuous;
+    self.thumbStrip.clipsToBounds = YES;
+    self.thumbStrip.backgroundColor = [UIColor tertiarySystemFillColor];
+    [self.playerBar.contentView addSubview:self.thumbStrip];
+    self.thumbPlayhead = [[UIView alloc] init];
+    self.thumbPlayhead.backgroundColor = [UIColor whiteColor];
+    self.thumbPlayhead.layer.shadowColor = [UIColor blackColor].CGColor;
+    self.thumbPlayhead.layer.shadowOpacity = 0.5;
+    self.thumbPlayhead.layer.shadowRadius = 2;
+    [self.thumbStrip addSubview:self.thumbPlayhead];
+    UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc]
+        initWithTarget:self action:@selector(thumbScrubbed:)];
+    [self.thumbStrip addGestureRecognizer:pan];
+    UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc]
+        initWithTarget:self action:@selector(thumbScrubbed:)];
+    [self.thumbStrip addGestureRecognizer:tap];
+}
+- (void)layoutPlayerBar {
+    BOOL visible = [self playerBarVisible];
+    self.playerWrap.hidden = !visible;
+    if (!visible) return;
+    CGRect b = self.view.bounds;
+    CGFloat safeBottom = self.view.safeAreaInsets.bottom;
+    CGFloat bottomY = b.size.height - safeBottom - 62; // bottomBar top
+    CGFloat barH = [self playerBarHeight];
+    BOOL showTime = [LAAppSettings sharedSettings].playerAlwaysShowTime || self.scrubbing;
+    CGFloat timeH = showTime ? 20 : 0;
+    self.playerWrap.frame = CGRectMake(16, bottomY - 8 - timeH - barH,
+                                       b.size.width - 32, timeH + barH);
+    self.curTimeLabel.hidden = self.remTimeLabel.hidden = !showTime;
+    self.curTimeLabel.frame = CGRectMake(2, 0, 90, 18);
+    self.remTimeLabel.frame = CGRectMake(b.size.width - 32 - 92, 0, 90, 18);
+    self.playerBar.frame = CGRectMake(0, timeH, b.size.width - 32, barH);
+    BOOL full = [self playerIsFull];
+    BOOL swap = [LAAppSettings sharedSettings].playerSwapControls;
+    BOOL thumb = [LAAppSettings sharedSettings].playerThumbSlider;
+    CGFloat W = b.size.width - 32;
+    self.backBtn.hidden = self.fwdBtn.hidden = !full;
+    self.progressSlider.hidden = thumb;
+    self.thumbStrip.hidden = !thumb;
+    CGFloat sliderY = full ? 6 : (barH - 32) / 2;
+    CGFloat btnY = full ? barH - 44 : (barH - 44) / 2;
+    // Order left->right; swap mirrors the whole row.
+    NSMutableArray<UIButton *> *left = [NSMutableArray array];
+    NSMutableArray<UIButton *> *right = [NSMutableArray array];
+    if (!swap) {
+        [left addObject:self.playBtn];
+        if (full) { [left addObject:self.backBtn]; [left addObject:self.fwdBtn]; }
+        [right addObject:self.muteBtn]; [right addObject:self.playerMoreBtn];
+    } else {
+        [left addObject:self.playerMoreBtn]; [left addObject:self.muteBtn];
+        if (full) { [right addObject:self.backBtn]; [right addObject:self.fwdBtn]; }
+        [right addObject:self.playBtn];
+    }
+    CGFloat x = 6;
+    for (UIButton *btn in left) { btn.frame = CGRectMake(x, btnY, 44, 44); x += 44; }
+    CGFloat rx = W - 6 - 44 * (CGFloat)right.count;
+    for (UIButton *btn in right) { btn.frame = CGRectMake(rx, btnY, 44, 44); rx += 44; }
+    CGFloat sx = full ? 16 : x + 4;
+    CGFloat sw = full ? W - 32 : (W - 6 - 44 * (CGFloat)right.count) - sx - 4;
+    if (thumb) {
+        self.thumbStrip.frame = CGRectMake(sx, full ? 4 : 8, sw, full ? 34 : barH - 16);
+        [self layoutThumbFrames];
+    } else {
+        self.progressSlider.frame = CGRectMake(sx, sliderY, sw, 32);
+    }
+    [self updatePlayerTimeUI];
+}
+- (void)layoutThumbFrames {
+    CGFloat w = self.thumbStrip.bounds.size.width;
+    CGFloat h = self.thumbStrip.bounds.size.height;
+    NSArray<UIView *> *subs = self.thumbStrip.subviews;
+    NSInteger n = 0;
+    for (UIView *v in subs) if (v != self.thumbPlayhead) n++;
+    NSInteger i = 0;
+    for (UIView *v in subs) {
+        if (v == self.thumbPlayhead) continue;
+        v.frame = CGRectMake(w * i / MAX(1, n), 0, w / MAX(1, n) + 1, h);
+        i++;
+    }
+    [self.thumbStrip bringSubviewToFront:self.thumbPlayhead];
+}
+- (NSString *)timeText:(double)s {
+    if (!isfinite(s) || s < 0) s = 0;
+    NSInteger t = (NSInteger)llround(s);
+    if (t >= 3600) return [NSString stringWithFormat:@"%ld:%02ld:%02ld",
+        (long)(t/3600), (long)((t/60)%60), (long)(t%60)];
+    return [NSString stringWithFormat:@"%02ld:%02ld", (long)(t/60), (long)(t%60)];
+}
+- (void)updatePlayerTimeUI {
+    AVPlayer *player = [self currentCell].player;
+    double dur = CMTimeGetSeconds(player.currentItem.duration);
+    if (!isfinite(dur) || dur <= 0) dur = [self.currentItem[@"duration"] doubleValue];
+    double cur = player ? CMTimeGetSeconds(player.currentTime) : 0;
+    if (!isfinite(cur)) cur = 0;
+    if (self.scrubbing) cur = self.scrubFraction * dur;
+    self.curTimeLabel.text = [self timeText:cur];
+    self.remTimeLabel.text = [NSString stringWithFormat:@"-%@", [self timeText:MAX(0, dur - cur)]];
+    CGFloat frac = dur > 0 ? MIN(1, MAX(0, cur / dur)) : 0;
+    if (!self.scrubbing) self.progressSlider.value = frac;
+    CGFloat w = self.thumbStrip.bounds.size.width;
+    self.thumbPlayhead.frame = CGRectMake(frac * MAX(0, w - 3), 0, 3,
+                                          self.thumbStrip.bounds.size.height);
+    BOOL playing = player && player.rate > 0;
+    [self.playBtn setImage:LASymbolImage(playing ? @"pause.fill" : @"play.fill", 18)
+                  forState:UIControlStateNormal];
+    [self.muteBtn setImage:LASymbolImage(player.muted ? @"speaker.slash.fill"
+                                                       : @"speaker.wave.2.fill", 18)
+                  forState:UIControlStateNormal];
+    NSInteger skip = [LAAppSettings sharedSettings].playerSkipSeconds;
+    [self.backBtn setImage:LASymbolImage(
+        [NSString stringWithFormat:@"gobackward.%ld", (long)skip], 18)
+                  forState:UIControlStateNormal];
+    [self.fwdBtn setImage:LASymbolImage(
+        [NSString stringWithFormat:@"goforward.%ld", (long)skip], 18)
+                 forState:UIControlStateNormal];
+}
+- (void)attachPlayerObserver {
+    AVPlayer *player = [self currentCell].player;
+    if (player == self.observedPlayer) { [self updatePlayerTimeUI]; return; }
+    if (self.timeObserver && self.observedPlayer)
+        [self.observedPlayer removeTimeObserver:self.timeObserver];
+    self.timeObserver = nil;
+    self.observedPlayer = player;
+    if (!player) return;
+    __weak typeof(self) weakSelf = self;
+    self.timeObserver = [player addPeriodicTimeObserverForInterval:
+        CMTimeMakeWithSeconds(0.25, NSEC_PER_SEC) queue:dispatch_get_main_queue()
+        usingBlock:^(CMTime t) { (void)t; [weakSelf updatePlayerTimeUI]; }];
+    [[NSNotificationCenter defaultCenter] removeObserver:self
+        name:AVPlayerItemDidPlayToEndTimeNotification object:nil];
+    [[NSNotificationCenter defaultCenter] addObserver:self
+        selector:@selector(playerEnded)
+        name:AVPlayerItemDidPlayToEndTimeNotification
+        object:player.currentItem];
+    [self updatePlayerTimeUI];
+}
+- (void)playerEnded {
+    AVPlayer *player = [self currentCell].player;
+    if ([LAAppSettings sharedSettings].playerLoop) {
+        [player seekToTime:kCMTimeZero];
+        [player setRate:[LAAppSettings sharedSettings].playerRate];
+    } else {
+        [[self currentCell] pause];
+    }
+    [self updatePlayerTimeUI];
+}
+- (void)playerPlayTapped {
+    [[self currentCell] togglePlayback];
+    [self attachPlayerObserver];
+    [self updatePlayerTimeUI];
+}
+- (void)playerMuteTapped {
+    AVPlayer *p = [self currentCell].player;
+    if (!p) { [self playerPlayTapped]; p = [self currentCell].player; }
+    p.muted = !p.muted;
+    [self updatePlayerTimeUI];
+}
+- (void)playerSkip:(double)delta {
+    AVPlayer *p = [self currentCell].player;
+    if (!p) return;
+    double dur = CMTimeGetSeconds(p.currentItem.duration);
+    double cur = CMTimeGetSeconds(p.currentTime);
+    double target = MAX(0, MIN(isfinite(dur) ? dur : cur + delta, cur + delta));
+    [p seekToTime:CMTimeMakeWithSeconds(target, NSEC_PER_SEC)
+        toleranceBefore:kCMTimeZero toleranceAfter:kCMTimeZero];
+    [self updatePlayerTimeUI];
+}
+- (void)playerBackTapped { [self playerSkip:-[LAAppSettings sharedSettings].playerSkipSeconds]; }
+- (void)playerFwdTapped { [self playerSkip:[LAAppSettings sharedSettings].playerSkipSeconds]; }
+- (void)seekToFraction:(CGFloat)frac {
+    AVPlayer *p = [self currentCell].player;
+    if (!p) return;
+    double dur = CMTimeGetSeconds(p.currentItem.duration);
+    if (!isfinite(dur) || dur <= 0) return;
+    [p seekToTime:CMTimeMakeWithSeconds(frac * dur, NSEC_PER_SEC)
+        toleranceBefore:kCMTimeZero toleranceAfter:kCMTimeZero];
+}
+- (void)sliderChanged:(UISlider *)s {
+    self.scrubbing = YES; self.scrubFraction = s.value;
+    [self layoutPlayerBar];
+}
+- (void)sliderEnded:(UISlider *)s {
+    [self seekToFraction:s.value];
+    self.scrubbing = NO;
+    [self layoutPlayerBar];
+}
+- (void)thumbScrubbed:(UIGestureRecognizer *)g {
+    CGFloat w = self.thumbStrip.bounds.size.width;
+    if (w <= 0) return;
+    CGFloat frac = MIN(1, MAX(0, [g locationInView:self.thumbStrip].x / w));
+    self.scrubbing = YES; self.scrubFraction = frac;
+    self.progressSlider.value = frac;
+    [self layoutPlayerBar];
+    if (g.state == UIGestureRecognizerStateEnded ||
+        [g isKindOfClass:[UITapGestureRecognizer class]]) {
+        [self seekToFraction:frac];
+        self.scrubbing = NO;
+        [self layoutPlayerBar];
+    }
+}
+- (void)generateThumbFramesIfNeeded {
+    NSString *itemID = self.currentItem[@"id"];
+    if (!itemID || [itemID isEqualToString:self.thumbItemID]) return;
+    self.thumbItemID = itemID;
+    for (UIView *v in [self.thumbStrip.subviews copy])
+        if (v != self.thumbPlayhead) [v removeFromSuperview];
+    NSURL *url = [[LAStore sharedStore] fileURLForItem:self.currentItem];
+    double dur = [self.currentItem[@"duration"] doubleValue];
+    if (!url || dur <= 0) return;
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        AVAsset *asset = [AVAsset assetWithURL:url];
+        AVAssetImageGenerator *gen =
+            [AVAssetImageGenerator assetImageGeneratorWithAsset:asset];
+        gen.appliesPreferredTrackTransform = YES;
+        gen.maximumSize = CGSizeMake(160, 90);
+        gen.requestedTimeToleranceBefore = CMTimeMakeWithSeconds(1, NSEC_PER_SEC);
+        gen.requestedTimeToleranceAfter = CMTimeMakeWithSeconds(1, NSEC_PER_SEC);
+        NSMutableArray<UIImage *> *frames = [NSMutableArray array];
+        for (NSInteger i = 0; i < 10; i++) {
+            CMTime t = CMTimeMakeWithSeconds(dur * (i + 0.5) / 10, NSEC_PER_SEC);
+            CGImageRef cg = [gen copyCGImageAtTime:t actualTime:NULL error:NULL];
+            if (cg) { [frames addObject:[UIImage imageWithCGImage:cg]]; CGImageRelease(cg); }
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (![weakSelf.thumbItemID isEqualToString:itemID]) return;
+            for (UIImage *img in frames) {
+                UIImageView *iv = [[UIImageView alloc] initWithImage:img];
+                iv.contentMode = UIViewContentModeScaleAspectFill;
+                iv.clipsToBounds = YES;
+                [weakSelf.thumbStrip insertSubview:iv
+                                      belowSubview:weakSelf.thumbPlayhead];
+            }
+            [weakSelf layoutPlayerBar];
+        });
+    });
+}
+- (void)saveCurrentFrame {
+    AVPlayer *p = [self currentCell].player;
+    NSURL *url = [[LAStore sharedStore] fileURLForItem:self.currentItem];
+    if (!url) return;
+    double cur = p ? CMTimeGetSeconds(p.currentTime) : 0;
+    NSString *albumID = self.currentItem[@"albumId"] ?: @"";
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        AVAsset *asset = [AVAsset assetWithURL:url];
+        AVAssetImageGenerator *gen =
+            [AVAssetImageGenerator assetImageGeneratorWithAsset:asset];
+        gen.appliesPreferredTrackTransform = YES;
+        CGImageRef cg = [gen copyCGImageAtTime:
+            CMTimeMakeWithSeconds(MAX(0, cur), NSEC_PER_SEC)
+            actualTime:NULL error:NULL];
+        NSString *newID = nil;
+        if (cg) {
+            UIImage *img = [UIImage imageWithCGImage:cg];
+            CGImageRelease(cg);
+            NSData *jpeg = UIImageJPEGRepresentation(img, 0.92);
+            if (jpeg) newID = [[LAStore sharedStore] importImageData:jpeg
+                albumID:albumID originalName:@"视频帧.jpg"];
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            LAShowToast(weakSelf.view, newID ? @"已保存到当前相册" : @"保存失败");
+            if (newID && weakSelf.onChange) weakSelf.onChange();
+        });
+    });
+}
+
+#pragma mark Player options menu (stacked glass cards, v2.6)
+
+- (NSDictionary *)pItem:(NSString *)title icon:(NSString *)icon key:(NSString *)key
+               subtitle:(NSString *)sub check:(BOOL)check chevron:(BOOL)chev
+              separator:(BOOL)sep {
+    return @{@"title": title ?: @"", @"icon": icon ?: @"", @"key": key ?: @"",
+             @"subtitle": sub ?: @"", @"check": @(check),
+             @"chevron": @(chev), @"separator": @(sep)};
+}
+- (NSArray<NSDictionary *> *)playerMenuItems:(NSString *)level {
+    LAAppSettings *s = [LAAppSettings sharedSettings];
+    NSMutableArray *items = [NSMutableArray array];
+    if ([level isEqualToString:@"root"]) {
+        [items addObject:[self pItem:@"选项" icon:@"slider.horizontal.3" key:@"options"
+            subtitle:nil check:NO chevron:YES separator:NO]];
+        [items addObject:[self pItem:@"跳过秒数" icon:@"goforward" key:@"skip"
+            subtitle:[NSString stringWithFormat:@"%lds", (long)s.playerSkipSeconds]
+            check:NO chevron:YES separator:NO]];
+        [items addObject:[self pItem:@"播放速度" icon:@"gauge.with.dots.needle.33percent"
+            key:@"speed" subtitle:[NSString stringWithFormat:@"%gx", s.playerRate]
+            check:NO chevron:YES separator:NO]];
+        [items addObject:[self pItem:s.playerLoop ? @"循环播放" : @"播放一次"
+            icon:@"repeat" key:@"loop" subtitle:nil check:s.playerLoop
+            chevron:NO separator:YES]];
+        [items addObject:[self pItem:@"将视频帧保存为照片" icon:@"photo.badge.plus"
+            key:@"saveFrame" subtitle:nil check:NO chevron:NO separator:NO]];
+    } else if ([level isEqualToString:@"options"]) {
+        [items addObject:[self pItem:@"控制样式" icon:nil key:@"section"
+            subtitle:nil check:NO chevron:NO separator:NO]];
+        NSArray *names = @[@"自动", @"紧凑", @"全部"];
+        for (NSInteger i = 0; i < 3; i++)
+            [items addObject:[self pItem:names[i] icon:nil
+                key:[NSString stringWithFormat:@"style:%ld", (long)i]
+                subtitle:nil check:s.playerControlStyle == i
+                chevron:NO separator:NO]];
+        [items addObject:[self pItem:@"交换控制位置" icon:nil key:@"swap"
+            subtitle:nil check:s.playerSwapControls chevron:NO separator:YES]];
+        [items addObject:[self pItem:s.playerThumbSlider ? @"使用进度条" : @"使用缩略图滑动条"
+            icon:nil key:@"thumb" subtitle:nil check:NO chevron:NO separator:NO]];
+        [items addObject:[self pItem:@"始终显示时间" icon:nil key:@"time"
+            subtitle:nil check:s.playerAlwaysShowTime chevron:NO separator:NO]];
+    } else if ([level isEqualToString:@"skip"]) {
+        for (NSNumber *n in @[@5, @10, @15, @30, @45, @60])
+            [items addObject:[self pItem:[NSString stringWithFormat:@"%@s", n]
+                icon:nil key:[NSString stringWithFormat:@"skip:%@", n]
+                subtitle:nil check:s.playerSkipSeconds == [n integerValue]
+                chevron:NO separator:NO]];
+    } else if ([level isEqualToString:@"speed"]) {
+        for (NSNumber *n in @[@0.1, @0.25, @0.5, @0.75, @1.0, @1.25, @1.5, @2.0, @4.0, @8.0])
+            [items addObject:[self pItem:[NSString stringWithFormat:@"%gx", [n doubleValue]]
+                icon:nil key:[NSString stringWithFormat:@"rate:%@", n]
+                subtitle:nil check:fabs(s.playerRate - [n doubleValue]) < 0.001
+                chevron:NO separator:NO]];
+    }
+    return items;
+}
+- (void)playerMoreTapped {
+    if (self.playerMenuDim) { [self dismissPlayerMenu]; return; }
+    UIView *dim = [[UIView alloc] initWithFrame:self.view.bounds];
+    dim.backgroundColor = [UIColor colorWithWhite:0 alpha:0.08];
+    dim.alpha = 0;
+    [dim addGestureRecognizer:[[UITapGestureRecognizer alloc]
+        initWithTarget:self action:@selector(dismissPlayerMenu)]];
+    [self.view addSubview:dim];
+    self.playerMenuDim = dim;
+    LAAnimateSpring(0.3, 0.92, 0, ^{ dim.alpha = 1; }, nil);
+    [self showPlayerMenuLevel:@"root" stack:@[]];
+}
+- (void)dismissPlayerMenu {
+    UIView *dim = self.playerMenuDim;
+    UIVisualEffectView *panel = self.playerMenuPanel;
+    UIView *peek = [self.view viewWithTag:992];
+    self.playerMenuDim = nil; self.playerMenuPanel = nil;
+    if (!panel && !dim) { [peek removeFromSuperview]; return; }
+    LAAnimateSpring(0.26, 0.92, 0, ^{ dim.alpha = 0; peek.alpha = 0; }, nil);
+    if (!panel || UIAccessibilityIsReduceMotionEnabled()) {
+        [peek removeFromSuperview]; [dim removeFromSuperview];
+        [panel removeFromSuperview]; return;
+    }
+    UIScrollView *scroll = panel.contentView.subviews.firstObject;
+    CGFloat pw = panel.bounds.size.width, ph = panel.bounds.size.height;
+    CGFloat bottom = panel.frame.origin.y + ph;
+    panel.clipsToBounds = YES;
+    LAAnimateSpring(0.28, 0.9, 0, ^{
+        panel.frame = CGRectMake(self.view.bounds.size.width - 16 - 48,
+                                 bottom - 48, 48, 48);
+        scroll.frame = CGRectMake(48 - pw, 48 - ph, pw, ph);
+    }, ^(BOOL done) {
+        (void)done;
+        [peek removeFromSuperview]; [dim removeFromSuperview];
+        [panel removeFromSuperview];
+    });
+}
+- (void)showPlayerMenuLevel:(NSString *)level stack:(NSArray<NSString *> *)stack {
+    [self.playerMenuPanel removeFromSuperview];
+    [[self.view viewWithTag:992] removeFromSuperview];
+    NSArray<NSDictionary *> *items = [self playerMenuItems:level];
+    NSDictionary *titles = @{@"options": @"选项", @"skip": @"跳过秒数",
+                             @"speed": @"播放速度"};
+    NSString *title = titles[level];
+    CGFloat rowH = 44, headerH = title ? 64 : 12;
+    CGFloat height = headerH + 16;
+    for (NSDictionary *it in items) {
+        if ([it[@"key"] isEqualToString:@"section"]) height += 30;
+        else height += [it[@"subtitle"] length] ? 56 : rowH;
+        if ([it[@"separator"] boolValue]) height += 13;
+    }
+    CGRect b = self.view.bounds;
+    CGFloat panelW = MIN(280.0, round(b.size.width * 0.56));
+    CGFloat bottom = CGRectGetMinY(self.playerWrap.frame) - 8;
+    height = MIN(height, bottom - self.view.safeAreaInsets.top - 60);
+    UIVisualEffectView *panel = LAGlassView(28, NO);
+    panel.frame = CGRectMake(b.size.width - 16 - panelW, bottom - height,
+                             panelW, height);
+    [self.view addSubview:panel];
+    self.playerMenuPanel = panel;
+    if (stack.count) {
+        UIVisualEffectView *peek = LAGlassView(28, NO);
+        peek.frame = CGRectMake(b.size.width - 16 - panelW + 8, bottom - 14,
+                                panelW - 16, 28);
+        peek.tag = 992;
+        [self.view insertSubview:peek belowSubview:panel];
+        peek.alpha = 0;
+        LAAnimateSpring(0.3, 0.92, 0, ^{ peek.alpha = 1; }, nil);
+    }
+    UIScrollView *scroll = [[UIScrollView alloc]
+        initWithFrame:panel.contentView.bounds];
+    scroll.autoresizingMask = UIViewAutoresizingFlexibleWidth |
+                              UIViewAutoresizingFlexibleHeight;
+    [panel.contentView addSubview:scroll];
+    const CGFloat checkX = 12, checkW = 18, iconX = 36, iconW = 26, textX = 74;
+    const CGFloat chevX = panelW - 40;
+    CGFloat y = 6;
+    if (title) {
+        UIButton *header = [[LAFeedbackButton alloc]
+            initWithFrame:CGRectMake(0, y, panelW, 52)];
+        header.accessibilityLabel = @"返回上一级菜单";
+        header.tag = 910;
+        objc_setAssociatedObject(header, "laStack", stack,
+                                 OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        [header addTarget:self action:@selector(playerMenuHeaderTapped:)
+         forControlEvents:UIControlEventTouchUpInside];
+        [scroll addSubview:header];
+        UIImageView *icon = [[UIImageView alloc] initWithImage:
+            LASymbolImage(@"slider.horizontal.3", 17)];
+        icon.tintColor = [UIColor labelColor];
+        icon.contentMode = UIViewContentModeCenter;
+        icon.frame = CGRectMake(iconX, 12, iconW, 28);
+        [header addSubview:icon];
+        UILabel *t = [[UILabel alloc] initWithFrame:
+            CGRectMake(textX, 11, panelW - textX - 44, 30)];
+        t.text = title;
+        t.font = [UIFont systemFontOfSize:17 weight:UIFontWeightSemibold];
+        t.textColor = [UIColor labelColor];
+        [header addSubview:t];
+        UIImageView *chev = [[UIImageView alloc] initWithImage:
+            LASymbolImage(@"chevron.down", 13)];
+        chev.tintColor = [UIColor secondaryLabelColor];
+        chev.contentMode = UIViewContentModeCenter;
+        chev.frame = CGRectMake(chevX, 14, 24, 24);
+        [header addSubview:chev];
+        UIView *line = [[UIView alloc] initWithFrame:
+            CGRectMake(24, 58, panelW - 48, 0.5)];
+        line.backgroundColor = [UIColor separatorColor];
+        [scroll addSubview:line];
+        y += headerH;
+    }
+    for (NSDictionary *item in items) {
+        if ([item[@"separator"] boolValue]) {
+            UIView *line = [[UIView alloc] initWithFrame:
+                CGRectMake(24, y + 6, panelW - 48, 0.5)];
+            line.backgroundColor = [UIColor separatorColor];
+            [scroll addSubview:line];
+            y += 13;
+        }
+        if ([item[@"key"] isEqualToString:@"section"]) {
+            UILabel *l = [[UILabel alloc] initWithFrame:
+                CGRectMake(textX, y + 4, panelW - textX - 16, 22)];
+            l.text = item[@"title"];
+            l.font = [UIFont systemFontOfSize:12];
+            l.textColor = [UIColor secondaryLabelColor];
+            [scroll addSubview:l];
+            y += 30;
+            continue;
+        }
+        CGFloat thisH = [item[@"subtitle"] length] ? 56 : rowH;
+        UIButton *row = [[LAFeedbackButton alloc]
+            initWithFrame:CGRectMake(0, y, panelW, thisH)];
+        row.accessibilityLabel = item[@"title"];
+        objc_setAssociatedObject(row, "laKey", item[@"key"],
+                                 OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        objc_setAssociatedObject(row, "laLevel", level,
+                                 OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        objc_setAssociatedObject(row, "laStack", stack,
+                                 OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        [row addTarget:self action:@selector(playerMenuRowTapped:)
+      forControlEvents:UIControlEventTouchUpInside];
+        [scroll addSubview:row];
+        if ([item[@"check"] boolValue]) {
+            UIImageView *check = [[UIImageView alloc] initWithImage:
+                LASymbolImage(@"checkmark", 14)];
+            check.tintColor = [UIColor labelColor];
+            check.contentMode = UIViewContentModeCenter;
+            check.frame = CGRectMake(checkX, (thisH - 24) / 2, checkW, 24);
+            [row addSubview:check];
+        }
+        if ([item[@"icon"] length]) {
+            UIImageView *icon = [[UIImageView alloc] initWithImage:
+                LASymbolImage(item[@"icon"], 17)];
+            icon.tintColor = [UIColor labelColor];
+            icon.contentMode = UIViewContentModeCenter;
+            icon.frame = CGRectMake(iconX, (thisH - 26) / 2, iconW, 26);
+            [row addSubview:icon];
+        }
+        BOOL hasSub = [item[@"subtitle"] length] > 0;
+        UILabel *label = [[UILabel alloc] initWithFrame:
+            CGRectMake(textX, hasSub ? 4 : 0, panelW - textX - 44,
+                       hasSub ? 25 : thisH)];
+        label.text = item[@"title"];
+        label.font = [UIFont systemFontOfSize:16];
+        label.textColor = [UIColor labelColor];
+        [row addSubview:label];
+        if (hasSub) {
+            UILabel *st = [[UILabel alloc] initWithFrame:
+                CGRectMake(textX, 30, panelW - textX - 44, 20)];
+            st.text = item[@"subtitle"];
+            st.font = [UIFont systemFontOfSize:13];
+            st.textColor = [UIColor secondaryLabelColor];
+            [row addSubview:st];
+        }
+        if ([item[@"chevron"] boolValue]) {
+            UIImageView *chev = [[UIImageView alloc] initWithImage:
+                LASymbolImage(@"chevron.right", 12)];
+            chev.tintColor = [UIColor tertiaryLabelColor];
+            chev.contentMode = UIViewContentModeCenter;
+            chev.frame = CGRectMake(chevX, (thisH - 24) / 2, 24, 24);
+            [row addSubview:chev];
+        }
+        y += thisH;
+    }
+    scroll.contentSize = CGSizeMake(panelW, y + 10);
+    if (!UIAccessibilityIsReduceMotionEnabled()) {
+        CGRect finalFrame = panel.frame;
+        scroll.autoresizingMask = UIViewAutoresizingNone;
+        scroll.frame = CGRectMake(48 - panelW, 48 - finalFrame.size.height,
+                                  panelW, finalFrame.size.height);
+        panel.clipsToBounds = YES;
+        panel.frame = CGRectMake(b.size.width - 16 - 48, bottom - 48, 48, 48);
+        [panel layoutIfNeeded];
+        LAAnimateSpring(0.38, 0.86, 0.25, ^{
+            panel.frame = finalFrame;
+            scroll.frame = CGRectMake(0, 0, panelW, finalFrame.size.height);
+        }, ^(BOOL done) { (void)done; panel.clipsToBounds = NO; });
+    }
+}
+- (void)playerMenuHeaderTapped:(UIButton *)sender {
+    NSArray *stack = objc_getAssociatedObject(sender, "laStack");
+    if (!stack.count) { [self dismissPlayerMenu]; return; }
+    [self showPlayerMenuLevel:stack.lastObject
+        stack:[stack subarrayWithRange:NSMakeRange(0, stack.count - 1)]];
+}
+- (void)playerMenuRowTapped:(UIButton *)sender {
+    NSString *key = objc_getAssociatedObject(sender, "laKey");
+    NSString *level = objc_getAssociatedObject(sender, "laLevel");
+    NSArray *stack = objc_getAssociatedObject(sender, "laStack") ?: @[];
+    LAAppSettings *s = [LAAppSettings sharedSettings];
+    if ([@[@"options", @"skip", @"speed"] containsObject:key]) {
+        [self showPlayerMenuLevel:key stack:[stack arrayByAddingObject:level]];
+        return;
+    }
+    if ([key isEqualToString:@"saveFrame"]) {
+        [self dismissPlayerMenu];
+        [self saveCurrentFrame];
+        return;
+    }
+    if ([key hasPrefix:@"style:"]) s.playerControlStyle = [[key substringFromIndex:6] integerValue];
+    else if ([key isEqualToString:@"swap"]) s.playerSwapControls = !s.playerSwapControls;
+    else if ([key isEqualToString:@"thumb"]) s.playerThumbSlider = !s.playerThumbSlider;
+    else if ([key isEqualToString:@"time"]) s.playerAlwaysShowTime = !s.playerAlwaysShowTime;
+    else if ([key isEqualToString:@"loop"]) s.playerLoop = !s.playerLoop;
+    else if ([key hasPrefix:@"skip:"]) s.playerSkipSeconds = [[key substringFromIndex:5] integerValue];
+    else if ([key hasPrefix:@"rate:"]) {
+        s.playerRate = [[key substringFromIndex:5] doubleValue];
+        AVPlayer *p = [self currentCell].player;
+        if (p && p.rate > 0) p.rate = s.playerRate;
+    }
+    [self.view setNeedsLayout];
+    [self layoutPlayerBar];
+    [self generateThumbFramesIfNeeded];
+    [self showPlayerMenuLevel:level stack:stack];
+}
+
 - (void)pauseAllCells {
     for (UICollectionViewCell *cell in self.collection.visibleCells) {
         if ([cell isKindOfClass:[LAViewerCell class]]) {
