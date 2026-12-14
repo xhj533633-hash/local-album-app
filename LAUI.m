@@ -104,20 +104,16 @@ void LAAnimateMenuIn(UIView *view, CGPoint anchorInSuperview) {
     (void)anchorInSuperview;
     [view.layer removeAllAnimations];
     view.transform = CGAffineTransformIdentity;
-    // Layout the final frame BEFORE animating, then only alpha +
-    // a slight rise: scaling a liquid-glass surface deforms its
-    // corner radius/refraction mid-flight (the square-card bug)
-    // and re-renders the glass offscreen every frame (the jank).
+    // Layout the final frame BEFORE animating, then translation
+    // only: never animate alpha/scale on a glass surface — it
+    // deforms corner radius/refraction mid-flight (square-card
+    // bug) and re-renders glass offscreen (jank). User rule
+    // 2026-12-14: system animation first; glass stays put.
     [view layoutIfNeeded];
-    if (UIAccessibilityIsReduceMotionEnabled()) {
-        view.alpha = 0;
-        LAAnimateSpring(0.2, 1.0, 0, ^{ view.alpha = 1; }, nil);
-        return;
-    }
-    view.alpha = 0;
-    view.transform = CGAffineTransformMakeTranslation(0, 10);
+    view.alpha = 1;
+    if (UIAccessibilityIsReduceMotionEnabled()) return;
+    view.transform = CGAffineTransformMakeTranslation(0, 12);
     LAAnimateSpring(0.32, 0.9, 0.2, ^{
-        view.alpha = 1;
         view.transform = CGAffineTransformIdentity;
     }, nil);
 }
@@ -125,11 +121,12 @@ void LAAnimateMenuOut(UIView *view, CGPoint anchorInSuperview,
                       void (^completion)(void)) {
     (void)anchorInSuperview;
     [view.layer removeAllAnimations];
-    LAAnimateSpring(UIAccessibilityIsReduceMotionEnabled() ? 0.18 : 0.22,
-                    0.92, 0, ^{
-        view.alpha = 0;
-        if (!UIAccessibilityIsReduceMotionEnabled())
-            view.transform = CGAffineTransformMakeTranslation(0, 6);
+    if (UIAccessibilityIsReduceMotionEnabled()) {
+        if (completion) completion();
+        return;
+    }
+    LAAnimateSpring(0.22, 0.92, 0, ^{
+        view.transform = CGAffineTransformMakeTranslation(0, 10);
     }, ^(BOOL done) {
         view.transform = CGAffineTransformIdentity;
         if (completion) completion();
@@ -199,22 +196,15 @@ void LAShowToast(UIView *host, NSString *text) {
     CGFloat y = host.bounds.size.height - host.safeAreaInsets.bottom - 120;
     glass.frame = CGRectMake((host.bounds.size.width - w) / 2, y, w, 36);
     label.frame = glass.bounds;
-    glass.alpha = 0;
-    glass.transform = CGAffineTransformConcat(
-        CGAffineTransformMakeTranslation(0, 10),
-        CGAffineTransformMakeScale(0.94, 0.94));
+    glass.transform = CGAffineTransformMakeTranslation(0, 12);
     [host addSubview:glass];
     LAAnimateSpring(0.38, 0.86, 0.3, ^{
-        glass.alpha = 1;
         glass.transform = CGAffineTransformIdentity;
     }, nil);
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.6 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
         LAAnimateSpring(0.28, 0.92, 0, ^{
-            glass.alpha = 0;
-            glass.transform = CGAffineTransformConcat(
-                CGAffineTransformMakeTranslation(0, 6),
-                CGAffineTransformMakeScale(0.96, 0.96));
+            glass.transform = CGAffineTransformMakeTranslation(0, 10);
         }, ^(BOOL done) { [glass removeFromSuperview]; });
     });
 }
