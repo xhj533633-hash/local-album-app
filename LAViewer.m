@@ -1660,7 +1660,11 @@
             // a photo first, the tap exits immersive instead so the
             // controls are reachable again.
             if (weakSelf.chromeHidden) [weakSelf setChromeHidden:NO];
-            else [weakCell togglePlayback];
+            else {
+                [weakCell togglePlayback];
+                if ([LAAppSettings sharedSettings].hideControlsPlaying)
+                    [weakSelf setChromeHidden:YES];
+            }
         } else {
             [weakSelf setChromeHidden:!weakSelf.chromeHidden];
         }

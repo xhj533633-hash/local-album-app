@@ -1205,6 +1205,10 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     self.dragSelectPan.delegate = self;
     self.dragSelectPan.maximumNumberOfTouches = 1;
     [self.collection addGestureRecognizer:self.dragSelectPan];
+    UITapGestureRecognizer *twoFingerTap = [[UITapGestureRecognizer alloc]
+        initWithTarget:self action:@selector(twoFingerTapped)];
+    twoFingerTap.numberOfTouchesRequired = 2;
+    [self.collection addGestureRecognizer:twoFingerTap];
 
     self.emptyLabel = [[UILabel alloc] init];
     self.emptyLabel.textAlignment = NSTextAlignmentCenter;
@@ -1489,6 +1493,11 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     [self refreshBottomBar];
 }
 
+- (void)twoFingerTapped {
+    if (self.selecting &&
+        [LAAppSettings sharedSettings].doubleTapExitSelect)
+        [self setSelecting:NO];
+}
 - (void)switchToScope:(NSDictionary *)scope {
     if ([LAAppSettings sharedSettings].rememberScroll && self.scope) {
         NSString *key = [NSString stringWithFormat:@"la_scroll_%@_%@",
