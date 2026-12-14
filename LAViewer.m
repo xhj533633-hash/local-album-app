@@ -1357,6 +1357,11 @@
               [LAStore isLiveItem:cur] || [LAStore isGIFItem:cur]);
     });
 }
+- (BOOL)prefersStatusBarHidden {
+    // Immersive always hides it; otherwise follow the setting.
+    return self.chromeHidden ||
+        [LAAppSettings sharedSettings].hideStatusBar;
+}
 - (UIStatusBarStyle)preferredStatusBarStyle {
     return self.chromeHidden ? UIStatusBarStyleLightContent
                              : UIStatusBarStyleDefault;

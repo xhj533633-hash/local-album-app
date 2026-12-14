@@ -172,6 +172,8 @@ NSString * const LAAppSettingsDidChangeNotification = @"LAAppSettingsDidChange";
 - (void)setLongPressDoubleSpeed:(BOOL)v { [self setBool:v forKey:@"la_longpress_2x"]; }
 - (NSInteger)sidebarNameLines { return [self intForKey:@"la_side_name_lines" default:1]; }
 - (void)setSidebarNameLines:(NSInteger)v { [self setInt:v forKey:@"la_side_name_lines"]; }
+- (BOOL)hideStatusBar { return [self boolForKey:@"la_hide_statusbar" default:NO]; }
+- (void)setHideStatusBar:(BOOL)v { [self setBool:v forKey:@"la_hide_statusbar"]; }
 - (BOOL)use24Hour { return [self boolForKey:@"la_24hour" default:NO]; }
 - (void)setUse24Hour:(BOOL)v { [self setBool:v forKey:@"la_24hour"]; }
 - (BOOL)doubleTapZoom { return [self boolForKey:@"la_double_tap_zoom" default:YES]; }

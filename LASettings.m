@@ -67,6 +67,10 @@
 
 @implementation LASettingsViewController
 
+- (BOOL)prefersStatusBarHidden {
+    return [LAAppSettings sharedSettings].hideStatusBar;
+}
+
 - (void)viewDidLoad {
     [super viewDidLoad];
     self.view.backgroundColor = [UIColor systemGroupedBackgroundColor];
@@ -249,6 +253,8 @@
                      detail:@"关则直接移到最近删除；永久删除始终确认"],
             [self switchRow:@"24 小时制" key:@"use24Hour"
                      detail:@"大图顶部时间用 24 小时显示"],
+            [self switchRow:@"隐藏状态栏" key:@"hideStatusBar"
+                     detail:@"主界面与大图非沉浸时隐藏顶部状态栏"],
         ]},
         @{@"title": @"资料库", @"rows": @[
             [self switchRow:@"显示最近删除" key:@"showTrash"
@@ -441,6 +447,10 @@
         [LAStore sharedStore].faceIDEnabled = sw.on;
     } else if (key.length) {
         [[LAAppSettings sharedSettings] setValue:@(sw.on) forKey:key];
+    }
+    if ([key isEqualToString:@"hideStatusBar"]) {
+        [self setNeedsStatusBarAppearanceUpdate];
+        [self.navigationController setNeedsStatusBarAppearanceUpdate];
     }
 }
 

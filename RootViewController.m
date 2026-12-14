@@ -824,6 +824,13 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 
 @implementation RootViewController
 
+// 隐藏状态栏 setting: grid/sidebar follow it; layout already
+// keys off safeAreaInsets.top, which keeps the island clearance
+// on Dynamic Island devices when the bar is hidden.
+- (BOOL)prefersStatusBarHidden {
+    return [LAAppSettings sharedSettings].hideStatusBar;
+}
+
 - (void)viewDidLoad {
     [super viewDidLoad];
     self.view.backgroundColor = [UIColor systemBackgroundColor];
@@ -908,6 +915,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     self.columns = settings.columns;
     self.sortKey = settings.sortKey;
     [settings applyAppearanceToWindow:self.view.window];
+    [self setNeedsStatusBarAppearanceUpdate];
     [self applyGridSpacing];
     [self.collection.collectionViewLayout invalidateLayout];
     [self reloadAll];

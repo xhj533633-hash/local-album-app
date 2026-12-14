@@ -55,6 +55,7 @@ extern NSString * const LAAppSettingsDidChangeNotification;
 @property (nonatomic, assign) NSInteger launchDestination; // 0 所有照片 1 上次相册
 @property (nonatomic, assign) NSInteger newAlbumPosition;  // 0 末尾(default) 1 顶部
 @property (nonatomic, assign) BOOL confirmDelete;       // default YES
+@property (nonatomic, assign) BOOL hideStatusBar;       // default NO
 @property (nonatomic, copy, nullable) NSString *lastAlbumID; // for launch destination
 
 // 资料库
