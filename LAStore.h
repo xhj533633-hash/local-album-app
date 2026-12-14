@@ -27,6 +27,18 @@ extern NSString * const LAUncategorizedAlbumID; // legacy v1 pseudo-id, migratio
 + (instancetype)sharedStore;
 
 @property (nonatomic, readonly) BOOL groupAvailable;
+// The App Group id actually resolved at runtime (ALTAppGroups from the
+// signing tool, else the provisioning profile, else LAAppGroupID).
+// nil when no shared container could be opened.
+@property (nonatomic, readonly, nullable) NSString *resolvedGroupID;
+// Diagnostics for Settings, so a screenshot shows whether the
+// signing tool stripped the entitlement or the profile never
+// granted it: ALTAppGroups as written by the tool, whether an
+// embedded.mobileprovision exists, and the application-groups it
+// grants (empty when the profile grants none).
+@property (nonatomic, readonly) NSArray<NSString *> *altAppGroups;
+@property (nonatomic, readonly) BOOL provisionPresent;
+@property (nonatomic, readonly) NSArray<NSString *> *provisionGroupIDs;
 @property (nonatomic, readonly) NSURL *baseURL;      // container root
 @property (nonatomic, readonly) NSURL *mediaURL;     // original files
 @property (nonatomic, readonly) NSURL *thumbURL;     // thumbnail cache

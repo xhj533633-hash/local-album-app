@@ -1,10 +1,13 @@
 #!/bin/bash
-# Build LocalAlbum （本地相册） unsigned IPA with the official Xcode
-# iPhoneOS SDK. Runs on macOS (GitHub Actions macos runner).
-# No code signing here: the IPA is signed afterwards with the user's
-# own sideloading tool. IMPORTANT: the signing tool must preserve the
-# App Group entitlement (group.com.jack.localalbum) on BOTH the app
-# and the share extension, or the extension cannot reach the library.
+# Build LocalAlbum （本地相册） IPA with the official Xcode iPhoneOS
+# SDK. Runs on macOS (GitHub Actions macos runner).
+# The app and extension are AD-HOC signed with their entitlements
+# embedded. This is not a distribution signature (the user's
+# sideloading tool re-signs everything); it exists so the App Group
+# capability (group.com.jack.localalbum) is declared in the code
+# signature, which is where AltStore/SideStore read capabilities
+# from. Without it they never create the shared container and the
+# share extension cannot reach the library (v1.0 bug).
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -66,6 +69,24 @@ echo "=== Building share extension ==="
   -o "$APPEX/LocalAlbumShare"
 
 chmod +x "$APP/LocalAlbum" "$APPEX/LocalAlbumShare"
+
+echo "=== Ad-hoc signing with entitlements (inside out) ==="
+codesign -f -s - --entitlements ShareExtension/LocalAlbumShare.entitlements "$APPEX"
+codesign -f -s - --entitlements LocalAlbum.entitlements "$APP"
+
+echo "=== Asserting App Group entitlement is embedded ==="
+for target in "$APP" "$APPEX"; do
+  ENT="$(codesign -d --entitlements :- "$target" 2>/dev/null)"
+  echo "--- $target ---"
+  echo "$ENT"
+  if ! echo "$ENT" | grep -q "com.apple.security.application-groups" ||
+     ! echo "$ENT" | grep -q "group.com.jack.localalbum"; then
+    echo "ERROR: App Group entitlement missing in $target" >&2
+    exit 1
+  fi
+  codesign --verify --strict "$target"
+done
+echo "App Group entitlement present in app and extension."
 echo "=== LC_BUILD_VERSION (main app) ==="
 otool -l "$APP/LocalAlbum" | grep -A 3 LC_BUILD_VERSION || true
 echo "=== LC_BUILD_VERSION (extension) ==="

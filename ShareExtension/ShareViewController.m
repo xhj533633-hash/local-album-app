@@ -36,7 +36,7 @@
     LAStore *store = [LAStore sharedStore];
     if (!store.groupAvailable) {
         [self showFatalMessage:
-            @"无法存入本地相册\n\n共享容器（App Group）不可用，扩展和主 App 无法共用本地图库。\n请确认签名工具支持 App Group 后重新签名安装。"];
+            @"无法存入本地相册\n\n共享容器（App Group）不可用，扩展和主 App 无法共用本地图库。\n请换支持 App Group 的签名方式（如 SideStore/AltStore 并保留扩展）重新签名安装。"];
         return;
     }
     if (!providers.count) {

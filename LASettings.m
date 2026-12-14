@@ -47,11 +47,31 @@
     LAStore *store = [LAStore sharedStore];
     NSUInteger total = store.items.count;
     NSString *storage = store.groupAvailable
-        ? @"App Group 共享容器（与共享扩展共用）"
-        : @"⚠️ App Group 不可用，正在用 App 私有目录。共享扩展将无法存入，请检查签名工具是否支持 App Group。";
+        ? [NSString stringWithFormat:@"App Group 共享容器（与共享扩展共用）\n%@\n%@",
+                                     store.resolvedGroupID ?: @"",
+                                     store.baseURL.path ?: @""]
+        : [NSString stringWithFormat:@"⚠️ App Group 不可用，正在用 App 私有目录。共享扩展将无法存入，请换支持 App Group 的签名方式（如 SideStore/AltStore 并保留扩展）重新签名安装。\n%@",
+                                     store.baseURL.path ?: @""];
+    NSString *altDetail = store.altAppGroups.count
+        ? [store.altAppGroups componentsJoinedByString:@"\n"]
+        : @"无（签名工具未写入）";
+    NSString *provisionDetail;
+    if (!store.provisionPresent) {
+        provisionDetail = @"无 embedded.mobileprovision";
+    } else if (store.provisionGroupIDs.count) {
+        provisionDetail = [NSString stringWithFormat:@"有 application-groups：\n%@",
+            [store.provisionGroupIDs componentsJoinedByString:@"\n"]];
+    } else {
+        provisionDetail = @"描述文件存在，但未授予 application-groups";
+    }
     self.sections = @[
         @{@"title": @"本地图库", @"rows": @[
             @{@"title": @"存储位置", @"detail": storage, @"action": @""},
+            @{@"title": @"实际 App Group",
+              @"detail": store.resolvedGroupID ?: @"未解析到（共享容器不可用）",
+              @"action": @""},
+            @{@"title": @"ALTAppGroups", @"detail": altDetail, @"action": @""},
+            @{@"title": @"描述文件权限", @"detail": provisionDetail, @"action": @""},
             @{@"title": @"照片与视频", @"detail": [NSString stringWithFormat:@"%lu 项", (unsigned long)total], @"action": @""},
             @{@"title": @"占用空间", @"detail": LAFormatBytes([store totalMediaBytes]), @"action": @""},
         ], @"footer": @"所有照片和视频只存在本 App 的本地图库里，不进系统相册。删除 App 会同时删除本地图库的全部数据，无法恢复，请先把重要内容分享或存回系统相册。"},
@@ -63,7 +83,9 @@
             @{@"title": @"立即锁定", @"detail": @"", @"action": @"lock"},
         ], @"footer": @"进后台会自动锁定。忘记密码将无法打开私密相册。"},
         @{@"title": @"关于", @"rows": @[
-            @{@"title": @"版本", @"detail": @"1.0", @"action": @""},
+            @{@"title": @"版本",
+              @"detail": [NSBundle mainBundle].infoDictionary[@"CFBundleShortVersionString"] ?: @"",
+              @"action": @""},
         ]},
     ];
 }

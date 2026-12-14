@@ -13,7 +13,88 @@ NSString * const LAUncategorizedAlbumID = @"uncategorized";
 @property (nonatomic, strong) NSMutableDictionary *security;
 @property (nonatomic, strong) NSURL *baseURL;
 @property (nonatomic, assign) BOOL groupAvailable;
+@property (nonatomic, copy, nullable) NSString *resolvedGroupID;
+@property (nonatomic, copy) NSArray<NSString *> *altAppGroups;
+@property (nonatomic, assign) BOOL provisionPresent;
+@property (nonatomic, copy) NSArray<NSString *> *provisionGroupIDs;
 @end
+
+// App Group resolution + diagnostics. Sideloading tools such as
+// AltStore/SideStore rewrite the group id to
+// group.com.jack.localalbum.<TEAMID> when re-signing and record the
+// result in the ALTAppGroups Info.plist key of the app AND of every
+// appex, so that key must win over the id baked into the source.
+// Certificate-based tools instead rely on the provisioning profile
+// granting the group. This file is compiled into both the app and
+// the share extension, so both sides resolve the same container,
+// and Settings can show where the id came from (or that neither
+// source granted one).
+static NSDictionary *LAAppGroupDiagnostics(void) {
+    NSMutableArray<NSString *> *altGroups = [NSMutableArray array];
+    NSMutableArray<NSString *> *provisionGroups = [NSMutableArray array];
+    BOOL provisionPresent = NO;
+    void (^addTo)(NSMutableArray *, id) = ^(NSMutableArray *list, id value) {
+        if ([value isKindOfClass:[NSString class]] && [value length] &&
+            ![list containsObject:value]) {
+            [list addObject:value];
+        }
+    };
+    // 1. ALTAppGroups written by the signing tool.
+    id alt = [NSBundle mainBundle].infoDictionary[@"ALTAppGroups"];
+    if ([alt isKindOfClass:[NSArray class]]) {
+        for (id gid in alt) addTo(altGroups, gid);
+    } else {
+        addTo(altGroups, alt);
+    }
+    // 2. Entitlements in embedded.mobileprovision (the appex bundle
+    //    usually has none, so also look in the enclosing .app).
+    NSString *bundlePath = [NSBundle mainBundle].bundlePath;
+    NSArray<NSString *> *provisionPaths = @[
+        [bundlePath stringByAppendingPathComponent:@"embedded.mobileprovision"],
+        [[bundlePath stringByDeletingLastPathComponent]
+            stringByAppendingPathComponent:@"../embedded.mobileprovision"],
+    ];
+    for (NSString *path in provisionPaths) {
+        NSData *data = [NSData dataWithContentsOfFile:[path stringByStandardizingPath]];
+        if (!data) continue;
+        provisionPresent = YES;
+        // The profile is a CMS blob wrapping an XML plist; cut the
+        // plist out and parse it.
+        NSString *text = [[NSString alloc] initWithData:data
+                                               encoding:NSISOLatin1StringEncoding];
+        NSRange start = [text rangeOfString:@"<?xml"];
+        NSRange end = [text rangeOfString:@"</plist>"];
+        if (start.location == NSNotFound || end.location == NSNotFound) continue;
+        NSString *xml = [text substringWithRange:
+            NSMakeRange(start.location, NSMaxRange(end) - start.location)];
+        NSData *xmlData = [xml dataUsingEncoding:NSUTF8StringEncoding];
+        id plist = [NSPropertyListSerialization propertyListWithData:xmlData
+                                                               options:0
+                                                                format:nil
+                                                                 error:nil];
+        id groups = nil;
+        if ([plist isKindOfClass:[NSDictionary class]]) {
+            groups = plist[@"Entitlements"][@"com.apple.security.application-groups"];
+        }
+        if ([groups isKindOfClass:[NSArray class]]) {
+            for (id gid in groups) addTo(provisionGroups, gid);
+        } else {
+            addTo(provisionGroups, groups);
+        }
+        break;
+    }
+    // Candidates in priority order, then the baked-in id.
+    NSMutableArray<NSString *> *candidates = [NSMutableArray array];
+    for (NSString *gid in altGroups) addTo(candidates, gid);
+    for (NSString *gid in provisionGroups) addTo(candidates, gid);
+    addTo(candidates, LAAppGroupID);
+    return @{
+        @"candidates": candidates,
+        @"alt": altGroups,
+        @"provisionPresent": @(provisionPresent),
+        @"provisionGroups": provisionGroups,
+    };
+}
 
 @implementation LAStore
 
@@ -28,7 +109,27 @@ NSString * const LAUncategorizedAlbumID = @"uncategorized";
     self = [super init];
     if (self) {
         NSFileManager *fm = [NSFileManager defaultManager];
-        NSURL *groupURL = [fm containerURLForSecurityApplicationGroupIdentifier:LAAppGroupID];
+        NSDictionary *diag = LAAppGroupDiagnostics();
+        _altAppGroups = [diag[@"alt"] copy];
+        _provisionPresent = [diag[@"provisionPresent"] boolValue];
+        _provisionGroupIDs = [diag[@"provisionGroups"] copy];
+        NSURL *groupURL = nil;
+        for (NSString *gid in diag[@"candidates"]) {
+            NSURL *url = [fm containerURLForSecurityApplicationGroupIdentifier:gid];
+            if (!url) continue;
+            NSURL *base = [url URLByAppendingPathComponent:@"LocalAlbum" isDirectory:YES];
+            [fm createDirectoryAtURL:base withIntermediateDirectories:YES
+                          attributes:nil error:nil];
+            // The container must actually be writable, not just exist.
+            NSURL *probe = [base URLByAppendingPathComponent:@".la-write-probe"];
+            if ([@"ok" writeToURL:probe atomically:YES
+                          encoding:NSUTF8StringEncoding error:nil]) {
+                [fm removeItemAtURL:probe error:nil];
+                groupURL = url;
+                _resolvedGroupID = [gid copy];
+                break;
+            }
+        }
         if (groupURL) {
             _groupAvailable = YES;
             _baseURL = [groupURL URLByAppendingPathComponent:@"LocalAlbum" isDirectory:YES];
