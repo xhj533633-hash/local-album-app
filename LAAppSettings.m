@@ -148,6 +148,8 @@ NSString * const LAAppSettingsDidChangeNotification = @"LAAppSettingsDidChange";
 - (void)setFilmstripSize:(NSInteger)v { [self setInt:v forKey:@"la_film_size"]; }
 - (BOOL)swipeDownDismiss { return [self boolForKey:@"la_swipe_dismiss" default:YES]; }
 - (void)setSwipeDownDismiss:(BOOL)v { [self setBool:v forKey:@"la_swipe_dismiss"]; }
+- (BOOL)swipeDeleteNeedsConfirm { return [self boolForKey:@"la_swipe_delete_confirm" default:YES]; }
+- (void)setSwipeDeleteNeedsConfirm:(BOOL)v { [self setBool:v forKey:@"la_swipe_delete_confirm"]; }
 - (BOOL)doubleTapZoom { return [self boolForKey:@"la_double_tap_zoom" default:YES]; }
 - (void)setDoubleTapZoom:(BOOL)v { [self setBool:v forKey:@"la_double_tap_zoom"]; }
 - (BOOL)defaultImmersive { return [self boolForKey:@"la_default_immersive" default:NO]; }

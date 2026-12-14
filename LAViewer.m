@@ -538,6 +538,8 @@
 @property (nonatomic, strong) UIPanGestureRecognizer *dismissPan;
 @property (nonatomic, strong) UIVisualEffectView *deleteHint;
 @property (nonatomic, strong) UILabel *deleteHintLabel;
+@property (nonatomic, strong) UIVisualEffectView *deleteButtonGlass;
+@property (nonatomic) NSUInteger deleteButtonToken;
 @end
 
 @implementation LAViewerViewController
@@ -636,13 +638,30 @@
     self.deleteHint.alpha = 0;
     self.deleteHint.hidden = YES;
     self.deleteHintLabel = [[UILabel alloc] init];
-    self.deleteHintLabel.text = @"🗑 上滑删除";
+    self.deleteHintLabel.text = @"上滑弹出删除";
     self.deleteHintLabel.font = [UIFont systemFontOfSize:14
                                                   weight:UIFontWeightSemibold];
     self.deleteHintLabel.textColor = [UIColor systemRedColor];
     self.deleteHintLabel.textAlignment = NSTextAlignmentCenter;
     [self.deleteHint.contentView addSubview:self.deleteHintLabel];
     [self.view addSubview:self.deleteHint];
+
+    // Swipe-up reveals this red glass delete button; only
+    // tapping it deletes (user correction, v2.3).
+    self.deleteButtonGlass = LAGlassView(26, YES);
+    self.deleteButtonGlass.hidden = YES;
+    UIButton *delBtn = [[LAFeedbackButton alloc] init];
+    [delBtn setTitle:@"🗑 删除" forState:UIControlStateNormal];
+    [delBtn setTitleColor:[UIColor systemRedColor]
+                 forState:UIControlStateNormal];
+    delBtn.titleLabel.font = [UIFont systemFontOfSize:17
+                                               weight:UIFontWeightSemibold];
+    LAIconButtonSetLabel(delBtn, @"删除当前照片");
+    delBtn.tag = 61;
+    [delBtn addTarget:self action:@selector(swipeDeleteButtonTapped)
+     forControlEvents:UIControlEventTouchUpInside];
+    [self.deleteButtonGlass.contentView addSubview:delBtn];
+    [self.view addSubview:self.deleteButtonGlass];
 }
 
 #pragma mark Swipe-down dismiss (4.5.2)
@@ -680,8 +699,12 @@
         if (dy < 0) {
             self.deleteHint.hidden = NO;
             self.deleteHint.alpha = MIN(1.0, progress * 1.6);
-            BOOL armed = dy < -110;
-            self.deleteHintLabel.text = armed ? @"🗑 松手删除" : @"🗑 上滑删除";
+            BOOL needsConfirm =
+                [LAAppSettings sharedSettings].swipeDeleteNeedsConfirm;
+            BOOL armed = dy < (needsConfirm ? -50 : -110);
+            self.deleteHintLabel.text = needsConfirm
+                ? (armed ? @"松手弹出删除" : @"上滑弹出删除")
+                : (armed ? @"松手删除" : @"上滑删除");
         } else {
             self.deleteHint.alpha = 0;
             self.deleteHint.hidden = YES;
@@ -689,8 +712,11 @@
     } else if (pan.state == UIGestureRecognizerStateEnded ||
                pan.state == UIGestureRecognizerStateCancelled) {
         CGFloat vy = [pan velocityInView:self.view].y;
+        BOOL needsConfirm =
+            [LAAppSettings sharedSettings].swipeDeleteNeedsConfirm;
         BOOL deleteFinish = pan.state == UIGestureRecognizerStateEnded &&
-                            dy < 0 && (dy < -110 || vy < -650);
+            dy < 0 && (needsConfirm ? (dy < -50 || vy < -400)
+                                    : (dy < -110 || vy < -650));
         if (deleteFinish) {
             [self swipeUpDelete];
             return;
@@ -739,31 +765,93 @@
 // fly the page up and out, then remove and land on the next
 // item (previous if last, close if it was the only one).
 - (void)swipeUpDelete {
-    NSDictionary *item = self.currentItem;
-    if (!item) { [self restoreAfterDrag]; return; }
-    BOOL trashed = [item[@"deletedAt"] doubleValue] > 0;
-    if (trashed || [LAAppSettings sharedSettings].confirmDelete) {
-        [self restoreAfterDrag];
-        [self deleteTapped];
+    if (![LAAppSettings sharedSettings].swipeDeleteNeedsConfirm) {
+        // Direct mode: fly out and delete, no button, no sheet.
+        NSDictionary *item = self.currentItem;
+        if (!item) { [self restoreAfterDrag]; return; }
+        if ([item[@"deletedAt"] doubleValue] > 0) {
+            [self restoreAfterDrag];
+            [self deleteTapped]; // permanent always confirms
+            return;
+        }
+        self.deleteHint.alpha = 0;
+        self.deleteHint.hidden = YES;
+        [self pauseAllCells];
+        CGFloat h = self.view.bounds.size.height;
+        LAAnimateSpring(0.3, 0.9, 0.4, ^{
+            self.collection.transform =
+                CGAffineTransformMakeTranslation(0, -h * 0.7);
+        }, ^(BOOL done) {
+            self.collection.transform = CGAffineTransformIdentity;
+            self.collection.layer.cornerRadius = 0;
+            self.view.backgroundColor = [self backdropColor];
+            for (UIView *v in [self chromeViews])
+                v.alpha = self.chromeHidden ? 0 : 1;
+            [self deleteCurrentDirect];
+        });
         return;
     }
-    self.deleteHint.alpha = 0;
-    self.deleteHint.hidden = YES;
-    [self pauseAllCells];
-    CGFloat h = self.view.bounds.size.height;
-    LAAnimateSpring(0.3, 0.9, 0.4, ^{
-        self.collection.transform =
-            CGAffineTransformMakeTranslation(0, -h * 0.7);
-    }, ^(BOOL done) {
-        self.collection.transform = CGAffineTransformIdentity;
-        self.collection.layer.cornerRadius = 0;
-        self.view.backgroundColor = [self backdropColor];
-        for (UIView *v in [self chromeViews])
-            v.alpha = self.chromeHidden ? 0 : 1;
-        [self deleteTapped]; // confirm off: straight to 最近删除
+    // Reveal only: image springs back, red delete button pops
+    // in above the bottom bar. Tap it to delete (confirm
+    // setting honoured in deleteTapped); tap elsewhere, page
+    // away, or wait 4s and it retracts.
+    [self restoreAfterDrag];
+    self.deleteButtonGlass.hidden = NO;
+    self.deleteButtonGlass.transform =
+        CGAffineTransformMakeTranslation(0, 24);
+    [self.view bringSubviewToFront:self.deleteButtonGlass];
+    LAAnimateSpring(0.38, 0.86, 0.3, ^{
+        self.deleteButtonGlass.transform = CGAffineTransformIdentity;
+    }, nil);
+    NSUInteger token = ++self.deleteButtonToken;
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                 (int64_t)(4.0 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        if (weakSelf.deleteButtonToken == token)
+            [weakSelf hideSwipeDeleteButton];
     });
 }
-
+- (void)hideSwipeDeleteButton {
+    if (self.deleteButtonGlass.hidden) return;
+    self.deleteButtonToken++;
+    LAAnimateSpring(0.28, 0.92, 0, ^{
+        self.deleteButtonGlass.transform =
+            CGAffineTransformMakeTranslation(0, 24);
+    }, ^(BOOL done) {
+        self.deleteButtonGlass.hidden = YES;
+        self.deleteButtonGlass.transform = CGAffineTransformIdentity;
+    });
+}
+- (void)swipeDeleteButtonTapped {
+    self.deleteButtonGlass.hidden = YES;
+    self.deleteButtonToken++;
+    NSDictionary *item = self.currentItem;
+    // Tapping the revealed button IS the confirmation, so no
+    // second confirm sheet (the 删除前确认 switch still governs
+    // the trash button). Permanent delete always confirms.
+    if (item && [item[@"deletedAt"] doubleValue] > 0) [self deleteTapped];
+    else [self deleteCurrentDirect];
+}
+// Trash current item and land on next (previous if last, close
+// if only one). Shared by swipe-delete paths.
+- (void)deleteCurrentDirect {
+    NSDictionary *item = self.currentItem;
+    if (!item) return;
+    [[LAStore sharedStore] trashItemIDs:@[item[@"id"]]];
+    [self.items removeObjectAtIndex:self.index];
+    if (self.onChange) self.onChange();
+    if (!self.items.count) { [self closeTapped]; return; }
+    self.index = MIN(self.index, (NSInteger)self.items.count - 1);
+    [self.collection reloadData];
+    [self.collection layoutIfNeeded];
+    [self.collection setContentOffset:
+        CGPointMake(self.index * self.view.bounds.size.width, 0)
+                             animated:NO];
+    [self refreshChrome];
+    [self activateCurrentCell];
+    LAShowToast(self.view, @"已移到最近删除");
+}
 // Aspect-fit image rect after the drag transform, in window coords.
 - (CGRect)draggedImageRectWithTranslation:(CGPoint)t progress:(CGFloat)progress {
     UIImage *img = [self currentImage];
@@ -824,6 +912,10 @@
     self.deleteHint.frame = CGRectMake((b.size.width - 140) / 2,
                                        safe.top + 70, 140, 36);
     self.deleteHintLabel.frame = self.deleteHint.bounds;
+    self.deleteButtonGlass.frame =
+        CGRectMake((b.size.width - 160) / 2, bottomY - filmH - 72, 160, 52);
+    [self.deleteButtonGlass viewWithTag:61].frame =
+        self.deleteButtonGlass.bounds;
     [self layoutBarButtons];
 }
 
@@ -1511,6 +1603,10 @@
     // HUD (4.5.3). Single tap already waits for double-tap to fail,
     // so the HUD never flickers on a zoom double-tap.
     cell.onTap = ^{
+        if (!weakSelf.deleteButtonGlass.hidden) {
+            [weakSelf hideSwipeDeleteButton];
+            return;
+        }
         if ([weakCell isVideo]) {
             // Video tap stays play/pause; if immersive was entered on
             // a photo first, the tap exits immersive instead so the

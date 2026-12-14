@@ -28,6 +28,7 @@ extern NSString * const LAAppSettingsDidChangeNotification;
 // 查看器
 @property (nonatomic, assign) NSInteger filmstripSize;  // 0 默认 1 大 2 超大
 @property (nonatomic, assign) BOOL swipeDownDismiss;    // default YES
+@property (nonatomic, assign) BOOL swipeDeleteNeedsConfirm; // default YES
 @property (nonatomic, assign) BOOL doubleTapZoom;       // default YES
 @property (nonatomic, assign) BOOL defaultImmersive;    // default NO
 @property (nonatomic, assign) BOOL showAlbumBadge;      // default YES
