@@ -12,10 +12,34 @@ set -euo pipefail
 cd "$(dirname "$0")"
 
 echo "=== Xcode ==="
+# Liquid Glass requires linking against the iOS 26+ SDK: an app
+# linked with an older SDK gets opaque fallback material at
+# runtime even on iOS 27 (v2.11-v2.14 solid-white bars after the
+# runner switch to macos-15-intel, whose default Xcode is 16.4 /
+# iOS 18.5 SDK). Pick the newest Xcode 26+ installed on the image
+# (macos-15 images carry Xcode 26.x alongside 16.x) and fail
+# loudly rather than silently shipping a glass-less build.
+for app in /Applications/Xcode_27*.app /Applications/Xcode_26*.app /Applications/Xcode.app; do
+  if [ -d "$app" ]; then
+    ver="$("$app/Contents/Developer/usr/bin/xcodebuild" -version 2>/dev/null | awk 'NR==1{print $2}')"
+    major="${ver%%.*}"
+    if [ "${major:-0}" -ge 26 ] 2>/dev/null; then
+      export DEVELOPER_DIR="$app/Contents/Developer"
+      echo "Selected $app (Xcode $ver)"
+      break
+    fi
+  fi
+done
 xcodebuild -version
 SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
 echo "SDK path: $SDK"
-echo "SDK version: $(xcrun --sdk iphoneos --show-sdk-version)"
+SDK_VER="$(xcrun --sdk iphoneos --show-sdk-version)"
+echo "SDK version: $SDK_VER"
+SDK_MAJOR="${SDK_VER%%.*}"
+if [ "${SDK_MAJOR:-0}" -lt 26 ] 2>/dev/null; then
+  echo "ERROR: iOS SDK $SDK_VER < 26; Liquid Glass would not render. Select Xcode 26+." >&2
+  exit 1
+fi
 CLANG="$(xcrun --find clang)"
 echo "clang: $CLANG"
 

@@ -11,37 +11,115 @@ UIVisualEffectView *LAGlassView(CGFloat radius, BOOL interactive) {
         v.clipsToBounds = YES;
         return v;
     }
+    // Official usage (Apple UIGlassEffect docs, iOS 26+):
+    //   UIGlassEffect *glass = [[UIGlassEffect alloc]
+    //       initWithStyle:UIGlassEffectStyleRegular]; // raw 0
+    //   glass.interactive = interactive;  // isInteractive
+    //   // tintColor left nil: no flat tint over the material
+    //   UIVisualEffectView *v =
+    //       [[UIVisualEffectView alloc] initWithEffect:glass];
+    //   v.backgroundColor = [UIColor clearColor];
+    //   // content goes in v.contentView (call sites do this)
+    // Reflection only because the local check SDK predates the
+    // class; the cloud build links the iOS 26+ SDK (build.sh
+    // asserts it), which is what makes the system render glass.
     UIVisualEffect *effect = nil;
     Class glassCls = NSClassFromString(@"UIGlassEffect");
     if (glassCls) {
-        // v2.12 implementation, restored verbatim in v2.15: bare
-        // init + KVC style/interactive/tintColor is what produced
-        // the on-device liquid glass. v2.13/2.14 initWithStyle:
-        // reflection lost the glass (solid white bars). @try is
-        // only a no-crash guard; the normal path is identical.
         @try {
-            id glass = [[glassCls alloc] init];
-            [glass setValue:@0 forKey:@"style"]; // 0 = regular (text-heavy surfaces)
-            [glass setValue:@(interactive) forKey:@"interactive"];
-            [glass setValue:[UIColor colorWithWhite:1 alpha:0.06] forKey:@"tintColor"];
-            effect = glass;
+            SEL initSel = NSSelectorFromString(@"initWithStyle:");
+            id glass = nil;
+            if ([glassCls instancesRespondToSelector:initSel]) {
+                NSMethodSignature *sig =
+                    [glassCls instanceMethodSignatureForSelector:initSel];
+                if (sig && sig.numberOfArguments == 3) {
+                    NSInvocation *inv =
+                        [NSInvocation invocationWithMethodSignature:sig];
+                    NSInteger style = 0; // UIGlassEffectStyleRegular
+                    [inv setTarget:[glassCls alloc]];
+                    [inv setSelector:initSel];
+                    [inv setArgument:&style atIndex:2];
+                    [inv invoke];
+                    __unsafe_unretained id result = nil;
+                    [inv getReturnValue:&result];
+                    glass = result;
+                }
+            }
+            if ([glass isKindOfClass:[UIVisualEffect class]]) {
+                SEL setSel = NSSelectorFromString(@"setInteractive:");
+                if ([glass respondsToSelector:setSel]) {
+                    NSMethodSignature *sig =
+                        [glass methodSignatureForSelector:setSel];
+                    if (sig && sig.numberOfArguments == 3) {
+                        NSInvocation *inv =
+                            [NSInvocation invocationWithMethodSignature:sig];
+                        BOOL flag = interactive;
+                        [inv setTarget:glass];
+                        [inv setSelector:setSel];
+                        [inv setArgument:&flag atIndex:2];
+                        [inv invoke];
+                    }
+                }
+                effect = glass;
+            }
         } @catch (NSException *e) {
             effect = nil;
         }
-        if (!effect) {
-            effect = [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemUltraThinMaterial];
-        }
-    } else {
+    }
+    if (!effect) {
         effect = [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemUltraThinMaterial];
     }
     UIVisualEffectView *v = [[UIVisualEffectView alloc] initWithEffect:effect];
-    v.layer.cornerRadius = radius;
-    v.layer.cornerCurve = kCACornerCurveContinuous;
+    v.backgroundColor = [UIColor clearColor];
+    // Official corner shaping is cornerConfiguration (iOS 26+);
+    // fall back to layer radius on older systems.
+    SEL cornerSel = NSSelectorFromString(@"setCornerConfiguration:");
+    Class cornerCls = NSClassFromString(@"UICornerConfiguration");
+    BOOL shaped = NO;
+    Class radiusCls = NSClassFromString(@"UICornerRadius");
+    if (cornerCls && radiusCls && [v respondsToSelector:cornerSel] &&
+        [cornerCls respondsToSelector:NSSelectorFromString(@"configurationWithRadius:")] &&
+        [radiusCls respondsToSelector:NSSelectorFromString(@"fixedRadius:")]) {
+        @try {
+            // [UICornerConfiguration configurationWithRadius:
+            //     [UICornerRadius fixedRadius:radius]]
+            NSMethodSignature *rsig = [radiusCls methodSignatureForSelector:
+                NSSelectorFromString(@"fixedRadius:")];
+            NSInvocation *rinv = [NSInvocation invocationWithMethodSignature:rsig];
+            CGFloat r = radius;
+            [rinv setTarget:radiusCls];
+            [rinv setSelector:NSSelectorFromString(@"fixedRadius:")];
+            [rinv setArgument:&r atIndex:2];
+            [rinv invoke];
+            __unsafe_unretained id cornerRadius = nil;
+            [rinv getReturnValue:&cornerRadius];
+            NSMethodSignature *sig = [cornerCls methodSignatureForSelector:
+                NSSelectorFromString(@"configurationWithRadius:")];
+            NSInvocation *inv = [NSInvocation invocationWithMethodSignature:sig];
+            [inv setTarget:cornerCls];
+            [inv setSelector:NSSelectorFromString(@"configurationWithRadius:")];
+            [inv setArgument:&cornerRadius atIndex:2];
+            [inv invoke];
+            __unsafe_unretained id cfg = nil;
+            [inv getReturnValue:&cfg];
+            if (cfg) {
+                NSMethodSignature *sig2 = [v methodSignatureForSelector:cornerSel];
+                NSInvocation *inv2 = [NSInvocation invocationWithMethodSignature:sig2];
+                [inv2 setTarget:v];
+                [inv2 setSelector:cornerSel];
+                [inv2 setArgument:&cfg atIndex:2];
+                [inv2 invoke];
+                shaped = YES;
+            }
+        } @catch (NSException *e) {
+            shaped = NO;
+        }
+    }
+    if (!shaped) {
+        v.layer.cornerRadius = radius;
+        v.layer.cornerCurve = kCACornerCurveContinuous;
+    }
     v.clipsToBounds = YES;
-    v.layer.shadowColor = [UIColor blackColor].CGColor;
-    v.layer.shadowOpacity = 0.08;
-    v.layer.shadowRadius = 12;
-    v.layer.shadowOffset = CGSizeMake(0, 2);
     return v;
 }
 
