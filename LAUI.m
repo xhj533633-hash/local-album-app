@@ -14,10 +14,24 @@ UIVisualEffectView *LAGlassView(CGFloat radius, BOOL interactive) {
     UIVisualEffect *effect = nil;
     Class glassCls = NSClassFromString(@"UIGlassEffect");
     if (glassCls) {
-        id glass = [[glassCls alloc] init];
-        [glass setValue:@0 forKey:@"style"]; // 0 = regular (text-heavy surfaces)
-        [glass setValue:@(interactive) forKey:@"interactive"];
-        [glass setValue:[UIColor colorWithWhite:1 alpha:0.06] forKey:@"tintColor"];
+        // v2.13: +effectWithStyle: is the ONLY initializer that
+        // resolves the liquid-glass material. A bare -init (the
+        // old code) leaves the material unresolved and the pane
+        // draws as plain blur — the "glass is gone" bug. Style
+        // 0 = regular. No tint: white tint milked the glass.
+        SEL factory = NSSelectorFromString(@"effectWithStyle:");
+        NSMethodSignature *sig =
+            [glassCls methodSignatureForSelector:factory];
+        NSInvocation *inv =
+            [NSInvocation invocationWithMethodSignature:sig];
+        NSInteger style = 0; // UIGlassEffectStyleRegular
+        [inv setTarget:glassCls];
+        [inv setSelector:factory];
+        [inv setArgument:&style atIndex:2];
+        [inv invoke];
+        __unsafe_unretained id glass = nil;
+        [inv getReturnValue:&glass];
+        [glass setValue:@(interactive) forKey:@"isInteractive"];
         effect = glass;
     } else {
         effect = [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemUltraThinMaterial];
@@ -26,6 +40,15 @@ UIVisualEffectView *LAGlassView(CGFloat radius, BOOL interactive) {
     v.layer.cornerRadius = radius;
     v.layer.cornerCurve = kCACornerCurveContinuous;
     v.clipsToBounds = YES;
+    // Specular edge so glass reads over white content too
+    // (dynamic: bright rim in light, softer in dark).
+    v.layer.borderWidth = 0.5;
+    v.layer.borderColor = [UIColor colorWithDynamicProvider:
+        ^UIColor *(UITraitCollection *tc) {
+        return tc.userInterfaceStyle == UIUserInterfaceStyleDark
+            ? [UIColor colorWithWhite:1 alpha:0.22]
+            : [UIColor colorWithWhite:1 alpha:0.55];
+    }].CGColor;
     v.layer.shadowColor = [UIColor blackColor].CGColor;
     v.layer.shadowOpacity = 0.08;
     v.layer.shadowRadius = 12;
