@@ -14,26 +14,59 @@ UIVisualEffectView *LAGlassView(CGFloat radius, BOOL interactive) {
     UIVisualEffect *effect = nil;
     Class glassCls = NSClassFromString(@"UIGlassEffect");
     if (glassCls) {
-        // v2.13: +effectWithStyle: is the ONLY initializer that
-        // resolves the liquid-glass material. A bare -init (the
-        // old code) leaves the material unresolved and the pane
-        // draws as plain blur — the "glass is gone" bug. Style
-        // 0 = regular. No tint: white tint milked the glass.
-        SEL factory = NSSelectorFromString(@"effectWithStyle:");
-        NSMethodSignature *sig =
-            [glassCls methodSignatureForSelector:factory];
-        NSInvocation *inv =
-            [NSInvocation invocationWithMethodSignature:sig];
-        NSInteger style = 0; // UIGlassEffectStyleRegular
-        [inv setTarget:glassCls];
-        [inv setSelector:factory];
-        [inv setArgument:&style atIndex:2];
-        [inv invoke];
-        __unsafe_unretained id glass = nil;
-        [inv getReturnValue:&glass];
-        [glass setValue:@(interactive) forKey:@"isInteractive"];
-        effect = glass;
-    } else {
+        // Official API (Apple docs): UIGlassEffect is created with
+        // the INSTANCE initializer -initWithStyle: (Swift
+        // init(style:)), style 0 = UIGlassEffectStyleRegular.
+        // There is NO +effectWithStyle: class factory — v2.13
+        // invoked that nonexistent selector, got a nil method
+        // signature, and NSInvocation raised on launch (crash).
+        // Reflection is fully guarded; blur is only a last-resort
+        // fallback if anything unexpected throws.
+        @try {
+            SEL initSel = NSSelectorFromString(@"initWithStyle:");
+            id glass = nil;
+            if ([glassCls instancesRespondToSelector:initSel]) {
+                NSMethodSignature *sig =
+                    [glassCls instanceMethodSignatureForSelector:initSel];
+                if (sig && sig.numberOfArguments == 3) {
+                    NSInvocation *inv =
+                        [NSInvocation invocationWithMethodSignature:sig];
+                    NSInteger style = 0; // UIGlassEffectStyleRegular
+                    [inv setTarget:[glassCls alloc]];
+                    [inv setSelector:initSel];
+                    [inv setArgument:&style atIndex:2];
+                    [inv invoke];
+                    __unsafe_unretained id result = nil;
+                    [inv getReturnValue:&result];
+                    glass = result; // +1 from init, ARC retains
+                }
+            }
+            if (!glass) glass = [[glassCls alloc] init];
+            if ([glass isKindOfClass:[UIVisualEffect class]]) {
+                // Property is isInteractive (getter), setter is
+                // setInteractive: — KVC key is @"interactive".
+                // v2.13's @"isInteractive" key also threw.
+                SEL setSel = NSSelectorFromString(@"setInteractive:");
+                if ([glass respondsToSelector:setSel]) {
+                    NSMethodSignature *sig =
+                        [glass methodSignatureForSelector:setSel];
+                    if (sig && sig.numberOfArguments == 3) {
+                        NSInvocation *inv =
+                            [NSInvocation invocationWithMethodSignature:sig];
+                        BOOL flag = interactive;
+                        [inv setTarget:glass];
+                        [inv setSelector:setSel];
+                        [inv setArgument:&flag atIndex:2];
+                        [inv invoke];
+                    }
+                }
+                effect = glass;
+            }
+        } @catch (NSException *e) {
+            effect = nil;
+        }
+    }
+    if (!effect) {
         effect = [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemUltraThinMaterial];
     }
     UIVisualEffectView *v = [[UIVisualEffectView alloc] initWithEffect:effect];
