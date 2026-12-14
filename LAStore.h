@@ -98,6 +98,16 @@ extern NSString * const LAUncategorizedAlbumID; // legacy v1 pseudo-id, migratio
 - (NSURL *)fileURLForItem:(NSDictionary *)item;
 - (NSURL *)thumbURLForItem:(NSDictionary *)item;
 - (nullable UIImage *)thumbnailForItem:(NSDictionary *)item;
+// v1.3 performance floor (handoff doc 4.5.5): grid cells must not
+// decode on the main thread or fall back to the original file.
+// cachedThumbnailForItem: is memory-only; loadThumbnailForItem:
+// decodes the pre-generated thumbnail (or downsamples the original
+// off-thread if the thumb file is missing) and returns a token the
+// caller cancels on cell reuse. Completion runs on the main queue.
+- (nullable UIImage *)cachedThumbnailForItem:(NSDictionary *)item;
+- (NSUUID *)loadThumbnailForItem:(NSDictionary *)item
+                      completion:(void (^)(UIImage * _Nullable image))completion;
+- (void)cancelThumbnailLoad:(NSUUID *)token;
 
 - (void)moveItemIDs:(NSArray<NSString *> *)itemIDs toAlbumID:(NSString *)albumID;
 - (void)setItemIDs:(NSArray<NSString *> *)itemIDs favorite:(BOOL)favorite;

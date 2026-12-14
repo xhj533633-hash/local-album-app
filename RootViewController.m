@@ -18,6 +18,8 @@
 @property (nonatomic, strong) UIImageView *checkBadge;
 @property (nonatomic, strong) UIImageView *playBadge;
 @property (nonatomic, strong) UIView *veilView;
+@property (nonatomic, strong, nullable) NSUUID *thumbToken;
+@property (nonatomic, copy, nullable) NSString *itemID;
 - (void)configureWithItem:(NSDictionary *)item selecting:(BOOL)selecting selected:(BOOL)selected;
 @end
 
@@ -101,7 +103,21 @@
 }
 - (void)configureWithItem:(NSDictionary *)item selecting:(BOOL)selecting selected:(BOOL)selected {
     LAStore *store = [LAStore sharedStore];
-    self.imageView.image = [store thumbnailForItem:item];
+    // 4.5.5: memory cache synchronously, disk decode off-thread,
+    // cancelled on reuse so fast scrolling never decodes stale cells.
+    if (self.thumbToken) [store cancelThumbnailLoad:self.thumbToken];
+    self.itemID = item[@"id"];
+    self.imageView.image = [store cachedThumbnailForItem:item];
+    if (!self.imageView.image) {
+        NSString *itemID = self.itemID;
+        __weak typeof(self) weakSelf = self;
+        self.thumbToken = [store loadThumbnailForItem:item
+                                           completion:^(UIImage *image) {
+            if ([weakSelf.itemID isEqualToString:itemID]) {
+                weakSelf.imageView.image = image;
+            }
+        }];
+    }
     BOOL isVideo = [item[@"kind"] isEqualToString:@"video"];
     self.sizeLabel.text = LAFormatBytes([item[@"fileSize"] longLongValue]);
     self.durationLabel.hidden = !isVideo;
@@ -127,6 +143,11 @@
 }
 - (void)prepareForReuse {
     [super prepareForReuse];
+    if (self.thumbToken) {
+        [[LAStore sharedStore] cancelThumbnailLoad:self.thumbToken];
+        self.thumbToken = nil;
+    }
+    self.itemID = nil;
     self.imageView.image = nil;
     self.imageView.alpha = 1.0;
     self.veilView.hidden = YES;
@@ -243,6 +264,16 @@
 @property (nonatomic, assign) BOOL sidebarOpen;
 @property (nonatomic, assign) CGFloat sidebarProgress; // 0 closed, 1 open
 @property (nonatomic, assign) CGFloat panStartProgress;
+@property (nonatomic, strong) LAViewerTransition *viewerTransition;
+@property (nonatomic, weak, nullable) LAGridCell *hiddenFlyCell;
+// Drag-to-select state (4.5.4)
+@property (nonatomic, strong) UIPanGestureRecognizer *dragSelectPan;
+@property (nonatomic, assign) NSInteger dragAnchor;    // -1 = inactive
+@property (nonatomic, assign) NSInteger dragLastIndex;
+@property (nonatomic, assign) BOOL dragTargetSelected;
+@property (nonatomic, assign) CGPoint dragTouchInView;
+@property (nonatomic, strong, nullable) CADisplayLink *autoScrollLink;
+@property (nonatomic, strong) UISelectionFeedbackGenerator *selectionFeedback;
 @end
 
 @implementation RootViewController
@@ -253,6 +284,9 @@
     self.view.tintColor = LAAccentColor();
     self.scope = @{@"type": @"all"};
     self.selectedIDs = [NSMutableSet set];
+    self.dragAnchor = -1;
+    self.dragLastIndex = -1;
+    self.selectionFeedback = [[UISelectionFeedbackGenerator alloc] init];
     self.expandedFolders = [NSMutableSet set];
     self.collapsedSections = [NSMutableSet set];
     self.unlockMode = LAUnlockLocked;
@@ -562,6 +596,15 @@
     longPress.minimumPressDuration = 0.45;
     [self.collection addGestureRecognizer:longPress];
 
+    // Drag-to-select (4.5.4): in select mode a horizontal-dominant
+    // drag sweeps a range; vertical drags still scroll the grid.
+    // Long-press then drag works too (enters select mode first).
+    self.dragSelectPan = [[UIPanGestureRecognizer alloc]
+        initWithTarget:self action:@selector(dragSelectPanned:)];
+    self.dragSelectPan.delegate = self;
+    self.dragSelectPan.maximumNumberOfTouches = 1;
+    [self.collection addGestureRecognizer:self.dragSelectPan];
+
     self.emptyLabel = [[UILabel alloc] init];
     self.emptyLabel.textAlignment = NSTextAlignmentCenter;
     self.emptyLabel.numberOfLines = 0;
@@ -589,12 +632,109 @@
 }
 
 - (void)longPressed:(UILongPressGestureRecognizer *)press {
-    if (press.state != UIGestureRecognizerStateBegan) return;
-    NSIndexPath *path = [self.collection indexPathForItemAtPoint:
-                         [press locationInView:self.collection]];
+    CGPoint point = [press locationInView:self.collection];
+    self.dragTouchInView = [press locationInView:self.view];
+    if (press.state == UIGestureRecognizerStateBegan) {
+        NSIndexPath *path = [self.collection indexPathForItemAtPoint:point];
+        if (!path) return;
+        if (!self.selecting) [self setSelecting:YES];
+        [self beginDragSelectAtIndex:path.item];
+    } else if (press.state == UIGestureRecognizerStateChanged) {
+        [self updateDragSelectAtPoint:point];
+    } else if (press.state == UIGestureRecognizerStateEnded ||
+               press.state == UIGestureRecognizerStateCancelled) {
+        [self endDragSelect];
+    }
+}
+
+- (void)dragSelectPanned:(UIPanGestureRecognizer *)pan {
+    CGPoint point = [pan locationInView:self.collection];
+    self.dragTouchInView = [pan locationInView:self.view];
+    if (pan.state == UIGestureRecognizerStateBegan) {
+        NSIndexPath *path = [self.collection indexPathForItemAtPoint:point];
+        if (!path) return;
+        [self beginDragSelectAtIndex:path.item];
+    } else if (pan.state == UIGestureRecognizerStateChanged) {
+        [self updateDragSelectAtPoint:point];
+    } else if (pan.state == UIGestureRecognizerStateEnded ||
+               pan.state == UIGestureRecognizerStateCancelled) {
+        [self endDragSelect];
+    }
+}
+
+- (void)beginDragSelectAtIndex:(NSInteger)index {
+    if (index < 0 || index >= (NSInteger)self.items.count) return;
+    self.dragAnchor = index;
+    self.dragLastIndex = index;
+    // Sweeping applies the opposite of the anchor's current state
+    // to the whole range (select run or deselect run).
+    self.dragTargetSelected =
+        ![self.selectedIDs containsObject:self.items[index][@"id"]];
+    [self.selectionFeedback prepare];
+    self.collection.scrollEnabled = NO; // range sweep owns the drag
+    [self applyDragRangeToIndex:index];
+    [self startAutoScrollIfNeeded];
+}
+- (void)updateDragSelectAtPoint:(CGPoint)point {
+    if (self.dragAnchor < 0) return;
+    NSIndexPath *path = [self.collection indexPathForItemAtPoint:point];
     if (!path) return;
-    if (!self.selecting) [self setSelecting:YES];
-    [self toggleSelectionAtIndexPath:path];
+    if (path.item != self.dragLastIndex) {
+        self.dragLastIndex = path.item;
+        [self.selectionFeedback selectionChanged];
+        [self applyDragRangeToIndex:path.item];
+    }
+}
+- (void)applyDragRangeToIndex:(NSInteger)index {
+    NSInteger lo = MIN(self.dragAnchor, index);
+    NSInteger hi = MAX(self.dragAnchor, index);
+    NSMutableArray<NSIndexPath *> *changed = [NSMutableArray array];
+    for (NSInteger i = lo; i <= hi && i < (NSInteger)self.items.count; i++) {
+        NSString *itemID = self.items[i][@"id"];
+        BOOL isSelected = [self.selectedIDs containsObject:itemID];
+        if (isSelected == self.dragTargetSelected) continue;
+        if (self.dragTargetSelected) [self.selectedIDs addObject:itemID];
+        else [self.selectedIDs removeObject:itemID];
+        [changed addObject:[NSIndexPath indexPathForItem:i inSection:0]];
+    }
+    if (changed.count) {
+        [self.collection reloadItemsAtIndexPaths:changed];
+        [self refreshTopBar];
+        [self refreshBottomBar];
+    }
+}
+- (void)endDragSelect {
+    self.collection.scrollEnabled = YES;
+    self.dragAnchor = -1;
+    self.dragLastIndex = -1;
+    [self.autoScrollLink invalidate];
+    self.autoScrollLink = nil;
+}
+// Edge auto-scroll while drag-selecting past the visible rows.
+- (void)startAutoScrollIfNeeded {
+    if (self.autoScrollLink) return;
+    self.autoScrollLink = [CADisplayLink displayLinkWithTarget:self
+                                                       selector:@selector(autoScrollTick)];
+    [self.autoScrollLink addToRunLoop:[NSRunLoop mainRunLoop]
+                              forMode:NSRunLoopCommonModes];
+}
+- (void)autoScrollTick {
+    if (self.dragAnchor < 0) { [self endDragSelect]; return; }
+    CGRect frame = self.collection.frame;
+    CGFloat y = self.dragTouchInView.y;
+    CGFloat delta = 0;
+    if (y < CGRectGetMinY(frame) + 70) delta = -8;
+    else if (y > CGRectGetMaxY(frame) - 70) delta = 8;
+    if (delta == 0) return;
+    CGFloat maxOffset = MAX(0, self.collection.contentSize.height +
+                            self.collection.contentInset.bottom -
+                            self.collection.bounds.size.height);
+    CGFloat offset = MIN(MAX(0, self.collection.contentOffset.y + delta), maxOffset);
+    if (offset == self.collection.contentOffset.y) return;
+    self.collection.contentOffset = CGPointMake(0, offset);
+    CGPoint point = [self.view convertPoint:self.dragTouchInView
+                                     toView:self.collection];
+    [self updateDragSelectAtPoint:point];
 }
 
 - (NSInteger)collectionView:(UICollectionView *)collectionView
@@ -630,7 +770,68 @@
                                            unlockMode:self.unlockMode];
     __weak typeof(self) weakSelf = self;
     viewer.onChange = ^{ [weakSelf reloadAll]; };
+    // Shared-element fly-in/fly-out (4.5.1). On dismiss the grid
+    // first scrolls to wherever the viewer ended up.
+    LAViewerTransition *transition = [[LAViewerTransition alloc] init];
+    transition.rectForItemID = ^CGRect(NSString *itemID) {
+        return [weakSelf gridRectForItemID:itemID];
+    };
+    transition.imageForItemID = ^UIImage *(NSString *itemID) {
+        for (NSDictionary *item in weakSelf.items) {
+            if ([item[@"id"] isEqualToString:itemID]) {
+                return [[LAStore sharedStore] thumbnailForItem:item];
+            }
+        }
+        return nil;
+    };
+    transition.willFlyForItemID = ^(NSString *itemID) {
+        [weakSelf hideGridCellForItemID:itemID];
+    };
+    transition.didFinishForItemID = ^(NSString *itemID) {
+        weakSelf.hiddenFlyCell.alpha = 1.0;
+        weakSelf.hiddenFlyCell = nil;
+    };
+    self.viewerTransition = transition;
+    viewer.transitioningDelegate = transition;
     [self presentViewController:viewer animated:YES completion:nil];
+}
+
+- (NSInteger)gridIndexForItemID:(NSString *)itemID {
+    for (NSInteger i = 0; i < (NSInteger)self.items.count; i++) {
+        if ([self.items[i][@"id"] isEqualToString:itemID]) return i;
+    }
+    return -1;
+}
+- (CGRect)gridRectForItemID:(NSString *)itemID {
+    NSInteger index = [self gridIndexForItemID:itemID];
+    if (index < 0) return CGRectZero;
+    NSIndexPath *path = [NSIndexPath indexPathForItem:index inSection:0];
+    // Scroll only when the target cell is off-screen (viewer paged
+    // away); scrolling a visible cell would make the grid jump
+    // under the fly-in animation.
+    UICollectionViewCell *visible = [self.collection cellForItemAtIndexPath:path];
+    CGRect visibleRect = CGRectMake(0, self.collection.contentOffset.y,
+                                    self.collection.bounds.size.width,
+                                    self.collection.bounds.size.height);
+    if (!visible || !CGRectContainsRect(visibleRect, visible.frame)) {
+        [self.collection scrollToItemAtIndexPath:path
+                                atScrollPosition:UICollectionViewScrollPositionCenteredVertically
+                                        animated:NO];
+        [self.collection layoutIfNeeded];
+    }
+    UICollectionViewCell *cell = [self.collection cellForItemAtIndexPath:path];
+    if (!cell) return CGRectZero;
+    return [cell convertRect:cell.bounds toView:nil]; // window coords
+}
+- (void)hideGridCellForItemID:(NSString *)itemID {
+    NSInteger index = [self gridIndexForItemID:itemID];
+    if (index < 0) return;
+    NSIndexPath *path = [NSIndexPath indexPathForItem:index inSection:0];
+    UICollectionViewCell *cell = [self.collection cellForItemAtIndexPath:path];
+    if ([cell isKindOfClass:[LAGridCell class]]) {
+        self.hiddenFlyCell = (LAGridCell *)cell;
+        self.hiddenFlyCell.alpha = 0; // whole tile incl. badges
+    }
 }
 
 - (void)toggleSelectionAtIndexPath:(NSIndexPath *)indexPath {
@@ -1050,6 +1251,12 @@
 
 - (BOOL)gestureRecognizerShouldBegin:(UIGestureRecognizer *)gesture {
     if (![gesture isKindOfClass:[UIPanGestureRecognizer class]]) return YES;
+    if (gesture == self.dragSelectPan) {
+        if (!self.selecting || self.sidebarProgress > 0) return NO;
+        CGPoint v = [self.dragSelectPan velocityInView:self.view];
+        return fabs(v.x) > fabs(v.y) * 1.3; // vertical = grid scroll
+    }
+    if (self.selecting) return NO; // horizontal drag = drag-select
     if (self.presentedViewController) return NO;
     CGPoint v = [(UIPanGestureRecognizer *)gesture velocityInView:self.view];
     if (fabs(v.x) < fabs(v.y) * 1.4) return NO; // vertical scroll wins

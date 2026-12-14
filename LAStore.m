@@ -516,24 +516,89 @@ static NSDictionary *LAAppGroupDiagnostics(void) {
     if (!name.length) return nil;
     return [self.thumbURL URLByAppendingPathComponent:name];
 }
-- (UIImage *)thumbnailForItem:(NSDictionary *)item {
++ (NSCache *)thumbCache {
     static NSCache *cache;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         cache = [[NSCache alloc] init];
         cache.countLimit = 400;
+        cache.totalCostLimit = 64 * 1024 * 1024; // ~64 MB of decoded thumbs
     });
+    return cache;
+}
++ (NSUInteger)thumbCost:(UIImage *)image {
+    CGFloat scale = image.scale;
+    return (NSUInteger)(image.size.width * scale * image.size.height * scale * 4);
+}
+- (UIImage *)cachedThumbnailForItem:(NSDictionary *)item {
     NSString *key = item[@"id"];
-    UIImage *cached = key ? [cache objectForKey:key] : nil;
+    return key ? [[LAStore thumbCache] objectForKey:key] : nil;
+}
+- (UIImage *)thumbnailForItem:(NSDictionary *)item {
+    UIImage *cached = [self cachedThumbnailForItem:item];
     if (cached) return cached;
-    UIImage *img = nil;
+    // Synchronous path (covers/posters only): read the pre-generated
+    // thumbnail file. Never decode the original here (4.5.5).
     NSURL *url = [self thumbURLForItem:item];
-    if (url) img = [UIImage imageWithContentsOfFile:url.path];
-    if (!img && [item[@"kind"] isEqualToString:@"image"]) {
-        img = [UIImage imageWithContentsOfFile:[self fileURLForItem:item].path];
+    UIImage *img = url ? [UIImage imageWithContentsOfFile:url.path] : nil;
+    if (img && item[@"id"]) {
+        [[LAStore thumbCache] setObject:img forKey:item[@"id"]
+                                   cost:[LAStore thumbCost:img]];
     }
-    if (img && key) [cache setObject:img forKey:key];
     return img;
+}
++ (NSMutableSet<NSUUID *> *)cancelledThumbLoads {
+    static NSMutableSet *set;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ set = [NSMutableSet set]; });
+    return set;
+}
+- (void)cancelThumbnailLoad:(NSUUID *)token {
+    if (!token) return;
+    @synchronized ([LAStore cancelledThumbLoads]) {
+        [[LAStore cancelledThumbLoads] addObject:token];
+    }
+}
+- (NSUUID *)loadThumbnailForItem:(NSDictionary *)item
+                      completion:(void (^)(UIImage * _Nullable))completion {
+    NSUUID *token = [NSUUID UUID];
+    UIImage *cached = [self cachedThumbnailForItem:item];
+    if (cached) {
+        dispatch_async(dispatch_get_main_queue(), ^{ completion(cached); });
+        return token;
+    }
+    NSURL *thumbURL = [self thumbURLForItem:item];
+    BOOL thumbExists = thumbURL &&
+        [[NSFileManager defaultManager] fileExistsAtPath:thumbURL.path];
+    NSURL *srcURL = thumbExists ? thumbURL : [self fileURLForItem:item];
+    NSString *key = item[@"id"];
+    // Downsample off the main thread; prepareThumbnailOfSize never
+    // fully decodes a multi-megapixel original into memory.
+    UIImage *src = [UIImage imageWithContentsOfFile:srcURL.path];
+    if (!src) {
+        dispatch_async(dispatch_get_main_queue(), ^{ completion(nil); });
+        return token;
+    }
+    [src prepareThumbnailOfSize:CGSizeMake(200, 200)
+              completionHandler:^(UIImage *thumb) {
+        BOOL cancelled;
+        @synchronized ([LAStore cancelledThumbLoads]) {
+            cancelled = [[LAStore cancelledThumbLoads] containsObject:token];
+            [[LAStore cancelledThumbLoads] removeObject:token];
+        }
+        if (thumb && key) {
+            [[LAStore thumbCache] setObject:thumb forKey:key
+                                       cost:[LAStore thumbCost:thumb]];
+            // Heal a missing thumb file so later loads stay cheap.
+            if (!thumbExists && thumbURL) {
+                NSData *jpeg = UIImageJPEGRepresentation(thumb, 0.8);
+                [jpeg writeToURL:thumbURL atomically:YES];
+            }
+        }
+        if (cancelled) return;
+        dispatch_async(dispatch_get_main_queue(), ^{ completion(thumb); });
+    }];
+    return token;
 }
 
 #pragma mark - Item operations

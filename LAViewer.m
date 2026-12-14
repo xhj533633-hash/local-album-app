@@ -13,11 +13,16 @@
 @property (nonatomic, strong) AVPlayerLayer *playerLayer;
 @property (nonatomic, strong) UIButton *playButton;
 @property (nonatomic, copy) void (^onTap)(void);
+@property (nonatomic, strong, nullable) NSDictionary *item;
+@property (nonatomic, assign) BOOL active;
+@property (nonatomic, strong, nullable) NSUUID *loadToken;
 - (void)configureWithItem:(NSDictionary *)item;
+- (void)setActive:(BOOL)active; // video: create/release AVPlayer (4.5.5)
 - (void)play;
 - (void)pause;
 - (BOOL)isVideo;
 - (void)togglePlayback;
+- (CGFloat)zoomScale;
 @end
 
 @implementation LAViewerCell
@@ -94,28 +99,71 @@
     }
 }
 
-- (void)configureWithItem:(NSDictionary *)item {
-    [self pause];
+- (CGFloat)zoomScale { return self.scrollView.zoomScale; }
+- (BOOL)isVideo { return [self.item[@"kind"] isEqualToString:@"video"]; }
+
+- (void)releasePlayer {
+    [self.player pause];
     [self.playerLayer removeFromSuperlayer];
     self.player = nil;
     self.playerLayer = nil;
-    [self.scrollView setZoomScale:1.0 animated:NO];
-    LAStore *store = [LAStore sharedStore];
-    BOOL isVideo = [item[@"kind"] isEqualToString:@"video"];
-    self.scrollView.scrollEnabled = !isVideo;
-    if (isVideo) {
-        self.imageView.image = [store thumbnailForItem:item];
-        self.player = [AVPlayer playerWithURL:[store fileURLForItem:item]];
+    if ([self isVideo]) {
+        self.playButton.hidden = NO;
+        [self setPlayIcon:@"play.circle.fill"];
+    }
+}
+- (void)setActive:(BOOL)active {
+    _active = active;
+    if (![self isVideo]) return;
+    if (active && !self.player) {
+        // Only the current page owns an AVPlayer (4.5.5); neighbours
+        // show the poster thumbnail until they become current.
+        LAStore *store = [LAStore sharedStore];
+        self.player = [AVPlayer playerWithURL:[store fileURLForItem:self.item]];
         self.playerLayer = [AVPlayerLayer playerLayerWithPlayer:self.player];
         self.playerLayer.videoGravity = AVLayerVideoGravityResizeAspect;
         self.playerLayer.frame = self.bounds;
-        [self.contentView.layer insertSublayer:self.playerLayer below:self.playButton.layer];
+        [self.contentView.layer insertSublayer:self.playerLayer
+                                         below:self.playButton.layer];
         self.playButton.hidden = NO;
         [self setPlayIcon:@"play.circle.fill"];
+    } else if (!active && self.player) {
+        [self releasePlayer];
+    }
+}
+
+- (void)configureWithItem:(NSDictionary *)item {
+    [self releasePlayer];
+    _active = NO;
+    self.item = item;
+    self.loadToken = [NSUUID UUID];
+    [self.scrollView setZoomScale:1.0 animated:NO];
+    LAStore *store = [LAStore sharedStore];
+    BOOL isVideo = [self isVideo];
+    self.scrollView.scrollEnabled = !isVideo;
+    // Poster/placeholder from the thumbnail first; the full image
+    // decodes asynchronously, downsampled to ~2x screen size for
+    // zoom headroom, so paging never blocks on a huge original.
+    self.imageView.image = [store thumbnailForItem:item];
+    self.playButton.hidden = !isVideo;
+    if (isVideo) {
+        [self setPlayIcon:@"play.circle.fill"];
     } else {
-        self.playButton.hidden = YES;
-        self.imageView.image = [UIImage imageWithContentsOfFile:
-                                [store fileURLForItem:item].path];
+        NSUUID *token = self.loadToken;
+        UIImage *full = [UIImage imageWithContentsOfFile:
+                         [store fileURLForItem:item].path];
+        CGSize screen = [UIScreen mainScreen].bounds.size;
+        CGSize target = CGSizeMake(MIN(screen.width * 2, 2048),
+                                   MIN(screen.height * 2, 2048));
+        __weak typeof(self) weakSelf = self;
+        [full prepareThumbnailOfSize:target
+                   completionHandler:^(UIImage *decoded) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (!decoded) return;
+                if (![weakSelf.loadToken isEqual:token]) return; // reused
+                weakSelf.imageView.image = decoded;
+            });
+        }];
     }
     [self setNeedsLayout];
 }
@@ -127,16 +175,12 @@
     [self.playButton setImage:[UIImage systemImageNamed:symbol withConfiguration:cfg]
                      forState:UIControlStateNormal];
 }
-- (BOOL)isVideo { return self.player != nil; }
 - (void)togglePlayback {
+    if (!self.player) [self setActive:YES];
     if (self.player.rate > 0) [self pause]; else [self play];
 }
 - (void)playTapped {
-    if (self.player.rate > 0) {
-        [self pause];
-    } else {
-        [self play];
-    }
+    [self togglePlayback];
 }
 - (void)play {
     if (!self.player) return;
@@ -156,8 +200,12 @@
 }
 - (void)prepareForReuse {
     [super prepareForReuse];
-    [self pause];
+    self.loadToken = nil; // cancels the pending async decode
+    [self releasePlayer];
+    _active = NO;
+    self.item = nil;
     self.imageView.image = nil;
+    [self.scrollView setZoomScale:1.0 animated:NO];
 }
 
 @end
@@ -258,7 +306,8 @@
 
 #pragma mark - Viewer
 
-@interface LAViewerViewController () <UICollectionViewDataSource, UICollectionViewDelegateFlowLayout>
+@interface LAViewerViewController () <UICollectionViewDataSource, UICollectionViewDelegateFlowLayout,
+                                      UIGestureRecognizerDelegate>
 @property (nonatomic, strong) NSMutableArray<NSDictionary *> *items;
 @property (nonatomic, assign) NSInteger index;
 @property (nonatomic, assign) LAUnlockMode unlockMode;
@@ -272,6 +321,7 @@
 @property (nonatomic, strong) UIButton *favButton;
 @property (nonatomic, assign) BOOL chromeHidden;
 @property (nonatomic, assign) BOOL albumBarVisible;
+@property (nonatomic, strong) UIPanGestureRecognizer *dismissPan;
 @end
 
 @implementation LAViewerViewController
@@ -284,7 +334,9 @@
         _items = [items mutableCopy];
         _index = MAX(0, MIN(startIndex, (NSInteger)items.count - 1));
         _unlockMode = unlockMode;
-        self.modalPresentationStyle = UIModalPresentationFullScreen;
+        // OverFullScreen so the grid shows through while the
+        // swipe-down dismiss fades the black backdrop (4.5.2).
+        self.modalPresentationStyle = UIModalPresentationOverFullScreen;
     }
     return self;
 }
@@ -292,6 +344,40 @@
 - (NSDictionary *)currentItem {
     if (!self.items.count) return nil;
     return self.items[MAX(0, MIN(self.index, (NSInteger)self.items.count - 1))];
+}
+
+- (NSInteger)currentIndex { return self.index; }
+- (NSString *)currentItemID { return self.currentItem[@"id"]; }
+- (LAViewerCell *)currentCell {
+    if (!self.items.count) return nil;
+    NSIndexPath *path = [NSIndexPath indexPathForItem:self.index inSection:0];
+    UICollectionViewCell *cell = [self.collection cellForItemAtIndexPath:path];
+    return [cell isKindOfClass:[LAViewerCell class]] ? (LAViewerCell *)cell : nil;
+}
+- (UIImage *)currentImage {
+    UIImage *img = [self currentCell].imageView.image;
+    if (img) return img;
+    NSDictionary *item = self.currentItem;
+    return item ? [[LAStore sharedStore] thumbnailForItem:item] : nil;
+}
+- (void)setContentHiddenForTransition:(BOOL)hidden {
+    self.collection.alpha = hidden ? 0 : 1;
+    if (hidden) {
+        self.topBar.alpha = 0;
+        self.bottomBar.alpha = 0;
+        self.albumBar.alpha = 0;
+    } else if (!self.chromeHidden) {
+        self.topBar.alpha = 1;
+        self.bottomBar.alpha = 1;
+        if (self.albumBarVisible) self.albumBar.alpha = 1;
+    }
+}
+- (void)fadeChromeForDismiss:(void (^)(void))completion {
+    [UIView animateWithDuration:0.12 animations:^{
+        self.topBar.alpha = 0;
+        self.bottomBar.alpha = 0;
+        self.albumBar.alpha = 0;
+    } completion:^(BOOL done) { if (completion) completion(); }];
 }
 
 - (void)viewDidLoad {
@@ -317,6 +403,90 @@
     [self buildAlbumBar];
     [self buildBottomBar];
     [self refreshChrome];
+
+    // Swipe-down to dismiss (4.5.2). Delegate gates it to 1x zoom
+    // and downward-dominant movement; paging/zoom win otherwise.
+    self.dismissPan = [[UIPanGestureRecognizer alloc]
+        initWithTarget:self action:@selector(dismissPanned:)];
+    self.dismissPan.delegate = self;
+    self.dismissPan.maximumNumberOfTouches = 1;
+    [self.view addGestureRecognizer:self.dismissPan];
+}
+
+#pragma mark Swipe-down dismiss (4.5.2)
+
+- (BOOL)gestureRecognizerShouldBegin:(UIGestureRecognizer *)gesture {
+    if (gesture != self.dismissPan) return YES;
+    LAViewerCell *cell = [self currentCell];
+    if (cell && cell.zoomScale > 1.01) return NO; // zoomed: pan the image
+    CGPoint v = [self.dismissPan velocityInView:self.view];
+    return v.y > 0 && fabs(v.y) > fabs(v.x) * 1.3;
+}
+
+- (void)dismissPanned:(UIPanGestureRecognizer *)pan {
+    CGPoint t = [pan translationInView:self.view];
+    CGFloat dy = MAX(0, t.y);
+    CGFloat progress = MIN(dy / 140.0, 1.0);
+    if (pan.state == UIGestureRecognizerStateChanged) {
+        CGFloat scale = 1.0 - 0.25 * progress; // floor 0.75
+        CGAffineTransform transform =
+            CGAffineTransformScale(CGAffineTransformMakeTranslation(t.x * 0.4, dy),
+                                   scale, scale);
+        self.collection.transform = transform;
+        self.view.backgroundColor =
+            [UIColor colorWithWhite:0 alpha:1.0 - 0.75 * progress];
+        CGFloat chrome = (self.chromeHidden ? 0 : 1.0) * (1.0 - progress);
+        self.topBar.alpha = chrome;
+        self.bottomBar.alpha = chrome;
+        self.albumBar.alpha = self.albumBarVisible ? chrome : 0;
+    } else if (pan.state == UIGestureRecognizerStateEnded ||
+               pan.state == UIGestureRecognizerStateCancelled) {
+        CGFloat vy = [pan velocityInView:self.view].y;
+        BOOL finish = pan.state == UIGestureRecognizerStateEnded &&
+                      (dy > 110 || vy > 650);
+        if (finish) {
+            // Hand the dragged frame to the fly-back animation.
+            self.dismissStartRect = [self draggedImageRectWithTranslation:t
+                                                                 progress:progress];
+            self.dismissBackdropAlpha = 1.0 - 0.75 * progress;
+            [self pauseAllCells];
+            [self dismissViewControllerAnimated:YES completion:nil];
+        } else {
+            [UIView animateWithDuration:0.32 delay:0
+                 usingSpringWithDamping:0.86 initialSpringVelocity:0
+                                options:UIViewAnimationOptionAllowUserInteraction
+                             animations:^{
+                self.collection.transform = CGAffineTransformIdentity;
+                self.view.backgroundColor = [UIColor blackColor];
+                CGFloat chrome = self.chromeHidden ? 0 : 1.0;
+                self.topBar.alpha = chrome;
+                self.bottomBar.alpha = chrome;
+                self.albumBar.alpha = self.albumBarVisible ? chrome : 0;
+            } completion:nil];
+        }
+    }
+}
+
+// Aspect-fit image rect after the drag transform, in window coords.
+- (CGRect)draggedImageRectWithTranslation:(CGPoint)t progress:(CGFloat)progress {
+    UIImage *img = [self currentImage];
+    CGRect bounds = self.view.bounds;
+    if (!img || img.size.width <= 0 || img.size.height <= 0) return CGRectZero;
+    CGFloat scale = MIN(bounds.size.width / img.size.width,
+                        bounds.size.height / img.size.height);
+    CGSize size = CGSizeMake(img.size.width * scale, img.size.height * scale);
+    CGRect fit = CGRectMake((bounds.size.width - size.width) / 2,
+                            (bounds.size.height - size.height) / 2,
+                            size.width, size.height);
+    CGFloat dragScale = 1.0 - 0.25 * progress;
+    CGPoint collCenter = CGPointMake(CGRectGetMidX(bounds), CGRectGetMidY(bounds));
+    CGPoint center = CGPointMake(
+        collCenter.x + (CGRectGetMidX(fit) - collCenter.x) * dragScale + t.x * 0.4,
+        collCenter.y + (CGRectGetMidY(fit) - collCenter.y) * dragScale + MAX(0, t.y));
+    CGRect rect = CGRectMake(center.x - size.width * dragScale / 2,
+                             center.y - size.height * dragScale / 2,
+                             size.width * dragScale, size.height * dragScale);
+    return [self.view convertRect:rect toView:nil];
 }
 
 - (void)viewDidLayoutSubviews {
@@ -342,11 +512,16 @@
 
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
+    self.collection.transform = CGAffineTransformIdentity;
+    self.view.backgroundColor = [UIColor blackColor];
+    self.dismissStartRect = CGRectZero;
+    self.dismissBackdropAlpha = 0;
     [self.collection reloadData];
     [self.collection layoutIfNeeded];
     [self.collection setContentOffset:
         CGPointMake(self.index * self.view.bounds.size.width, 0) animated:NO];
     [self refreshChrome];
+    [self activateCurrentCell];
 }
 
 #pragma mark Chrome
@@ -567,6 +742,8 @@
 
 - (void)closeTapped {
     [self pauseAllCells];
+    self.dismissStartRect = CGRectZero;
+    self.dismissBackdropAlpha = 0;
     [self dismissViewControllerAnimated:YES completion:nil];
 }
 - (void)favTapped {
@@ -695,6 +872,9 @@
     [cell configureWithItem:self.items[indexPath.item]];
     __weak typeof(self) weakSelf = self;
     __weak LAViewerCell *weakCell = cell;
+    // Video tap = play/pause and keep HUD up; photo tap toggles
+    // HUD (4.5.3). Single tap already waits for double-tap to fail,
+    // so the HUD never flickers on a zoom double-tap.
     cell.onTap = ^{
         if ([weakCell isVideo]) {
             [weakCell togglePlayback];
@@ -703,6 +883,7 @@
             [weakSelf setChromeHidden:!weakSelf.chromeHidden];
         }
     };
+    if (indexPath.item == self.index) [cell setActive:YES];
     return cell;
 }
 - (void)scrollViewDidEndDecelerating:(UIScrollView *)scrollView {
@@ -718,14 +899,185 @@
     page = MAX(0, MIN(page, (NSInteger)self.items.count - 1));
     if (page != self.index) {
         self.index = page;
-        [self pauseAllCells];
         [self refreshChrome];
+    }
+    [self activateCurrentCell];
+}
+- (void)activateCurrentCell {
+    for (UICollectionViewCell *cell in self.collection.visibleCells) {
+        if (![cell isKindOfClass:[LAViewerCell class]]) continue;
+        NSIndexPath *path = [self.collection indexPathForCell:cell];
+        [(LAViewerCell *)cell setActive:(path && path.item == self.index)];
     }
 }
 - (void)pauseAllCells {
     for (UICollectionViewCell *cell in self.collection.visibleCells) {
-        if ([cell isKindOfClass:[LAViewerCell class]]) [(LAViewerCell *)cell pause];
+        if ([cell isKindOfClass:[LAViewerCell class]]) {
+            [(LAViewerCell *)cell pause];
+            [(LAViewerCell *)cell setActive:NO]; // release AVPlayer
+        }
     }
 }
 
+@end
+
+#pragma mark - Shared-element transition (4.5.1)
+
+static CGRect LAAspectFitRect(CGSize imageSize, CGRect bounds) {
+    if (imageSize.width <= 0 || imageSize.height <= 0) return bounds;
+    CGFloat scale = MIN(bounds.size.width / imageSize.width,
+                        bounds.size.height / imageSize.height);
+    CGSize size = CGSizeMake(imageSize.width * scale, imageSize.height * scale);
+    return CGRectMake(CGRectGetMidX(bounds) - size.width / 2,
+                      CGRectGetMidY(bounds) - size.height / 2,
+                      size.width, size.height);
+}
+
+@interface LAViewerAnimator : NSObject <UIViewControllerAnimatedTransitioning>
+@property (nonatomic, assign) BOOL presenting;
+@property (nonatomic, weak) LAViewerTransition *owner;
+@end
+
+@implementation LAViewerAnimator
+
+- (NSTimeInterval)transitionDuration:(id<UIViewControllerContextTransitioning>)ctx {
+    if (UIAccessibilityIsReduceMotionEnabled()) return 0.25;
+    if (self.presenting) return 0.28;
+    LAViewerViewController *viewer =
+        (LAViewerViewController *)[ctx viewControllerForKey:UITransitionContextFromViewControllerKey];
+    // Button close fades the HUD first (0.12s); swipe-down already did.
+    return CGRectIsEmpty(viewer.dismissStartRect) ? 0.40 : 0.25;
+}
+
+- (void)animateTransition:(id<UIViewControllerContextTransitioning>)ctx {
+    UIView *container = [ctx containerView];
+    UIViewController *fromVC = [ctx viewControllerForKey:UITransitionContextFromViewControllerKey];
+    UIViewController *toVC = [ctx viewControllerForKey:UITransitionContextToViewControllerKey];
+    LAViewerViewController *viewer = (LAViewerViewController *)
+        (self.presenting ? toVC : fromVC);
+    NSString *itemID = viewer.currentItemID;
+    CGRect cellRect = (itemID && self.owner.rectForItemID)
+        ? self.owner.rectForItemID(itemID) : CGRectZero;
+    UIImage *image = viewer.currentImage;
+    if (!image && itemID && self.owner.imageForItemID) {
+        image = self.owner.imageForItemID(itemID);
+    }
+    BOOL reduceMotion = UIAccessibilityIsReduceMotionEnabled();
+    if (reduceMotion || CGRectIsEmpty(cellRect) || !image) {
+        [self crossfade:ctx container:container from:fromVC to:toVC];
+        return;
+    }
+    // Cell rect arrives in window coords; container is full-window.
+    CGRect cellInContainer = [container convertRect:cellRect fromView:nil];
+    CGRect fitRect = LAAspectFitRect(image.size, container.bounds);
+
+    UIView *backdrop = [[UIView alloc] initWithFrame:container.bounds];
+    backdrop.backgroundColor = [UIColor blackColor];
+    UIImageView *flyer = [[UIImageView alloc] initWithImage:image];
+    flyer.contentMode = UIViewContentModeScaleAspectFill;
+    flyer.clipsToBounds = YES;
+
+    if (self.presenting) {
+        toVC.view.frame = [ctx finalFrameForViewController:toVC];
+        [container addSubview:toVC.view];
+        [viewer setContentHiddenForTransition:YES];
+        backdrop.alpha = 0;
+        [container addSubview:backdrop];
+        flyer.frame = cellInContainer;
+        [container addSubview:flyer];
+        if (itemID && self.owner.willFlyForItemID) self.owner.willFlyForItemID(itemID);
+        [UIView animateWithDuration:0.28 delay:0
+             usingSpringWithDamping:0.88 initialSpringVelocity:0.3
+                            options:UIViewAnimationOptionAllowUserInteraction
+                         animations:^{
+            flyer.frame = fitRect;
+            backdrop.alpha = 1;
+        } completion:^(BOOL done) {
+            [flyer removeFromSuperview];
+            [backdrop removeFromSuperview];
+            [viewer setContentHiddenForTransition:NO];
+            if (itemID && self.owner.didFinishForItemID) {
+                self.owner.didFinishForItemID(itemID);
+            }
+            [ctx completeTransition:![ctx transitionWasCancelled]];
+        }];
+    } else {
+        BOOL fromPan = !CGRectIsEmpty(viewer.dismissStartRect);
+        CGRect startRect = fromPan
+            ? [container convertRect:viewer.dismissStartRect fromView:nil]
+            : fitRect;
+        [container insertSubview:toVC.view belowSubview:fromVC.view];
+        toVC.view.frame = [ctx finalFrameForViewController:toVC];
+        backdrop.alpha = viewer.dismissBackdropAlpha > 0
+            ? viewer.dismissBackdropAlpha : 1;
+        [container addSubview:backdrop];
+        flyer.frame = startRect;
+        [container addSubview:flyer];
+        if (itemID && self.owner.willFlyForItemID) self.owner.willFlyForItemID(itemID);
+        void (^flyBack)(void) = ^{
+            fromVC.view.alpha = 0;
+            [UIView animateWithDuration:fromPan ? 0.25 : 0.28 delay:0
+                 usingSpringWithDamping:0.88 initialSpringVelocity:0.3
+                                options:UIViewAnimationOptionAllowUserInteraction
+                             animations:^{
+                flyer.frame = cellInContainer;
+                backdrop.alpha = 0;
+            } completion:^(BOOL done) {
+                [flyer removeFromSuperview];
+                [backdrop removeFromSuperview];
+                fromVC.view.alpha = 1;
+                if (itemID && self.owner.didFinishForItemID) {
+                    self.owner.didFinishForItemID(itemID);
+                }
+                [ctx completeTransition:![ctx transitionWasCancelled]];
+            }];
+        };
+        if (fromPan) flyBack();
+        else [viewer fadeChromeForDismiss:flyBack];
+    }
+}
+
+- (void)crossfade:(id<UIViewControllerContextTransitioning>)ctx
+        container:(UIView *)container
+             from:(UIViewController *)fromVC
+               to:(UIViewController *)toVC {
+    if (self.presenting) {
+        toVC.view.frame = [ctx finalFrameForViewController:toVC];
+        toVC.view.alpha = 0;
+        [container addSubview:toVC.view];
+        [UIView animateWithDuration:0.25 animations:^{
+            toVC.view.alpha = 1;
+        } completion:^(BOOL done) {
+            [ctx completeTransition:![ctx transitionWasCancelled]];
+        }];
+    } else {
+        [container insertSubview:toVC.view belowSubview:fromVC.view];
+        toVC.view.frame = [ctx finalFrameForViewController:toVC];
+        [UIView animateWithDuration:0.25 animations:^{
+            fromVC.view.alpha = 0;
+        } completion:^(BOOL done) {
+            fromVC.view.alpha = 1;
+            [ctx completeTransition:![ctx transitionWasCancelled]];
+        }];
+    }
+}
+@end
+
+@implementation LAViewerTransition
+- (id<UIViewControllerAnimatedTransitioning>)
+    animationControllerForPresentedController:(UIViewController *)presented
+                         presentingController:(UIViewController *)presenting
+                             sourceController:(UIViewController *)source {
+    LAViewerAnimator *animator = [[LAViewerAnimator alloc] init];
+    animator.presenting = YES;
+    animator.owner = self;
+    return animator;
+}
+- (id<UIViewControllerAnimatedTransitioning>)
+    animationControllerForDismissedController:(UIViewController *)dismissed {
+    LAViewerAnimator *animator = [[LAViewerAnimator alloc] init];
+    animator.presenting = NO;
+    animator.owner = self;
+    return animator;
+}
 @end

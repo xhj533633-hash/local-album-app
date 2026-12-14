@@ -3,14 +3,36 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
-// Full-screen viewer: paging, pinch zoom, double-tap reset, video
-// playback, Album Bar (tap an album chip to move the current item),
-// info panel, favorite, delete, share, save back to system Photos.
+// Full-screen viewer: paging, pinch zoom, double-tap zoom-to-point,
+// single-tap HUD toggle, swipe-down to dismiss, video playback,
+// Album Bar (tap an album chip to move the current item), info
+// panel, favorite, delete, share, save back to system Photos.
 @interface LAViewerViewController : UIViewController
 - (instancetype)initWithItems:(NSArray<NSDictionary *> *)items
                    startIndex:(NSInteger)startIndex
                    unlockMode:(LAUnlockMode)unlockMode;
 @property (nonatomic, copy, nullable) void (^onChange)(void);
+// Transition support (handoff doc 4.5.1/4.5.2).
+@property (nonatomic, readonly) NSInteger currentIndex;
+@property (nonatomic, readonly, nullable) NSString *currentItemID;
+@property (nonatomic, readonly, nullable) UIImage *currentImage;
+// Set by the swipe-down gesture before dismissing so the fly-back
+// animation starts from the dragged frame / faded backdrop.
+@property (nonatomic, assign) CGRect dismissStartRect;   // window coords, zero = aspect-fit
+@property (nonatomic, assign) CGFloat dismissBackdropAlpha; // 0 = opaque
+- (void)setContentHiddenForTransition:(BOOL)hidden;
+- (void)fadeChromeForDismiss:(void (^)(void))completion;
+@end
+
+// Shared-element fly-in/fly-out between the grid and the viewer
+// (4.5.1). The grid supplies the cell rect (scrolling to the item
+// first on dismiss) and the thumbnail to fly; Reduce Motion falls
+// back to a crossfade.
+@interface LAViewerTransition : NSObject <UIViewControllerTransitioningDelegate>
+@property (nonatomic, copy, nullable) CGRect (^rectForItemID)(NSString *itemID);
+@property (nonatomic, copy, nullable) UIImage * _Nullable (^imageForItemID)(NSString *itemID);
+@property (nonatomic, copy, nullable) void (^willFlyForItemID)(NSString *itemID);
+@property (nonatomic, copy, nullable) void (^didFinishForItemID)(NSString *itemID);
 @end
 
 NS_ASSUME_NONNULL_END
