@@ -53,6 +53,26 @@ UIView *LAFillView(CGFloat radius) {
 // press state): quick spring micro-shrink + dim while highlighted,
 // spring back on release — the system glass-button feel.
 @implementation LAFeedbackButton
+- (BOOL)pointInside:(CGPoint)point withEvent:(UIEvent *)event {
+    if (self.hitSlop > 0)
+        return CGRectContainsPoint(CGRectInset(self.bounds, -self.hitSlop,
+                                               -self.hitSlop), point);
+    return [super pointInside:point withEvent:event];
+}
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    if (self.showsMenuAsPrimaryAction) {
+        // Menu source rect = button bounds: keep it the visible
+        // circle (round corners, no background platter) so the
+        // morph grows from the circle and leaves no square ring.
+        self.layer.cornerRadius = MIN(self.bounds.size.width,
+                                      self.bounds.size.height) / 2;
+        self.layer.cornerCurve = kCACornerCurveContinuous;
+        self.clipsToBounds = YES;
+        self.backgroundColor = [UIColor clearColor];
+        if (@available(iOS 15.0, *)) self.configuration = nil;
+    }
+}
 - (void)setHighlighted:(BOOL)highlighted {
     [super setHighlighted:highlighted];
     if (!self.enabled) return;
@@ -63,7 +83,11 @@ UIView *LAFillView(CGFloat radius) {
     // Alpha-only feedback for these.
     if (self.showsMenuAsPrimaryAction) {
         self.alpha = highlighted ? 0.6 : 1.0;
-        if (!highlighted) self.transform = CGAffineTransformIdentity;
+        if (!highlighted) {
+            self.transform = CGAffineTransformIdentity;
+            self.selected = NO;
+            self.backgroundColor = [UIColor clearColor];
+        }
         return;
     }
     if (UIAccessibilityIsReduceMotionEnabled()) {

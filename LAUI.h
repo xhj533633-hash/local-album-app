@@ -19,6 +19,11 @@ UIView *LAFillView(CGFloat radius);
 UIImage * _Nullable LASymbolImage(NSString *symbol, CGFloat pointSize);
 // UIButton with official press feedback (spring micro-shrink).
 @interface LAFeedbackButton : UIButton
+// Extra hit area (pt per side) WITHOUT growing the frame:
+// menu anchors must keep frame == visible circle or the system
+// menu morph uses the oversized square bounds as its source
+// rect and leaves a square ring after dismissal (v2.2).
+@property (nonatomic) CGFloat hitSlop;
 @end
 UIButton *LAIconButton(NSString *symbol, UIColor *tint);
 UIButton *LAIconButtonSized(NSString *symbol, UIColor *tint, CGFloat pointSize);

@@ -772,6 +772,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 @property (nonatomic, assign) LAUnlockMode unlockMode;
 @property (nonatomic, strong) NSMutableSet<NSString *> *expandedFolders;
 @property (nonatomic, strong) NSMutableSet<NSString *> *collapsedSections;
+@property (nonatomic, assign) NSTimeInterval lastCollapseToggle;
 
 @property (nonatomic, strong) UIVisualEffectView *sidebarButtonGlass;
 @property (nonatomic, strong) UIImageView *titleIcon;
@@ -974,7 +975,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     UIVisualEffectView *glass = LAGlassView(24, YES);
     UIButton *b = LAIconButton(symbol, [UIColor labelColor]);
     LAIconButtonSetLabel(b, label);
-    b.frame = CGRectMake(2, 2, 44, 44);
+    b.frame = CGRectMake(0, 0, 48, 48); // == glass circle: menu morph source
     b.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     if (action) [b addTarget:self action:action forControlEvents:UIControlEventTouchUpInside];
     [glass.contentView addSubview:b];
@@ -2400,6 +2401,9 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     self.sidebarTable.dataSource = self;
     self.sidebarTable.delegate = self;
     self.sidebarTable.rowHeight = 44;
+    self.sidebarTable.estimatedRowHeight = 44;
+    self.sidebarTable.estimatedSectionHeaderHeight = 44;
+    self.sidebarTable.sectionHeaderHeight = 44;
     // 5.3B: list background fully transparent so the glass and
     // the grid behind it show through (cells/headers clear too).
     self.sidebarTable.backgroundColor = [UIColor clearColor];
@@ -2430,6 +2434,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     LAIconButtonSetLabel(more, @"更多");
     more.tag = 37;
     more.showsMenuAsPrimaryAction = YES;
+    ((LAFeedbackButton *)more).hitSlop = 4;
     __weak typeof(self) weakSelf = self;
     more.menu = [UIMenu menuWithChildren:@[
         [UIAction actionWithTitle:@"新建相册" image:LASymbolImage(@"folder.badge.plus", 18)
@@ -2499,7 +2504,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     gearFill.frame = CGRectMake(16, b.size.height - 60, 44, 44);
     UIView *capsule = [panel viewWithTag:44];
     capsule.frame = CGRectMake(b.size.width - 16 - 104, b.size.height - 60, 104, 44);
-    [capsule viewWithTag:37].frame = CGRectMake(4, 0, 44, 44);
+    [capsule viewWithTag:37].frame = CGRectMake(6, 2, 40, 40); // circular menu source
     [capsule viewWithTag:34].frame = CGRectMake(56, 0, 44, 44);
 }
 
@@ -2710,10 +2715,21 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 
     CGFloat w = tableView.bounds.size.width;
     BOOL collapsed = [self.collapsedSections containsObject:sec[@"key"]];
+    // Whole title row left of the … button toggles collapse
+    // (v2.2: chevron-only was too small a target). Added first
+    // so …/lock/chevron stay on top and independent.
+    BOOL isPrivate = [sec[@"key"] isEqualToString:@"private"];
+    UIButton *rowTap = [[UIButton alloc] initWithFrame:
+        CGRectMake(0, 0, w - (isPrivate ? 132 : 95), 44)];
+    rowTap.tag = section;
+    rowTap.accessibilityLabel = collapsed ? @"展开分区" : @"折叠分区";
+    [rowTap addTarget:self action:@selector(sectionCollapseTapped:)
+     forControlEvents:UIControlEventTouchUpInside];
+    [header addSubview:rowTap];
     UIButton *chev = LAIconButtonSized(collapsed ? @"chevron.right" : @"chevron.down",
                                   [UIColor secondaryLabelColor], 11);
     LAIconButtonSetLabel(chev, collapsed ? @"展开" : @"折叠");
-    chev.tag = section;
+    chev.tag = 1000 + section;
     chev.frame = CGRectMake(w - 48, 2, 44, 44);
     [chev addTarget:self action:@selector(sectionCollapseTapped:)
    forControlEvents:UIControlEventTouchUpInside];
@@ -2730,7 +2746,11 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     // into a square overflowing card (v2.1 recording).
     UIButton *dots = LAIconButtonSized(@"ellipsis", [UIColor labelColor], 11);
     LAIconButtonSetLabel(dots, @"分区菜单");
-    dots.frame = CGRectMake(w - 95, 0, 44, 44);
+    // Frame == the 22pt glass circle (hit area via hitSlop):
+    // a 44pt transparent frame made the system menu morph from
+    // an oversized square and left a square ring (v2.2).
+    dots.frame = CGRectMake(w - 84, 11, 22, 22);
+    ((LAFeedbackButton *)dots).hitSlop = 11;
     dots.showsMenuAsPrimaryAction = YES;
     dots.menu = [self menuForSectionKey:sec[@"key"]];
     [header addSubview:dots];
@@ -2748,15 +2768,43 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     return header;
 }
 - (void)sectionCollapseTapped:(UIButton *)sender {
-    NSDictionary *sec = self.sidebarSections[sender.tag];
-    if ([self.collapsedSections containsObject:sec[@"key"]])
-        [self.collapsedSections removeObject:sec[@"key"]];
+    NSInteger section = sender.tag >= 1000 ? sender.tag - 1000 : sender.tag;
+    if (section < 0 || section >= (NSInteger)self.sidebarSections.count) return;
+    NSDictionary *sec = self.sidebarSections[section];
+    BOOL collapsing = ![self.collapsedSections containsObject:sec[@"key"]];
+    NSUInteger rowCount = [sec[@"rows"] count];
+    NSMutableArray<NSIndexPath *> *paths = [NSMutableArray array];
+    for (NSUInteger i = 0; i < rowCount; i++)
+        [paths addObject:[NSIndexPath indexPathForRow:i inSection:section]];
+    if (collapsing) [self.collapsedSections addObject:sec[@"key"]];
+    else [self.collapsedSections removeObject:sec[@"key"]];
+    // Chevron flips immediately, not after the row animation.
+    UIView *header = sender.superview;
+    UIButton *chev = (UIButton *)[header viewWithTag:1000 + section];
+    [chev setImage:LASymbolImage(collapsing ? @"chevron.right"
+                                            : @"chevron.down", 11)
+          forState:UIControlStateNormal];
+    // Incremental insert/delete only (no reloadSections full
+    // re-layout over the glass panel). Rapid repeat taps skip
+    // animation instead of queueing behind the running one, so
+    // continuous toggling stays under the finger (v2.2).
+    NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
+    BOOL rapid = (now - self.lastCollapseToggle) < 0.38;
+    self.lastCollapseToggle = now;
+    void (^apply)(void) = ^{
+        [self.sidebarTable beginUpdates];
+        if (collapsing)
+            [self.sidebarTable deleteRowsAtIndexPaths:paths
+                withRowAnimation:UITableViewRowAnimationAutomatic];
+        else
+            [self.sidebarTable insertRowsAtIndexPaths:paths
+                withRowAnimation:UITableViewRowAnimationAutomatic];
+        [self.sidebarTable endUpdates];
+    };
+    if (rapid || UIAccessibilityIsReduceMotionEnabled())
+        [UIView performWithoutAnimation:apply];
     else
-        [self.collapsedSections addObject:sec[@"key"]];
-    [self.sidebarTable reloadSections:[NSIndexSet indexSetWithIndex:sender.tag]
-                      withRowAnimation:UIAccessibilityIsReduceMotionEnabled()
-                          ? UITableViewRowAnimationFade
-                          : UITableViewRowAnimationAutomatic];
+        apply();
 }
 - (UIMenu *)menuForSectionKey:(NSString *)key {
     __weak typeof(self) weakSelf = self;
