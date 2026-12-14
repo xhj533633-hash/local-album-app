@@ -589,10 +589,10 @@
     self.albumBar.alpha = (!hidden && !self.chromeHidden && self.albumBarVisible) ? 1 : 0;
 }
 - (void)fadeChromeForDismiss:(void (^)(void))completion {
-    [UIView animateWithDuration:0.12 animations:^{
+    LAAnimateSpring(0.2, 0.92, 0, ^{
         for (UIView *v in [self chromeViews]) v.alpha = 0;
         self.albumBar.alpha = 0;
-    } completion:^(BOOL done) { if (completion) completion(); }];
+    }, ^(BOOL done) { if (completion) completion(); });
 }
 
 - (void)viewDidLoad {
@@ -675,17 +675,14 @@
             [self pauseAllCells];
             [self dismissViewControllerAnimated:YES completion:nil];
         } else {
-            [UIView animateWithDuration:0.28 delay:0
-                 usingSpringWithDamping:0.85 initialSpringVelocity:0.35
-                                options:UIViewAnimationOptionAllowUserInteraction
-                             animations:^{
+            LAAnimateSpring(0.4, 0.86, 0.35, ^{
                 self.collection.transform = CGAffineTransformIdentity;
                 self.collection.layer.cornerRadius = 0;
                 self.view.backgroundColor = [self backdropColor];
                 CGFloat chrome = self.chromeHidden ? 0 : 1.0;
                 for (UIView *v in [self chromeViews]) v.alpha = chrome;
                 self.albumBar.alpha = (self.albumBarVisible && !self.chromeHidden) ? chrome : 0;
-            } completion:nil];
+            }, nil);
         }
     }
 }
@@ -886,7 +883,7 @@
     // shows duration, GIF shows GIF), right 添加到⌄ capsule opening
     // the album bar. Both liquid glass.
     self.videoBadge = LAGlassView(16, YES);
-    self.liveBadgeButton = [UIButton buttonWithType:UIButtonTypeSystem];
+    self.liveBadgeButton = [[LAFeedbackButton alloc] initWithFrame:CGRectZero];
     self.liveBadgeButton.titleLabel.font =
         [UIFont systemFontOfSize:13 weight:UIFontWeightSemibold];
     [self.liveBadgeButton setTitleColor:[UIColor labelColor]
@@ -898,7 +895,7 @@
     [self.view addSubview:self.videoBadge];
 
     self.albumBadge = LAGlassView(16, YES);
-    self.albumBadgeButton = [UIButton buttonWithType:UIButtonTypeSystem];
+    self.albumBadgeButton = [[LAFeedbackButton alloc] initWithFrame:CGRectZero];
     self.albumBadgeButton.titleLabel.font =
         [UIFont systemFontOfSize:14 weight:UIFontWeightMedium];
     [self.albumBadgeButton setTitle:@"添加到⌄" forState:UIControlStateNormal];
@@ -1105,11 +1102,7 @@
     } else {
         // Animate the current-item emphasis (scale/alpha) instead
         // of hard-cutting it; scroll-to-centre below is animated.
-        [UIView animateWithDuration:0.25 delay:0
-             usingSpringWithDamping:0.86 initialSpringVelocity:0.2
-                            options:UIViewAnimationOptionAllowUserInteraction |
-                                    UIViewAnimationOptionBeginFromCurrentState
-                         animations:^{
+        LAAnimateSpring(0.32, 0.86, 0.2, ^{
             for (UICollectionViewCell *cell in self.filmStrip.visibleCells) {
                 NSIndexPath *path = [self.filmStrip indexPathForCell:cell];
                 if (path && [cell isKindOfClass:[LAFilmCell class]]) {
@@ -1117,7 +1110,7 @@
                                                   current:path.item == self.index];
                 }
             }
-        } completion:nil];
+        }, nil);
     }
     if (self.items.count && self.filmStrip.bounds.size.width > 0) {
         [self.filmStrip scrollToItemAtIndexPath:
@@ -1134,10 +1127,7 @@
     // Alpha + 6pt drift (top up, bottom down), never a hard cut.
     NSArray<UIView *> *topViews = @[self.topBar, self.videoBadge, self.albumBadge];
     NSArray<UIView *> *bottomViews = @[self.bottomBar, self.filmStrip, self.albumBar];
-    [UIView animateWithDuration:0.2 delay:0
-                        options:UIViewAnimationOptionCurveEaseInOut |
-                                UIViewAnimationOptionAllowUserInteraction
-                     animations:^{
+    LAAnimateSpring(0.34, 0.9, 0, ^{
         self.view.backgroundColor = [self backdropColor];
         for (UIView *v in topViews) {
             v.alpha = hidden ? 0 : 1;
@@ -1151,12 +1141,12 @@
         self.bottomBar.alpha = hidden ? 0 : 1;
         self.filmStrip.alpha = hidden ? 0 : 1;
         self.albumBar.alpha = (!hidden && self.albumBarVisible) ? 1 : 0;
-    } completion:^(BOOL done) {
+    }, ^(BOOL done) {
         NSDictionary *cur = self.currentItem;
         self.videoBadge.hidden = hidden ||
             !([cur[@"kind"] isEqualToString:@"video"] ||
               [LAStore isLiveItem:cur] || [LAStore isGIFItem:cur]);
-    }];
+    });
 }
 - (UIStatusBarStyle)preferredStatusBarStyle {
     return self.chromeHidden ? UIStatusBarStyleLightContent
@@ -1171,11 +1161,19 @@
         self.albumBar.hidden = NO;
         [self rebuildAlbumBar];
     }
-    [UIView animateWithDuration:0.25 animations:^{
+    if (self.albumBarVisible) {
+        self.albumBar.alpha = 0;
+        self.albumBar.transform = CGAffineTransformMakeTranslation(0, 10);
+    }
+    LAAnimateSpring(0.36, 0.88, 0.2, ^{
         self.albumBar.alpha = self.albumBarVisible ? 1 : 0;
-    } completion:^(BOOL done) {
+        self.albumBar.transform = self.albumBarVisible
+            ? CGAffineTransformIdentity
+            : CGAffineTransformMakeTranslation(0, 10);
+    }, ^(BOOL done) {
         if (!self.albumBarVisible) self.albumBar.hidden = YES;
-    }];
+        self.albumBar.transform = CGAffineTransformIdentity;
+    });
 }
 
 - (void)rebuildAlbumBar {
@@ -1202,7 +1200,7 @@
     NSString *currentAlbumID = self.currentItem[@"albumId"];
     CGFloat x = 8;
     for (NSDictionary *album in albums) {
-        UIButton *chip = [UIButton buttonWithType:UIButtonTypeCustom];
+        UIButton *chip = [[LAFeedbackButton alloc] initWithFrame:CGRectZero];
         BOOL current = [album[@"id"] isEqualToString:currentAlbumID];
         chip.backgroundColor = current ? [UIColor systemBlueColor]
                                        : [UIColor tertiarySystemFillColor];
@@ -1279,7 +1277,7 @@
     __weak typeof(self) weakSelf = self;
     info.onNoteSaved = ^{ if (weakSelf.onChange) weakSelf.onChange(); };
     UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:info];
-    nav.modalPresentationStyle = UIModalPresentationPageSheet;
+    LAConfigureSheet(nav);
     [self presentViewController:nav animated:YES completion:nil];
 }
 - (void)shareTapped {
@@ -1321,7 +1319,7 @@
         if (weakSelf.onChange) weakSelf.onChange();
     };
     UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:picker];
-    nav.modalPresentationStyle = UIModalPresentationPageSheet;
+    LAConfigureSheet(nav);
     [self presentViewController:nav animated:YES completion:nil];
 }
 - (void)deleteTapped {
@@ -1580,33 +1578,26 @@ static CGRect LAAspectFitRect(CGSize imageSize, CGRect bounds) {
         flyer.layer.cornerRadius = 8; // grid cell radius -> 0
         [container addSubview:flyer];
         if (itemID && self.owner.willFlyForItemID) self.owner.willFlyForItemID(itemID);
-        [UIView animateWithDuration:0.30 delay:0
-             usingSpringWithDamping:0.88 initialSpringVelocity:0.25
-                            options:UIViewAnimationOptionAllowUserInteraction |
-                                    UIViewAnimationOptionCurveEaseOut
-                         animations:^{
+        LAAnimateSpring(0.42, 0.88, 0.25, ^{
             flyer.frame = fitRect;
             flyer.layer.cornerRadius = 0;
             backdrop.alpha = 1;
-        } completion:^(BOOL done) {
+        }, ^(BOOL done) {
             [flyer removeFromSuperview];
             [backdrop removeFromSuperview];
             [viewer setContentHiddenForTransition:NO];
             // HUD floats in instead of popping.
             if (!viewer.immersive) {
                 for (UIView *v in [viewer chromeViews]) v.alpha = 0;
-                [UIView animateWithDuration:0.2 delay:0
-                                    options:UIViewAnimationOptionCurveEaseOut |
-                                            UIViewAnimationOptionAllowUserInteraction
-                                 animations:^{
+                LAAnimateSpring(0.34, 0.9, 0, ^{
                     for (UIView *v in [viewer chromeViews]) v.alpha = 1;
-                } completion:nil];
+                }, nil);
             }
             if (itemID && self.owner.didFinishForItemID) {
                 self.owner.didFinishForItemID(itemID);
             }
             [ctx completeTransition:![ctx transitionWasCancelled]];
-        }];
+        });
     } else {
         BOOL fromPan = !CGRectIsEmpty(viewer.dismissStartRect);
         CGRect startRect = fromPan
@@ -1635,15 +1626,11 @@ static CGRect LAAspectFitRect(CGSize imageSize, CGRect bounds) {
         if (itemID && self.owner.willFlyForItemID) self.owner.willFlyForItemID(itemID);
         void (^flyBack)(void) = ^{
             fromVC.view.alpha = 0;
-            [UIView animateWithDuration:0.24 delay:0
-                 usingSpringWithDamping:0.90 initialSpringVelocity:0.2
-                                options:UIViewAnimationOptionAllowUserInteraction |
-                                        UIViewAnimationOptionCurveEaseInOut
-                             animations:^{
+            LAAnimateSpring(0.36, 0.90, 0.2, ^{
                 flyer.frame = cellInContainer;
                 flyer.layer.cornerRadius = 8; // back to grid radius
                 backdrop.alpha = 0;
-            } completion:^(BOOL done) {
+            }, ^(BOOL done) {
                 // Safety teardown on every path: no snapshot or
                 // backdrop left in the container, alphas and
                 // interaction restored, hidden grid cell shown.
@@ -1658,7 +1645,7 @@ static CGRect LAAspectFitRect(CGSize imageSize, CGRect bounds) {
                     self.owner.didFinishForItemID(itemID);
                 }
                 [ctx completeTransition:![ctx transitionWasCancelled]];
-            }];
+            });
         };
         if (fromPan) flyBack();
         else [viewer fadeChromeForDismiss:flyBack];
@@ -1673,11 +1660,11 @@ static CGRect LAAspectFitRect(CGSize imageSize, CGRect bounds) {
         toVC.view.frame = [ctx finalFrameForViewController:toVC];
         toVC.view.alpha = 0;
         [container addSubview:toVC.view];
-        [UIView animateWithDuration:0.25 animations:^{
+        LAAnimateSpring(0.25, 1.0, 0, ^{
             toVC.view.alpha = 1;
-        } completion:^(BOOL done) {
+        }, ^(BOOL done) {
             [ctx completeTransition:![ctx transitionWasCancelled]];
-        }];
+        });
     } else {
         // Same OverFullScreen reparenting trap as the fly-back
         // path: never move toVC.view if it is already on screen.
@@ -1687,9 +1674,9 @@ static CGRect LAAspectFitRect(CGSize imageSize, CGRect bounds) {
         toVC.view.frame = [ctx finalFrameForViewController:toVC];
         toVC.view.alpha = 1;
         toVC.view.userInteractionEnabled = YES;
-        [UIView animateWithDuration:0.25 animations:^{
+        LAAnimateSpring(0.25, 1.0, 0, ^{
             fromVC.view.alpha = 0;
-        } completion:^(BOOL done) {
+        }, ^(BOOL done) {
             fromVC.view.alpha = 1;
             fromVC.view.userInteractionEnabled = YES;
             toVC.view.alpha = 1;
@@ -1702,7 +1689,7 @@ static CGRect LAAspectFitRect(CGSize imageSize, CGRect bounds) {
                 self.owner.didFinishForItemID(itemID);
             }
             [ctx completeTransition:![ctx transitionWasCancelled]];
-        }];
+        });
     }
 }
 @end

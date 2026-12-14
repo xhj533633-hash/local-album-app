@@ -48,6 +48,105 @@ UIView *LAFillView(CGFloat radius) {
     return v;
 }
 
+
+// Press feedback for every icon button (HIG buttons.md: always a
+// press state): quick spring micro-shrink + dim while highlighted,
+// spring back on release — the system glass-button feel.
+@implementation LAFeedbackButton
+- (void)setHighlighted:(BOOL)highlighted {
+    [super setHighlighted:highlighted];
+    if (!self.enabled) return;
+    if (UIAccessibilityIsReduceMotionEnabled()) {
+        self.alpha = highlighted ? 0.6 : 1.0;
+        return;
+    }
+    LAAnimateSpring(highlighted ? 0.18 : 0.32, highlighted ? 0.92 : 0.86,
+                    0, ^{
+        self.transform = highlighted
+            ? CGAffineTransformMakeScale(0.93, 0.93)
+            : CGAffineTransformIdentity;
+        self.alpha = highlighted ? 0.75 : 1.0;
+    }, nil);
+}
+@end
+
+void LAAnimateSpring(NSTimeInterval duration, CGFloat damping,
+                     CGFloat velocity, void (^animations)(void),
+                     void (^completion)(BOOL finished)) {
+    if (!animations) { if (completion) completion(YES); return; }
+    BOOL reduce = UIAccessibilityIsReduceMotionEnabled();
+    UISpringTimingParameters *spring = [[UISpringTimingParameters alloc]
+        initWithDampingRatio:reduce ? 1.0 : damping
+             initialVelocity:CGVectorMake(reduce ? 0 : velocity, 0)];
+    UIViewPropertyAnimator *animator = [[UIViewPropertyAnimator alloc]
+        initWithDuration:reduce ? MIN(duration, 0.2) : duration
+        timingParameters:spring];
+    [animator addAnimations:animations];
+    if (completion) {
+        [animator addCompletion:^(UIViewAnimatingPosition pos) {
+            completion(pos == UIViewAnimatingPositionEnd);
+        }];
+    }
+    [animator startAnimation];
+}
+
+// Anchor the layer at the trigger point so scaling grows out of
+// the button that opened the menu (system context-menu geometry),
+// then restore the centre anchor so later layout math is normal.
+static void LASetAnchor(UIView *view, CGPoint anchorInSuperview) {
+    CGRect f = view.frame;
+    if (f.size.width <= 0 || f.size.height <= 0) return;
+    CGPoint a = CGPointMake((anchorInSuperview.x - f.origin.x) / f.size.width,
+                            (anchorInSuperview.y - f.origin.y) / f.size.height);
+    a.x = MIN(MAX(a.x, 0), 1); a.y = MIN(MAX(a.y, 0), 1);
+    view.layer.anchorPoint = a;
+    view.layer.position = anchorInSuperview;
+}
+static void LAResetAnchor(UIView *view) {
+    CGRect f = view.frame;
+    view.layer.anchorPoint = CGPointMake(0.5, 0.5);
+    view.layer.position = CGPointMake(CGRectGetMidX(f), CGRectGetMidY(f));
+}
+void LAAnimateMenuIn(UIView *view, CGPoint anchorInSuperview) {
+    [view.layer removeAllAnimations];
+    if (UIAccessibilityIsReduceMotionEnabled()) {
+        view.alpha = 0;
+        LAAnimateSpring(0.2, 1.0, 0, ^{ view.alpha = 1; }, nil);
+        return;
+    }
+    LASetAnchor(view, anchorInSuperview);
+    view.alpha = 0;
+    view.transform = CGAffineTransformMakeScale(0.82, 0.82);
+    LAAnimateSpring(0.38, 0.88, 0.3, ^{
+        view.alpha = 1;
+        view.transform = CGAffineTransformIdentity;
+    }, ^(BOOL done) { if (done) LAResetAnchor(view); });
+}
+void LAAnimateMenuOut(UIView *view, CGPoint anchorInSuperview,
+                      void (^completion)(void)) {
+    [view.layer removeAllAnimations];
+    if (UIAccessibilityIsReduceMotionEnabled()) {
+        LAAnimateSpring(0.18, 1.0, 0, ^{ view.alpha = 0; },
+                        ^(BOOL done) { if (completion) completion(); });
+        return;
+    }
+    LASetAnchor(view, anchorInSuperview);
+    LAAnimateSpring(0.26, 0.92, 0, ^{
+        view.alpha = 0;
+        view.transform = CGAffineTransformMakeScale(0.88, 0.88);
+    }, ^(BOOL done) { if (completion) completion(); });
+}
+void LAConfigureSheet(UIViewController *vc) {
+    vc.modalPresentationStyle = UIModalPresentationPageSheet;
+    UISheetPresentationController *sheet = vc.sheetPresentationController;
+    if (sheet) {
+        sheet.detents = @[UISheetPresentationControllerDetent.mediumDetent,
+                          UISheetPresentationControllerDetent.largeDetent];
+        sheet.prefersGrabberVisible = YES;
+        sheet.preferredCornerRadius = 28;
+    }
+}
+
 UIImage *LASymbolImage(NSString *symbol, CGFloat pointSize) {
     UIImageSymbolConfiguration *cfg =
         [UIImageSymbolConfiguration configurationWithPointSize:pointSize
@@ -58,7 +157,8 @@ UIImage *LASymbolImage(NSString *symbol, CGFloat pointSize) {
 }
 
 UIButton *LAIconButtonSized(NSString *symbol, UIColor *tint, CGFloat pointSize) {
-    UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
+    UIButton *b = [[LAFeedbackButton alloc] initWithFrame:CGRectZero];
+    b.adjustsImageWhenHighlighted = NO;
     [b setImage:LASymbolImage(symbol, pointSize) forState:UIControlStateNormal];
     b.tintColor = tint;
     b.accessibilityLabel = symbol;
@@ -101,13 +201,22 @@ void LAShowToast(UIView *host, NSString *text) {
     glass.frame = CGRectMake((host.bounds.size.width - w) / 2, y, w, 36);
     label.frame = glass.bounds;
     glass.alpha = 0;
+    glass.transform = CGAffineTransformConcat(
+        CGAffineTransformMakeTranslation(0, 10),
+        CGAffineTransformMakeScale(0.94, 0.94));
     [host addSubview:glass];
-    BOOL reduceMotion = UIAccessibilityIsReduceMotionEnabled();
-    [UIView animateWithDuration:reduceMotion ? 0 : 0.25 animations:^{ glass.alpha = 1; }];
+    LAAnimateSpring(0.38, 0.86, 0.3, ^{
+        glass.alpha = 1;
+        glass.transform = CGAffineTransformIdentity;
+    }, nil);
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.6 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
-        [UIView animateWithDuration:reduceMotion ? 0 : 0.3 animations:^{ glass.alpha = 0; }
-                         completion:^(BOOL done) { [glass removeFromSuperview]; }];
+        LAAnimateSpring(0.28, 0.92, 0, ^{
+            glass.alpha = 0;
+            glass.transform = CGAffineTransformConcat(
+                CGAffineTransformMakeTranslation(0, 6),
+                CGAffineTransformMakeScale(0.96, 0.96));
+        }, ^(BOOL done) { [glass removeFromSuperview]; });
     });
 }
 

@@ -17,6 +17,9 @@ UIView *LAFillView(CGFloat radius);
 // SF Symbol with consistent weight; falls back if a newer symbol
 // name is unavailable on the running OS.
 UIImage * _Nullable LASymbolImage(NSString *symbol, CGFloat pointSize);
+// UIButton with official press feedback (spring micro-shrink).
+@interface LAFeedbackButton : UIButton
+@end
 UIButton *LAIconButton(NSString *symbol, UIColor *tint);
 UIButton *LAIconButtonSized(NSString *symbol, UIColor *tint, CGFloat pointSize);
 void LAIconButtonSetLabel(UIButton *button, NSString *label);
@@ -25,6 +28,22 @@ void LAIconButtonSetLabel(UIButton *button, NSString *label);
 UIFont *LAFont(UIFontTextStyle style);
 UIFont *LAFontWeighted(UIFontTextStyle style, UIFontWeight weight);
 void LALabelDynamic(UILabel *label, UIFontTextStyle style);
+
+// Official-feel motion (HIG motion.md / menus.md / buttons.md):
+// every pop-in/out runs a UIViewPropertyAnimator with
+// UISpringTimingParameters (damping 0.86-0.92), menus scale+fade
+// from their trigger anchor like the system context menu, and
+// Reduce Motion collapses everything to a short fade.
+void LAAnimateSpring(NSTimeInterval duration, CGFloat damping,
+                     CGFloat velocity, void (^animations)(void),
+                     void (^ _Nullable completion)(BOOL finished));
+void LAAnimateMenuIn(UIView *view, CGPoint anchorInSuperview);
+void LAAnimateMenuOut(UIView *view, CGPoint anchorInSuperview,
+                      void (^ _Nullable completion)(void));
+// System sheet presentation: page sheet + medium/large detents +
+// grabber, so settings/picker/info/dupes ride the official
+// interactive sheet transition instead of a custom pop.
+void LAConfigureSheet(UIViewController *vc);
 
 // Short toast pinned above the bottom bar.
 void LAShowToast(UIView *host, NSString *text);

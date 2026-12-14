@@ -97,7 +97,7 @@
     label.autoresizingMask = UIViewAutoresizingFlexibleWidth |
                              UIViewAutoresizingFlexibleHeight;
     [self.view addSubview:label];
-    UIButton *close = [UIButton buttonWithType:UIButtonTypeSystem];
+    UIButton *close = [[LAFeedbackButton alloc] initWithFrame:CGRectZero];
     [close setTitle:@"关闭" forState:UIControlStateNormal];
     close.titleLabel.font = LAFontWeighted(UIFontTextStyleHeadline, UIFontWeightSemibold);
     close.titleLabel.adjustsFontForContentSizeCategory = YES;
