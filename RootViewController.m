@@ -945,7 +945,6 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 
     CGFloat bottomY = b.size.height - safe.bottom - 12 - 56;
     self.moreGlass.frame = CGRectMake(16, bottomY + 8, 48, 48);
-    self.searchGlass.frame = CGRectMake(b.size.width - 64, bottomY + 8, 48, 48);
     CGFloat barW = MIN(340.0, b.size.width - 32);
     self.selectBar.frame = CGRectMake((b.size.width - barW) / 2, bottomY, barW, 56);
     [self layoutSelectBar];
@@ -1609,14 +1608,8 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         forControlEvents:UIControlEventTouchUpInside];
     [self.moreGlass.contentView addSubview:more];
 
-    self.searchGlass = LAGlassView(24, YES);
-    [self.view addSubview:self.searchGlass];
-    UIButton *search = LAIconButtonSized(@"magnifyingglass", [UIColor labelColor], 20);
-    LAIconButtonSetLabel(search, @"搜索");
-    search.frame = CGRectMake(2, 2, 44, 44);
-    [search addTarget:self action:@selector(toggleSearch)
-        forControlEvents:UIControlEventTouchUpInside];
-    [self.searchGlass.contentView addSubview:search];
+    // v2.4: bottom-right search circle removed at user request.
+    // Search bar machinery stays but is unreachable (no entry).
 
     self.selectBar = LAGlassView(28, NO);
     self.selectBar.hidden = YES;
@@ -1666,13 +1659,10 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     if (self.selectBar.hidden == selecting) {
         // state actually changed (or first layout): animate
         if (!selecting) self.selectBar.hidden = NO;
-        else { self.moreGlass.hidden = NO; self.searchGlass.hidden = NO; }
+        else { self.moreGlass.hidden = NO; }
         LAAnimateSpring(0.36, 0.88, 0.2, ^{
             self.moreGlass.alpha = selecting ? 0 : 1;
-            self.searchGlass.alpha = selecting ? 0 : 1;
             self.moreGlass.transform = selecting
-                ? CGAffineTransformMakeScale(0.8, 0.8) : CGAffineTransformIdentity;
-            self.searchGlass.transform = selecting
                 ? CGAffineTransformMakeScale(0.8, 0.8) : CGAffineTransformIdentity;
             if (!selecting) {
                 self.selectBar.alpha = 0;
@@ -1683,7 +1673,6 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         }, ^(BOOL done) {
             (void)done;
             self.moreGlass.hidden = selecting;
-            self.searchGlass.hidden = selecting;
             self.selectBar.hidden = !selecting;
         });
         if (selecting) {
@@ -1752,20 +1741,12 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     LAAppSettings *settings = [LAAppSettings sharedSettings];
     NSMutableArray *items = [NSMutableArray array];
     if ([level isEqualToString:@"root"]) {
-        [items addObject:[self menuItem:@"刷新" icon:@"arrow.clockwise"
-            key:@"refresh" subtitle:nil check:NO chevron:NO separator:NO]];
+        // v2.4: 刷新/幻灯片/查找重复照片/相机/粘贴 removed
+        // (feature code retained, entries gone).
         [items addObject:[self menuItem:@"查看选项" icon:@"slider.horizontal.3"
             key:@"viewOptions" subtitle:nil check:NO chevron:YES separator:NO]];
-        [items addObject:[self menuItem:@"幻灯片" icon:@"play.rectangle"
-            key:@"slideshow" subtitle:nil check:NO chevron:NO separator:YES]];
-        [items addObject:[self menuItem:@"查找重复照片" icon:@"doc.on.doc"
-            key:@"duplicates" subtitle:nil check:NO chevron:NO separator:NO]];
         [items addObject:[self menuItem:@"添加" icon:@"plus"
             key:@"add" subtitle:nil check:NO chevron:YES separator:YES]];
-        [items addObject:[self menuItem:@"相机" icon:@"camera"
-            key:@"camera" subtitle:nil check:NO chevron:NO separator:NO]];
-        [items addObject:[self menuItem:@"粘贴" icon:@"doc.on.clipboard"
-            key:@"paste" subtitle:nil check:NO chevron:NO separator:NO]];
     } else if ([level isEqualToString:@"viewOptions"]) {
         [items addObject:[self menuItem:@"布局样式" icon:@"square.grid.3x3.fill"
             key:@"layoutStyle" subtitle:[self layoutStyleName]
@@ -1888,10 +1869,23 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     if (!panel && !dim) { [peek removeFromSuperview]; return; }
     // Shrink back into the … button that opened it (system
     // context-menu dismissal), dim fades with it.
-    CGPoint anchor = CGPointMake(16 + 24,
-        self.view.bounds.size.height - self.view.safeAreaInsets.bottom - 24);
     LAAnimateSpring(0.26, 0.92, 0, ^{ dim.alpha = 0; peek.alpha = 0; }, nil);
-    LAAnimateMenuOut(panel, anchor, ^{
+    if (!panel || UIAccessibilityIsReduceMotionEnabled()) {
+        [peek removeFromSuperview];
+        [dim removeFromSuperview];
+        [panel removeFromSuperview];
+        return;
+    }
+    UIScrollView *scroll = panel.contentView.subviews.firstObject;
+    CGFloat panelW = panel.bounds.size.width;
+    CGFloat panelH = panel.bounds.size.height;
+    CGFloat bottom = panel.frame.origin.y + panelH;
+    panel.clipsToBounds = YES;
+    LAAnimateSpring(0.28, 0.9, 0, ^{
+        panel.frame = CGRectMake(16, bottom - 48, 48, 48);
+        scroll.frame = CGRectMake(0, 48 - panelH, panelW, panelH);
+    }, ^(BOOL done) {
+        (void)done;
         [peek removeFromSuperview];
         [dim removeFromSuperview];
         [panel removeFromSuperview];
@@ -1905,17 +1899,19 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     [self.menuPanel removeFromSuperview];
     NSArray<NSDictionary *> *items = [self menuItemsForLevel:level];
     NSString *title = [self menuTitleForLevel:level];
-    CGFloat rowH = 54;
+    CGFloat rowH = 44; // measured from reference video
     CGFloat headerH = title ? 76 : 12;
-    CGFloat height = headerH + items.count * rowH + 16;
+    CGFloat height = headerH + 16;
+    for (NSDictionary *item in items)
+        height += [item[@"subtitle"] length] ? 58 : rowH;
     for (NSDictionary *item in items)
         if ([item[@"separator"] boolValue]) height += 13;
     CGRect b = self.view.bounds;
-    CGFloat panelW = MIN(290.0, b.size.width - 90);
+    CGFloat panelW = MIN(300.0, round(b.size.width * 0.63)); // ~63% per video
     CGFloat bottom = b.size.height - self.view.safeAreaInsets.bottom - 80;
     // Cap height so long submenus (sizes) still fit on screen.
     height = MIN(height, bottom - self.view.safeAreaInsets.top - 70);
-    UIVisualEffectView *panel = LAGlassView(32, NO);
+    UIVisualEffectView *panel = LAGlassView(24, NO);
     panel.frame = CGRectMake(16, bottom - height, panelW, height);
     [self.view addSubview:panel];
     self.menuPanel = panel;
@@ -1923,7 +1919,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 
     // Peek of the parent card under the bottom edge.
     if (stack.count) {
-        UIVisualEffectView *peek = LAGlassView(32, NO);
+        UIVisualEffectView *peek = LAGlassView(24, NO);
         peek.frame = CGRectMake(24, bottom - 14, panelW - 16, 28);
         [self.view insertSubview:peek belowSubview:panel];
         peek.tag = 991;
@@ -1987,8 +1983,9 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
             [scroll addSubview:line];
             y += 13;
         }
+        CGFloat thisRowH = [item[@"subtitle"] length] ? 58 : rowH;
         UIButton *row = [[LAFeedbackButton alloc] initWithFrame:CGRectZero];
-        row.frame = CGRectMake(0, y, panelW, rowH);
+        row.frame = CGRectMake(0, y, panelW, thisRowH);
         row.accessibilityLabel = item[@"title"];
         objc_setAssociatedObject(row, "laKey", item[@"key"],
                                  OBJC_ASSOCIATION_RETAIN_NONATOMIC);
@@ -2004,27 +2001,27 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
                 LASymbolImage(@"checkmark", 15)];
             check.tintColor = [UIColor labelColor];
             check.contentMode = UIViewContentModeCenter;
-            check.frame = CGRectMake(14, (rowH - 24) / 2, 24, 24);
+            check.frame = CGRectMake(14, (thisRowH - 24) / 2, 24, 24);
             [row addSubview:check];
         }
-        CGFloat textX = 66;
+        CGFloat textX = 62;
         if ([item[@"icon"] length]) {
             UIImageView *icon = [[UIImageView alloc] initWithImage:
-                LASymbolImage(item[@"icon"], 19)];
+                LASymbolImage(item[@"icon"], 18)];
             icon.tintColor = [item[@"key"] isEqualToString:@"albumDelete"]
                 ? [UIColor systemRedColor] : [UIColor labelColor];
             icon.contentMode = UIViewContentModeCenter;
-            icon.frame = CGRectMake(28, (rowH - 28) / 2, 28, 28);
+            icon.frame = CGRectMake(26, (thisRowH - 26) / 2, 26, 26);
             [row addSubview:icon];
         } else {
-            textX = 66; // align with icon rows, check sits left
+            textX = 62; // align with icon rows, check sits left
         }
         BOOL hasSub = [item[@"subtitle"] length] > 0;
         UILabel *label = [[UILabel alloc] initWithFrame:
-            CGRectMake(textX, hasSub ? 6 : 0, panelW - textX - 44,
-                       hasSub ? 26 : rowH)];
+            CGRectMake(textX, hasSub ? 5 : 0, panelW - textX - 44,
+                       hasSub ? 25 : thisRowH)];
         label.text = item[@"title"];
-        label.font = [UIFont systemFontOfSize:17];
+        label.font = [UIFont systemFontOfSize:16];
         label.textColor = [item[@"key"] isEqualToString:@"albumDelete"]
             ? [UIColor systemRedColor] : [UIColor labelColor];
         [row addSubview:label];
@@ -2041,17 +2038,34 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
                 LASymbolImage(@"chevron.right", 13)];
             chev.tintColor = [UIColor tertiaryLabelColor];
             chev.contentMode = UIViewContentModeCenter;
-            chev.frame = CGRectMake(panelW - 40, (rowH - 24) / 2, 24, 24);
+            chev.frame = CGRectMake(panelW - 40, (thisRowH - 24) / 2, 24, 24);
             [row addSubview:chev];
         }
-        y += rowH;
+        y += thisRowH;
     }
     scroll.contentSize = CGSizeMake(panelW, y + 10);
-    // Grow out of the … button anchor (bottom-left), system
-    // context-menu style; submenu levels re-anchor the same way.
-    CGPoint anchor = CGPointMake(16 + 24,
-        b.size.height - self.view.safeAreaInsets.bottom - 24);
-    LAAnimateMenuIn(panel, anchor);
+    // Grow out of the … button like the reference video: the card
+    // frame expands up/right from the button with content anchored
+    // bottom-left and clipped — no scale transform on the glass
+    // (corner radius/refraction stay true, no square-card bug).
+    if (UIAccessibilityIsReduceMotionEnabled()) {
+        // final frame already set
+    } else {
+        CGRect finalFrame = panel.frame;
+        scroll.autoresizingMask = UIViewAutoresizingNone;
+        scroll.frame = CGRectMake(0, 48 - finalFrame.size.height,
+                                  panelW, finalFrame.size.height);
+        panel.clipsToBounds = YES;
+        panel.frame = CGRectMake(16, bottom - 48, 48, 48);
+        [panel layoutIfNeeded];
+        LAAnimateSpring(0.38, 0.86, 0.25, ^{
+            panel.frame = finalFrame;
+            scroll.frame = CGRectMake(0, 0, panelW, finalFrame.size.height);
+        }, ^(BOOL done) {
+            (void)done;
+            panel.clipsToBounds = NO;
+        });
+    }
     if (stack.count) {
         UIView *peek = [self.view viewWithTag:991];
         peek.alpha = 0;
