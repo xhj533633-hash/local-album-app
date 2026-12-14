@@ -1,0 +1,15 @@
+# Codemagic 备用云编译（GitHub Actions arm64 池排队时用）
+# 与 GitHub workflow 同一份 build.sh：官方 Xcode 编译、未签名 IPA，
+# entitlements 已嵌（App Group 声明），下载后自签安装。
+workflows:
+  local-album:
+    name: LocalAlbum unsigned IPA
+    instance_type: mac_mini_m2
+    max_build_duration: 30
+    environment:
+      xcode: latest
+    scripts:
+      - name: Build unsigned IPA
+        script: bash build.sh
+    artifacts:
+      - LocalAlbum-unsigned.ipa
