@@ -160,6 +160,24 @@ UIViewPropertyAnimator *LAAnimateSpring(NSTimeInterval duration, CGFloat damping
                                    CGVectorMake(velocity, 0),
                                    animations, completion);
 }
+void LAMorphCornerRadius(UIView *view, CGFloat from, CGFloat peak,
+                         CGFloat to, NSTimeInterval duration) {
+    if (UIAccessibilityIsReduceMotionEnabled()) {
+        view.layer.cornerRadius = to;
+        return;
+    }
+    CAKeyframeAnimation *anim =
+        [CAKeyframeAnimation animationWithKeyPath:@"cornerRadius"];
+    anim.values = @[@(from), @(peak), @(to)];
+    anim.keyTimes = @[@0, @0.45, @1];
+    anim.duration = duration;
+    anim.timingFunctions = @[
+        [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseOut],
+        [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseInEaseOut],
+    ];
+    view.layer.cornerRadius = to;
+    [view.layer addAnimation:anim forKey:@"laMorphRadius"];
+}
 void LACapturePresentation(UIViewPropertyAnimator *animator,
                            NSArray<UIView *> *views) {
     if (!animator || animator.state != UIViewAnimatingStateActive) return;

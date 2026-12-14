@@ -700,7 +700,8 @@
 @property (nonatomic, strong, nullable) UIView *playerMenuDim;
 @property (nonatomic, strong, nullable) UIVisualEffectView *playerMenuPanel;
 @property (nonatomic, strong, nullable) UIViewPropertyAnimator *playerMenuAnimator;
-@property (nonatomic, assign) NSInteger playerMenuMode; // 0 grow 1 fwd 2 back 3 refresh
+@property (nonatomic, assign) NSInteger playerMenuMode;
+@property (nonatomic, assign) CGRect playerMenuAnchorRect; // 0 grow 1 fwd 2 back 3 refresh
 @property (nonatomic, strong, nullable) UIViewPropertyAnimator *dismissAnimator;
 @property (nonatomic, assign) CGFloat dismissBaseTX;
 @property (nonatomic, assign) CGFloat dismissBaseTY;
@@ -2424,6 +2425,12 @@
 }
 - (void)playerMoreTapped {
     if (self.playerMenuDim) { [self dismissPlayerMenu]; return; }
+    // Same liquid-glass morph as the grid menu: the card is the
+    // … button becoming the card; hide the button meanwhile.
+    self.playerMenuAnchorRect =
+        [self.playerMoreBtn convertRect:self.playerMoreBtn.bounds
+                                 toView:self.view];
+    self.playerMoreBtn.hidden = YES;
     UIView *dim = [[UIView alloc] initWithFrame:self.view.bounds];
     dim.backgroundColor = [UIColor colorWithWhite:0 alpha:0.08];
     dim.alpha = 0;
@@ -2443,7 +2450,9 @@
     LAAnimateSpring(0.2, 0.92, 0, ^{ dim.alpha = 0; }, nil);
     if (!panel || UIAccessibilityIsReduceMotionEnabled()) {
         [peek removeFromSuperview]; [dim removeFromSuperview];
-        [panel removeFromSuperview]; return;
+        [panel removeFromSuperview];
+        self.playerMoreBtn.hidden = NO;
+        return;
     }
     UIScrollView *scroll = panel.contentView.subviews.firstObject;
     LACapturePresentation(self.playerMenuAnimator,
@@ -2453,12 +2462,17 @@
     CGFloat pw = panel.bounds.size.width, ph = panel.bounds.size.height;
     CGFloat bottom = panel.frame.origin.y + ph;
     panel.clipsToBounds = YES;
-    LAAnimateSpring(0.22, 0.9, 0, ^{
-        panel.frame = CGRectMake(self.view.bounds.size.width - 16 - 48,
-                                 bottom - 48, 48, 48);
-        scroll.frame = CGRectMake(48 - pw, 48 - ph, pw, ph);
+    CGRect anchor = CGRectIsEmpty(self.playerMenuAnchorRect)
+        ? CGRectMake(self.view.bounds.size.width - 16 - 48, bottom - 48, 48, 48)
+        : self.playerMenuAnchorRect;
+    LAMorphCornerRadius(panel, 28, 70, anchor.size.height / 2, 0.26);
+    LAAnimateSpring(0.26, 0.88, 0, ^{
+        panel.frame = anchor;
+        scroll.frame = CGRectMake(anchor.size.width - pw,
+                                  anchor.size.height - ph, pw, ph);
     }, ^(BOOL done) {
         (void)done;
+        self.playerMoreBtn.hidden = NO;
         [peek removeFromSuperview]; [dim removeFromSuperview];
         [panel removeFromSuperview];
     });
@@ -2652,16 +2666,40 @@
             panel.frame = finalFrame;
         }, nil);
     } else {
+        // Liquid-glass morph from the … button (as grid menu):
+        // same glass, frame + corner radius spring together,
+        // oval mid-state, content clipped-revealed bottom-right,
+        // rows staggered in. No transform scale on glass.
+        CGRect anchor = CGRectIsEmpty(self.playerMenuAnchorRect)
+            ? CGRectMake(b.size.width - 16 - 48, bottom - 48, 48, 48)
+            : self.playerMenuAnchorRect;
         scroll.autoresizingMask = UIViewAutoresizingNone;
-        scroll.frame = CGRectMake(48 - panelW, 48 - finalFrame.size.height,
+        scroll.frame = CGRectMake(anchor.size.width - panelW,
+                                  anchor.size.height - finalFrame.size.height,
                                   panelW, finalFrame.size.height);
         panel.clipsToBounds = YES;
-        panel.frame = CGRectMake(b.size.width - 16 - 48, bottom - 48, 48, 48);
+        panel.frame = anchor;
+        panel.layer.cornerRadius = anchor.size.height / 2;
         [panel layoutIfNeeded];
-        self.playerMenuAnimator = LAAnimateSpring(0.3, 0.86, 0.25, ^{
+        NSArray<UIView *> *rows = scroll.subviews;
+        for (UIView *row in rows) row.alpha = 0;
+        LAMorphCornerRadius(panel, anchor.size.height / 2, 90, 28, 0.34);
+        self.playerMenuAnimator = LAAnimateSpring(0.34, 0.84, 0.3, ^{
             panel.frame = finalFrame;
             scroll.frame = CGRectMake(0, 0, panelW, finalFrame.size.height);
-        }, ^(BOOL done) { (void)done; panel.clipsToBounds = NO; });
+        }, ^(BOOL done) {
+            (void)done;
+            panel.clipsToBounds = NO;
+            for (UIView *row in rows) row.alpha = 1;
+        });
+        [rows enumerateObjectsUsingBlock:^(UIView *row, NSUInteger i, BOOL *stop) {
+            [UIView animateWithDuration:0.18
+                                  delay:0.06 + i * 0.025
+                                options:UIViewAnimationOptionCurveEaseOut |
+                                        UIViewAnimationOptionAllowUserInteraction
+                             animations:^{ row.alpha = 1; }
+                             completion:nil];
+        }];
     }
 }
 - (void)playerMenuHeaderTapped:(UIButton *)sender {

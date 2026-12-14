@@ -64,6 +64,13 @@ void LACapturePresentation(UIViewPropertyAnimator * _Nullable animator,
 // and momentum projection for snap-target decisions.
 CGFloat LARubberband(CGFloat overshoot, CGFloat dimension);
 CGFloat LAProjectedValue(CGFloat current, CGFloat velocityPerSecond);
+// Liquid-glass morph corner radius (benchmark menu: the …
+// circle becomes the card, passing through a tall oval with a
+// very large radius before settling at the card radius).
+// Keyframed on the layer; frame itself springs separately —
+// never a transform scale on glass (easeout skill).
+void LAMorphCornerRadius(UIView *view, CGFloat from, CGFloat peak,
+                         CGFloat to, NSTimeInterval duration);
 void LAAnimateMenuIn(UIView *view, CGPoint anchorInSuperview);
 void LAAnimateMenuOut(UIView *view, CGPoint anchorInSuperview,
                       void (^ _Nullable completion)(void));

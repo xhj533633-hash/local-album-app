@@ -809,7 +809,8 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 @property (nonatomic, strong, nullable) UIView *menuDim;
 @property (nonatomic, strong, nullable) UIVisualEffectView *menuPanel;
 @property (nonatomic, strong, nullable) UIViewPropertyAnimator *menuAnimator;
-@property (nonatomic, assign) NSInteger menuMode; // 0 grow 1 fwd 2 back 3 refresh
+@property (nonatomic, assign) NSInteger menuMode;
+@property (nonatomic, assign) CGRect menuAnchorRect; // … button frame the card morphs from/to // 0 grow 1 fwd 2 back 3 refresh
 @property (nonatomic, assign) BOOL menuApplyPending;
 @property (nonatomic, assign) NSUInteger menuApplyGen;
 @property (nonatomic, strong, nullable) UIViewPropertyAnimator *sidebarAnimator;
@@ -1950,6 +1951,10 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 - (void)moreTapped {
     if (self.menuDim) { [self dismissMoreMenu]; return; }
     self.menuMode = 0;
+    // The card IS the … button morphing (benchmark): the button
+    // glass disappears into the card, restored on close.
+    self.menuAnchorRect = self.moreGlass.frame;
+    self.moreGlass.hidden = YES;
     UIView *dim = [[UIView alloc] initWithFrame:self.view.bounds];
     dim.backgroundColor = [UIColor colorWithWhite:0 alpha:0.08];
     dim.alpha = 0;
@@ -1980,6 +1985,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         [peek removeFromSuperview];
         [dim removeFromSuperview];
         [panel removeFromSuperview];
+        self.moreGlass.hidden = NO;
         return;
     }
     UIScrollView *scroll = panel.contentView.subviews.firstObject;
@@ -1993,11 +1999,18 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     CGFloat panelH = panel.bounds.size.height;
     CGFloat bottom = panel.frame.origin.y + panelH;
     panel.clipsToBounds = YES;
-    LAAnimateSpring(0.22, 0.9, 0, ^{
-        panel.frame = CGRectMake(16, bottom - 48, 48, 48);
+    // Reverse morph: the card shrinks back into the … circle
+    // (oval mid-state), then the button glass reappears in the
+    // exact same frame — one piece of glass throughout.
+    CGRect anchor = CGRectIsEmpty(self.menuAnchorRect)
+        ? CGRectMake(16, bottom - 48, 48, 48) : self.menuAnchorRect;
+    LAMorphCornerRadius(panel, 28, 70, 24, 0.26);
+    LAAnimateSpring(0.26, 0.88, 0, ^{
+        panel.frame = anchor;
         scroll.frame = CGRectMake(0, 48 - panelH, panelW, panelH);
     }, ^(BOOL done) {
         (void)done;
+        self.moreGlass.hidden = NO;
         [peek removeFromSuperview];
         [dim removeFromSuperview];
         [panel removeFromSuperview];
@@ -2217,19 +2230,41 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
             panel.frame = finalFrame;
         }, nil);
     } else {
+        // Liquid-glass morph (benchmark video): the same glass
+        // starts exactly as the … circle (trigger hidden) and
+        // springs into the card — frame + corner radius together,
+        // tall-oval mid-state, content clipped-revealed anchored
+        // bottom-left, rows fading in staggered. No transform
+        // scale on glass (easeout skill: spring for growth,
+        // large-surface bounce ~0.14).
         scroll.autoresizingMask = UIViewAutoresizingNone;
         scroll.frame = CGRectMake(0, 48 - finalFrame.size.height,
                                   panelW, finalFrame.size.height);
         panel.clipsToBounds = YES;
-        panel.frame = CGRectMake(16, bottom - 48, 48, 48);
+        CGRect anchor = CGRectIsEmpty(self.menuAnchorRect)
+            ? CGRectMake(16, bottom - 48, 48, 48) : self.menuAnchorRect;
+        panel.frame = anchor;
+        panel.layer.cornerRadius = 24;
         [panel layoutIfNeeded];
-        self.menuAnimator = LAAnimateSpring(0.3, 0.86, 0.25, ^{
+        NSArray<UIView *> *rows = scroll.subviews;
+        for (UIView *row in rows) row.alpha = 0;
+        LAMorphCornerRadius(panel, 24, 90, 28, 0.34);
+        self.menuAnimator = LAAnimateSpring(0.34, 0.84, 0.3, ^{
             panel.frame = finalFrame;
             scroll.frame = CGRectMake(0, 0, panelW, finalFrame.size.height);
         }, ^(BOOL done) {
             (void)done;
             panel.clipsToBounds = NO;
+            for (UIView *row in rows) row.alpha = 1;
         });
+        [rows enumerateObjectsUsingBlock:^(UIView *row, NSUInteger i, BOOL *stop) {
+            [UIView animateWithDuration:0.18
+                                  delay:0.06 + i * 0.025
+                                options:UIViewAnimationOptionCurveEaseOut |
+                                        UIViewAnimationOptionAllowUserInteraction
+                             animations:^{ row.alpha = 1; }
+                             completion:nil];
+        }];
     }
     // Peek is glass: never animate its alpha (refraction
     // re-render); it simply appears under the card.
