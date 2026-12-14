@@ -538,8 +538,7 @@
 @property (nonatomic, strong) UILabel *videoBadgeLabel;
 @property (nonatomic, strong) UIButton *albumBadgeButton;
 @property (nonatomic, strong) UIButton *liveBadgeButton;
-@property (nonatomic, strong) UIButton *slidersButton;
-@property (nonatomic, assign) BOOL hasPlace;
+@property (nonatomic, strong) UIButton *infoButton;
 @property (nonatomic, strong) UILabel *titleLabel;
 @property (nonatomic, strong) UILabel *subtitleLabel;
 @property (nonatomic, assign) NSInteger filmCount;
@@ -959,8 +958,8 @@
     self.liveBadgeButton.frame = self.videoBadge.bounds;
     self.albumBadge.frame = CGRectMake(b.size.width - 16 - 104, safe.top + 74, 104, 32);
     self.albumBadgeButton.frame = self.albumBadge.bounds;
-    CGFloat bottomY = b.size.height - safe.bottom - 62;
-    self.bottomBar.frame = CGRectMake(16, bottomY, b.size.width - 32, 56);
+    CGFloat bottomY = b.size.height - safe.bottom - 50;
+    self.bottomBar.frame = CGRectMake(16, bottomY, b.size.width - 32, 50);
     // Settings 查看器·胶片条尺寸： 44/56/72 item side.
     CGFloat filmSide = [LAAppSettings sharedSettings].filmstripItemSide;
     UICollectionViewFlowLayout *filmLayout =
@@ -1044,18 +1043,16 @@
 }
 
 - (void)buildTopBar {
-    // Figure 1 (iOS Photos viewer): back circle left; centred
-    // two-line place/date text (no capsule, as native); info and
-    // sliders circles right. All buttons native liquid glass.
+    // v2.7: no top buttons (back via swipe-down dismiss; info moved
+    // to bottom capsule; viewer options live in Settings). Centred
+    // two lines: file name / file size.
     self.topBar = [[UIView alloc] init];
     [self.view addSubview:self.topBar];
-    [self.topBar addSubview:[self glassCircle:@"chevron.left"
-                                       action:@selector(closeTapped)]];
     self.titleLabel = [[UILabel alloc] init];
     self.titleLabel.font = [UIFont systemFontOfSize:17 weight:UIFontWeightSemibold];
     self.titleLabel.textColor = [UIColor labelColor];
     self.titleLabel.textAlignment = NSTextAlignmentCenter;
-    self.titleLabel.lineBreakMode = NSLineBreakByTruncatingTail;
+    self.titleLabel.lineBreakMode = NSLineBreakByTruncatingMiddle;
     [self.topBar addSubview:self.titleLabel];
     self.subtitleLabel = [[UILabel alloc] init];
     self.subtitleLabel.font = [UIFont systemFontOfSize:13];
@@ -1063,52 +1060,8 @@
     self.subtitleLabel.textAlignment = NSTextAlignmentCenter;
     self.subtitleLabel.lineBreakMode = NSLineBreakByTruncatingTail;
     [self.topBar addSubview:self.subtitleLabel];
-
-    UIVisualEffectView *infoGlass = [self glassCircle:@"info.circle"
-                                               action:@selector(infoTapped)];
-    infoGlass.tag = 21;
-    [self.topBar addSubview:infoGlass];
-
-    UIVisualEffectView *slidersGlass = LAGlassView(24, YES);
-    slidersGlass.tag = 22;
-    self.slidersButton = [self barButton:@"slider.horizontal.3" action:nil
-                                      in:slidersGlass.contentView];
-    self.slidersButton.frame = CGRectMake(0, 0, 48, 48);
-    [self.slidersButton addTarget:self action:@selector(slidersTapped:)
-                 forControlEvents:UIControlEventTouchUpInside];
-    [self.topBar addSubview:slidersGlass];
 }
 
-// Sliders = viewer options entry: real LAAppSettings toggles,
-// applied live; checkmarks rebuilt on every chrome refresh.
-- (void)slidersTapped:(UIButton *)sender {
-    LAAppSettings *set = [LAAppSettings sharedSettings];
-    __weak typeof(self) weakSelf = self;
-    NSMutableArray *items = [NSMutableArray array];
-    NSArray *names = @[@"胶片条：小", @"胶片条：中", @"胶片条：大"];
-    for (NSInteger i = 0; i < 3; i++) {
-        [items addObject:@{@"title": names[i],
-            @"checked": @(set.filmstripSize == i),
-            @"handler": ^{
-                [LAAppSettings sharedSettings].filmstripSize = i;
-                [weakSelf.view setNeedsLayout];
-            }}];
-    }
-    void (^addToggle)(NSString *, BOOL, void (^)(BOOL)) =
-        ^(NSString *title, BOOL on, void (^apply)(BOOL)) {
-            [items addObject:@{@"title": title, @"checked": @(on),
-                @"handler": ^{ apply(!on); [weakSelf refreshChrome]; }}];
-        };
-    addToggle(@"下滑关闭", set.swipeDownDismiss,
-              ^(BOOL v) { [LAAppSettings sharedSettings].swipeDownDismiss = v; });
-    addToggle(@"双击放大", set.doubleTapZoom,
-              ^(BOOL v) { [LAAppSettings sharedSettings].doubleTapZoom = v; });
-    addToggle(@"显示「添加到」", set.showAlbumBadge,
-              ^(BOOL v) { [LAAppSettings sharedSettings].showAlbumBadge = v; });
-    addToggle(@"打开默认沉浸", set.defaultImmersive,
-              ^(BOOL v) { [LAAppSettings sharedSettings].defaultImmersive = v; });
-    LAPresentAnchoredMenu(sender, self, items);
-}
 - (void)buildBadges {
     // Second row (figure 1): left LIVE capsule (Live only; video
     // shows duration, GIF shows GIF), right 添加到⌄ capsule opening
@@ -1166,38 +1119,35 @@
 }
 
 - (void)buildBottomBar {
-    // Figure 1 bottom, minus icon 2 (tray/download) and icon 4
-    // (tag) per user: left capsule = share only (narrowed to 64),
-    // centre capsule = favourite + … (112), right delete circle
-    // (52). Group positions/sizes keep figure-1 spacing; all glass.
+    // v2.7 fig3 metrics: 50pt tall row sitting on the safe-area
+    // bottom; left share pure circle (50x50), centre capsule
+    // favourite/info/... with fig3 icon spacing (~55pt centres),
+    // right delete circle 50. All glass, same baseline.
     self.bottomBar = [[UIView alloc] init];
     [self.view addSubview:self.bottomBar];
-    UIVisualEffectView *left = LAGlassView(26, YES);
+    UIVisualEffectView *left = [self glassCircle:@"square.and.arrow.up"
+                                          action:@selector(shareTapped)
+                                        diameter:50];
     left.tag = 34;
-    UIButton *share = [self barButton:@"square.and.arrow.up"
-                               action:@selector(shareTapped)
-                                   in:left.contentView];
-    share.frame = CGRectMake(8, 2, 48, 48);
     [self.bottomBar addSubview:left];
 
-    UIVisualEffectView *capsule = LAGlassView(26, NO);
+    UIVisualEffectView *capsule = LAGlassView(25, NO);
     capsule.tag = 30;
     [self.bottomBar addSubview:capsule];
     self.favButton = [self barButton:@"heart" action:@selector(favTapped)
                                   in:capsule.contentView];
-    UIVisualEffectView *moreGlass = LAGlassView(24, YES);
-    moreGlass.tag = 35;
+    self.infoButton = [self barButton:@"info.circle" action:@selector(infoTapped)
+                                   in:capsule.contentView];
     UIButton *more = [self barButton:@"ellipsis" action:nil
-                                  in:moreGlass.contentView];
-    more.frame = CGRectMake(0, 0, 48, 48);
+                                  in:capsule.contentView];
+    more.tag = 35;
     LAIconButtonSetLabel(more, @"更多");
     [more addTarget:self action:@selector(moreTapped:)
    forControlEvents:UIControlEventTouchUpInside];
-    [capsule.contentView addSubview:moreGlass];
 
     UIVisualEffectView *del = [self glassCircle:@"trash"
                                          action:@selector(deleteTapped)
-                                       diameter:52];
+                                       diameter:50];
     del.tag = 33;
     [self.bottomBar addSubview:del];
 }
@@ -1209,10 +1159,6 @@
           @"handler": ^{ [weakSelf saveToPhotos]; }},
         @{@"title": @"移动到相册", @"icon": @"folder",
           @"handler": ^{ [weakSelf moveTapped]; }},
-        @{@"title": @"编辑备注", @"icon": @"note.text",
-          @"handler": ^{ [weakSelf infoTapped]; }},
-        @{@"title": @"信息", @"icon": @"info.circle",
-          @"handler": ^{ [weakSelf infoTapped]; }},
     ]);
 }
 - (void)buildAlbumBar {
@@ -1228,31 +1174,20 @@
 
 - (void)layoutBarButtons {
     CGFloat w = self.topBar.bounds.size.width;
-    self.topBar.subviews[0].frame = CGRectMake(0, 4, 48, 48);
-    [self.topBar viewWithTag:22].frame = CGRectMake(w - 48, 4, 48, 48);
-    [self.topBar viewWithTag:21].frame = CGRectMake(w - 48 - 10 - 48, 4, 48, 48);
-    CGFloat textX = 56, textW = MAX(0, w - 56 - 114);
-    if (self.hasPlace) {
-        self.titleLabel.hidden = NO;
-        self.titleLabel.frame = CGRectMake(textX, 6, textW, 22);
-        self.subtitleLabel.frame = CGRectMake(textX, 29, textW, 18);
-        self.subtitleLabel.font = [UIFont systemFontOfSize:13];
-    } else {
-        // No GPS: date line only, centred (never invent a place).
-        self.titleLabel.hidden = YES;
-        self.subtitleLabel.frame = CGRectMake(textX, 17, textW, 22);
-        self.subtitleLabel.font = [UIFont systemFontOfSize:15
-                                                     weight:UIFontWeightMedium];
-    }
+    CGFloat textX = 24, textW = MAX(0, w - 48);
+    self.titleLabel.frame = CGRectMake(textX, 4, textW, 22);
+    self.subtitleLabel.frame = CGRectMake(textX, 28, textW, 18);
 
     CGFloat bw = self.bottomBar.bounds.size.width;
-    [self.bottomBar viewWithTag:34].frame = CGRectMake(0, 2, 64, 52);
+    [self.bottomBar viewWithTag:34].frame = CGRectMake(0, 0, 50, 50);
     UIView *mid = [self.bottomBar viewWithTag:30];
-    CGFloat midW = 112;
-    mid.frame = CGRectMake((bw - midW) / 2, 2, midW, 52);
-    self.favButton.frame = CGRectMake(8, 2, 48, 48);
-    [mid viewWithTag:35].frame = CGRectMake(56, 2, 48, 48);
-    [self.bottomBar viewWithTag:33].frame = CGRectMake(bw - 52, 2, 52, 52);
+    CGFloat midW = 165;
+    mid.frame = CGRectMake((bw - midW) / 2, 0, midW, 50);
+    // Icon centres 27.5 / 82.5 / 137.5 (fig3 spacing), bare buttons.
+    self.favButton.frame = CGRectMake(3.5, 1, 48, 48);
+    self.infoButton.frame = CGRectMake(58.5, 1, 48, 48);
+    [mid viewWithTag:35].frame = CGRectMake(113.5, 1, 48, 48);
+    [self.bottomBar viewWithTag:33].frame = CGRectMake(bw - 50, 0, 50, 50);
 }
 
 - (NSString *)viewerDateText:(double)ts {
@@ -1275,10 +1210,9 @@
     NSDictionary *item = self.currentItem;
     if (!item) return;
     NSString *place = item[@"placeName"];
-    self.hasPlace = place.length > 0;
-    self.titleLabel.text = place;
+    self.titleLabel.text = item[@"originalName"] ?: item[@"fileName"];
     self.subtitleLabel.text =
-        [self viewerDateText:[item[@"createdAt"] doubleValue]];
+        LAFormatBytes([item[@"fileSize"] longLongValue]);
     [self layoutBarButtons];
     // Reverse-geocode EXIF GPS once, cache placeName on the record.
     if (!place.length && item[@"latitude"] && item[@"longitude"] &&
@@ -1837,7 +1771,7 @@
     if (!visible) return;
     CGRect b = self.view.bounds;
     CGFloat safeBottom = self.view.safeAreaInsets.bottom;
-    CGFloat bottomY = b.size.height - safeBottom - 62; // bottomBar top
+    CGFloat bottomY = b.size.height - safeBottom - 50; // bottomBar top
     CGFloat barH = [self playerBarHeight];
     BOOL showTime = [LAAppSettings sharedSettings].playerAlwaysShowTime || self.scrubbing;
     CGFloat timeH = showTime ? 20 : 0;
