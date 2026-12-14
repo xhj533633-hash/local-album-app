@@ -47,3 +47,4 @@ base64 分片发布到 `dist` 分支（`ipa.b64.*` + `sha256.txt` + `list.txt`�
 - 最近删除：恢复 / 永久删除
 
 <!-- v2.11 build retrigger 2026-12-14 -->
+<!-- retrigger 2 -->
