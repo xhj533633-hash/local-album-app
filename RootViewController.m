@@ -2433,6 +2433,11 @@ static const BOOL kLATopBlurEnabled = YES;
             [filter setValue:@12.0 forKey:@"inputRadius"];
             [backdrop setValue:@[filter] forKey:@"filters"];
             [backdrop setValue:@YES forKey:@"windowServerAware"];
+            // v2.57: backdrop layers default to flipped
+            // geometry, which put the blur peak below the
+            // status strip and left the very top clearer --
+            // the gradient read as installed backwards.
+            [backdrop setValue:@NO forKey:@"geometryFlipped"];
             [self.topBlurView.layer addSublayer:backdrop];
             pureBlur = YES;
         } @catch (NSException *e) { pureBlur = NO; }
@@ -2447,13 +2452,17 @@ static const BOOL kLATopBlurEnabled = YES;
                               UIViewAutoresizingFlexibleHeight;
         [self.topBlurView addSubview:fx];
     }
-    // Short tail: full blur through the status-bar strip,
-    // then a brief fade to clear.
+    // v2.57 direction: strongest blur at the very top
+    // (y=0), fading to clear at the band's bottom edge.
+    // Explicit start/end points so the gradient can never
+    // be interpreted bottom-up.
     CAGradientLayer *mask = [CAGradientLayer layer];
+    mask.startPoint = CGPointMake(0.5, 0.0);
+    mask.endPoint = CGPointMake(0.5, 1.0);
     mask.colors = @[(id)[UIColor blackColor].CGColor,
                     (id)[UIColor blackColor].CGColor,
                     (id)[UIColor clearColor].CGColor];
-    mask.locations = @[@0.0, @0.72, @1.0];
+    mask.locations = @[@0.0, @0.45, @1.0];
     self.topBlurView.layer.mask = mask;
     [self.view addSubview:self.topBlurView];
 }
