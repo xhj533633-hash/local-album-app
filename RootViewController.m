@@ -5,6 +5,7 @@
 #import "LAViewer.h"
 #import "LASettings.h"
 #import "LAAppSettings.h"
+#import "LALibraries.h"
 #import <PhotosUI/PhotosUI.h>
 #import <Photos/Photos.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
@@ -819,6 +820,14 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 @property (nonatomic, strong) UIView *dimView;
 @property (nonatomic, strong) UIVisualEffectView *sidebar;
 @property (nonatomic, strong) UIView *segmentCapsule;
+@property (nonatomic, assign) NSInteger libraryMode; // 0 local 1 system 2 external
+@property (nonatomic, strong) UIView *segmentPill;
+@property (nonatomic, strong) NSArray<UIButton *> *segmentButtons;
+@property (nonatomic, strong) UIVisualEffectView *sidebarBottomCapsule;
+@property (nonatomic, strong) UIButton *sidebarDotsButton;
+@property (nonatomic, strong) UIButton *sidebarPlusButton;
+@property (nonatomic, strong) UIView *externalEmptyView;
+@property (nonatomic, assign) BOOL pickingExternalFolder;
 @property (nonatomic, strong) UITableView *sidebarTable;
 @property (nonatomic, strong) NSArray<NSDictionary *> *sidebarSections;
 @property (nonatomic, assign) BOOL sidebarOpen;
@@ -854,6 +863,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     self.dragAnchor = -1;
     self.dragLastIndex = -1;
     self.selectionFeedback = [[UISelectionFeedbackGenerator alloc] init];
+    self.libraryMode = 0;
     self.expandedFolders = [NSMutableSet set];
     self.collapsedSections = [NSMutableSet set];
     self.unlockMode = LAUnlockLocked;
@@ -1080,12 +1090,17 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
                      ^{ [weakSelf importFromClipboard]; }),
     ]]);
 }
+- (BOOL)scopeReadOnly {
+    NSString *t = self.scope[@"type"];
+    return [t isEqualToString:@"system"] || [t isEqualToString:@"external"];
+}
 - (NSString *)scopeTitle {
     NSString *type = self.scope[@"type"];
     if ([type isEqualToString:@"uncategorized"]) return @"未分类";
     if ([type isEqualToString:@"favorites"]) return @"收藏夹";
     if ([type isEqualToString:@"all"] && self.favFilter) return @"收藏";
     if ([type isEqualToString:@"trash"]) return @"最近删除";
+    if ([self scopeReadOnly]) return self.scope[@"title"] ?: @"图库";
     if ([type isEqualToString:@"album"]) {
         NSDictionary *album = [[LAStore sharedStore] albumWithID:self.scope[@"albumId"]];
         NSString *name = album[@"name"] ?: @"相册";
@@ -1115,7 +1130,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
                 self.titleIcon.tintColor = [UIColor systemRedColor];
         }
     } else {
-        NSString *symbol = @"photo.on.rectangle";
+        NSString *symbol = self.scope[@"symbol"] ?: @"photo.on.rectangle";
         if ([type isEqualToString:@"uncategorized"]) symbol = @"rectangle.stack.badge.minus";
         else if ([type isEqualToString:@"favorites"]) symbol = @"heart.fill";
         else if ([type isEqualToString:@"trash"]) symbol = @"trash";
@@ -1137,9 +1152,9 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     self.titleLabel.hidden = !titleBar;
     self.titleIcon.hidden = !titleBar;
     self.favGlass.hidden = !favVisible || !titleBar;
-    self.importGlass.hidden = !titleBar;
-    self.importButton.hidden = !titleBar;
-    self.selectGlass.hidden = !titleBar;
+    self.importGlass.hidden = !titleBar || [self scopeReadOnly];
+    self.importButton.hidden = !titleBar || [self scopeReadOnly];
+    self.selectGlass.hidden = !titleBar || [self scopeReadOnly];
     [self.favButton setImage:LASymbolImage(
         self.favFilter ? @"heart.fill" : @"heart", 20)
                     forState:UIControlStateNormal];
@@ -1160,7 +1175,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 }
 
 - (void)titleTapped {
-    if (self.selecting) return;
+    if (self.selecting || [self scopeReadOnly]) return;
     LAPickerViewController *picker = [[LAPickerViewController alloc] init];
     picker.pickerTitle = @"切换相册";
     picker.showSmartScopes = YES;
@@ -1522,6 +1537,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         [[LAViewerViewController alloc] initWithItems:self.items
                                            startIndex:indexPath.item
                                            unlockMode:self.unlockMode];
+    viewer.readOnly = [self scopeReadOnly];
     __weak typeof(self) weakSelf = self;
     viewer.onChange = ^{ [weakSelf reloadAll]; };
     // Shared-element fly-in/fly-out (4.5.1). On dismiss the grid
@@ -1663,9 +1679,22 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 
 - (void)reloadGrid {
     NSString *search = self.searchVisible ? self.searchBar.text : nil;
-    self.items = [[LAStore sharedStore] itemsForScope:self.scope
-                                                search:search
-                                                  sort:self.sortKey];
+    if ([self.scope[@"type"] isEqualToString:@"system"]) {
+        self.items = [LALibraries systemItemsForScope:self.scope];
+    } else if ([self.scope[@"type"] isEqualToString:@"external"]) {
+        self.items = [LALibraries externalItemsForSourceID:self.scope[@"sourceId"]];
+    } else {
+        self.items = [[LAStore sharedStore] itemsForScope:self.scope
+                                                    search:search
+                                                      sort:self.sortKey];
+    }
+    if (search.length && [self scopeReadOnly]) {
+        NSMutableArray *f = [NSMutableArray array];
+        for (NSDictionary *i in self.items)
+            if ([i[@"originalName"] localizedCaseInsensitiveContainsString:search])
+                [f addObject:i];
+        self.items = f;
+    }
     if (self.favFilter) { // current scope only; scope items already exclude private content unless inside an unlocked private album
         NSMutableArray *favs = [NSMutableArray array];
         for (NSDictionary *i in self.items)
@@ -1690,6 +1719,8 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
             self.emptyLabel.text = @"还没有收藏的照片\n打开照片点底部爱心即可收藏";
         } else if (search.length) {
             self.emptyLabel.text = @"没有找到匹配的照片或视频";
+        } else if ([self scopeReadOnly]) {
+            self.emptyLabel.text = @"这里还没有内容";
         } else {
             self.emptyLabel.text = @"这里还没有内容\n点右上角导入按钮，或从其他 App 分享到「本地相册」";
         }
@@ -1787,34 +1818,34 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         // state actually changed (or first layout): animate
         if (!selecting) self.selectBar.hidden = NO;
         else { self.moreGlass.hidden = NO; self.moreButton.hidden = NO; }
+        // v2.24 square-rebound audit: glass never animates alpha
+        // or scale; translation only, hidden toggled at the ends.
+        if (selecting) {
+            self.selectBar.transform = CGAffineTransformMakeTranslation(0, 70);
+            self.selectBar.hidden = NO;
+        } else {
+            self.moreGlass.transform = CGAffineTransformMakeTranslation(0, 70);
+            self.moreButton.transform = CGAffineTransformMakeTranslation(0, 70);
+        }
         LAAnimateSpring(0.36, 0.88, 0.2, ^{
-            self.moreGlass.alpha = selecting ? 0 : 1;
-            self.moreButton.alpha = selecting ? 0 : 1;
             self.moreGlass.transform = selecting
-                ? CGAffineTransformMakeScale(0.8, 0.8) : CGAffineTransformIdentity;
-            if (!selecting) {
-                self.selectBar.alpha = 0;
-                self.selectBar.transform = CGAffineTransformConcat(
-                    CGAffineTransformMakeTranslation(0, 14),
-                    CGAffineTransformMakeScale(0.96, 0.96));
-            }
+                ? CGAffineTransformMakeTranslation(0, 70)
+                : CGAffineTransformIdentity;
+            self.moreButton.transform = selecting
+                ? CGAffineTransformMakeTranslation(0, 70)
+                : CGAffineTransformIdentity;
+            self.selectBar.transform = selecting
+                ? CGAffineTransformIdentity
+                : CGAffineTransformMakeTranslation(0, 70);
         }, ^(BOOL done) {
             (void)done;
             self.moreGlass.hidden = selecting;
             self.moreButton.hidden = selecting;
             self.selectBar.hidden = !selecting;
+            self.moreGlass.transform = CGAffineTransformIdentity;
+            self.moreButton.transform = CGAffineTransformIdentity;
+            self.selectBar.transform = CGAffineTransformIdentity;
         });
-        if (selecting) {
-            self.selectBar.alpha = 0;
-            self.selectBar.transform = CGAffineTransformConcat(
-                CGAffineTransformMakeTranslation(0, 14),
-                CGAffineTransformMakeScale(0.96, 0.96));
-            self.selectBar.hidden = NO;
-            LAAnimateSpring(0.36, 0.88, 0.2, ^{
-                self.selectBar.alpha = 1;
-                self.selectBar.transform = CGAffineTransformIdentity;
-            }, nil);
-        }
     }
     UIView *c = self.selectBar.contentView;
     UIButton *share = [c viewWithTag:21];
@@ -1890,11 +1921,13 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         [items addObject:[self menuItem:@"缩略图信息" icon:@"info.circle"
             key:@"thumbInfo" subtitle:[self thumbInfoName]
             check:NO chevron:YES separator:NO]];
-        [items addObject:[self menuItem:@"收藏" icon:@"heart"
-            key:@"favFilter" subtitle:nil check:self.favFilter
-            chevron:NO separator:NO]];
-        [items addObject:[self menuItem:@"添加" icon:@"plus"
-            key:@"add" subtitle:nil check:NO chevron:YES separator:YES]];
+        if (![self scopeReadOnly]) {
+            [items addObject:[self menuItem:@"收藏" icon:@"heart"
+                key:@"favFilter" subtitle:nil check:self.favFilter
+                chevron:NO separator:NO]];
+            [items addObject:[self menuItem:@"添加" icon:@"plus"
+                key:@"add" subtitle:nil check:NO chevron:YES separator:YES]];
+        }
         // v1.9: 显示收藏标记 row removed from this menu (settings
         // centre switch remains).
     } else if ([level isEqualToString:@"add"]) {
@@ -1992,9 +2025,9 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 - (void)refreshMoreMenu {
     if (!self.moreButton) return;
     LAAppSettings *st = [LAAppSettings sharedSettings];
-    NSString *sig = [NSString stringWithFormat:@"%ld|%d|%@|%ld|%d",
+    NSString *sig = [NSString stringWithFormat:@"%ld|%d|%@|%ld|%d|%d",
         (long)st.layoutStyle, st.squareView, self.sortKey,
-        (long)st.thumbInfo, self.favFilter];
+        (long)st.thumbInfo, self.favFilter, [self scopeReadOnly]];
     if ([sig isEqualToString:self.moreMenuSignature]) return;
     self.moreMenuSignature = sig;
     LAAttachSystemMenu(self.moreButton,
@@ -2338,25 +2371,29 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     [self.view addSubview:self.sidebar];
     UIView *panel = self.sidebar.contentView;
 
-    // Top capsule (v2.0): ONE glass layer only. There is a single
-    // local-library entry, so no segmented selected pill inside an
-    // outer frame (the double-ring look in figure 1); icon + label
-    // sit centred in the one capsule, 48pt tall like figure 2.
-    self.segmentCapsule = LAGlassView(24, YES);
+    // Top capsule (v2.24 three libraries, benchmark recording):
+    // one glass capsule, three icon segments -- system Photos
+    // (flower), local library (gradient ring), external sources
+    // (drive) -- selected segment on a fill pill that slides.
+    // Measured: capsule inset 16, height 44, segments equal thirds.
+    self.segmentCapsule = LAGlassView(22, YES);
     [panel addSubview:self.segmentCapsule];
-    UIImageView *segIcon = [[UIImageView alloc]
-        initWithImage:LASymbolImage(@"photo.on.rectangle.angled", 16)];
-    segIcon.tag = 41;
-    segIcon.tintColor = [UIColor systemBlueColor];
-    segIcon.contentMode = UIViewContentModeCenter;
-    [((UIVisualEffectView *)self.segmentCapsule).contentView addSubview:segIcon];
-    UILabel *segLabel = [[UILabel alloc] init];
-    segLabel.tag = 42;
-    segLabel.text = @"本地图库";
-    segLabel.font = [UIFont systemFontOfSize:14 weight:UIFontWeightSemibold];
-    segLabel.adjustsFontForContentSizeCategory = YES;
-    segLabel.textColor = [UIColor labelColor];
-    [((UIVisualEffectView *)self.segmentCapsule).contentView addSubview:segLabel];
+    UIView *segContent = ((UIVisualEffectView *)self.segmentCapsule).contentView;
+    self.segmentPill = LAFillView(18);
+    [segContent addSubview:self.segmentPill];
+    NSMutableArray<UIButton *> *segBtns = [NSMutableArray array];
+    NSArray *segLabels = @[@"系统图库", @"本地图库", @"外部来源"];
+    for (NSInteger i = 0; i < 3; i++) {
+        UIButton *b = [[LAFeedbackButton alloc] initWithFrame:CGRectZero];
+        b.tag = i;
+        b.accessibilityLabel = segLabels[i];
+        [b addTarget:self action:@selector(segmentTapped:)
+            forControlEvents:UIControlEventTouchUpInside];
+        [segContent addSubview:b];
+        [segBtns addObject:b];
+    }
+    self.segmentButtons = segBtns;
+    [self refreshSegmentIcons];
 
     self.sidebarTable = [[UITableView alloc] initWithFrame:CGRectZero
                                                      style:UITableViewStylePlain];
@@ -2389,6 +2426,48 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     [gear addTarget:self action:@selector(settingsTapped)
    forControlEvents:UIControlEventTouchUpInside];
     [gearFill.contentView addSubview:gear];
+
+    // Bottom-right … + capsule (benchmark): external mode adds
+    // sources from Files; local mode creates album/folder. Menu
+    // anchors live OUTSIDE the glass container (square-morph).
+    self.sidebarBottomCapsule = LAGlassView(22, YES);
+    [panel addSubview:self.sidebarBottomCapsule];
+    self.sidebarDotsButton = LAIconButtonSized(@"ellipsis",
+                                               [UIColor labelColor], 16);
+    LAIconButtonSetLabel(self.sidebarDotsButton, @"更多");
+    [panel addSubview:self.sidebarDotsButton];
+    self.sidebarPlusButton = LAIconButtonSized(@"plus",
+                                               [UIColor labelColor], 18);
+    LAIconButtonSetLabel(self.sidebarPlusButton, @"添加");
+    [panel addSubview:self.sidebarPlusButton];
+    [self refreshSidebarBottomMenus];
+
+    // External empty state (benchmark).
+    self.externalEmptyView = [[UIView alloc] init];
+    self.externalEmptyView.hidden = YES;
+    self.externalEmptyView.userInteractionEnabled = NO;
+    UIImageView *emptyIcon = [[UIImageView alloc]
+        initWithImage:LASymbolImage(@"externaldrive.badge.plus", 40)];
+    emptyIcon.tintColor = [UIColor secondaryLabelColor];
+    emptyIcon.contentMode = UIViewContentModeCenter;
+    emptyIcon.tag = 51;
+    [self.externalEmptyView addSubview:emptyIcon];
+    UILabel *emptyTitle = [[UILabel alloc] init];
+    emptyTitle.text = @"没有外部来源";
+    emptyTitle.font = [UIFont systemFontOfSize:15 weight:UIFontWeightSemibold];
+    emptyTitle.textColor = [UIColor labelColor];
+    emptyTitle.textAlignment = NSTextAlignmentCenter;
+    emptyTitle.tag = 52;
+    [self.externalEmptyView addSubview:emptyTitle];
+    UILabel *emptySub = [[UILabel alloc] init];
+    emptySub.text = @"点击下方的 +\n按钮以添加来源。";
+    emptySub.numberOfLines = 2;
+    emptySub.font = [UIFont systemFontOfSize:14];
+    emptySub.textColor = [UIColor secondaryLabelColor];
+    emptySub.textAlignment = NSTextAlignmentCenter;
+    emptySub.tag = 53;
+    [self.externalEmptyView addSubview:emptySub];
+    [panel addSubview:self.externalEmptyView];
 
     // Edge + global horizontal swipe drives the floating panel
     // with the finger (damped overshoot); tap outside closes.
@@ -2426,20 +2505,149 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     CGRect b = self.sidebar.bounds;
     UIView *panel = self.sidebar.contentView;
     self.segmentCapsule.frame = CGRectMake(16, 14, b.size.width - 32, 44);
-    // Icon + label centred as one group inside the single capsule.
-    UILabel *segLabel = (UILabel *)[self.segmentCapsule viewWithTag:42];
-    CGFloat labelW = [segLabel.text sizeWithAttributes:
-        @{NSFontAttributeName: segLabel.font}].width;
-    CGFloat groupW = 28 + 8 + labelW;
-    CGFloat groupX = (self.segmentCapsule.bounds.size.width - groupW) / 2;
-    [self.segmentCapsule viewWithTag:41].frame = CGRectMake(groupX, 8, 28, 28);
-    segLabel.frame = CGRectMake(groupX + 36, 0, labelW + 4, 44);
-
+    CGFloat segW = self.segmentCapsule.bounds.size.width / 3;
+    NSInteger sel = self.libraryMode == 0 ? 1
+                  : self.libraryMode == 1 ? 0 : 2;
+    self.segmentPill.frame = CGRectMake(sel * segW + 3, 3, segW - 6, 38);
+    for (NSInteger i = 0; i < 3; i++)
+        self.segmentButtons[i].frame = CGRectMake(i * segW, 0, segW, 44);
     CGFloat bottomH = 72;
     self.sidebarTable.frame = CGRectMake(8, 70, b.size.width - 16,
                                          b.size.height - 70 - bottomH);
     UIView *gearFill = [panel viewWithTag:43];
     gearFill.frame = CGRectMake(16, b.size.height - 60, 44, 44);
+    self.sidebarBottomCapsule.frame =
+        CGRectMake(b.size.width - 16 - 104, b.size.height - 60, 104, 44);
+    self.sidebarBottomCapsule.hidden = self.libraryMode == 1;
+    CGFloat capX = self.sidebarBottomCapsule.frame.origin.x;
+    CGFloat capY = self.sidebarBottomCapsule.frame.origin.y;
+    self.sidebarDotsButton.frame = CGRectMake(capX, capY, 52, 44);
+    self.sidebarPlusButton.frame = CGRectMake(capX + 52, capY, 52, 44);
+    self.sidebarDotsButton.hidden = self.libraryMode == 1;
+    self.sidebarPlusButton.hidden = self.libraryMode == 1;
+    BOOL extEmpty = self.libraryMode == 2 &&
+                    [LALibraries externalSources].count == 0;
+    self.externalEmptyView.hidden = !extEmpty;
+    if (extEmpty) {
+        CGFloat cy = b.size.height * 0.42;
+        self.externalEmptyView.frame =
+            CGRectMake(16, cy - 80, b.size.width - 32, 160);
+        CGFloat w = self.externalEmptyView.bounds.size.width;
+        [self.externalEmptyView viewWithTag:51].frame = CGRectMake(0, 0, w, 52);
+        [self.externalEmptyView viewWithTag:52].frame = CGRectMake(0, 60, w, 22);
+        [self.externalEmptyView viewWithTag:53].frame = CGRectMake(0, 86, w, 44);
+    }
+}
+- (UIImage *)flowerIcon {
+    CGSize size = CGSizeMake(26, 26);
+    UIGraphicsImageRenderer *r =
+        [[UIGraphicsImageRenderer alloc] initWithSize:size];
+    return [r imageWithActions:^(UIGraphicsImageRendererContext *ctx) {
+        (void)ctx;
+        NSArray<UIColor *> *colors = @[
+            [UIColor systemRedColor], [UIColor systemOrangeColor],
+            [UIColor systemYellowColor], [UIColor systemGreenColor],
+            [UIColor systemTealColor], [UIColor systemBlueColor],
+            [UIColor systemPurpleColor], [UIColor systemPinkColor]];
+        for (NSInteger i = 0; i < 8; i++) {
+            CGFloat a = i * M_PI / 4;
+            CGPoint c = CGPointMake(13 + cos(a) * 6.5, 13 + sin(a) * 6.5);
+            [colors[i] setFill];
+            [[UIBezierPath bezierPathWithOvalInRect:
+                CGRectMake(c.x - 4.5, c.y - 4.5, 9, 9)] fill];
+        }
+    }];
+}
+- (UIImage *)ringIcon {
+    CGSize size = CGSizeMake(24, 24);
+    UIGraphicsImageRenderer *r =
+        [[UIGraphicsImageRenderer alloc] initWithSize:size];
+    return [r imageWithActions:^(UIGraphicsImageRendererContext *ctx) {
+        (void)ctx;
+        NSArray<UIColor *> *colors = @[
+            [UIColor systemPurpleColor], [UIColor systemPinkColor],
+            [UIColor systemOrangeColor], [UIColor systemBlueColor]];
+        for (NSInteger i = 0; i < 4; i++) {
+            [colors[i] setStroke];
+            UIBezierPath *p = [UIBezierPath bezierPathWithArcCenter:
+                CGPointMake(12, 12) radius:8
+                startAngle:i * M_PI_2 endAngle:(i + 1) * M_PI_2
+                clockwise:YES];
+            p.lineWidth = 4.5;
+            [p stroke];
+        }
+    }];
+}
+- (void)refreshSegmentIcons {
+    if (self.segmentButtons.count < 3) return;
+    [self.segmentButtons[0] setImage:[self flowerIcon]
+                             forState:UIControlStateNormal];
+    [self.segmentButtons[1] setImage:[self ringIcon]
+                             forState:UIControlStateNormal];
+    [self.segmentButtons[2] setImage:
+        LASymbolImage(@"externaldrive", 18) forState:UIControlStateNormal];
+    self.segmentButtons[2].tintColor = [UIColor labelColor];
+}
+- (void)segmentTapped:(UIButton *)sender {
+    NSInteger mode = sender.tag == 0 ? 1 : sender.tag == 1 ? 0 : 2;
+    if (mode == self.libraryMode) return;
+    self.libraryMode = mode;
+    LAHapticSelection();
+    [self.view setNeedsLayout];
+    LAAnimateSpring(0.34, 0.88, 0, ^{ [self layoutSidebar]; }, nil);
+    if (mode == 1 && ![LALibraries systemAuthorized]) {
+        __weak typeof(self) weakSelf = self;
+        [LALibraries requestSystemAuthorization:^(BOOL granted) {
+            (void)granted;
+            [weakSelf rebuildSidebar];
+            [weakSelf.sidebarTable reloadData];
+            [weakSelf.view setNeedsLayout];
+        }];
+    }
+    [self refreshSidebarBottomMenus];
+    [self rebuildSidebar];
+    [self.sidebarTable reloadData];
+    [self.view setNeedsLayout];
+}
+- (void)refreshSidebarBottomMenus {
+    if (!self.sidebarPlusButton) return;
+    __weak typeof(self) weakSelf = self;
+    if (self.libraryMode == 2) {
+        LAAttachSystemMenu(self.sidebarPlusButton,
+            [UIMenu menuWithTitle:@"" children:@[
+                LAMenuAction(@"从「文件」添加文件夹", @"folder", nil,
+                             NO, NO, ^{ [weakSelf addExternalFolder]; }),
+            ]]);
+        LAAttachSystemMenu(self.sidebarDotsButton,
+            [UIMenu menuWithTitle:@"" children:@[
+                LAMenuAction(@"从「文件」添加文件夹", @"folder", nil,
+                             NO, NO, ^{ [weakSelf addExternalFolder]; }),
+            ]]);
+    } else {
+        LAAttachSystemMenu(self.sidebarPlusButton,
+            [UIMenu menuWithTitle:@"" children:@[
+                LAMenuAction(@"新建相册", @"folder.badge.plus", nil,
+                             NO, NO, ^{ [weakSelf createAlbumFlow]; }),
+                LAMenuAction(@"新建文件夹", @"folder", nil,
+                             NO, NO, ^{ [weakSelf createFolderFlow]; }),
+            ]]);
+        LAAttachSystemMenu(self.sidebarDotsButton,
+            [UIMenu menuWithTitle:@"" children:@[
+                LAMenuAction(@"新建相册", @"folder.badge.plus", nil,
+                             NO, NO, ^{ [weakSelf createAlbumFlow]; }),
+                LAMenuAction(@"新建文件夹", @"folder", nil,
+                             NO, NO, ^{ [weakSelf createFolderFlow]; }),
+            ]]);
+    }
+}
+- (void)addExternalFolder {
+    self.pickingExternalFolder = YES;
+    UIDocumentPickerViewController *picker =
+        [[UIDocumentPickerViewController alloc]
+            initForOpeningContentTypes:@[UTTypeFolder] asCopy:NO];
+    picker.allowsMultipleSelection = NO;
+    picker.delegate = self;
+    [self presentViewController:picker animated:YES completion:nil];
 }
 
 - (void)setSidebarProgress:(CGFloat)progress animated:(BOOL)animated {
@@ -2607,6 +2815,32 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 }
 
 - (void)rebuildSidebar {
+    if (self.libraryMode == 1) {
+        if ([LALibraries systemAuthorized]) {
+            self.sidebarSections = [LALibraries systemSections];
+        } else {
+            self.sidebarSections = @[@{
+                @"title": @"系统图库", @"key": @"syslib", @"rows": @[
+                    @{@"kind": @"systemAuth",
+                      @"name": @"授权访问系统相册",
+                      @"symbol": @"photo.on.rectangle"}]}];
+        }
+        return;
+    }
+    if (self.libraryMode == 2) {
+        NSMutableArray *rows = [NSMutableArray array];
+        for (NSDictionary *src in [LALibraries externalSources]) {
+            [rows addObject:@{
+                @"kind": @"externalSource", @"id": src[@"id"],
+                @"name": src[@"name"], @"symbol": @"folder",
+                @"count": @([LALibraries externalCountForSourceID:src[@"id"]])}];
+        }
+        self.sidebarSections = rows.count
+            ? @[@{@"title": @"外部来源", @"key": @"external",
+                  @"rows": rows}]
+            : @[];
+        return;
+    }
     LAStore *store = [LAStore sharedStore];
     NSMutableArray *sections = [NSMutableArray array];
     LAAppSettings *settings = [LAAppSettings sharedSettings];
@@ -2713,6 +2947,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 
     // Circular … button: native liquid glass (v1.9 figure 2).
     UIVisualEffectView *dotFill = LAGlassView(11, YES);
+    dotFill.hidden = self.libraryMode != 0;
     dotFill.frame = CGRectMake(w - 84, 11, 22, 22);
     dotFill.userInteractionEnabled = NO;
     [header addSubview:dotFill];
@@ -2786,6 +3021,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 - (void)attachSectionMenu:(UIButton *)dots section:(NSInteger)section {
     if (section < 0 || section >= (NSInteger)self.sidebarSections.count) return;
     NSString *key = self.sidebarSections[section][@"key"];
+    if (self.libraryMode != 0) { dots.hidden = YES; return; }
     __weak typeof(self) weakSelf = self;
     NSMutableArray<UIMenuElement *> *items = [NSMutableArray array];
     if ([key isEqualToString:@"private"]) {
@@ -2822,7 +3058,32 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     cell.iconView.backgroundColor = [UIColor clearColor];
     cell.nameLabel.text = row[@"name"];
 
-    if ([kind isEqualToString:@"scope"]) {
+    if ([kind isEqualToString:@"systemScope"] ||
+        [kind isEqualToString:@"externalSource"] ||
+        [kind isEqualToString:@"systemAuth"]) {
+        cell.iconView.image = LASymbolImage(row[@"symbol"], 15);
+        cell.iconView.tintColor = [UIColor systemBlueColor];
+        cell.iconView.contentMode = UIViewContentModeCenter;
+        if ([kind isEqualToString:@"systemAuth"]) {
+            cell.countLabel.hidden = YES;
+        } else {
+            cell.countLabel.text =
+                LAFormatCount([row[@"count"] unsignedIntegerValue]);
+        }
+        if ([kind isEqualToString:@"systemScope"]) {
+            NSDictionary *sc = row[@"scope"];
+            cell.rowSelected =
+                [self.scope[@"type"] isEqualToString:@"system"] &&
+                ((sc[@"collectionID"] &&
+                  [self.scope[@"collectionID"] isEqualToString:sc[@"collectionID"]]) ||
+                 (sc[@"smart"] &&
+                  [self.scope[@"smart"] isEqualToString:sc[@"smart"]]));
+        } else if ([kind isEqualToString:@"externalSource"]) {
+            cell.rowSelected =
+                [self.scope[@"type"] isEqualToString:@"external"] &&
+                [self.scope[@"sourceId"] isEqualToString:row[@"id"]];
+        }
+    } else if ([kind isEqualToString:@"scope"]) {
         cell.iconView.image = LASymbolImage(row[@"symbol"], 15);
         cell.iconView.tintColor = [UIColor systemBlueColor];
         cell.iconView.contentMode = UIViewContentModeCenter;
@@ -2871,7 +3132,23 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     [tableView deselectRowAtIndexPath:indexPath animated:YES];
     NSDictionary *row = self.sidebarSections[indexPath.section][@"rows"][indexPath.row];
     NSString *kind = row[@"kind"];
-    if ([kind isEqualToString:@"scope"]) {
+    if ([kind isEqualToString:@"systemScope"]) {
+        [self switchToScope:row[@"scope"]];
+        [self closeSidebar];
+    } else if ([kind isEqualToString:@"externalSource"]) {
+        [self switchToScope:@{@"type": @"external",
+                               @"sourceId": row[@"id"],
+                               @"title": row[@"name"],
+                               @"symbol": @"folder"}];
+        [self closeSidebar];
+    } else if ([kind isEqualToString:@"systemAuth"]) {
+        __weak typeof(self) weakSelf = self;
+        [LALibraries requestSystemAuthorization:^(BOOL granted) {
+            (void)granted;
+            [weakSelf rebuildSidebar];
+            [weakSelf.sidebarTable reloadData];
+        }];
+    } else if ([kind isEqualToString:@"scope"]) {
         [self switchToScope:@{@"type": row[@"scopeType"]}];
         [self closeSidebar];
     } else if ([kind isEqualToString:@"album"]) {
@@ -2918,6 +3195,28 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
                                         point:(CGPoint)point {
     NSDictionary *row = self.sidebarSections[indexPath.section][@"rows"][indexPath.row];
     NSString *kind = row[@"kind"];
+    if ([kind isEqualToString:@"externalSource"]) {
+        __weak typeof(self) weakSelf = self;
+        return [UIContextMenuConfiguration configurationWithIdentifier:nil
+            previewProvider:nil
+            actionProvider:^UIMenu *(NSArray<UIMenuElement *> *suggested) {
+                (void)suggested;
+                UIAction *del = [UIAction actionWithTitle:@"移除来源"
+                    image:[UIImage systemImageNamed:@"trash"] identifier:nil
+                    handler:^(UIAction *a) {
+                        (void)a;
+                        [LALibraries removeExternalSourceID:row[@"id"]];
+                        if ([weakSelf.scope[@"sourceId"]
+                                isEqualToString:row[@"id"]])
+                            [weakSelf switchToScope:@{@"type": @"all"}];
+                        [weakSelf rebuildSidebar];
+                        [weakSelf.sidebarTable reloadData];
+                        [weakSelf.view setNeedsLayout];
+                    }];
+                del.attributes = UIMenuElementAttributesDestructive;
+                return [UIMenu menuWithTitle:row[@"name"] children:@[del]];
+            }];
+    }
     if (![kind isEqualToString:@"album"] && ![kind isEqualToString:@"folder"]) return nil;
     __weak typeof(self) weakSelf = self;
     return [UIContextMenuConfiguration configurationWithIdentifier:nil
@@ -3372,6 +3671,24 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 }
 - (void)documentPicker:(UIDocumentPickerViewController *)controller
     didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
+    if (self.pickingExternalFolder) {
+        self.pickingExternalFolder = NO;
+        NSURL *folder = urls.firstObject;
+        NSString *sid = folder ? [LALibraries addExternalSourceAtURL:folder] : nil;
+        if (sid) {
+            LAShowToast(self.view, @"已添加外部来源");
+            [self switchToScope:@{@"type": @"external", @"sourceId": sid,
+                                   @"title": folder.lastPathComponent ?: @"文件夹",
+                                   @"symbol": @"folder"}];
+            [self closeSidebar];
+        } else {
+            LAShowToast(self.view, @"添加来源失败");
+        }
+        [self rebuildSidebar];
+        [self.sidebarTable reloadData];
+        [self.view setNeedsLayout];
+        return;
+    }
     NSString *albumID = [self importTargetAlbumID];
     NSInteger imported = 0;
     // Live Photo pairs exported to Files: same basename image+.mov

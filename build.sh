@@ -85,7 +85,7 @@ SHARED_SOURCES=(LAStore.m LAUI.m LAPicker.m LAAppSettings.m)
 
 echo "=== Building main app ==="
 "$CLANG" "${CFLAGS[@]}" "${FRAMEWORKS[@]}" "${LDFLAGS[@]}" \
-  main.m AppDelegate.m RootViewController.m LAViewer.m LASettings.m \
+  main.m AppDelegate.m RootViewController.m LAViewer.m LASettings.m LALibraries.m \
   "${SHARED_SOURCES[@]}" \
   -o "$APP/LocalAlbum"
 

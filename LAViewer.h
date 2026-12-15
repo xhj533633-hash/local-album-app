@@ -12,6 +12,10 @@ NS_ASSUME_NONNULL_BEGIN
                    startIndex:(NSInteger)startIndex
                    unlockMode:(LAUnlockMode)unlockMode;
 @property (nonatomic, copy, nullable) void (^onChange)(void);
+// v2.24 system/external libraries: read-only browsing. Delete,
+// favorite, move, save-back, album bar and swipe-up delete are
+// hidden/disabled; share and info stay.
+@property (nonatomic, assign) BOOL readOnly;
 // Transition support (handoff doc 4.5.1/4.5.2).
 @property (nonatomic, readonly) NSInteger currentIndex;
 @property (nonatomic, readonly, nullable) NSString *currentItemID;

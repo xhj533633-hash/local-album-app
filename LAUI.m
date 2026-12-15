@@ -107,7 +107,11 @@ UIView *LAFillView(CGFloat radius) {
     // forces offscreen glass re-render (v2.1 recording bug).
     // Alpha-only feedback for these.
     if (self.showsMenuAsPrimaryAction) {
-        self.alpha = highlighted ? 0.6 : 1.0;
+        // v2.24: no alpha either -- the menu morph snapshots this
+        // button; a dimmed/transformed anchor rebounds as a square
+        // blob over the capsule (user recording). System owns the
+        // press/morph feedback entirely.
+        self.alpha = 1.0;
         if (!highlighted) {
             self.transform = CGAffineTransformIdentity;
             self.selected = NO;

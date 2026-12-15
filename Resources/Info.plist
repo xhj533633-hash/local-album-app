@@ -30,9 +30,9 @@
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>2.23</string>
+	<string>2.24</string>
 	<key>CFBundleVersion</key>
-	<string>34</string>
+	<string>35</string>
 	<key>LSRequiresIPhoneOS</key>
 	<true/>
 	<key>MinimumOSVersion</key>
@@ -44,7 +44,7 @@
 	<key>NSPhotoLibraryAddUsageDescription</key>
 	<string>把本地图库的照片或视频存回系统相册</string>
 	<key>NSPhotoLibraryUsageDescription</key>
-	<string>从系统相册选择照片或视频导入本地图库</string>
+	<string>浏览系统图库，并可选择照片或视频导入本地图库</string>
 	<key>UIDeviceFamily</key>
 	<array>
 		<integer>1</integer>

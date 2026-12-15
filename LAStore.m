@@ -698,6 +698,11 @@ static NSDictionary *LAAppGroupDiagnostics(void) {
 }
 
 - (NSURL *)fileURLForItem:(NSDictionary *)item {
+    // v2.24 external library: item points at the original file in
+    // the user-picked folder (security scope kept open by
+    // LALibraries); system-library items have no file URL.
+    if ([item[@"externalPath"] length])
+        return [NSURL fileURLWithPath:item[@"externalPath"]];
     return [self.mediaURL URLByAppendingPathComponent:item[@"fileName"] ?: @""];
 }
 - (NSURL *)pairedVideoURLForItem:(NSDictionary *)item {
@@ -753,6 +758,16 @@ static NSDictionary *LAAppGroupDiagnostics(void) {
     if (cached) return cached;
     // Synchronous path (covers/posters only): read the pre-generated
     // thumbnail file. Never decode the original here (4.5.5).
+    if ([item[@"phAssetID"] length]) return nil; // async only
+    if ([item[@"externalPath"] length] &&
+        ![item[@"kind"] isEqualToString:@"video"]) {
+        UIImage *img = LADownsampledImage([self fileURLForItem:item],
+                                          LAThumbMaxPixel);
+        if (img && item[@"id"])
+            [[LAStore thumbCache] setObject:img forKey:item[@"id"]
+                                       cost:[LAStore thumbCost:img]];
+        return img;
+    }
     NSURL *url = [self thumbURLForItem:item];
     UIImage *img = url ? [UIImage imageWithContentsOfFile:url.path] : nil;
     if (img && item[@"id"]) {
@@ -785,6 +800,51 @@ static NSDictionary *LAAppGroupDiagnostics(void) {
     NSURL *fileURL = [self fileURLForItem:item];
     NSString *key = item[@"id"];
     BOOL isVideo = [item[@"kind"] isEqualToString:@"video"];
+    if ([item[@"phAssetID"] length]) {
+        // System library thumbnail via PhotoKit (async, cached).
+        PHFetchResult<PHAsset *> *found =
+            [PHAsset fetchAssetsWithLocalIdentifiers:@[item[@"phAssetID"]]
+                                             options:nil];
+        PHAsset *asset = found.firstObject;
+        if (!asset) {
+            dispatch_async(dispatch_get_main_queue(), ^{ completion(nil); });
+            return token;
+        }
+        PHImageRequestOptions *opts = [[PHImageRequestOptions alloc] init];
+        opts.deliveryMode = PHImageRequestOptionsDeliveryModeHighQualityFormat;
+        opts.resizeMode = PHImageRequestOptionsResizeModeFast;
+        opts.networkAccessAllowed = YES;
+        [[PHImageManager defaultManager]
+            requestImageForAsset:asset
+                      targetSize:CGSizeMake(LAThumbMaxPixel, LAThumbMaxPixel)
+                     contentMode:PHImageContentModeAspectFill
+                         options:opts
+                   resultHandler:^(UIImage *img, NSDictionary *info) {
+            if (img && key)
+                [[LAStore thumbCache] setObject:img forKey:key
+                                           cost:[LAStore thumbCost:img]];
+            dispatch_async(dispatch_get_main_queue(), ^{ completion(img); });
+        }];
+        return token;
+    }
+    if ([item[@"externalPath"] length] && isVideo) {
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            UIImage *thumb = nil;
+            AVURLAsset *asset = [AVURLAsset URLAssetWithURL:fileURL options:nil];
+            AVAssetImageGenerator *gen =
+                [AVAssetImageGenerator assetImageGeneratorWithAsset:asset];
+            gen.appliesPreferredTrackTransform = YES;
+            gen.maximumSize = CGSizeMake(LAThumbMaxPixel, LAThumbMaxPixel);
+            CGImageRef cg = [gen copyCGImageAtTime:CMTimeMakeWithSeconds(0.1, 600)
+                                        actualTime:nil error:nil];
+            if (cg) { thumb = [UIImage imageWithCGImage:cg]; CGImageRelease(cg); }
+            if (thumb && key)
+                [[LAStore thumbCache] setObject:thumb forKey:key
+                                           cost:[LAStore thumbCost:thumb]];
+            dispatch_async(dispatch_get_main_queue(), ^{ completion(thumb); });
+        });
+        return token;
+    }
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         BOOL thumbExists = thumbURL &&
             [[NSFileManager defaultManager] fileExistsAtPath:thumbURL.path];

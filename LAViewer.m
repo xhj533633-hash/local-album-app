@@ -321,6 +321,11 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
         // stall on asset loading (v2.9 open-stutter fix).
         LAStore *store = [LAStore sharedStore];
         AVPlayerItem *item = self.preloadedItem;
+        if (!item && [self.item[@"phAssetID"] length]) {
+            // Preload request still in flight; its completion
+            // re-activates the cell when the item lands.
+            return;
+        }
         if (!item || item.status == AVPlayerItemStatusFailed) {
             item = [AVPlayerItem playerItemWithURL:
                     [store fileURLForItem:self.item]];
@@ -406,7 +411,27 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
         NSUUID *preloadToken = self.loadToken;
         NSURL *videoURL = [store fileURLForItem:item];
         __weak typeof(self) weakCell2 = self;
-        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        if ([item[@"phAssetID"] length]) {
+            PHAsset *asset = [PHAsset fetchAssetsWithLocalIdentifiers:
+                              @[item[@"phAssetID"]] options:nil].firstObject;
+            if (asset) {
+                PHVideoRequestOptions *vo = [[PHVideoRequestOptions alloc] init];
+                vo.networkAccessAllowed = YES;
+                [[PHImageManager defaultManager]
+                    requestPlayerItemForVideo:asset options:vo
+                    resultHandler:^(AVPlayerItem *pi, NSDictionary *info) {
+                        dispatch_async(dispatch_get_main_queue(), ^{
+                            if (!pi) return;
+                            if (![weakCell2.loadToken isEqual:preloadToken]) return;
+                            weakCell2.preloadedItem = pi;
+                            if (weakCell2.active && !weakCell2.player) {
+                                weakCell2.active = NO;
+                                [weakCell2 setActive:YES];
+                            }
+                        });
+                    }];
+            }
+        } else dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
             AVURLAsset *asset = [AVURLAsset URLAssetWithURL:videoURL options:nil];
             AVPlayerItem *preloaded =
                 [AVPlayerItem playerItemWithAsset:asset];
@@ -431,7 +456,28 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
         NSURL *still = [store fileURLForItem:item];
         NSURL *paired = [store pairedVideoURLForItem:item];
         __weak typeof(self) weakSelf = self;
-        if (paired) {
+        if ([item[@"phAssetID"] length]) {
+            PHAsset *asset = [PHAsset fetchAssetsWithLocalIdentifiers:
+                              @[item[@"phAssetID"]] options:nil].firstObject;
+            if (asset) {
+                PHLivePhotoRequestOptions *lo =
+                    [[PHLivePhotoRequestOptions alloc] init];
+                lo.networkAccessAllowed = YES;
+                [[PHImageManager defaultManager]
+                    requestLivePhotoForAsset:asset
+                                  targetSize:CGSizeZero
+                                 contentMode:PHImageContentModeAspectFit
+                                     options:lo
+                               resultHandler:^(PHLivePhoto *live, NSDictionary *info) {
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        if (![weakSelf.loadToken isEqual:token] || !live) return;
+                        weakSelf.liveView.livePhoto = live;
+                        weakSelf.imageView.hidden = YES;
+                        if (weakSelf.active) [weakSelf playLive];
+                    });
+                }];
+            }
+        } else if (paired) {
             [PHLivePhoto requestLivePhotoWithResourceFileURLs:@[still, paired]
                 placeholderImage:self.imageView.image targetSize:CGSizeZero
                 contentMode:PHImageContentModeAspectFit
@@ -441,6 +487,36 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
                         weakSelf.liveView.livePhoto = live;
                         weakSelf.imageView.hidden = YES;
                         if (weakSelf.active) [weakSelf playLive];
+                    });
+                }];
+        }
+    } else if ([self isGIF] && [item[@"phAssetID"] length]) {
+        // System GIF: pull the original data, decode like local.
+        NSUUID *token = self.loadToken;
+        PHAsset *asset = [PHAsset fetchAssetsWithLocalIdentifiers:
+                          @[item[@"phAssetID"]] options:nil].firstObject;
+        __weak typeof(self) weakSelf = self;
+        if (asset) {
+            PHImageRequestOptions *o = [[PHImageRequestOptions alloc] init];
+            o.networkAccessAllowed = YES;
+            o.version = PHImageRequestOptionsVersionOriginal;
+            [[PHImageManager defaultManager]
+                requestImageDataAndOrientationForAsset:asset options:o
+                resultHandler:^(NSData *data, NSString *uti,
+                                CGImagePropertyOrientation ori,
+                                NSDictionary *info) {
+                    if (!data) return;
+                    NSURL *tmp = [NSURL fileURLWithPath:
+                        [NSTemporaryDirectory() stringByAppendingPathComponent:
+                            [NSString stringWithFormat:@"la-%@.gif",
+                                [NSUUID UUID].UUIDString]]];
+                    [data writeToURL:tmp atomically:YES];
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        if (![weakSelf.loadToken isEqual:token]) return;
+                        NSMutableDictionary *m = [weakSelf.item mutableCopy];
+                        m[@"externalPath"] = tmp.path;
+                        [m removeObjectForKey:@"phAssetID"];
+                        [weakSelf configureWithItem:m];
                     });
                 }];
         }
@@ -505,6 +581,30 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     }
     if (isVideo) {
         [self setPlayIcon:@"play.circle.fill"];
+    } else if ([item[@"phAssetID"] length] && ![self isLive]) {
+        NSUUID *token = self.loadToken;
+        PHAsset *asset = [PHAsset fetchAssetsWithLocalIdentifiers:
+                          @[item[@"phAssetID"]] options:nil].firstObject;
+        __weak typeof(self) weakSelf = self;
+        if (asset) {
+            PHImageRequestOptions *o = [[PHImageRequestOptions alloc] init];
+            o.networkAccessAllowed = YES;
+            o.deliveryMode = PHImageRequestOptionsDeliveryModeHighQualityFormat;
+            CGSize screen = [UIScreen mainScreen].bounds.size;
+            [[PHImageManager defaultManager]
+                requestImageForAsset:asset
+                          targetSize:CGSizeMake(MIN(screen.width * 2, 2048),
+                                                MIN(screen.height * 2, 2048))
+                         contentMode:PHImageContentModeAspectFit
+                             options:o
+                       resultHandler:^(UIImage *img, NSDictionary *info) {
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        if (!img) return;
+                        if (![weakSelf.loadToken isEqual:token]) return;
+                        weakSelf.imageView.image = img;
+                    });
+                }];
+        }
     } else if ([self isGIF]) {
         // frames decode above; thumbnail shows meanwhile
     } else {
@@ -1165,6 +1265,7 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
 // fly the page up and out, then remove and land on the next
 // item (previous if last, close if it was the only one).
 - (void)swipeUpDeleteWithVelocity:(CGFloat)vy offset:(CGFloat)dy {
+    if (self.readOnly) { [self restoreAfterDrag]; return; }
     if (![LAAppSettings sharedSettings].swipeDeleteNeedsConfirm) {
         // Direct mode: fly out and delete, no button, no sheet.
         NSDictionary *item = self.currentItem;
@@ -1330,7 +1431,7 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     self.view.backgroundColor = [self backdropColor];
     for (UIView *v in [self chromeViews]) v.alpha = _chromeState ? 0 : 1;
     self.immersiveInfo.alpha = [self immersiveInfoAlpha];
-    self.albumBadge.hidden = ![LAAppSettings sharedSettings].showAlbumBadge;
+    self.albumBadge.hidden = self.readOnly || ![LAAppSettings sharedSettings].showAlbumBadge;
     [self setNeedsStatusBarAppearanceUpdate];
     self.dismissStartRect = CGRectZero;
     self.dismissBackdropAlpha = 0;
@@ -1557,6 +1658,14 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     self.infoButton.frame = CGRectMake(58.5, 1, 48, 48);
     [mid viewWithTag:35].frame = CGRectMake(113.5, 1, 48, 48);
     [self.bottomBar viewWithTag:33].frame = CGRectMake(bw - 50, 0, 50, 50);
+    if (self.readOnly) {
+        // System/external: no delete circle, no favourite, no
+        // move/save menu. Share + info remain.
+        [self.bottomBar viewWithTag:33].hidden = YES;
+        self.favButton.hidden = YES;
+        self.moreButton.hidden = YES;
+        self.infoButton.frame = CGRectMake(58.5, 1, 48, 48);
+    }
 }
 
 - (NSString *)viewerDateText:(double)ts {
@@ -1622,7 +1731,7 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
                 }
             }];
     }
-    self.albumBadge.hidden = ![LAAppSettings sharedSettings].showAlbumBadge;
+    self.albumBadge.hidden = self.readOnly || ![LAAppSettings sharedSettings].showAlbumBadge;
     BOOL isVideo = [item[@"kind"] isEqualToString:@"video"];
     // Top filename/size per-kind switches (v2.20, default on).
     self.topBar.hidden = !(isVideo
@@ -1739,20 +1848,21 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
 #pragma mark Album Bar
 
 - (void)toggleAlbumBar {
+    if (self.readOnly) return;
     self.albumBarVisible = !self.albumBarVisible;
     if (self.albumBarVisible) {
         self.albumBar.hidden = NO;
         [self rebuildAlbumBar];
     }
     if (self.albumBarVisible) {
-        self.albumBar.alpha = 0;
-        self.albumBar.transform = CGAffineTransformMakeTranslation(0, 10);
+        self.albumBar.transform = CGAffineTransformMakeTranslation(0, 60);
     }
+    // v2.24: glass translation only, no alpha (square rebound).
+    self.albumBar.alpha = 1;
     LAAnimateSpring(0.36, 0.88, 0.2, ^{
-        self.albumBar.alpha = self.albumBarVisible ? 1 : 0;
         self.albumBar.transform = self.albumBarVisible
             ? CGAffineTransformIdentity
-            : CGAffineTransformMakeTranslation(0, 10);
+            : CGAffineTransformMakeTranslation(0, 60);
     }, ^(BOOL done) {
         if (!self.albumBarVisible) self.albumBar.hidden = YES;
         self.albumBar.transform = CGAffineTransformIdentity;
@@ -1843,6 +1953,7 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     [self dismissViewControllerAnimated:YES completion:nil];
 }
 - (void)favTapped {
+    if (self.readOnly) return;
     NSDictionary *item = self.currentItem;
     if (!item) return;
     BOOL fav = ![item[@"favorite"] boolValue];
@@ -1867,6 +1978,37 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     NSDictionary *item = self.currentItem;
     if (!item) return;
     LAStore *store = [LAStore sharedStore];
+    if ([item[@"phAssetID"] length]) {
+        PHAsset *asset = [PHAsset fetchAssetsWithLocalIdentifiers:
+                          @[item[@"phAssetID"]] options:nil].firstObject;
+        PHAssetResource *res =
+            [PHAssetResource assetResourcesForAsset:asset].firstObject;
+        if (!res) return;
+        NSURL *tmp = [NSURL fileURLWithPath:
+            [NSTemporaryDirectory() stringByAppendingPathComponent:
+                res.originalFilename ?: @"media"]];
+        [[NSFileManager defaultManager] removeItemAtURL:tmp error:nil];
+        PHAssetResourceRequestOptions *o =
+            [[PHAssetResourceRequestOptions alloc] init];
+        o.networkAccessAllowed = YES;
+        __weak typeof(self) weakSelf = self;
+        [[PHAssetResourceManager defaultManager]
+            writeDataForAssetResource:res toFile:tmp options:o
+            completionHandler:^(NSError *err) {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    if (err) return;
+                    UIActivityViewController *share =
+                        [[UIActivityViewController alloc]
+                            initWithActivityItems:@[tmp]
+                            applicationActivities:nil];
+                    share.popoverPresentationController.sourceView =
+                        weakSelf.bottomBar;
+                    [weakSelf presentViewController:share animated:YES
+                                         completion:nil];
+                });
+            }];
+        return;
+    }
     NSMutableArray *urls = [NSMutableArray arrayWithObject:
                             [store fileURLForItem:item]];
     NSURL *paired = [store pairedVideoURLForItem:item];
@@ -1878,6 +2020,7 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     [self presentViewController:share animated:YES completion:nil];
 }
 - (void)moveTapped {
+    if (self.readOnly) return;
     NSDictionary *item = self.currentItem;
     if (!item) return;
     LAPickerViewController *picker = [[LAPickerViewController alloc] init];
@@ -1906,6 +2049,7 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     [self presentViewController:nav animated:YES completion:nil];
 }
 - (void)deleteTapped {
+    if (self.readOnly) return;
     NSDictionary *item = self.currentItem;
     if (!item) return;
     BOOL trashed = [item[@"deletedAt"] doubleValue] > 0;
@@ -1965,6 +2109,7 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     }
 }
 - (void)saveToPhotos {
+    if (self.readOnly) return;
     NSDictionary *item = self.currentItem;
     if (!item) return;
     LAStore *store = [LAStore sharedStore];
