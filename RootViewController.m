@@ -1105,7 +1105,9 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     self.dimView.alpha = MAX(0, MIN(1, p));
     self.sidebar.accessibilityElementsHidden = p < 0.01;
     CGFloat bgScale = 1.0 - 0.015 * MAX(0, MIN(1, p));
-    self.collection.transform = CGAffineTransformMakeScale(bgScale, bgScale);
+    // Never stomp the pinch transform mid-gesture.
+    if (!self.pinchActive)
+        self.collection.transform = CGAffineTransformMakeScale(bgScale, bgScale);
 }
 
 #pragma mark Layout
@@ -1538,9 +1540,15 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     // the snapped grid with the anchor pinned. The old per-frame
     // invalidateLayout rebuilt thousands of frames/cells per
     // frame: flash frames and jumping tiles.
-    CGPoint contentLoc = [pinch locationInView:self.collection];
-    CGPoint loc = CGPointMake(contentLoc.x - self.collection.contentOffset.x,
-                              contentLoc.y - self.collection.contentOffset.y);
+    // v2.40: finger point in the UNTRANSFORMED parent view.
+    // locationInView:self.collection converts through the pinch
+    // transform itself, so the "finger" point drifted every
+    // frame as scale changed -- invisible on the small local
+    // library, obvious deep in a multi-thousand-item system
+    // library where the anchor sits far from the view centre.
+    CGPoint loc = [pinch locationInView:self.view];
+    CGPoint contentLoc = CGPointMake(loc.x + self.collection.contentOffset.x,
+                                     loc.y + self.collection.contentOffset.y);
     if (pinch.state == UIGestureRecognizerStateBegan) {
         self.pinchActive = YES;
         self.pendingScrollBottom = NO;
@@ -1604,13 +1612,17 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         // back to identity in the same animation.
         [self.collection.collectionViewLayout invalidateLayout];
         [self restorePinchAnchorAtLocation:loc];
+        // v2.40: lay out ONCE under the still-applied transform,
+        // then animate transform only. layoutIfNeeded inside the
+        // animation rebuilt visible cells every frame -- trivial
+        // locally, a hitch/flash with thousands of system items.
+        [self.collection layoutIfNeeded];
         [UIView animateWithDuration:0.32 delay:0
             usingSpringWithDamping:0.86 initialSpringVelocity:0
             options:UIViewAnimationOptionBeginFromCurrentState |
                     UIViewAnimationOptionAllowUserInteraction
             animations:^{
                 self.collection.transform = CGAffineTransformIdentity;
-                [self.collection layoutIfNeeded];
             } completion:nil];
         self.pinchAnchorPath = nil;
         self.pinchAnchorID = nil;
