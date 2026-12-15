@@ -1071,7 +1071,15 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     // the first/last rows clear of the glass at rest.
     // bounds+center, never frame: collection carries the sidebar
     // bg-scale transform and frame-under-transform is undefined.
-    self.collection.bounds = CGRectMake(0, 0, b.size.width, b.size.height);
+    // Preserve bounds.origin: for a scroll view it IS the
+    // contentOffset. Zeroing it here reset the grid to the top
+    // on every layout pass -- tapping ... presents a system
+    // menu, which triggers layout, so the grid jumped to the
+    // top before any menu action ran (v2.31 offset restore in
+    // reloadGrid never got a chance; the jump was here).
+    self.collection.bounds = CGRectMake(self.collection.contentOffset.x,
+                                        self.collection.contentOffset.y,
+                                        b.size.width, b.size.height);
     self.collection.center = CGPointMake(b.size.width / 2, b.size.height / 2);
     CGFloat searchH = self.searchVisible ? 64 : 0;
     self.collection.contentInset = UIEdgeInsetsMake(safe.top + 8, 0,
