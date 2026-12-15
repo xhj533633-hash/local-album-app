@@ -310,6 +310,9 @@ static os_log_t LASwitchLog(void){static os_log_t l;static dispatch_once_t o;dis
         y = 4;
         for (NSNumber *v in colY) y = MAX(y, [v doubleValue]);
     } else if (self.style == 1) { // 马赛克
+        // cols already follows columnWidthOverride during pinch
+        // (derived above), so mosaic reflows like the other
+        // styles and the pinch anchor stays pinned.
         NSInteger unitCols = MAX(3, cols);
         CGFloat unit = floor((width - self.inset * 2 -
                               self.spacing * (unitCols - 1)) / unitCols);
@@ -3085,11 +3088,16 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     NSMutableArray<UIButton *> *segBtns = [NSMutableArray array];
     NSArray *segLabels = @[@"系统图库", @"本地图库", @"外部来源"];
     for (NSInteger i = 0; i < 3; i++) {
-        UIButton *b = [[LAFeedbackButton alloc] initWithFrame:CGRectZero];
+        // v2.37: plain button, switch on touch-DOWN. The old
+        // TouchUpInside + press-shrink meant highlight flashed
+        // on touch-down but pill+list waited for finger lift
+        // (recording: 12-13 frames / ~0.4s gap, three times).
+        // Benchmark segments respond on touch-down.
+        UIButton *b = [UIButton buttonWithType:UIButtonTypeCustom];
         b.tag = i;
         b.accessibilityLabel = segLabels[i];
         [b addTarget:self action:@selector(segmentTapped:)
-            forControlEvents:UIControlEventTouchUpInside];
+            forControlEvents:UIControlEventTouchDown];
         [segContent addSubview:b];
         [segBtns addObject:b];
     }
@@ -3432,7 +3440,15 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
             [weakSelf rebuildSidebar];
         }];
     }
-    [self scheduleSidebarRefresh];
+    // Background refresh AFTER the pill animation: the cached
+    // list already switched this frame; rebuildSidebar on the
+    // next runloop competed with the pill spring for frames.
+    __weak typeof(self) weakSelf2 = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                   (int64_t)(0.4 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        [weakSelf2 rebuildSidebar];
+    });
     // First frame above changed only selection + pill + cached
     // sections. The grid session swap runs next turn, behind
     // the sidebar, from caches; data fills in asynchronously.
