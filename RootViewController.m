@@ -1094,7 +1094,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 @property (nonatomic, assign) NSInteger scrollTrackDirection;
 @property (nonatomic, strong, nullable) NSTimer *scrollArrowTimer;
 @property (nonatomic, assign) BOOL scrollArrowTopShown;
-@property (nonatomic, strong, nullable) UIVisualEffectView *topBlurView;
+@property (nonatomic, strong, nullable) UIView *topBlurView;
 @property (nonatomic, strong) UIButton *importButton;
 @property (nonatomic, copy, nullable) NSString *moreMenuSignature;
 @property (nonatomic, strong, nullable) UIViewPropertyAnimator *sidebarAnimator;
@@ -1361,9 +1361,13 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     self.scrollBottomGlass.frame = CGRectMake(arrowX, bottomY + 8, 48, 48);
     self.scrollBottomButton.frame = self.scrollBottomGlass.frame;
     if (self.topBlurView) {
-        CGFloat blurH = safe.top + 84;
+        // v2.56 benchmark: blur only a short strip at the very
+        // top (status-bar height), short fade tail.
+        CGFloat blurH = safe.top + 16;
         self.topBlurView.frame = CGRectMake(0, 0, b.size.width, blurH);
         self.topBlurView.layer.mask.frame = self.topBlurView.bounds;
+        for (CALayer *sub in self.topBlurView.layer.sublayers)
+            sub.frame = self.topBlurView.bounds;
     }
 
     // Floating glass sidebar panel: margins on every side, grid
@@ -2403,19 +2407,53 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 static const BOOL kLATopBlurEnabled = YES;
 - (void)buildTopBlur {
     if (!kLATopBlurEnabled) return;
-    UIBlurEffect *blur = [UIBlurEffect
-        effectWithStyle:UIBlurEffectStyleSystemThinMaterial];
-    self.topBlurView = [[UIVisualEffectView alloc] initWithEffect:blur];
+    // v2.56 benchmark: only a short strip at the very top is
+    // blurred, outlines stay discernible, NO white material
+    // wash, short gradient tail. System materials (Thin /
+    // UltraThin) tint white and fogged the whole band in
+    // v2.54-v2.55, so use a pure backdrop gaussian blur with
+    // no tint; fall back to UltraThin material if unavailable.
+    self.topBlurView = [[UIView alloc] init];
     self.topBlurView.userInteractionEnabled = NO;
-    // v2.55 benchmark-measured: band ~140pt tall, full blur
-    // through ~90pt, then a long smooth fade to clear.
+    self.topBlurView.backgroundColor = [UIColor clearColor];
+    Class backdropCls = NSClassFromString(@"CABackdropLayer");
+    Class filterCls = NSClassFromString(@"CAFilter");
+    BOOL pureBlur = NO;
+    if (backdropCls && filterCls &&
+        [filterCls respondsToSelector:
+            NSSelectorFromString(@"filterWithType:")]) {
+        @try {
+            CALayer *backdrop = [[backdropCls alloc] init];
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Warc-performSelector-leaks"
+            id filter = [filterCls performSelector:
+                NSSelectorFromString(@"filterWithType:")
+                withObject:@"gaussianBlur"];
+#pragma clang diagnostic pop
+            [filter setValue:@12.0 forKey:@"inputRadius"];
+            [backdrop setValue:@[filter] forKey:@"filters"];
+            [backdrop setValue:@YES forKey:@"windowServerAware"];
+            [self.topBlurView.layer addSublayer:backdrop];
+            pureBlur = YES;
+        } @catch (NSException *e) { pureBlur = NO; }
+    }
+    if (!pureBlur) {
+        UIBlurEffect *blur = [UIBlurEffect effectWithStyle:
+            UIBlurEffectStyleSystemUltraThinMaterial];
+        UIVisualEffectView *fx =
+            [[UIVisualEffectView alloc] initWithEffect:blur];
+        fx.userInteractionEnabled = NO;
+        fx.autoresizingMask = UIViewAutoresizingFlexibleWidth |
+                              UIViewAutoresizingFlexibleHeight;
+        [self.topBlurView addSubview:fx];
+    }
+    // Short tail: full blur through the status-bar strip,
+    // then a brief fade to clear.
     CAGradientLayer *mask = [CAGradientLayer layer];
     mask.colors = @[(id)[UIColor blackColor].CGColor,
                     (id)[UIColor blackColor].CGColor,
-                    (id)[[UIColor blackColor]
-                        colorWithAlphaComponent:0.45].CGColor,
                     (id)[UIColor clearColor].CGColor];
-    mask.locations = @[@0.0, @0.62, @0.85, @1.0];
+    mask.locations = @[@0.0, @0.72, @1.0];
     self.topBlurView.layer.mask = mask;
     [self.view addSubview:self.topBlurView];
 }
