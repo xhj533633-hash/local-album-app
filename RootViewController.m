@@ -1094,7 +1094,6 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 @property (nonatomic, assign) NSInteger scrollTrackDirection;
 @property (nonatomic, strong, nullable) NSTimer *scrollArrowTimer;
 @property (nonatomic, assign) BOOL scrollArrowTopShown;
-@property (nonatomic, strong, nullable) UIView *topBlurView;
 @property (nonatomic, strong) UIButton *importButton;
 @property (nonatomic, copy, nullable) NSString *moreMenuSignature;
 @property (nonatomic, strong, nullable) UIViewPropertyAnimator *sidebarAnimator;
@@ -1210,7 +1209,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 
     [[LAStore sharedStore] backfillMissingDimensions];
     [self buildGrid]; // grid first: top bar must sit above it
-    [self buildTopBlur];
+    [self applyTopEdgeEffect];
     [self buildTopBar];
     [self buildBottomControls];
     [self buildSidebar];
@@ -1360,15 +1359,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     self.scrollTopButton.frame = self.scrollTopGlass.frame;
     self.scrollBottomGlass.frame = CGRectMake(arrowX, bottomY + 8, 48, 48);
     self.scrollBottomButton.frame = self.scrollBottomGlass.frame;
-    if (self.topBlurView) {
-        // v2.56 benchmark: blur only a short strip at the very
-        // top (status-bar height), short fade tail.
-        CGFloat blurH = safe.top + 16;
-        self.topBlurView.frame = CGRectMake(0, 0, b.size.width, blurH);
-        self.topBlurView.layer.mask.frame = self.topBlurView.bounds;
-        for (CALayer *sub in self.topBlurView.layer.sublayers)
-            sub.frame = self.topBlurView.bounds;
-    }
+    [self applyTopEdgeEffect];
 
     // Floating glass sidebar panel: margins on every side, grid
     // visible (lightly dimmed) around it.
@@ -2400,73 +2391,31 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 - (void)scrollViewWillBeginDragging:(UIScrollView *)scrollView {
     if (scrollView == self.collection) self.pendingScrollBottom = NO;
 }
-// v2.54: top progressive blur band under the Dynamic Island
-// (scroll-edge style): content scrolling under the top fades
-// into blur. Internal flag so it can be rolled back in one
-// line if the effect does not suit.
-static const BOOL kLATopBlurEnabled = YES;
-- (void)buildTopBlur {
-    if (!kLATopBlurEnabled) return;
-    // v2.56 benchmark: only a short strip at the very top is
-    // blurred, outlines stay discernible, NO white material
-    // wash, short gradient tail. System materials (Thin /
-    // UltraThin) tint white and fogged the whole band in
-    // v2.54-v2.55, so use a pure backdrop gaussian blur with
-    // no tint; fall back to UltraThin material if unavailable.
-    self.topBlurView = [[UIView alloc] init];
-    self.topBlurView.userInteractionEnabled = NO;
-    self.topBlurView.backgroundColor = [UIColor clearColor];
-    Class backdropCls = NSClassFromString(@"CABackdropLayer");
-    Class filterCls = NSClassFromString(@"CAFilter");
-    BOOL pureBlur = NO;
-    if (backdropCls && filterCls &&
-        [filterCls respondsToSelector:
-            NSSelectorFromString(@"filterWithType:")]) {
-        @try {
-            CALayer *backdrop = [[backdropCls alloc] init];
+// v2.57: official iOS 26 UIScrollEdgeEffect on the grid's
+// top edge (soft style, same as system Photos). No custom
+// mask/backdrop. Reflection so the old local SDK compiles;
+// on iOS < 26 this is a no-op. Re-applied on every layout
+// because iOS 27 can re-resolve automatic to hard after
+// the page appears.
+- (void)applyTopEdgeEffect {
+    if (!self.collection) return;
+    if (![self.collection respondsToSelector:
+            NSSelectorFromString(@"topEdgeEffect")]) return;
+    Class styleCls = NSClassFromString(@"UIScrollEdgeEffectStyle");
+    if (!styleCls) return;
+    @try {
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Warc-performSelector-leaks"
-            id filter = [filterCls performSelector:
-                NSSelectorFromString(@"filterWithType:")
-                withObject:@"gaussianBlur"];
+        id effect = [self.collection performSelector:
+            NSSelectorFromString(@"topEdgeEffect")];
+        id soft = [styleCls performSelector:
+            NSSelectorFromString(@"softStyle")];
 #pragma clang diagnostic pop
-            // v2.57: gentler radius so content under the
-            // strip stays recognisable, not washed out.
-            [filter setValue:@6.0 forKey:@"inputRadius"];
-            [backdrop setValue:@[filter] forKey:@"filters"];
-            [backdrop setValue:@YES forKey:@"windowServerAware"];
-            // v2.57: backdrop layers default to flipped
-            // geometry, which put the blur peak below the
-            // status strip and left the very top clearer --
-            // the gradient read as installed backwards.
-            [backdrop setValue:@NO forKey:@"geometryFlipped"];
-            [self.topBlurView.layer addSublayer:backdrop];
-            pureBlur = YES;
-        } @catch (NSException *e) { pureBlur = NO; }
-    }
-    if (!pureBlur) {
-        UIBlurEffect *blur = [UIBlurEffect effectWithStyle:
-            UIBlurEffectStyleSystemUltraThinMaterial];
-        UIVisualEffectView *fx =
-            [[UIVisualEffectView alloc] initWithEffect:blur];
-        fx.userInteractionEnabled = NO;
-        fx.autoresizingMask = UIViewAutoresizingFlexibleWidth |
-                              UIViewAutoresizingFlexibleHeight;
-        [self.topBlurView addSubview:fx];
-    }
-    // v2.57 direction: strongest blur at the very top
-    // (y=0), fading to clear at the band's bottom edge.
-    // Explicit start/end points so the gradient can never
-    // be interpreted bottom-up.
-    CAGradientLayer *mask = [CAGradientLayer layer];
-    mask.startPoint = CGPointMake(0.5, 0.0);
-    mask.endPoint = CGPointMake(0.5, 1.0);
-    mask.colors = @[(id)[UIColor blackColor].CGColor,
-                    (id)[UIColor blackColor].CGColor,
-                    (id)[UIColor clearColor].CGColor];
-    mask.locations = @[@0.0, @0.45, @1.0];
-    self.topBlurView.layer.mask = mask;
-    [self.view addSubview:self.topBlurView];
+        if (effect && soft) {
+            [effect setValue:soft forKey:@"style"];
+            [effect setValue:@NO forKey:@"hidden"];
+        }
+    } @catch (NSException *e) {}
 }
 // v2.54: both jump arrows live bottom-centre on the same row
 // as the ... circle; appear/disappear with a native spring
