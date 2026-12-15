@@ -16,6 +16,11 @@ NS_ASSUME_NONNULL_BEGIN
 // favorite, move, save-back, album bar and swipe-up delete are
 // hidden/disabled; share and info stay.
 @property (nonatomic, assign) BOOL readOnly;
+// v2.26 system library: editable via PhotoKit (favorite, add to
+// / remove from system album, delete with system confirmation).
+// readOnly now means external sources only.
+@property (nonatomic, assign) BOOL systemLibrary;
+@property (nonatomic, copy, nullable) NSString *systemCollectionID;
 // Transition support (handoff doc 4.5.1/4.5.2).
 @property (nonatomic, readonly) NSInteger currentIndex;
 @property (nonatomic, readonly, nullable) NSString *currentItemID;

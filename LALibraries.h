@@ -4,7 +4,7 @@
 NS_ASSUME_NONNULL_BEGIN
 
 // v2.24 three libraries (benchmark sidebar): local (LAStore),
-// system Photos (PhotoKit, read-only) and external folders
+// system Photos (PhotoKit, editable) and external folders
 // (security-scoped bookmarks, read-only). System/external items
 // are plain dictionaries shaped like LAStore items so the grid
 // and viewer reuse their layout logic:
@@ -29,6 +29,20 @@ NS_ASSUME_NONNULL_BEGIN
 + (void)refreshItemsForScope:(NSDictionary *)scope
                   completion:(void (^ _Nullable)(NSArray<NSDictionary *> *))completion;
 + (void)ensureExternalAccessForPath:(NSString *)path;
+// v2.26 system-library editing. Completion on main queue.
++ (void)setSystemAssetIDs:(NSArray<NSString *> *)ids favorite:(BOOL)favorite
+               completion:(void (^ _Nullable)(BOOL ok, NSString * _Nullable message))completion;
++ (void)addSystemAssetIDs:(NSArray<NSString *> *)ids toCollectionID:(NSString *)collectionID
+               completion:(void (^ _Nullable)(BOOL ok, NSString * _Nullable message))completion;
++ (void)removeSystemAssetIDs:(NSArray<NSString *> *)ids fromCollectionID:(NSString *)collectionID
+                  completion:(void (^ _Nullable)(BOOL ok, NSString * _Nullable message))completion;
++ (void)deleteSystemAssetIDs:(NSArray<NSString *> *)ids
+                  completion:(void (^ _Nullable)(BOOL ok, NSString * _Nullable message))completion;
++ (void)createSystemAlbumNamed:(NSString *)name
+                    completion:(void (^ _Nullable)(NSString * _Nullable collectionID, NSString * _Nullable message))completion;
+// Editable user albums from cache: @{id,name,count}; refreshes async if empty.
++ (NSArray<NSDictionary *> *)cachedSystemAlbums;
++ (void)invalidateSystemCaches;
 + (BOOL)systemAuthorized;
 + (void)requestSystemAuthorization:(void (^)(BOOL granted))completion;
 // Items for a system scope dict (collectionID or smart key).
@@ -37,6 +51,8 @@ NS_ASSUME_NONNULL_BEGIN
 // External sources persisted as security-scoped bookmarks.
 + (NSArray<NSDictionary *> *)externalSources; // @{id,name}
 + (nullable NSString *)addExternalSourceAtURL:(NSURL *)url;
++ (nullable NSString *)addExternalSourceAtURL:(NSURL *)url
+                                        error:(NSError * _Nullable * _Nullable)error;
 + (void)removeExternalSourceID:(NSString *)sourceID;
 + (NSArray<NSDictionary *> *)externalItemsForSourceID:(NSString *)sourceID;
 + (NSUInteger)externalCountForSourceID:(NSString *)sourceID;

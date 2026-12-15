@@ -28,6 +28,17 @@ static NSString *LAScopeKey(NSDictionary *scope) {
     return [@"smart:" stringByAppendingString:scope[@"smart"] ?: @"all"];
 }
 
+static NSMutableSet *LARefreshInFlight(void) {
+    static NSMutableSet *set; static dispatch_once_t once;
+    dispatch_once(&once, ^{ set = [NSMutableSet set]; });
+    return set;
+}
+static NSMutableDictionary *LARefreshWaiters(void) {
+    static NSMutableDictionary *d; static dispatch_once_t once;
+    dispatch_once(&once, ^{ d = [NSMutableDictionary dictionary]; });
+    return d;
+}
+
 @implementation LALibraries
 
 #pragma mark System library
@@ -261,20 +272,57 @@ static NSString *LAScopeKey(NSDictionary *scope) {
     return out;
 }
 + (NSString *)addExternalSourceAtURL:(NSURL *)url {
+    return [self addExternalSourceAtURL:url error:nil];
+}
++ (NSString *)addExternalSourceAtURL:(NSURL *)url error:(NSError **)error {
+    if (!url) {
+        if (error) *error = [NSError errorWithDomain:@"LocalAlbum" code:1
+            userInfo:@{NSLocalizedDescriptionKey: @"没有选中文件夹"}];
+        return nil;
+    }
+    // v2.26: Files provider folders (another app's container)
+    // only become readable inside the security scope, and the
+    // scope must stay open for the session. Bookmark creation
+    // can fail for provider roots; that must not make the tap
+    // a no-op -- persist the path as fallback and still add.
     BOOL scoped = [url startAccessingSecurityScopedResource];
-    NSError *err = nil;
+    NSNumber *isDir = nil;
+    [url getResourceValue:&isDir forKey:NSURLIsDirectoryKey error:nil];
+    NSError *bmErr = nil;
     NSData *bm = [url bookmarkDataWithOptions:
-                      0
+                      NSURLBookmarkCreationSuitableForBookmarkFile
                   includingResourceValuesForKeys:nil
-                                   relativeToURL:nil error:&err];
-    if (scoped) [url stopAccessingSecurityScopedResource];
-    if (!bm) return nil;
-    NSString *sid = [NSUUID UUID].UUIDString;
+                                   relativeToURL:nil error:&bmErr];
+    if (!bm) {
+        bmErr = nil;
+        bm = [url bookmarkDataWithOptions:0
+              includingResourceValuesForKeys:nil
+                               relativeToURL:nil error:&bmErr];
+    }
     NSMutableArray *raw = [[self rawSources] mutableCopy];
-    [raw addObject:@{@"id": sid,
-                     @"name": url.lastPathComponent ?: @"文件夹",
-                     @"bookmark": bm}];
+    for (NSDictionary *existing in raw) {
+        if ([existing[@"path"] isEqualToString:url.path]) {
+            if (scoped) [url stopAccessingSecurityScopedResource];
+            return existing[@"id"];
+        }
+    }
+    NSString *sid = [NSUUID UUID].UUIDString;
+    NSMutableDictionary *entry = [@{
+        @"id": sid,
+        @"name": url.lastPathComponent.length ? url.lastPathComponent : @"文件夹",
+        @"path": url.path ?: @"",
+    } mutableCopy];
+    if (bm) entry[@"bookmark"] = bm;
+    [raw addObject:entry];
     [self saveRawSources:raw];
+    // Keep scope open (resolveSourceID caches the accessed URL);
+    // do not stopAccessing here or provider files vanish.
+    (void)scoped;
+    [self resolveSourceID:sid];
+    @synchronized (LACache()) {
+        [LACache() removeObjectForKey:[@"ext:" stringByAppendingString:sid]];
+        [LACache() removeObjectForKey:[@"extcount:" stringByAppendingString:sid]];
+    }
     return sid;
 }
 + (void)removeExternalSourceID:(NSString *)sourceID {
@@ -290,9 +338,12 @@ static NSString *LAScopeKey(NSDictionary *scope) {
         if (![s[@"id"] isEqualToString:sourceID]) continue;
         BOOL stale = NO;
         NSError *err = nil;
-        NSURL *url = [NSURL URLByResolvingBookmarkData:s[@"bookmark"]
-            options:0
-            relativeToURL:nil bookmarkDataIsStale:&stale error:&err];
+        NSURL *url = s[@"bookmark"] ?
+            [NSURL URLByResolvingBookmarkData:s[@"bookmark"]
+                options:0
+                relativeToURL:nil bookmarkDataIsStale:&stale error:&err] : nil;
+        if (!url && [s[@"path"] length])
+            url = [NSURL fileURLWithPath:s[@"path"] isDirectory:YES];
         if (!url) return nil;
         // Keep the security scope open for the app session so grid
         // thumbnails / viewer can read files by path afterwards.
@@ -405,17 +456,39 @@ static NSString *LAScopeKey(NSDictionary *scope) {
 }
 
 
-#pragma mark Cached async API (v2.25)
+#pragma mark Cached async API (v2.25, coalesced v2.26)
 
 + (NSArray<NSDictionary *> *)cachedSystemSections {
     @synchronized (LACache()) { return LACache()[@"sections"] ?: @[]; }
 }
 + (void)refreshSystemSections:(void (^)(NSArray<NSDictionary *> *))completion {
+    // Coalesce: repeated sidebar rebuilds used to queue a full
+    // PhotoKit fetch+count per call on the serial queue and then
+    // reload the table on main for every one (switch stall).
+    @synchronized (LARefreshInFlight()) {
+        if ([LARefreshInFlight() containsObject:@"sections"]) {
+            if (completion) {
+                NSMutableArray *w = LARefreshWaiters()[@"sections"];
+                if (!w) { w = [NSMutableArray array];
+                          LARefreshWaiters()[@"sections"] = w; }
+                [w addObject:[completion copy]];
+            }
+            return;
+        }
+        [LARefreshInFlight() addObject:@"sections"];
+    }
     dispatch_async(LAWorkQueue(), ^{
         NSArray *sections = [self systemSections];
         @synchronized (LACache()) { LACache()[@"sections"] = sections; }
-        if (completion) dispatch_async(dispatch_get_main_queue(), ^{
-            completion(sections);
+        NSArray *waiters;
+        @synchronized (LARefreshInFlight()) {
+            [LARefreshInFlight() removeObject:@"sections"];
+            waiters = [LARefreshWaiters()[@"sections"] copy];
+            [LARefreshWaiters() removeObjectForKey:@"sections"];
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (completion) completion(sections);
+            for (void (^w)(NSArray *) in waiters) w(sections);
         });
     });
 }
@@ -427,18 +500,38 @@ static NSString *LAScopeKey(NSDictionary *scope) {
 + (void)refreshItemsForScope:(NSDictionary *)scope
                   completion:(void (^)(NSArray<NSDictionary *> *))completion {
     NSDictionary *scopeCopy = [scope copy];
+    NSString *key = LAScopeKey(scopeCopy);
+    @synchronized (LARefreshInFlight()) {
+        if ([LARefreshInFlight() containsObject:key]) {
+            if (completion) {
+                NSMutableArray *w = LARefreshWaiters()[key];
+                if (!w) { w = [NSMutableArray array];
+                          LARefreshWaiters()[key] = w; }
+                [w addObject:[completion copy]];
+            }
+            return;
+        }
+        [LARefreshInFlight() addObject:key];
+    }
     dispatch_async(LAWorkQueue(), ^{
         NSArray *items = [scopeCopy[@"type"] isEqualToString:@"external"]
             ? [self externalItemsForSourceID:scopeCopy[@"sourceId"]]
             : [self systemItemsForScope:scopeCopy];
         @synchronized (LACache()) {
-            LACache()[LAScopeKey(scopeCopy)] = items;
+            LACache()[key] = items;
             if ([scopeCopy[@"type"] isEqualToString:@"external"])
                 LACache()[[@"extcount:" stringByAppendingString:
                     scopeCopy[@"sourceId"] ?: @""]] = @(items.count);
         }
-        if (completion) dispatch_async(dispatch_get_main_queue(), ^{
-            completion(items);
+        NSArray *waiters;
+        @synchronized (LARefreshInFlight()) {
+            [LARefreshInFlight() removeObject:key];
+            waiters = [LARefreshWaiters()[key] copy];
+            [LARefreshWaiters() removeObjectForKey:key];
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (completion) completion(items);
+            for (void (^w)(NSArray *) in waiters) w(items);
         });
     });
 }
@@ -448,10 +541,131 @@ static NSString *LAScopeKey(NSDictionary *scope) {
         NSURL *root = [self resolveSourceID:s[@"id"]];
         if (root && [path hasPrefix:root.path]) return;
     }
-    // Path may belong to a source whose root resolved differently;
-    // resolving every source keeps all scopes open for playback.
     for (NSDictionary *s in [self externalSources])
         [self resolveSourceID:s[@"id"]];
+}
++ (void)invalidateSystemCaches {
+    @synchronized (LACache()) {
+        NSMutableArray *drop = [NSMutableArray array];
+        for (NSString *k in LACache())
+            if (![k hasPrefix:@"ext"]) [drop addObject:k];
+        [LACache() removeObjectsForKeys:drop];
+    }
+}
++ (NSArray<NSDictionary *> *)cachedSystemAlbums {
+    NSMutableArray *out = [NSMutableArray array];
+    for (NSDictionary *sec in [self cachedSystemSections]) {
+        if (![sec[@"key"] isEqualToString:@"sysalbums"]) continue;
+        for (NSDictionary *row in sec[@"rows"]) {
+            NSString *cid = row[@"scope"][@"collectionID"];
+            if (cid) [out addObject:@{@"id": cid,
+                @"name": row[@"name"] ?: @"相册",
+                @"count": row[@"count"] ?: @0}];
+        }
+    }
+    return out;
+}
+
+#pragma mark System editing (v2.26)
+
++ (NSArray<PHAsset *> *)assetsForIDs:(NSArray<NSString *> *)ids {
+    if (!ids.count) return @[];
+    PHFetchResult<PHAsset *> *r =
+        [PHAsset fetchAssetsWithLocalIdentifiers:ids options:nil];
+    NSMutableArray *out = [NSMutableArray arrayWithCapacity:r.count];
+    [r enumerateObjectsUsingBlock:^(PHAsset *a, NSUInteger i, BOOL *stop) {
+        (void)i; (void)stop; [out addObject:a];
+    }];
+    return out;
+}
++ (void)performSystemChange:(void (^)(void))change
+                 completion:(void (^)(BOOL, NSString *))completion {
+    if (![self systemAuthorized]) {
+        if (completion) completion(NO, @"没有系统相册权限");
+        return;
+    }
+    [[PHPhotoLibrary sharedPhotoLibrary] performChanges:change
+        completionHandler:^(BOOL ok, NSError *error) {
+        if (ok) [self invalidateSystemCaches];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (completion) completion(ok, ok ? nil :
+                (error.localizedDescription ?: @"操作失败"));
+        });
+    }];
+}
++ (void)setSystemAssetIDs:(NSArray<NSString *> *)ids favorite:(BOOL)favorite
+               completion:(void (^)(BOOL, NSString *))completion {
+    NSArray<PHAsset *> *assets = [self assetsForIDs:ids];
+    if (!assets.count) { if (completion) completion(NO, @"找不到这项"); return; }
+    [self performSystemChange:^{
+        for (PHAsset *a in assets)
+            [PHAssetChangeRequest changeRequestForAsset:a].favorite = favorite;
+    } completion:completion];
+}
++ (PHAssetCollection *)collectionForID:(NSString *)cid {
+    if (!cid.length) return nil;
+    return [PHAssetCollection fetchAssetCollectionsWithLocalIdentifiers:@[cid]
+                                                                 options:nil].firstObject;
+}
++ (void)addSystemAssetIDs:(NSArray<NSString *> *)ids toCollectionID:(NSString *)cid
+               completion:(void (^)(BOOL, NSString *))completion {
+    NSArray<PHAsset *> *assets = [self assetsForIDs:ids];
+    PHAssetCollection *col = [self collectionForID:cid];
+    if (!assets.count || !col) {
+        if (completion) completion(NO, @"找不到相册或媒体"); return;
+    }
+    if (![col canPerformEditOperation:PHCollectionEditOperationAddContent]) {
+        if (completion) completion(NO, @"这个相册不能添加内容"); return;
+    }
+    [self performSystemChange:^{
+        [[PHAssetCollectionChangeRequest changeRequestForAssetCollection:col]
+            addAssets:assets];
+    } completion:completion];
+}
++ (void)removeSystemAssetIDs:(NSArray<NSString *> *)ids fromCollectionID:(NSString *)cid
+                  completion:(void (^)(BOOL, NSString *))completion {
+    NSArray<PHAsset *> *assets = [self assetsForIDs:ids];
+    PHAssetCollection *col = [self collectionForID:cid];
+    if (!assets.count || !col) {
+        if (completion) completion(NO, @"找不到相册或媒体"); return;
+    }
+    if (![col canPerformEditOperation:PHCollectionEditOperationRemoveContent]) {
+        if (completion) completion(NO, @"这个相册不能移除内容"); return;
+    }
+    [self performSystemChange:^{
+        [[PHAssetCollectionChangeRequest changeRequestForAssetCollection:col]
+            removeAssets:assets];
+    } completion:completion];
+}
++ (void)deleteSystemAssetIDs:(NSArray<NSString *> *)ids
+                  completion:(void (^)(BOOL, NSString *))completion {
+    NSArray<PHAsset *> *assets = [self assetsForIDs:ids];
+    if (!assets.count) { if (completion) completion(NO, @"找不到这项"); return; }
+    // No pre-confirmation of our own: PhotoKit shows the system
+    // delete confirmation inside performChanges.
+    [self performSystemChange:^{
+        [PHAssetChangeRequest deleteAssets:assets];
+    } completion:completion];
+}
++ (void)createSystemAlbumNamed:(NSString *)name
+                    completion:(void (^)(NSString *, NSString *))completion {
+    if (![self systemAuthorized]) {
+        if (completion) completion(nil, @"没有系统相册权限"); return;
+    }
+    __block NSString *cid = nil;
+    [[PHPhotoLibrary sharedPhotoLibrary] performChanges:^{
+        PHAssetCollectionChangeRequest *req =
+            [PHAssetCollectionChangeRequest
+                creationRequestForAssetCollectionWithTitle:
+                    name.length ? name : @"未命名相册"];
+        cid = req.placeholderForCreatedAssetCollection.localIdentifier;
+    } completionHandler:^(BOOL ok, NSError *error) {
+        if (ok) [self invalidateSystemCaches];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (completion) completion(ok ? cid : nil, ok ? nil :
+                (error.localizedDescription ?: @"新建相册失败"));
+        });
+    }];
 }
 
 @end

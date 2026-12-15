@@ -1403,9 +1403,26 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
 }
 // Trash current item and land on next (previous if last, close
 // if only one). Shared by swipe-delete paths.
+- (void)deleteSystemCurrent {
+    NSDictionary *item = self.currentItem;
+    if (!item) return;
+    // PhotoKit presents the system delete confirmation; do not
+    // stack our own confirm on top of it.
+    __weak typeof(self) weakSelf = self;
+    [LALibraries deleteSystemAssetIDs:@[item[@"id"]]
+        completion:^(BOOL ok, NSString *err) {
+        if (ok) {
+            LAShowToast(weakSelf.view, @"已删除");
+            [weakSelf removeCurrentItemAndAdvance];
+        } else if (err) {
+            LAShowToast(weakSelf.view, err);
+        }
+    }];
+}
 - (void)deleteCurrentDirect {
     NSDictionary *item = self.currentItem;
     if (!item) return;
+    if (self.systemLibrary) { [self deleteSystemCurrent]; return; }
     [[LAStore sharedStore] trashItemIDs:@[item[@"id"]]];
     [self.items removeObjectAtIndex:self.index];
     if (self.onChange) self.onChange();
@@ -1508,7 +1525,7 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     self.view.backgroundColor = [self backdropColor];
     for (UIView *v in [self chromeViews]) v.alpha = _chromeState ? 0 : 1;
     self.immersiveInfo.alpha = [self immersiveInfoAlpha];
-    self.albumBadge.hidden = self.readOnly || ![LAAppSettings sharedSettings].showAlbumBadge;
+    self.albumBadge.hidden = self.readOnly || self.systemLibrary || ![LAAppSettings sharedSettings].showAlbumBadge;
     [self setNeedsStatusBarAppearanceUpdate];
     self.dismissStartRect = CGRectZero;
     self.dismissBackdropAlpha = 0;
@@ -1700,6 +1717,19 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
 - (void)refreshViewerMenu {
     if (!self.moreButton) return;
     __weak typeof(self) weakSelf = self;
+    if (self.systemLibrary) {
+        NSMutableArray *items = [NSMutableArray arrayWithObject:
+            LAMenuAction(@"添加到相册", @"folder.badge.plus", nil, NO, NO,
+                         ^{ [weakSelf moveTapped]; })];
+        if (self.systemCollectionID.length) {
+            [items addObject:LAMenuAction(@"从当前相册移除",
+                @"folder.badge.minus", nil, NO, NO,
+                ^{ [weakSelf removeFromSystemAlbum]; })];
+        }
+        LAAttachSystemMenu(self.moreButton,
+            [UIMenu menuWithTitle:@"" children:items]);
+        return;
+    }
     LAAttachSystemMenu(self.moreButton, [UIMenu menuWithTitle:@""
         children:@[
         LAMenuAction(@"存回系统相册", @"photo.badge.plus", nil, NO, NO,
@@ -1707,6 +1737,32 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
         LAMenuAction(@"移动到相册", @"folder", nil, NO, NO,
                      ^{ [weakSelf moveTapped]; }),
     ]]);
+}
+- (void)removeFromSystemAlbum {
+    NSDictionary *item = self.currentItem;
+    if (!item || !self.systemCollectionID.length) return;
+    __weak typeof(self) weakSelf = self;
+    [LALibraries removeSystemAssetIDs:@[item[@"id"]]
+                     fromCollectionID:self.systemCollectionID
+        completion:^(BOOL ok, NSString *err) {
+        if (!ok) { LAShowToast(weakSelf.view, err ?: @"移除失败"); return; }
+        LAShowToast(weakSelf.view, @"已从当前相册移除");
+        [weakSelf removeCurrentItemAndAdvance];
+    }];
+}
+- (void)removeCurrentItemAndAdvance {
+    if (!self.items.count) return;
+    [self.items removeObjectAtIndex:self.index];
+    if (self.onChange) self.onChange();
+    if (!self.items.count) { [self closeTapped]; return; }
+    self.index = MIN(self.index, (NSInteger)self.items.count - 1);
+    [self.collection reloadData];
+    [self.collection layoutIfNeeded];
+    [self.collection setContentOffset:
+        CGPointMake(self.index * self.view.bounds.size.width, 0)
+                             animated:NO];
+    [self refreshChrome];
+    [self activateCurrentCell];
 }
 - (void)buildAlbumBar {
     self.albumBar = LAGlassView(20, NO);
@@ -1808,7 +1864,7 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
                 }
             }];
     }
-    self.albumBadge.hidden = self.readOnly || ![LAAppSettings sharedSettings].showAlbumBadge;
+    self.albumBadge.hidden = self.readOnly || self.systemLibrary || ![LAAppSettings sharedSettings].showAlbumBadge;
     BOOL isVideo = [item[@"kind"] isEqualToString:@"video"];
     // Top filename/size per-kind switches (v2.20, default on).
     self.topBar.hidden = !(isVideo
@@ -1925,7 +1981,7 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
 #pragma mark Album Bar
 
 - (void)toggleAlbumBar {
-    if (self.readOnly) return;
+    if (self.readOnly || self.systemLibrary) return;
     self.albumBarVisible = !self.albumBarVisible;
     if (self.albumBarVisible) {
         self.albumBar.hidden = NO;
@@ -2034,6 +2090,25 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     NSDictionary *item = self.currentItem;
     if (!item) return;
     BOOL fav = ![item[@"favorite"] boolValue];
+    if (self.systemLibrary) {
+        __weak typeof(self) weakSelf = self;
+        NSString *itemID = item[@"id"];
+        [LALibraries setSystemAssetIDs:@[itemID] favorite:fav
+            completion:^(BOOL ok, NSString *err) {
+            if (!ok) {
+                LAShowToast(weakSelf.view, err ?: @"收藏失败"); return;
+            }
+            if ([weakSelf.currentItem[@"id"] isEqualToString:itemID]) {
+                NSMutableDictionary *updated =
+                    [weakSelf.items[weakSelf.index] mutableCopy];
+                updated[@"favorite"] = @(fav);
+                weakSelf.items[weakSelf.index] = updated;
+                [weakSelf refreshChromeLight];
+            }
+            if (weakSelf.onChange) weakSelf.onChange();
+        }];
+        return;
+    }
     [[LAStore sharedStore] setItemIDs:@[item[@"id"]] favorite:fav];
     NSDictionary *updated = [[LAStore sharedStore] itemWithID:item[@"id"]];
     if (updated) self.items[self.index] = updated;
@@ -2100,6 +2175,65 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     if (self.readOnly) return;
     NSDictionary *item = self.currentItem;
     if (!item) return;
+    if (self.systemLibrary) {
+        NSArray<NSString *> *ids = @[item[@"id"]];
+        UIAlertController *sheet = [UIAlertController
+            alertControllerWithTitle:@"添加到相册" message:nil
+            preferredStyle:UIAlertControllerStyleActionSheet];
+        __weak typeof(self) weakSelf = self;
+        for (NSDictionary *album in [LALibraries cachedSystemAlbums]) {
+            [sheet addAction:[UIAlertAction actionWithTitle:album[@"name"]
+                style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+                [LALibraries addSystemAssetIDs:ids
+                              toCollectionID:album[@"id"]
+                    completion:^(BOOL ok, NSString *err) {
+                    LAShowToast(weakSelf.view, ok
+                        ? [NSString stringWithFormat:@"已添加到「%@」",
+                           album[@"name"]]
+                        : (err ?: @"添加失败"));
+                    if (ok && weakSelf.onChange) weakSelf.onChange();
+                }];
+            }]];
+        }
+        [sheet addAction:[UIAlertAction actionWithTitle:@"新建相册…"
+            style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+            UIAlertController *alert = [UIAlertController
+                alertControllerWithTitle:@"新建相册" message:nil
+                preferredStyle:UIAlertControllerStyleAlert];
+            [alert addTextFieldWithConfigurationHandler:^(UITextField *tf) {
+                tf.placeholder = @"相册名称";
+            }];
+            [alert addAction:[UIAlertAction actionWithTitle:@"取消"
+                style:UIAlertActionStyleCancel handler:nil]];
+            [alert addAction:[UIAlertAction actionWithTitle:@"创建"
+                style:UIAlertActionStyleDefault
+                handler:^(UIAlertAction *a2) {
+                NSString *name = alert.textFields.firstObject.text;
+                [LALibraries createSystemAlbumNamed:name
+                    completion:^(NSString *cid, NSString *err) {
+                    if (!cid) {
+                        LAShowToast(weakSelf.view, err ?: @"新建失败");
+                        return;
+                    }
+                    [LALibraries addSystemAssetIDs:ids toCollectionID:cid
+                        completion:^(BOOL ok, NSString *err2) {
+                        LAShowToast(weakSelf.view, ok
+                            ? [NSString stringWithFormat:@"已添加到「%@」",
+                               name.length ? name : @"未命名相册"]
+                            : (err2 ?: @"添加失败"));
+                        if (ok && weakSelf.onChange) weakSelf.onChange();
+                    }];
+                }];
+            }]];
+            [weakSelf presentViewController:alert animated:YES
+                                 completion:nil];
+        }]];
+        [sheet addAction:[UIAlertAction actionWithTitle:@"取消"
+            style:UIAlertActionStyleCancel handler:nil]];
+        sheet.popoverPresentationController.sourceView = self.bottomBar;
+        [self presentViewController:sheet animated:YES completion:nil];
+        return;
+    }
     LAPickerViewController *picker = [[LAPickerViewController alloc] init];
     picker.pickerTitle = @"移动到";
     picker.includePrivate = YES;
@@ -2129,6 +2263,7 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     if (self.readOnly) return;
     NSDictionary *item = self.currentItem;
     if (!item) return;
+    if (self.systemLibrary) { [self deleteSystemCurrent]; return; }
     BOOL trashed = [item[@"deletedAt"] doubleValue] > 0;
     if (!trashed && ![LAAppSettings sharedSettings].confirmDelete) {
         [self deleteCurrentDirect];
@@ -2140,6 +2275,7 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
 // delete circle (popover card, arrow at the key). Swipe-up
 // delete confirmation is a centred system alert (v2.20).
 - (void)presentDeleteConfirmCentered:(BOOL)centered {
+    if (self.systemLibrary) { [self deleteSystemCurrent]; return; }
     NSDictionary *item = self.currentItem;
     if (!item) return;
     BOOL trashed = [item[@"deletedAt"] doubleValue] > 0;
@@ -2186,7 +2322,7 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     }
 }
 - (void)saveToPhotos {
-    if (self.readOnly) return;
+    if (self.readOnly || self.systemLibrary) return;
     NSDictionary *item = self.currentItem;
     if (!item) return;
     LAStore *store = [LAStore sharedStore];

@@ -138,8 +138,10 @@
         case 2: {
             self.sizeLabel.hidden = NO;
             double ts = [item[@"createdAt"] doubleValue];
-            NSDateFormatter *f = [[NSDateFormatter alloc] init];
-            f.dateFormat = @"yyyy-MM-dd";
+            static NSDateFormatter *f;
+            static dispatch_once_t once;
+            dispatch_once(&once, ^{ f = [[NSDateFormatter alloc] init];
+                                    f.dateFormat = @"yyyy-MM-dd"; });
             self.sizeLabel.text = ts > 0
                 ? [f stringFromDate:[NSDate dateWithTimeIntervalSince1970:ts]] : @"—";
             break;
@@ -232,6 +234,7 @@
 @property (nonatomic, strong) NSMutableArray<UICollectionViewLayoutAttributes *> *attrs;
 @property (nonatomic, assign) CGSize contentSize;
 @property (nonatomic, assign) CGRect footerFrame;
+@property (nonatomic, copy, nullable) NSString *layoutSignature;
 @end
 
 @implementation LANaturalGridLayout
@@ -249,6 +252,20 @@
 }
 - (void)prepareLayout {
     [super prepareLayout];
+    // Layout-attribute cache: prepareLayout is O(n) (mosaic
+    // worse) and ran on every reload/invalidate, including
+    // scope switches with identical geometry. Aspects array
+    // identity changes whenever items change.
+    NSString *sig = [NSString stringWithFormat:
+        @"%.1f|%ld|%ld|%d|%.1f|%.1f|%.1f|%ld|%p",
+        self.collectionView.bounds.size.width, (long)self.columns,
+        (long)self.style, self.square, self.spacing, self.inset,
+        self.columnWidthOverride,
+        (long)[self.collectionView numberOfItemsInSection:0],
+        (void *)self.aspects];
+    if ([sig isEqualToString:self.layoutSignature] && self.attrs.count)
+        return;
+    self.layoutSignature = sig;
     self.attrs = [NSMutableArray array];
     CGFloat width = self.collectionView.bounds.size.width;
     NSInteger cols = MAX(1, self.columns);
@@ -846,6 +863,13 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 @property (nonatomic, assign) BOOL applyingLocalChange;
 @property (nonatomic, assign) BOOL pendingScrollBottom;
 @property (nonatomic, assign) NSUInteger gridLoadToken;
+@property (nonatomic, strong) NSMutableArray *sidebarCacheByMode;
+@property (nonatomic, strong) NSMutableArray *sidebarSigByMode;
+@property (nonatomic, assign) BOOL sidebarRefreshScheduled;
+@property (nonatomic, assign) BOOL externalEmptyCached;
+@property (nonatomic, assign) NSUInteger countPhotos;
+@property (nonatomic, assign) NSUInteger countVideos;
+@property (nonatomic, copy, nullable) NSString *titleCoverKey;
 @end
 
 @implementation RootViewController
@@ -960,6 +984,16 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     [self reloadAll];
 }
 
+- (void)applySidebarProgress {
+    CGFloat p = self.sidebarProgress;
+    CGFloat sideW = self.view.bounds.size.width * 0.65;
+    self.sidebar.transform =
+        CGAffineTransformMakeTranslation(-(1.0 - p) * (sideW + 8), 0);
+    self.dimView.alpha = MAX(0, MIN(1, p));
+    CGFloat bgScale = 1.0 - 0.015 * MAX(0, MIN(1, p));
+    self.collection.transform = CGAffineTransformMakeScale(bgScale, bgScale);
+}
+
 #pragma mark Layout
 
 - (void)viewDidLayoutSubviews {
@@ -979,7 +1013,8 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     CGFloat topY = safe.top + 8;
     self.sidebarButtonGlass.frame = CGRectMake(16, topY, 48, 48);
     CGFloat titleX = 76;
-    BOOL favVisible = [self.scope[@"type"] isEqualToString:@"all"];
+    BOOL favVisible = [self.scope[@"type"] isEqualToString:@"all"] ||
+                      [self scopeSystem];
     CGFloat titleMaxX = b.size.width - (favVisible ? 184 : 128);
     self.titleIcon.frame = CGRectMake(titleX, topY + 11, 26, 26);
     self.titleLabel.frame = CGRectMake(titleX + 34, topY,
@@ -1006,15 +1041,13 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     CGFloat sideW = b.size.width * 0.65;
     CGFloat panelY = safe.top + 6;
     CGFloat panelH = b.size.height - panelY - safe.bottom - 12;
-    CGFloat sideX = 8 - (sideW + 8) * (1.0 - self.sidebarProgress);
-    self.sidebar.frame = CGRectMake(sideX, panelY, sideW, panelH);
+    // v2.26: panel frame FIXED at the open position; progress is
+    // a transform translation only. Moving the frame every pan /
+    // animation frame forced the liquid-glass layer to redraw
+    // its refraction per frame (sidebar + switching stall).
+    self.sidebar.frame = CGRectMake(8, panelY, sideW, panelH);
     self.dimView.frame = b;
-    self.dimView.alpha = MAX(0, MIN(1, self.sidebarProgress));
-    // Background grid micro-scales to 0.985 as the drawer opens
-    // (spatial depth; the grid is never pushed off-screen).
-    CGFloat bgP = MAX(0, MIN(1, self.sidebarProgress));
-    CGFloat bgScale = 1.0 - 0.015 * bgP;
-    self.collection.transform = CGAffineTransformMakeScale(bgScale, bgScale);
+    [self applySidebarProgress];
     [self layoutSidebar];
 }
 
@@ -1107,6 +1140,12 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     NSString *t = self.scope[@"type"];
     return [t isEqualToString:@"system"] || [t isEqualToString:@"external"];
 }
+- (BOOL)scopeSystem {
+    return [self.scope[@"type"] isEqualToString:@"system"];
+}
+- (BOOL)scopeExternal {
+    return [self.scope[@"type"] isEqualToString:@"external"];
+}
 - (NSString *)scopeTitle {
     NSString *type = self.scope[@"type"];
     if ([type isEqualToString:@"uncategorized"]) return @"未分类";
@@ -1123,6 +1162,20 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     return @"所有照片";
 }
 
+- (UIImage *)cachedResizedThumbForItem:(NSDictionary *)item size:(CGFloat)size {
+    static NSCache *cache;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ cache = [[NSCache alloc] init];
+                            cache.countLimit = 120; });
+    NSString *key = [NSString stringWithFormat:@"%@|%g", item[@"id"], size];
+    UIImage *hit = [cache objectForKey:key];
+    if (hit) return hit;
+    UIImage *thumb = [[LAStore sharedStore] thumbnailForItem:item];
+    if (!thumb) return nil;
+    UIImage *resized = LAResizedImage(thumb, CGSizeMake(size, size));
+    if (resized) [cache setObject:resized forKey:key];
+    return resized;
+}
 - (void)refreshTopBar {
     [self refreshMoreMenu];
     NSString *type = self.scope[@"type"];
@@ -1132,9 +1185,14 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     if ([type isEqualToString:@"album"]) {
         NSDictionary *album = [store albumWithID:self.scope[@"albumId"]];
         NSDictionary *cover = [store coverItemForAlbumID:self.scope[@"albumId"]];
-        UIImage *thumb = cover ? [store thumbnailForItem:cover] : nil;
+        // Resized-cover cache: refreshTopBar runs on every
+        // selection tap; decode+resize there was a tap stall.
+        NSString *coverKey = cover ? [NSString stringWithFormat:@"%@|78",
+            cover[@"id"]] : nil;
+        UIImage *thumb = coverKey ? [self cachedResizedThumbForItem:cover
+                                                               size:78] : nil;
         if (thumb) {
-            self.titleIcon.image = LAResizedImage(thumb, CGSizeMake(78, 78));
+            self.titleIcon.image = thumb;
         } else {
             self.titleIcon.image = LASymbolImage(
                 [album[@"private"] boolValue] ? @"lock.fill" : @"folder.fill", 20);
@@ -1160,14 +1218,14 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         self.selecting ? @"xmark.circle" : @"checkmark.circle", 20)
                        forState:UIControlStateNormal];
     LAIconButtonSetLabel(self.selectButton, self.selecting ? @"取消选择" : @"选择");
-    BOOL favVisible = [type isEqualToString:@"all"];
+    BOOL favVisible = [type isEqualToString:@"all"] || [self scopeSystem];
     BOOL titleBar = [LAAppSettings sharedSettings].gridTitleBar || self.selecting;
     self.titleLabel.hidden = !titleBar;
     self.titleIcon.hidden = !titleBar;
     self.favGlass.hidden = !favVisible || !titleBar;
     self.importGlass.hidden = !titleBar || [self scopeReadOnly];
     self.importButton.hidden = !titleBar || [self scopeReadOnly];
-    self.selectGlass.hidden = !titleBar || [self scopeReadOnly];
+    self.selectGlass.hidden = !titleBar || [self scopeExternal];
     [self.favButton setImage:LASymbolImage(
         self.favFilter ? @"heart.fill" : @"heart", 20)
                     forState:UIControlStateNormal];
@@ -1297,12 +1355,19 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     self.gridLayout.inset = settings.gridInsetPoints;
 }
 - (void)syncLayoutAspects {
+    // Single pass: aspects + photo/video counts (countText used
+    // to rescan all items on every bottom-bar refresh).
     NSMutableArray *aspects = [NSMutableArray arrayWithCapacity:self.items.count];
+    NSUInteger photos = 0, videos = 0;
     for (NSDictionary *item in self.items) {
         double w = [item[@"width"] doubleValue];
         double h = [item[@"height"] doubleValue];
         [aspects addObject:@((w > 0 && h > 0) ? h / w : 1)];
+        if ([item[@"kind"] isEqualToString:@"video"]) videos++;
+        else photos++;
     }
+    self.countPhotos = photos;
+    self.countVideos = videos;
     self.gridLayout.aspects = aspects;
 }
 - (CGFloat)columnWidthForColumns:(NSInteger)cols {
@@ -1530,11 +1595,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     return footer;
 }
 - (NSString *)countText {
-    NSUInteger photos = 0, videos = 0;
-    for (NSDictionary *item in self.items) {
-        if ([item[@"kind"] isEqualToString:@"video"]) videos++;
-        else photos++;
-    }
+    NSUInteger photos = self.countPhotos, videos = self.countVideos;
     if (!videos) return [NSString stringWithFormat:@"%@ 张照片", LAFormatCount(photos)];
     if (!photos) return [NSString stringWithFormat:@"%@ 个视频", LAFormatCount(videos)];
     return [NSString stringWithFormat:@"%@ 张照片 · %@ 个视频",
@@ -1550,7 +1611,9 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         [[LAViewerViewController alloc] initWithItems:self.items
                                            startIndex:indexPath.item
                                            unlockMode:self.unlockMode];
-    viewer.readOnly = [self scopeReadOnly];
+    viewer.readOnly = [self scopeExternal];
+    viewer.systemLibrary = [self scopeSystem];
+    viewer.systemCollectionID = self.scope[@"collectionID"];
     __weak typeof(self) weakSelf = self;
     viewer.onChange = ^{ [weakSelf reloadAll]; };
     // Shared-element fly-in/fly-out (4.5.1). On dismiss the grid
@@ -1560,10 +1623,22 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         return [weakSelf gridRectForItemID:itemID];
     };
     transition.imageForItemID = ^UIImage *(NSString *itemID) {
-        for (NSDictionary *item in weakSelf.items) {
-            if ([item[@"id"] isEqualToString:itemID]) {
-                return [[LAStore sharedStore] thumbnailForItem:item];
+        // v2.26: system thumbnails are async-only, so the sync
+        // store lookup returned nil and system media hard-cut /
+        // crossfaded instead of flying like local. The visible
+        // cell already holds the decoded thumbnail: fly that.
+        // Same shared-element fly-in/fly-back, all three libraries.
+        NSInteger idx = [weakSelf gridIndexForItemID:itemID];
+        if (idx >= 0) {
+            UICollectionViewCell *cell = [weakSelf.collection
+                cellForItemAtIndexPath:
+                    [NSIndexPath indexPathForItem:idx inSection:0]];
+            if ([cell isKindOfClass:[LAGridCell class]]) {
+                UIImage *img = [(LAGridCell *)cell imageView].image;
+                if (img) return img;
             }
+            return [[LAStore sharedStore]
+                thumbnailForItem:weakSelf.items[idx]];
         }
         return nil;
     };
@@ -1633,7 +1708,10 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 - (void)setSelecting:(BOOL)selecting {
     _selecting = selecting;
     if (!selecting) [self.selectedIDs removeAllObjects];
-    [self.collection reloadData];
+    // Only visible cells change appearance; full reloadData
+    // re-laid-out the whole grid on every select toggle.
+    NSArray *visible = [self.collection indexPathsForVisibleItems];
+    if (visible.count) [self.collection reloadItemsAtIndexPaths:visible];
     [self refreshTopBar];
     [self refreshBottomBar];
 }
@@ -1664,8 +1742,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
             [self lockNow]; // also reloads; scope is non-private now
             if (self.selecting) [self setSelecting:NO];
             [self refreshTopBar];
-            [self rebuildSidebar];
-            [self.sidebarTable reloadData];
+            [self scheduleSidebarRefresh];
             return;
         }
     }
@@ -1679,8 +1756,9 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     [self reloadGrid];
     [self scrollGridToBottom];
     [self refreshTopBar];
-    [self rebuildSidebar];
-    [self.sidebarTable reloadData];
+    // Selection highlight refresh deferred past the sidebar
+    // close animation; rebuild+reload here blocked it.
+    [self scheduleSidebarRefresh];
 }
 
 - (void)scrollGridToBottom {
@@ -1737,9 +1815,11 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         self.items = favs;
     }
     // Drop selections that no longer exist in this scope.
-    NSMutableSet *valid = [NSMutableSet set];
-    for (NSDictionary *i in self.items) [valid addObject:i[@"id"]];
-    [self.selectedIDs intersectSet:valid];
+    if (self.selecting && self.selectedIDs.count) {
+        NSMutableSet *valid = [NSMutableSet setWithCapacity:self.items.count];
+        for (NSDictionary *i in self.items) [valid addObject:i[@"id"]];
+        [self.selectedIDs intersectSet:valid];
+    }
     [self applyGridSpacing];
     [self syncLayoutAspects];
     [self.collection reloadData];
@@ -1777,8 +1857,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     }
     [self reloadGrid];
     [self refreshTopBar];
-    [self rebuildSidebar];
-    [self.sidebarTable reloadData];
+    [self rebuildSidebar]; // signature-gated reload inside
 }
 
 #pragma mark Bottom bar
@@ -1890,10 +1969,13 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     UIButton *share = [c viewWithTag:21];
     UIButton *move = [c viewWithTag:22];
     UIButton *del = [c viewWithTag:23];
+    BOOL systemLib = [self scopeSystem];
     [move setImage:LASymbolImage(trash ? @"arrow.uturn.backward" : @"folder", 19)
           forState:UIControlStateNormal];
-    [move setTitle:trash ? @"恢复" : @"移动" forState:UIControlStateNormal];
-    move.accessibilityLabel = trash ? @"恢复" : @"移动到相册";
+    [move setTitle:trash ? @"恢复" : systemLib ? @"相册" : @"移动"
+          forState:UIControlStateNormal];
+    move.accessibilityLabel = trash ? @"恢复"
+        : systemLib ? @"添加到相册" : @"移动到相册";
     share.enabled = hasSelection && !trash;
     move.enabled = hasSelection;
     del.enabled = hasSelection;
@@ -1960,10 +2042,12 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         [items addObject:[self menuItem:@"缩略图信息" icon:@"info.circle"
             key:@"thumbInfo" subtitle:[self thumbInfoName]
             check:NO chevron:YES separator:NO]];
-        if (![self scopeReadOnly]) {
+        if (![self scopeExternal]) {
             [items addObject:[self menuItem:@"收藏" icon:@"heart"
                 key:@"favFilter" subtitle:nil check:self.favFilter
                 chevron:NO separator:NO]];
+        }
+        if (![self scopeReadOnly]) {
             [items addObject:[self menuItem:@"添加" icon:@"plus"
                 key:@"add" subtitle:nil check:NO chevron:YES separator:YES]];
         }
@@ -2066,7 +2150,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     LAAppSettings *st = [LAAppSettings sharedSettings];
     NSString *sig = [NSString stringWithFormat:@"%ld|%d|%@|%ld|%d|%d",
         (long)st.layoutStyle, st.squareView, self.sortKey,
-        (long)st.thumbInfo, self.favFilter, [self scopeReadOnly]];
+        (long)st.thumbInfo, self.favFilter, [self scopeExternal]];
     if ([sig isEqualToString:self.moreMenuSignature]) return;
     self.moreMenuSignature = sig;
     LAAttachSystemMenu(self.moreButton,
@@ -2310,7 +2394,153 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 - (NSArray<NSString *> *)selectedArray {
     return [self.selectedIDs allObjects];
 }
+- (void)presentSystemAlbumPickerForIDs:(NSArray<NSString *> *)ids {
+    UIAlertController *sheet = [UIAlertController
+        alertControllerWithTitle:@"添加到相册" message:nil
+        preferredStyle:UIAlertControllerStyleActionSheet];
+    __weak typeof(self) weakSelf = self;
+    for (NSDictionary *album in [LALibraries cachedSystemAlbums]) {
+        [sheet addAction:[UIAlertAction actionWithTitle:album[@"name"]
+            style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+            [LALibraries addSystemAssetIDs:ids toCollectionID:album[@"id"]
+                completion:^(BOOL ok, NSString *err) {
+                if (ok) {
+                    LAShowToast(weakSelf.view, [NSString stringWithFormat:
+                        @"已添加到「%@」", album[@"name"]]);
+                    [weakSelf setSelecting:NO];
+                    [weakSelf scheduleSidebarRefresh];
+                } else LAShowToast(weakSelf.view, err ?: @"添加失败");
+            }];
+        }]];
+    }
+    [sheet addAction:[UIAlertAction actionWithTitle:@"新建相册…"
+        style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+        UIAlertController *alert = [UIAlertController
+            alertControllerWithTitle:@"新建相册" message:nil
+            preferredStyle:UIAlertControllerStyleAlert];
+        [alert addTextFieldWithConfigurationHandler:^(UITextField *tf) {
+            tf.placeholder = @"相册名称";
+        }];
+        [alert addAction:[UIAlertAction actionWithTitle:@"取消"
+            style:UIAlertActionStyleCancel handler:nil]];
+        [alert addAction:[UIAlertAction actionWithTitle:@"创建"
+            style:UIAlertActionStyleDefault handler:^(UIAlertAction *a2) {
+            NSString *name = alert.textFields.firstObject.text;
+            [LALibraries createSystemAlbumNamed:name
+                completion:^(NSString *cid, NSString *err) {
+                if (!cid) { LAShowToast(weakSelf.view, err ?: @"新建失败"); return; }
+                [LALibraries addSystemAssetIDs:ids toCollectionID:cid
+                    completion:^(BOOL ok, NSString *err2) {
+                    LAShowToast(weakSelf.view, ok
+                        ? [NSString stringWithFormat:@"已添加到「%@」",
+                           name.length ? name : @"未命名相册"]
+                        : (err2 ?: @"添加失败"));
+                    if (ok) [weakSelf setSelecting:NO];
+                    [weakSelf scheduleSidebarRefresh];
+                }];
+            }];
+        }]];
+        [weakSelf presentViewController:alert animated:YES completion:nil];
+    }]];
+    [sheet addAction:[UIAlertAction actionWithTitle:@"取消"
+        style:UIAlertActionStyleCancel handler:nil]];
+    sheet.popoverPresentationController.sourceView = self.selectBar;
+    [self presentViewController:sheet animated:YES completion:nil];
+}
+- (void)presentSystemBatchMenu {
+    NSArray<NSString *> *ids = [self selectedArray];
+    if (!ids.count) return;
+    UIAlertController *sheet = [UIAlertController
+        alertControllerWithTitle:nil message:nil
+        preferredStyle:UIAlertControllerStyleActionSheet];
+    __weak typeof(self) weakSelf = self;
+    [sheet addAction:[UIAlertAction actionWithTitle:@"添加到相册…"
+        style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+        [weakSelf presentSystemAlbumPickerForIDs:ids];
+    }]];
+    NSString *cid = self.scope[@"collectionID"];
+    if (cid.length) {
+        [sheet addAction:[UIAlertAction
+            actionWithTitle:@"从当前相册移除"
+            style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+            [LALibraries removeSystemAssetIDs:ids fromCollectionID:cid
+                completion:^(BOOL ok, NSString *err) {
+                LAShowToast(weakSelf.view, ok ? @"已从当前相册移除"
+                                              : (err ?: @"移除失败"));
+                if (ok) { [weakSelf setSelecting:NO];
+                          [weakSelf reloadGrid];
+                          [weakSelf scheduleSidebarRefresh]; }
+            }];
+        }]];
+    }
+    [sheet addAction:[UIAlertAction actionWithTitle:@"收藏"
+        style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+        [LALibraries setSystemAssetIDs:ids favorite:YES
+            completion:^(BOOL ok, NSString *err) {
+            LAShowToast(weakSelf.view, ok ? @"已收藏" : (err ?: @"收藏失败"));
+            if (ok) { [weakSelf setSelecting:NO]; [weakSelf reloadGrid]; }
+        }];
+    }]];
+    [sheet addAction:[UIAlertAction actionWithTitle:@"取消收藏"
+        style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+        [LALibraries setSystemAssetIDs:ids favorite:NO
+            completion:^(BOOL ok, NSString *err) {
+            LAShowToast(weakSelf.view, ok ? @"已取消收藏"
+                                          : (err ?: @"取消收藏失败"));
+            if (ok) { [weakSelf setSelecting:NO]; [weakSelf reloadGrid]; }
+        }];
+    }]];
+    [sheet addAction:[UIAlertAction actionWithTitle:@"取消"
+        style:UIAlertActionStyleCancel handler:nil]];
+    sheet.popoverPresentationController.sourceView = self.selectBar;
+    [self presentViewController:sheet animated:YES completion:nil];
+}
 - (void)shareTapped {
+    if ([self scopeSystem]) {
+        // Export selected system assets to temp files off-main,
+        // then share. (Local share used store file URLs.)
+        NSArray<NSString *> *ids = [self selectedArray];
+        __weak typeof(self) weakSelf = self;
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            NSMutableArray *urls = [NSMutableArray array];
+            PHFetchResult<PHAsset *> *assets =
+                [PHAsset fetchAssetsWithLocalIdentifiers:ids options:nil];
+            dispatch_group_t group = dispatch_group_create();
+            [assets enumerateObjectsUsingBlock:^(PHAsset *asset, NSUInteger i, BOOL *stop) {
+                PHAssetResource *res =
+                    [PHAssetResource assetResourcesForAsset:asset].firstObject;
+                if (!res) return;
+                NSURL *tmp = [NSURL fileURLWithPath:
+                    [NSTemporaryDirectory() stringByAppendingPathComponent:
+                        res.originalFilename ?: @"media"]];
+                [[NSFileManager defaultManager] removeItemAtURL:tmp error:nil];
+                PHAssetResourceRequestOptions *o =
+                    [[PHAssetResourceRequestOptions alloc] init];
+                o.networkAccessAllowed = YES;
+                dispatch_group_enter(group);
+                [[PHAssetResourceManager defaultManager]
+                    writeDataForAssetResource:res toFile:tmp options:o
+                    completionHandler:^(NSError *err) {
+                        if (!err) @synchronized (urls) { [urls addObject:tmp]; }
+                        dispatch_group_leave(group);
+                    }];
+            }];
+            dispatch_group_wait(group, DISPATCH_TIME_FOREVER);
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (!urls.count) {
+                    LAShowToast(weakSelf.view, @"分享失败"); return;
+                }
+                UIActivityViewController *share =
+                    [[UIActivityViewController alloc]
+                        initWithActivityItems:urls applicationActivities:nil];
+                share.popoverPresentationController.sourceView =
+                    weakSelf.selectBar;
+                [weakSelf presentViewController:share animated:YES
+                                     completion:nil];
+            });
+        });
+        return;
+    }
     LAStore *store = [LAStore sharedStore];
     NSMutableArray *urls = [NSMutableArray array];
     for (NSString *itemID in self.selectedIDs) {
@@ -2328,6 +2558,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     [self presentViewController:share animated:YES completion:nil];
 }
 - (void)moveTapped {
+    if ([self scopeSystem]) { [self presentSystemBatchMenu]; return; }
     if ([self.scope[@"type"] isEqualToString:@"trash"]) {
         [[LAStore sharedStore] restoreItemIDs:[self selectedArray]];
         [self setSelecting:NO];
@@ -2355,6 +2586,24 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     [self presentViewController:nav animated:YES completion:nil];
 }
 - (void)deleteTapped {
+    if ([self scopeSystem]) {
+        // PhotoKit shows the system delete confirmation itself;
+        // no local confirm stacked on top.
+        NSArray<NSString *> *ids = [self selectedArray];
+        __weak typeof(self) weakSelf = self;
+        [LALibraries deleteSystemAssetIDs:ids
+            completion:^(BOOL ok, NSString *err) {
+            if (ok) {
+                LAShowToast(weakSelf.view, @"已删除");
+                [weakSelf setSelecting:NO];
+                [weakSelf reloadGrid];
+                [weakSelf scheduleSidebarRefresh];
+            } else if (err) {
+                LAShowToast(weakSelf.view, err);
+            }
+        }];
+        return;
+    }
     BOOL trash = [self.scope[@"type"] isEqualToString:@"trash"];
     // Settings 一般·删除前确认 off: straight to 最近删除 (still
     // recoverable). Permanent delete always confirms.
@@ -2535,7 +2784,6 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     LAAppSettings *settings = [LAAppSettings sharedSettings];
     settings.showPrivateSection = !settings.showPrivateSection;
     [self rebuildSidebar];
-    [self.sidebarTable reloadData];
     LAShowToast(self.view, settings.showPrivateSection
         ? @"私密相册分区已显示" : @"私密相册分区已隐藏（三击侧边栏恢复）");
 }
@@ -2564,8 +2812,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     self.sidebarPlusButton.frame = CGRectMake(capX + 52, capY, 52, 44);
     self.sidebarDotsButton.hidden = self.libraryMode == 1;
     self.sidebarPlusButton.hidden = self.libraryMode == 1;
-    BOOL extEmpty = self.libraryMode == 2 &&
-                    [LALibraries externalSources].count == 0;
+    BOOL extEmpty = self.libraryMode == 2 && self.externalEmptyCached;
     self.externalEmptyView.hidden = !extEmpty;
     if (extEmpty) {
         CGFloat cy = b.size.height * 0.42;
@@ -2578,10 +2825,12 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     }
 }
 - (UIImage *)flowerIcon {
+    static UIImage *cached;
+    if (cached) return cached;
     CGSize size = CGSizeMake(26, 26);
     UIGraphicsImageRenderer *r =
         [[UIGraphicsImageRenderer alloc] initWithSize:size];
-    return [r imageWithActions:^(UIGraphicsImageRendererContext *ctx) {
+    UIImage *img = [r imageWithActions:^(UIGraphicsImageRendererContext *ctx) {
         (void)ctx;
         NSArray<UIColor *> *colors = @[
             [UIColor systemRedColor], [UIColor systemOrangeColor],
@@ -2596,12 +2845,16 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
                 CGRectMake(c.x - 4.5, c.y - 4.5, 9, 9)] fill];
         }
     }];
+    cached = img;
+    return cached;
 }
 - (UIImage *)ringIcon {
+    static UIImage *cached;
+    if (cached) return cached;
     CGSize size = CGSizeMake(24, 24);
     UIGraphicsImageRenderer *r =
         [[UIGraphicsImageRenderer alloc] initWithSize:size];
-    return [r imageWithActions:^(UIGraphicsImageRendererContext *ctx) {
+    UIImage *img = [r imageWithActions:^(UIGraphicsImageRendererContext *ctx) {
         (void)ctx;
         NSArray<UIColor *> *colors = @[
             [UIColor systemPurpleColor], [UIColor systemPinkColor],
@@ -2616,6 +2869,8 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
             [p stroke];
         }
     }];
+    cached = img;
+    return cached;
 }
 - (void)refreshSegmentIcons {
     if (self.segmentButtons.count < 3) return;
@@ -2632,21 +2887,88 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     if (mode == self.libraryMode) return;
     self.libraryMode = mode;
     LAHapticSelection();
-    [self.view setNeedsLayout];
+    // v2.26: animation first, data after. Slide the pill and show
+    // this mode's cached sections in the same turn; rebuild +
+    // background refresh are deferred past the animation and
+    // coalesced, so switching never waits on fetch/count/cover.
     LAAnimateSpring(0.34, 0.88, 0, ^{ [self layoutSidebar]; }, nil);
+    [self showCachedSidebarSections];
+    [self refreshSidebarBottomMenus];
     if (mode == 1 && ![LALibraries systemAuthorized]) {
         __weak typeof(self) weakSelf = self;
         [LALibraries requestSystemAuthorization:^(BOOL granted) {
             (void)granted;
             [weakSelf rebuildSidebar];
-            [weakSelf.sidebarTable reloadData];
-            [weakSelf.view setNeedsLayout];
         }];
     }
-    [self refreshSidebarBottomMenus];
-    [self rebuildSidebar];
-    [self.sidebarTable reloadData];
-    [self.view setNeedsLayout];
+    [self scheduleSidebarRefresh];
+}
+- (void)showCachedSidebarSections {
+    if (!self.sidebarCacheByMode) {
+        self.sidebarCacheByMode = [@[[NSNull null], [NSNull null],
+                                     [NSNull null]] mutableCopy];
+        self.sidebarSigByMode = [@[[NSNull null], [NSNull null],
+                                   [NSNull null]] mutableCopy];
+    }
+    id cached = self.sidebarCacheByMode[self.libraryMode];
+    if ([cached isKindOfClass:[NSArray class]]) {
+        if (self.sidebarSections != cached) {
+            self.sidebarSections = cached;
+            [self.sidebarTable reloadData];
+        }
+    } else {
+        [self rebuildSidebar]; // first visit: in-memory caches only
+    }
+}
+- (void)scheduleSidebarRefresh {
+    if (self.sidebarRefreshScheduled) return;
+    self.sidebarRefreshScheduled = YES;
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                     (int64_t)(0.38 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        weakSelf.sidebarRefreshScheduled = NO;
+        [weakSelf rebuildSidebar]; // signature-gated reload
+    });
+}
+- (NSString *)sidebarSignatureForSections:(NSArray *)sections {
+    NSMutableString *sig = [NSMutableString stringWithFormat:
+        @"%ld|%@|%@|%@|%@|%@|%ld|", (long)self.libraryMode,
+        self.scope[@"type"] ?: @"", self.scope[@"albumId"] ?: @"",
+        self.scope[@"sourceId"] ?: @"", self.scope[@"collectionID"] ?: @"",
+        self.scope[@"smart"] ?: @"", (long)self.unlockMode];
+    LAStore *store = [LAStore sharedStore];
+    for (NSDictionary *sec in sections) {
+        [sig appendFormat:@"%@:%d;", sec[@"key"],
+            [self.collapsedSections containsObject:sec[@"key"]]];
+        for (NSDictionary *row in sec[@"rows"]) {
+            [sig appendFormat:@"%@/%@/%@/%@,", row[@"kind"], row[@"id"],
+                row[@"name"], row[@"count"]];
+            if ([row[@"kind"] isEqualToString:@"album"]) {
+                [sig appendFormat:@"%lu:%@,",
+                    (unsigned long)[store countForAlbumID:row[@"id"]],
+                    [store coverItemForAlbumID:row[@"id"]][@"id"] ?: @""];
+            } else if ([row[@"kind"] isEqualToString:@"scope"]) {
+                [sig appendFormat:@"%lu,",
+                    (unsigned long)[store countForScopeType:row[@"scopeType"]]];
+            } else if ([row[@"kind"] isEqualToString:@"folder"]) {
+                [sig appendFormat:@"%d,",
+                    [self.expandedFolders containsObject:row[@"id"]]];
+            }
+        }
+    }
+    return sig;
+}
+- (void)applySidebarSections:(NSArray *)sections {
+    if (!self.sidebarCacheByMode) [self showCachedSidebarSections];
+    self.sidebarCacheByMode[self.libraryMode] = sections ?: @[];
+    NSString *sig = [self sidebarSignatureForSections:sections ?: @[]];
+    id old = self.sidebarSigByMode[self.libraryMode];
+    self.sidebarSections = sections;
+    if (![sig isEqual:old]) {
+        self.sidebarSigByMode[self.libraryMode] = sig;
+        [self.sidebarTable reloadData];
+    }
 }
 - (void)refreshSidebarBottomMenus {
     if (!self.sidebarPlusButton) return;
@@ -2681,12 +3003,25 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 }
 - (void)addExternalFolder {
     self.pickingExternalFolder = YES;
-    UIDocumentPickerViewController *picker =
-        [[UIDocumentPickerViewController alloc]
-            initForOpeningContentTypes:@[UTTypeFolder] asCopy:NO];
-    picker.allowsMultipleSelection = NO;
-    picker.delegate = self;
-    [self presentViewController:picker animated:YES completion:nil];
+    // Close the sidebar first: presenting over the open glass
+    // panel left the picker (and any toast) behind it, which
+    // read as "tap Open, nothing happens" (v2.26).
+    [self closeSidebar];
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                     (int64_t)(0.38 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        UIDocumentPickerViewController *picker =
+            [[UIDocumentPickerViewController alloc]
+                initForOpeningContentTypes:@[UTTypeFolder, UTTypeDirectory]
+                                    asCopy:NO];
+        picker.allowsMultipleSelection = NO;
+        picker.delegate = weakSelf;
+        [weakSelf presentViewController:picker animated:YES completion:nil];
+    });
+}
+- (void)documentPickerWasCancelled:(UIDocumentPickerViewController *)controller {
+    self.pickingExternalFolder = NO;
 }
 
 - (void)setSidebarProgress:(CGFloat)progress animated:(BOOL)animated {
@@ -2696,22 +3031,16 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
                   velocity:(CGFloat)velocityX {
     CGFloat prevProgress = _sidebarProgress;
     _sidebarProgress = progress;
-    self.dimView.hidden = progress <= 0;
-    // Invalidate layout BEFORE animating: viewDidLayoutSubviews
-    // derives the panel frame from progress, and layoutIfNeeded
-    // with no pending layout changes nothing (the v1.2 bug that
-    // left the drawer stuck at a partial offset).
-    [self.view setNeedsLayout];
+    self.dimView.hidden = progress <= 0 && prevProgress <= 0;
     if (!animated) {
-        [self.view layoutIfNeeded];
+        [self applySidebarProgress];
+        self.dimView.hidden = progress <= 0;
         return;
     }
     if (UIAccessibilityIsReduceMotionEnabled()) {
-        self.sidebar.alpha = progress > 0 ? 0 : 1;
-        [self.view layoutIfNeeded];
+        [self applySidebarProgress];
         LAAnimateSpring(0.2, 1.0, 0, ^{
             self.dimView.alpha = progress;
-            self.sidebar.alpha = 1;
         }, ^(BOOL done) {
             (void)done;
             self.dimView.hidden = progress <= 0;
@@ -2719,20 +3048,22 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         return;
     }
     CGFloat sideW = self.view.bounds.size.width * 0.65;
-    // Real release velocity, signed toward the target (negative
-    // when flicked away first — fluid reversal, no velocity cliff).
     CGFloat dir = progress >= prevProgress ? 1 : -1;
     CGFloat springVelocity = velocityX == 0 ? 0.2
         : MIN(MAX(dir * velocityX / MAX(sideW, 1), -3.0), 3.0);
+    // Animate transform/dim/bg-scale only. Animating
+    // layoutIfNeeded re-laid-out grid+top+bottom+sidebar and
+    // redrew the glass panel every frame.
     self.sidebarAnimator = LAAnimateSpring(0.42, 0.86, springVelocity,
-        ^{ [self.view layoutIfNeeded]; },
-        ^(BOOL done) { (void)done; self.dimView.hidden = self.sidebarProgress <= 0; });
+        ^{ [self applySidebarProgress]; },
+        ^(BOOL done) { (void)done;
+                       self.dimView.hidden = self.sidebarProgress <= 0; });
 }
 - (void)openSidebar {
     self.sidebarOpen = YES;
-    [self rebuildSidebar];
-    [self.sidebarTable reloadData];
+    [self showCachedSidebarSections];
     [self setSidebarProgress:1 animated:YES];
+    [self scheduleSidebarRefresh];
 }
 - (void)closeSidebar {
     self.sidebarOpen = NO;
@@ -2780,17 +3111,16 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
             CALayer *p = self.sidebar.layer.presentationLayer;
             if (p) {
                 CGFloat travel = sideW + 8;
-                _sidebarProgress = 1.0 - (8 - p.frame.origin.x) / travel;
+                _sidebarProgress = 1.0 + p.transform.m41 / travel;
             }
             LACapturePresentation(self.sidebarAnimator, @[self.sidebar]);
             self.sidebarAnimator = nil;
-            [self.view setNeedsLayout];
-            [self.view layoutIfNeeded];
+            [self applySidebarProgress];
         }
         self.panStartProgress = self.sidebarProgress;
         if (self.sidebarProgress <= 0) {
-            [self rebuildSidebar];
-            [self.sidebarTable reloadData];
+            [self showCachedSidebarSections];
+            [self scheduleSidebarRefresh];
         }
         self.dimView.hidden = NO;
     } else if (pan.state == UIGestureRecognizerStateChanged) {
@@ -2805,8 +3135,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         else if (raw < 0)
             progress = LARubberband(raw * travel, travel) / travel;
         _sidebarProgress = progress;
-        [self.view setNeedsLayout];
-        [self.view layoutIfNeeded];
+        [self applySidebarProgress]; // transform only, no layout
     } else if (pan.state == UIGestureRecognizerStateEnded ||
                pan.state == UIGestureRecognizerStateCancelled) {
         CGFloat vx = [pan velocityInView:self.view].x;
@@ -2853,48 +3182,56 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     return rows;
 }
 
+- (void)applyExternalSections {
+    NSMutableArray *rows = [NSMutableArray array];
+    for (NSDictionary *src in [LALibraries externalSources]) {
+        [rows addObject:@{
+            @"kind": @"externalSource", @"id": src[@"id"],
+            @"name": src[@"name"], @"symbol": @"folder",
+            @"count": @([LALibraries cachedItemsForScope:
+                @{@"type": @"external", @"sourceId": src[@"id"]}].count)}];
+    }
+    self.externalEmptyCached = rows.count == 0;
+    [self applySidebarSections:rows.count
+        ? @[@{@"title": @"外部来源", @"key": @"external", @"rows": rows}]
+        : @[]];
+    [self.view setNeedsLayout];
+}
 - (void)rebuildSidebar {
     if (self.libraryMode == 1) {
         if ([LALibraries systemAuthorized]) {
-            self.sidebarSections = [LALibraries cachedSystemSections];
+            [self applySidebarSections:[LALibraries cachedSystemSections]];
             __weak typeof(self) weakSelf = self;
             [LALibraries refreshSystemSections:^(NSArray *sections) {
                 if (weakSelf.libraryMode != 1) return;
-                weakSelf.sidebarSections = sections;
-                [weakSelf.sidebarTable reloadData];
+                [weakSelf applySidebarSections:sections];
             }];
         } else {
-            self.sidebarSections = @[@{
+            [self applySidebarSections:@[@{
                 @"title": @"系统图库", @"key": @"syslib", @"rows": @[
                     @{@"kind": @"systemAuth",
                       @"name": @"授权访问系统相册",
-                      @"symbol": @"photo.on.rectangle"}]}];
+                      @"symbol": @"photo.on.rectangle"}]}]];
         }
         return;
     }
     if (self.libraryMode == 2) {
-        NSMutableArray *rows = [NSMutableArray array];
+        [self applyExternalSections];
+        // Background count refresh, coalesced in LALibraries.
+        // Completion updates sections in place (signature-gated)
+        // and must NOT call rebuildSidebar: that re-started a
+        // refresh per source -> infinite scan/reload loop, the
+        // main three-library switching stall (v2.26).
+        __weak typeof(self) weakSelf = self;
         for (NSDictionary *src in [LALibraries externalSources]) {
-            [rows addObject:@{
-                @"kind": @"externalSource", @"id": src[@"id"],
-                @"name": src[@"name"], @"symbol": @"folder",
-                @"count": @([LALibraries cachedItemsForScope:
-                    @{@"type": @"external", @"sourceId": src[@"id"]}].count)}];
-            __weak typeof(self) weakSelf = self;
             [LALibraries refreshItemsForScope:
                 @{@"type": @"external", @"sourceId": src[@"id"]}
                 completion:^(NSArray *items) {
                     (void)items;
-                    if (weakSelf.libraryMode == 2) {
-                        [weakSelf rebuildSidebar];
-                        [weakSelf.sidebarTable reloadData];
-                    }
+                    if (weakSelf.libraryMode == 2)
+                        [weakSelf applyExternalSections];
                 }];
         }
-        self.sidebarSections = rows.count
-            ? @[@{@"title": @"外部来源", @"key": @"external",
-                  @"rows": rows}]
-            : @[];
         return;
     }
     LAStore *store = [LAStore sharedStore];
@@ -2952,7 +3289,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         [sections addObject:@{@"title": @"私密相册", @"key": @"private",
                               @"rows": [self rowsForAlbums:privAlbums folders:privFolders]}];
     }
-    self.sidebarSections = sections;
+    [self applySidebarSections:sections];
 }
 
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
@@ -3166,9 +3503,10 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         BOOL priv = [row[@"private"] boolValue];
         cell.countLabel.text = LAFormatCount([store countForAlbumID:row[@"id"]]);
         NSDictionary *cover = [store coverItemForAlbumID:row[@"id"]];
-        UIImage *thumb = cover ? [store thumbnailForItem:cover] : nil;
+        UIImage *thumb = cover ? [self cachedResizedThumbForItem:cover
+                                                             size:64] : nil;
         if (thumb) {
-            cell.iconView.image = LAResizedImage(thumb, CGSizeMake(64, 64));
+            cell.iconView.image = thumb;
             cell.iconView.contentMode = UIViewContentModeScaleAspectFill;
         } else {
             cell.iconView.image = LASymbolImage(priv ? @"lock.fill" : @"folder", priv ? 13 : 15);
@@ -3201,7 +3539,6 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         [LALibraries requestSystemAuthorization:^(BOOL granted) {
             (void)granted;
             [weakSelf rebuildSidebar];
-            [weakSelf.sidebarTable reloadData];
         }];
     } else if ([kind isEqualToString:@"scope"]) {
         [self switchToScope:@{@"type": row[@"scopeType"]}];
@@ -3227,18 +3564,15 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
                 (int64_t)(0.16 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
                 [weakSelf rebuildSidebar];
-                [weakSelf.sidebarTable reloadData];
             });
         } else {
             [self rebuildSidebar];
-            [self.sidebarTable reloadData];
         }
     } else if ([kind isEqualToString:@"lockedPrivate"]) {
         __weak typeof(self) weakSelf = self;
         [self unlockWithCompletion:^(LAUnlockMode mode) {
             if (mode != LAUnlockLocked) {
                 [weakSelf rebuildSidebar];
-                [weakSelf.sidebarTable reloadData];
                 [weakSelf.view setNeedsLayout];
             }
         }];
@@ -3265,7 +3599,6 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
                                 isEqualToString:row[@"id"]])
                             [weakSelf switchToScope:@{@"type": @"all"}];
                         [weakSelf rebuildSidebar];
-                        [weakSelf.sidebarTable reloadData];
                         [weakSelf.view setNeedsLayout];
                     }];
                 del.attributes = UIMenuElementAttributesDestructive;
@@ -3482,7 +3815,6 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         [self unlockWithCompletion:^(LAUnlockMode mode) {
             if (mode != LAUnlockLocked) {
                 [weakSelf rebuildSidebar];
-                [weakSelf.sidebarTable reloadData];
                 [weakSelf.view setNeedsLayout];
             }
         }];
@@ -3729,47 +4061,65 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     if (self.pickingExternalFolder) {
         self.pickingExternalFolder = NO;
         NSURL *folder = urls.firstObject;
-        NSString *sid = folder ? [LALibraries addExternalSourceAtURL:folder] : nil;
+        NSError *err = nil;
+        NSString *sid = folder
+            ? [LALibraries addExternalSourceAtURL:folder error:&err] : nil;
         if (sid) {
+            self.libraryMode = 2;
             LAShowToast(self.view, @"已添加外部来源");
             [self switchToScope:@{@"type": @"external", @"sourceId": sid,
                                    @"title": folder.lastPathComponent ?: @"文件夹",
                                    @"symbol": @"folder"}];
-            [self closeSidebar];
         } else {
-            LAShowToast(self.view, @"添加来源失败");
+            LAShowToast(self.view, err.localizedDescription
+                ? [NSString stringWithFormat:@"添加来源失败：%@",
+                   err.localizedDescription]
+                : @"添加来源失败：没有选中文件夹");
         }
         [self rebuildSidebar];
-        [self.sidebarTable reloadData];
         [self.view setNeedsLayout];
         return;
     }
     NSString *albumID = [self importTargetAlbumID];
-    NSInteger imported = 0;
-    // Live Photo pairs exported to Files: same basename image+.mov
-    // selected together import as one Live item.
-    NSMutableDictionary<NSString *, NSURL *> *movies = [NSMutableDictionary dictionary];
-    for (NSURL *url in urls) {
-        if ([@[@"mov", @"mp4"] containsObject:url.pathExtension.lowercaseString])
-            movies[url.lastPathComponent.stringByDeletingPathExtension.lowercaseString] = url;
-    }
-    NSMutableSet<NSURL *> *consumed = [NSMutableSet set];
-    for (NSURL *url in urls) {
-        if ([consumed containsObject:url]) continue;
-        NSURL *paired = nil;
-        if (![@[@"mov", @"mp4", @"gif"] containsObject:url.pathExtension.lowercaseString]) {
-            paired = movies[url.lastPathComponent.stringByDeletingPathExtension.lowercaseString];
-            if (paired) [consumed addObject:paired];
+    NSArray<NSURL *> *picked = [urls copy];
+    __weak typeof(self) weakSelf = self;
+    // Import (file copy + thumbnail decode) off the main thread;
+    // it used to run synchronously in the picker callback.
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSInteger imported = 0;
+        NSMutableDictionary<NSString *, NSURL *> *movies =
+            [NSMutableDictionary dictionary];
+        for (NSURL *url in picked) {
+            if ([@[@"mov", @"mp4"] containsObject:
+                    url.pathExtension.lowercaseString])
+                movies[url.lastPathComponent
+                    .stringByDeletingPathExtension.lowercaseString] = url;
         }
-        if ([[LAStore sharedStore] importFileAtURL:url pairedVideoURL:paired
-                                           albumID:albumID
-                                      originalName:url.lastPathComponent]) {
-            imported++;
+        NSMutableSet<NSURL *> *consumed = [NSMutableSet set];
+        for (NSURL *url in picked) {
+            if ([consumed containsObject:url]) continue;
+            NSURL *paired = nil;
+            if (![@[@"mov", @"mp4", @"gif"] containsObject:
+                    url.pathExtension.lowercaseString]) {
+                paired = movies[url.lastPathComponent
+                    .stringByDeletingPathExtension.lowercaseString];
+                if (paired) [consumed addObject:paired];
+            }
+            BOOL scoped = [url startAccessingSecurityScopedResource];
+            if ([[LAStore sharedStore] importFileAtURL:url
+                                        pairedVideoURL:paired
+                                               albumID:albumID
+                                          originalName:url.lastPathComponent])
+                imported++;
+            if (scoped) [url stopAccessingSecurityScopedResource];
         }
-    }
-    LAShowToast(self.view,
-                [NSString stringWithFormat:@"已导入 %ld 项到本地图库", (long)imported]);
-    [self afterImport];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            LAShowToast(weakSelf.view,
+                [NSString stringWithFormat:@"已导入 %ld 项到本地图库",
+                 (long)imported]);
+            [weakSelf afterImport];
+        });
+    });
 }
 
 - (void)importFromClipboard {

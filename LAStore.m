@@ -55,6 +55,7 @@ static CGFloat LAImageMaxPixel(NSURL *url) {
 @property (nonatomic, strong) NSMutableArray<NSMutableDictionary *> *mutableFolders;
 @property (nonatomic, strong) NSMutableArray<NSMutableDictionary *> *mutableItems;
 @property (nonatomic, strong) NSMutableDictionary *security;
+@property (nonatomic, strong, nullable) NSDictionary *statsCache; // v2.26 counts/covers
 @property (nonatomic, strong) NSURL *baseURL;
 @property (nonatomic, assign) BOOL groupAvailable;
 @property (nonatomic, copy, nullable) NSString *resolvedGroupID;
@@ -197,6 +198,7 @@ static NSDictionary *LAAppGroupDiagnostics(void) {
 - (NSURL *)metaURL { return [self.baseURL URLByAppendingPathComponent:@"library.json"]; }
 
 - (void)reload {
+    self.statsCache = nil;
     NSData *data = [NSData dataWithContentsOfURL:[self metaURL]];
     NSDictionary *root = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
     if (![root isKindOfClass:[NSDictionary class]]) root = @{};
@@ -235,6 +237,7 @@ static NSDictionary *LAAppGroupDiagnostics(void) {
 }
 
 - (void)save {
+    self.statsCache = nil;
     NSDictionary *root = @{
         @"version": @1,
         @"albums": self.mutableAlbums ?: @[],
@@ -293,34 +296,47 @@ static NSDictionary *LAAppGroupDiagnostics(void) {
     return [[self albumWithID:albumID][@"private"] boolValue];
 }
 
-- (NSUInteger)countForAlbumID:(NSString *)albumID {
-    albumID = albumID ?: @"";
-    NSUInteger n = 0;
+- (NSDictionary *)stats {
+    if (self.statsCache) return self.statsCache;
+    // One pass for every album count/cover + scope counts.
+    // Before v2.26 each sidebar row rescanned all items (and
+    // cover lookup rescanned again), so rebuilding the sidebar
+    // was O(albums x items) on the main thread.
+    NSMutableDictionary *counts = [NSMutableDictionary dictionary];
+    NSMutableDictionary *covers = [NSMutableDictionary dictionary];
+    NSMutableSet *privateIDs = [NSMutableSet set];
+    for (NSDictionary *a in self.mutableAlbums)
+        if ([a[@"private"] boolValue]) [privateIDs addObject:a[@"id"]];
+    NSUInteger all = 0, favs = 0, trash = 0;
     for (NSDictionary *i in self.mutableItems) {
-        if ([i[@"albumId"] isEqualToString:albumID] && ![i[@"deletedAt"] doubleValue]) n++;
+        if ([i[@"deletedAt"] doubleValue] > 0) { trash++; continue; }
+        NSString *aid = i[@"albumId"] ?: @"";
+        counts[aid] = @([counts[aid] unsignedIntegerValue] + 1);
+        NSDictionary *best = covers[aid];
+        if (!best || [i[@"importedAt"] doubleValue] >
+                     [best[@"importedAt"] doubleValue])
+            covers[aid] = i;
+        if (![privateIDs containsObject:aid]) {
+            all++;
+            if ([i[@"favorite"] boolValue]) favs++;
+        }
     }
-    return n;
+    self.statsCache = @{@"counts": counts, @"covers": covers,
+                        @"all": @(all), @"favorites": @(favs),
+                        @"trash": @(trash), @"privateIDs": privateIDs};
+    return self.statsCache;
+}
+- (NSUInteger)countForAlbumID:(NSString *)albumID {
+    return [[self stats][@"counts"][albumID ?: @""] unsignedIntegerValue];
 }
 - (NSUInteger)countForScopeType:(NSString *)type {
-    NSUInteger n = 0;
-    for (NSDictionary *i in self.mutableItems) {
-        BOOL trashed = [i[@"deletedAt"] doubleValue] > 0;
-        if ([type isEqualToString:@"trash"]) { if (trashed) n++; continue; }
-        if (trashed || [self isPrivateAlbumID:i[@"albumId"]]) continue;
-        if ([type isEqualToString:@"favorites"] &&
-            ![i[@"favorite"] boolValue]) continue;
-        n++;
-    }
-    return n;
+    NSDictionary *st = [self stats];
+    if ([type isEqualToString:@"trash"]) return [st[@"trash"] unsignedIntegerValue];
+    if ([type isEqualToString:@"favorites"]) return [st[@"favorites"] unsignedIntegerValue];
+    return [st[@"all"] unsignedIntegerValue];
 }
 - (NSDictionary *)coverItemForAlbumID:(NSString *)albumID {
-    albumID = albumID ?: @"";
-    NSDictionary *best = nil;
-    for (NSDictionary *i in self.mutableItems) {
-        if (![i[@"albumId"] isEqualToString:albumID] || [i[@"deletedAt"] doubleValue]) continue;
-        if (!best || [i[@"importedAt"] doubleValue] > [best[@"importedAt"] doubleValue]) best = i;
-    }
-    return best;
+    return [self stats][@"covers"][albumID ?: @""];
 }
 - (void)touchAlbumID:(NSString *)albumID {
     NSMutableDictionary *a = [self mutableAlbumWithID:albumID];
@@ -332,9 +348,10 @@ static NSDictionary *LAAppGroupDiagnostics(void) {
                                       sort:(NSString *)sortKey {
     NSString *type = scope[@"type"] ?: @"all";
     NSMutableArray *out = [NSMutableArray array];
+    NSSet *privateIDs = [self stats][@"privateIDs"];
     for (NSDictionary *i in self.mutableItems) {
         BOOL trashed = [i[@"deletedAt"] doubleValue] > 0;
-        BOOL priv = [self isPrivateAlbumID:i[@"albumId"]];
+        BOOL priv = [privateIDs containsObject:i[@"albumId"] ?: @""];
         if ([type isEqualToString:@"trash"]) {
             if (!trashed) continue;
         } else {
@@ -823,12 +840,14 @@ static NSDictionary *LAAppGroupDiagnostics(void) {
             return token;
         }
         PHImageRequestOptions *opts = [[PHImageRequestOptions alloc] init];
-        opts.deliveryMode = PHImageRequestOptionsDeliveryModeHighQualityFormat;
+        // Grid cells are ~100pt: 800px high-quality requests for
+        // every visible cell saturated PhotoKit while scrolling.
+        opts.deliveryMode = PHImageRequestOptionsDeliveryModeOpportunistic;
         opts.resizeMode = PHImageRequestOptionsResizeModeFast;
         opts.networkAccessAllowed = YES;
         [[PHImageManager defaultManager]
             requestImageForAsset:asset
-                      targetSize:CGSizeMake(LAThumbMaxPixel, LAThumbMaxPixel)
+                      targetSize:CGSizeMake(512, 512)
                      contentMode:PHImageContentModeAspectFill
                          options:opts
                    resultHandler:^(UIImage *img, NSDictionary *info) {
