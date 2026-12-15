@@ -13,6 +13,8 @@
 #import <AVFoundation/AVFoundation.h>
 #import <ImageIO/ImageIO.h>
 #import <objc/runtime.h>
+#import <os/log.h>
+static os_log_t LASwitchLog(void){static os_log_t l;static dispatch_once_t o;dispatch_once(&o,^{l=os_log_create("com.jack.localalbum","switch");});return l;}
 
 #pragma mark - Grid cell
 
@@ -851,6 +853,10 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 @property (nonatomic, strong) UIView *externalEmptyView;
 @property (nonatomic, assign) BOOL pickingExternalFolder;
 @property (nonatomic, strong) UITableView *sidebarTable;
+@property (nonatomic, strong) NSArray<UITableView *> *sidebarTables;
+@property (nonatomic, strong) NSMutableArray *sidebarLoadedByMode;
+@property (nonatomic, strong) NSMutableSet *coverLoadInFlight;
+@property (nonatomic, assign) NSInteger pendingRestoreMode;
 @property (nonatomic, strong) NSArray<NSDictionary *> *sidebarSections;
 @property (nonatomic, assign) BOOL sidebarOpen;
 @property (nonatomic, assign) CGFloat sidebarProgress;
@@ -1193,11 +1199,19 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     return @"所有照片";
 }
 
-- (UIImage *)cachedResizedThumbForItem:(NSDictionary *)item size:(CGFloat)size {
++ (NSCache *)resizedThumbCache {
     static NSCache *cache;
     static dispatch_once_t once;
     dispatch_once(&once, ^{ cache = [[NSCache alloc] init];
                             cache.countLimit = 120; });
+    return cache;
+}
+- (UIImage *)peekResizedThumbForItem:(NSDictionary *)item size:(CGFloat)size {
+    NSString *key = [NSString stringWithFormat:@"%@|%g", item[@"id"], size];
+    return [[RootViewController resizedThumbCache] objectForKey:key];
+}
+- (UIImage *)cachedResizedThumbForItem:(NSDictionary *)item size:(CGFloat)size {
+    NSCache *cache = [RootViewController resizedThumbCache];
     NSString *key = [NSString stringWithFormat:@"%@|%g", item[@"id"], size];
     UIImage *hit = [cache objectForKey:key];
     if (hit) return hit;
@@ -1787,6 +1801,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         [self setSelecting:NO];
 }
 - (void)switchToScope:(NSDictionary *)scope {
+    self.pendingRestoreMode = -1;
     if ([scope isEqual:self.scope]) return; // keep position/state
     if ([LAAppSettings sharedSettings].rememberScroll && self.scope) {
         NSString *key = [NSString stringWithFormat:@"la_scroll_%@_%@",
@@ -2776,23 +2791,39 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     self.segmentButtons = segBtns;
     [self refreshSegmentIcons];
 
-    self.sidebarTable = [[UITableView alloc] initWithFrame:CGRectZero
-                                                     style:UITableViewStylePlain];
-    self.sidebarTable.dataSource = self;
-    self.sidebarTable.delegate = self;
-    self.sidebarTable.rowHeight = 44;
-    self.sidebarTable.estimatedRowHeight = 44;
-    self.sidebarTable.estimatedSectionHeaderHeight = 44;
-    self.sidebarTable.sectionHeaderHeight = 44;
-    // 5.3B: list background fully transparent so the glass and
-    // the grid behind it show through (cells/headers clear too).
-    self.sidebarTable.backgroundColor = [UIColor clearColor];
-    self.sidebarTable.backgroundView = nil;
-    self.sidebarTable.separatorStyle = UITableViewCellSeparatorStyleNone;
-    self.sidebarTable.showsVerticalScrollIndicator = NO;
-    [self.sidebarTable registerClass:[LASidebarCell class]
-              forCellReuseIdentifier:@"side"];
-    [panel addSubview:self.sidebarTable];
+    // v2.29: three pre-built sidebar tables, one per library.
+    // Switching toggles hidden only -- no reloadData, no cell/
+    // header rebuild, no glass creation on the switch turn
+    // (the remaining three-library hitch: reloadData rebuilt
+    // every visible cell+header, local headers each creating a
+    // UIGlassEffect, album cells sync-reading cover files).
+    NSMutableArray *tables = [NSMutableArray array];
+    for (NSInteger i = 0; i < 3; i++) {
+        UITableView *t = [[UITableView alloc] initWithFrame:CGRectZero
+                                                      style:UITableViewStylePlain];
+        t.tag = 700 + i;
+        t.dataSource = self;
+        t.delegate = self;
+        t.rowHeight = 44;
+        t.estimatedRowHeight = 44;
+        t.estimatedSectionHeaderHeight = 44;
+        t.sectionHeaderHeight = 44;
+        t.backgroundColor = [UIColor clearColor];
+        t.backgroundView = nil;
+        t.separatorStyle = UITableViewCellSeparatorStyleNone;
+        t.showsVerticalScrollIndicator = NO;
+        [t registerClass:[LASidebarCell class]
+            forCellReuseIdentifier:@"side"];
+        t.hidden = i != 0;
+        [panel addSubview:t];
+        [tables addObject:t];
+    }
+    self.sidebarTables = tables;
+    self.sidebarTable = tables[0];
+    self.sidebarLoadedByMode = [@[[NSNull null], [NSNull null],
+                                  [NSNull null]] mutableCopy];
+    self.coverLoadInFlight = [NSMutableSet set];
+    self.pendingRestoreMode = -1;
 
     // Bottom row: round gear (settings) only — the … + ＋ capsule
     // was removed per user (v2.3); create flows live in the
@@ -2892,8 +2923,9 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     for (NSInteger i = 0; i < 3; i++)
         self.segmentButtons[i].frame = CGRectMake(i * segW, 0, segW, 44);
     CGFloat bottomH = 72;
-    self.sidebarTable.frame = CGRectMake(8, 70, b.size.width - 16,
-                                         b.size.height - 70 - bottomH);
+    for (UITableView *t in self.sidebarTables)
+        t.frame = CGRectMake(8, 70, b.size.width - 16,
+                             b.size.height - 70 - bottomH);
     UIView *gearFill = [panel viewWithTag:43];
     gearFill.frame = CGRectMake(16, b.size.height - 60, 44, 44);
     self.sidebarBottomCapsule.frame =
@@ -3095,10 +3127,23 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     // First frame above changed only selection + pill + cached
     // sections. The grid session swap runs next turn, behind
     // the sidebar, from caches; data fills in asynchronously.
+    os_log(LASwitchLog(), "segment to %ld first-frame done",
+           (long)mode);
+    // Grid session restore (full collection reloadData + forced
+    // layoutIfNeeded + local O(n log n) sort) must NOT run on
+    // the switch turn or the next one: it stole frames from
+    // the pill animation (v2.29 audit). Defer past the pill
+    // spring; closeSidebar flushes it after its own animation.
+    self.pendingRestoreMode = mode;
     __weak typeof(self) weakSelf = self;
-    dispatch_async(dispatch_get_main_queue(), ^{
-        if (weakSelf.libraryMode == mode)
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                     (int64_t)(0.45 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        if (weakSelf.pendingRestoreMode == mode &&
+            weakSelf.libraryMode == mode) {
+            weakSelf.pendingRestoreMode = -1;
             [weakSelf restoreLibrarySession];
+        }
     });
 }
 - (void)showCachedSidebarSections {
@@ -3109,9 +3154,14 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
                                    [NSNull null]] mutableCopy];
     }
     id cached = self.sidebarCacheByMode[self.libraryMode];
+    // Pre-built table per library: switch is hidden-toggle only.
+    for (NSInteger i = 0; i < 3; i++)
+        self.sidebarTables[i].hidden = i != self.libraryMode;
+    self.sidebarTable = self.sidebarTables[self.libraryMode];
     if ([cached isKindOfClass:[NSArray class]]) {
-        if (self.sidebarSections != cached) {
-            self.sidebarSections = cached;
+        self.sidebarSections = cached;
+        if (self.sidebarLoadedByMode[self.libraryMode] != cached) {
+            self.sidebarLoadedByMode[self.libraryMode] = cached;
             [self.sidebarTable reloadData];
         }
     } else {
@@ -3165,10 +3215,12 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     self.sidebarCacheByMode[self.libraryMode] = sections ?: @[];
     NSString *sig = [self sidebarSignatureForSections:sections ?: @[]];
     id old = self.sidebarSigByMode[self.libraryMode];
-    self.sidebarSections = sections;
+    if (self.libraryMode == (NSInteger)(self.sidebarTable.tag - 700))
+        self.sidebarSections = sections;
     if (![sig isEqual:old]) {
         self.sidebarSigByMode[self.libraryMode] = sig;
-        [self.sidebarTable reloadData];
+        self.sidebarLoadedByMode[self.libraryMode] = sections ?: @[];
+        [self.sidebarTables[self.libraryMode] reloadData];
     }
 }
 - (void)refreshSidebarBottomMenus {
@@ -3281,6 +3333,19 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 - (void)closeSidebar {
     self.sidebarOpen = NO;
     [self setSidebarProgress:0 animated:YES];
+    if (self.pendingRestoreMode >= 0) {
+        NSInteger mode = self.pendingRestoreMode;
+        __weak typeof(self) weakSelf = self;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                         (int64_t)(0.45 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            if (weakSelf.pendingRestoreMode == mode &&
+                weakSelf.libraryMode == mode) {
+                weakSelf.pendingRestoreMode = -1;
+                [weakSelf restoreLibrarySession];
+            }
+        });
+    }
 }
 
 #pragma mark Sidebar pan
@@ -3505,11 +3570,17 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     [self applySidebarSections:sections];
 }
 
+- (NSArray *)sectionsForTable:(UITableView *)tableView {
+    NSInteger mode = tableView.tag - 700;
+    if (mode < 0 || mode > 2) return self.sidebarSections ?: @[];
+    id cached = self.sidebarCacheByMode[mode];
+    return [cached isKindOfClass:[NSArray class]] ? cached : @[];
+}
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
-    return self.sidebarSections.count;
+    return [self sectionsForTable:tableView].count;
 }
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
-    NSDictionary *sec = self.sidebarSections[section];
+    NSDictionary *sec = [self sectionsForTable:tableView][section];
     if ([self.collapsedSections containsObject:sec[@"key"]]) return 0;
     return [sec[@"rows"] count];
 }
@@ -3517,7 +3588,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     return 44;
 }
 - (UIView *)tableView:(UITableView *)tableView viewForHeaderInSection:(NSInteger)section {
-    NSDictionary *sec = self.sidebarSections[section];
+    NSDictionary *sec = [self sectionsForTable:tableView][section];
     UIView *header = [[UIView alloc] init];
     header.backgroundColor = [UIColor clearColor];
     UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(16, 6, 160, 32)];
@@ -3658,7 +3729,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
          cellForRowAtIndexPath:(NSIndexPath *)indexPath {
     LASidebarCell *cell = [tableView dequeueReusableCellWithIdentifier:@"side"
                                                           forIndexPath:indexPath];
-    NSDictionary *row = self.sidebarSections[indexPath.section][@"rows"][indexPath.row];
+    NSDictionary *row = [self sectionsForTable:tableView][indexPath.section][@"rows"][indexPath.row];
     LAStore *store = [LAStore sharedStore];
     NSString *kind = row[@"kind"];
     cell.indentRow = [row[@"indent"] boolValue];
@@ -3720,8 +3791,29 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         BOOL priv = [row[@"private"] boolValue];
         cell.countLabel.text = LAFormatCount([store countForAlbumID:row[@"id"]]);
         NSDictionary *cover = [store coverItemForAlbumID:row[@"id"]];
-        UIImage *thumb = cover ? [self cachedResizedThumbForItem:cover
-                                                             size:64] : nil;
+        // Cache-hit only on the cell path: a miss used to sync-
+        // read + decode the cover file on the main thread for
+        // every album row during sidebar reload (switch hitch).
+        UIImage *thumb = cover ? [self peekResizedThumbForItem:cover
+                                                          size:64] : nil;
+        if (cover && !thumb &&
+            ![self.coverLoadInFlight containsObject:cover[@"id"]]) {
+            [self.coverLoadInFlight addObject:cover[@"id"]];
+            __weak typeof(self) weakSelf = self;
+            NSIndexPath *path = indexPath;
+            dispatch_async(dispatch_get_global_queue(
+                QOS_CLASS_USER_INITIATED, 0), ^{
+                [weakSelf cachedResizedThumbForItem:cover size:64];
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    [weakSelf.coverLoadInFlight removeObject:cover[@"id"]];
+                    if (weakSelf.libraryMode == 0 &&
+                        [weakSelf.sidebarTable cellForRowAtIndexPath:path])
+                        [weakSelf.sidebarTable
+                            reloadRowsAtIndexPaths:@[path]
+                                  withRowAnimation:UITableViewRowAnimationNone];
+                });
+            });
+        }
         if (thumb) {
             cell.iconView.image = thumb;
             cell.iconView.contentMode = UIViewContentModeScaleAspectFill;
@@ -3740,7 +3832,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
     [tableView deselectRowAtIndexPath:indexPath animated:YES];
-    NSDictionary *row = self.sidebarSections[indexPath.section][@"rows"][indexPath.row];
+    NSDictionary *row = [self sectionsForTable:tableView][indexPath.section][@"rows"][indexPath.row];
     NSString *kind = row[@"kind"];
     if ([kind isEqualToString:@"systemScope"]) {
         [self switchToScope:row[@"scope"]];
@@ -3799,7 +3891,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 - (UIContextMenuConfiguration *)tableView:(UITableView *)tableView
     contextMenuConfigurationForRowAtIndexPath:(NSIndexPath *)indexPath
                                         point:(CGPoint)point {
-    NSDictionary *row = self.sidebarSections[indexPath.section][@"rows"][indexPath.row];
+    NSDictionary *row = [self sectionsForTable:tableView][indexPath.section][@"rows"][indexPath.row];
     NSString *kind = row[@"kind"];
     if ([kind isEqualToString:@"externalSource"]) {
         __weak typeof(self) weakSelf = self;
