@@ -1672,13 +1672,22 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     [self applyPinchWidth:self.pinchAppliedWidth + diff * alpha];
 }
 - (void)finishPinchSettle {
-    // v2.46 seamless teardown. The final pinch frame is
-    // already geometrically identical to the auto layout
-    // (floored widths + integer snap in prepareLayout), so
-    // clearing the override needs NO invalidate/prepare/
-    // layoutIfNeeded -- doing them here was the hitch:
-    // a full relayout + indicator restore + deferred
-    // refresh all landed on the animation's last frame.
+    // v2.48: v2.46 cleared the override WITHOUT invalidating,
+    // assuming the final pinch frame was already identical to
+    // the auto layout. It was not at 5+ columns: the floored
+    // target width (e.g. 76pt at 5 cols on a 440pt screen)
+    // maps back to colsFloat 5.048, outside the 0.025 integer
+    // snap, so the last frame was still interpolating toward
+    // 6 columns -- tiles left overlapping after settle, only
+    // fixed when a scroll/screenshot forced a layout pass.
+    // Two-part fix: the settle target is now the EXACT width
+    // whose colsFloat is the integer (see pinched: Ended), so
+    // the final frame is geometrically identical to auto; and
+    // teardown still invalidates + prepares + lays out once
+    // and aligns every visible cell to its final frame, so no
+    // stale interpolated frame can survive settle. Geometry
+    // is identical, so this pass moves nothing (no hitch, no
+    // jump on screenshot/layout change); offset is preserved.
     [self stopPinchLink];
     self.pinchSettling = NO;
     self.pinchFinalFrameShown = NO;
@@ -1687,6 +1696,16 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     self.gridLayout.columnWidthOverride = 0;
     self.collection.scrollEnabled = YES;
     self.collection.transform = CGAffineTransformIdentity;
+    CGPoint keepOffset = self.collection.contentOffset;
+    [self.collection.collectionViewLayout invalidateLayout];
+    [self.gridLayout prepareLayout];
+    [self.collection layoutIfNeeded];
+    for (UICollectionViewCell *cell in self.collection.visibleCells) {
+        NSIndexPath *ip = [self.collection indexPathForCell:cell];
+        if (ip) cell.frame = [self.gridLayout frameForItem:ip.item];
+    }
+    if (!CGPointEqualToPoint(self.collection.contentOffset, keepOffset))
+        [self.collection setContentOffset:keepOffset animated:NO];
     self.pinchAnchorPath = nil;
     self.pinchAnchorID = nil;
     self.pinchAppliedWidth = 0;
@@ -1766,7 +1785,16 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         NSInteger cols = MAX(1, MIN(8, (NSInteger)llround(
             (width - inset * 2 + spacing) / (w + spacing))));
         self.pinchFinalColumns = cols;
-        self.pinchTargetWidth = [self columnWidthForColumns:cols];
+        // v2.48: settle at the EXACT width for this column
+        // count, not the floored tile width. Floored width
+        // maps back to colsFloat above the integer at 5+
+        // columns (76pt -> 5.048), leaving the final frame
+        // mid-interpolation with overlapping tiles. Exact
+        // width gives colsFloat == cols, and prepareLayout's
+        // integer branch floors the tile width itself, so
+        // the final frame equals the auto layout exactly.
+        self.pinchTargetWidth =
+            (width - inset * 2 + spacing) / cols - spacing;
         self.pinchSettling = YES;
         self.pinchFinalFrameShown = NO;
         [self startPinchLink];
