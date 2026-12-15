@@ -21,7 +21,10 @@ static os_log_t LASwitchLog(void){static os_log_t l;static dispatch_once_t o;dis
 @interface LAGridCell : UICollectionViewCell
 @property (nonatomic, strong) UIImageView *imageView;
 @property (nonatomic, strong) UILabel *sizeLabel;
-@property (nonatomic, strong) UILabel *durationLabel;
+@property (nonatomic, strong) UIView *durationBadge;
+@property (nonatomic, strong) UILabel *durationIcon;
+@property (nonatomic, strong) UILabel *durationText;
+@property (nonatomic, copy) NSString *badgeIconText;
 @property (nonatomic, strong) UIImageView *favBadge;
 @property (nonatomic, strong) UIImageView *checkBadge;
 @property (nonatomic, strong, nullable) NSUUID *thumbToken;
@@ -61,10 +64,34 @@ static os_log_t LASwitchLog(void){static os_log_t l;static dispatch_once_t o;dis
         // video badge top-left white capsule "▶ 0:04" (reference).
         self.sizeLabel = [self badgeLabel];
         [self.contentView addSubview:self.sizeLabel];
-        self.durationLabel = [self badgeLabel];
-        self.durationLabel.backgroundColor = [UIColor colorWithWhite:1 alpha:0.92];
-        self.durationLabel.textColor = [UIColor blackColor];
-        [self.contentView addSubview:self.durationLabel];
+        // v2.49: duration/LIVE badge = icon + text in one
+        // capsule. At 7-8 columns the icon (▶ / ◉) shrinks and
+        // fades out continuously with tile width (pinch-driven,
+        // no pop), leaving only the duration / "LIVE"; the
+        // capsule is always clamped inside the thumbnail.
+        self.durationBadge = [[UIView alloc] init];
+        self.durationBadge.backgroundColor =
+            [UIColor colorWithWhite:1 alpha:0.92];
+        self.durationBadge.layer.cornerRadius = 6;
+        self.durationBadge.layer.cornerCurve = kCACornerCurveContinuous;
+        self.durationBadge.clipsToBounds = YES;
+        [self.contentView addSubview:self.durationBadge];
+        self.durationIcon = [[UILabel alloc] init];
+        self.durationIcon.font = [UIFont systemFontOfSize:10
+                                                   weight:UIFontWeightSemibold];
+        self.durationIcon.textColor = [UIColor blackColor];
+        self.durationIcon.textAlignment = NSTextAlignmentCenter;
+        [self.durationBadge addSubview:self.durationIcon];
+        self.durationText = [[UILabel alloc] init];
+        self.durationText.font =
+            [UIFont monospacedDigitSystemFontOfSize:11
+                                             weight:UIFontWeightSemibold];
+        self.durationText.textColor = [UIColor blackColor];
+        self.durationText.textAlignment = NSTextAlignmentCenter;
+        self.durationText.adjustsFontSizeToFitWidth = YES;
+        self.durationText.minimumScaleFactor = 0.7;
+        self.durationText.lineBreakMode = NSLineBreakByTruncatingTail;
+        [self.durationBadge addSubview:self.durationText];
 
         self.favBadge = [[UIImageView alloc] initWithImage:LASymbolImage(@"heart.fill", 14)];
         self.favBadge.tintColor = [UIColor systemRedColor];
@@ -99,12 +126,32 @@ static os_log_t LASwitchLog(void){static os_log_t l;static dispatch_once_t o;dis
     CGSize sizeFit = [self.sizeLabel sizeThatFits:CGSizeMake(r.size.width - 12, 18)];
     CGFloat sizeW = MIN(sizeFit.width + 12, MAX(24, r.size.width - 12));
     self.sizeLabel.frame = CGRectMake(r.origin.x + 6,
-                                      CGRectGetMaxY(r) - 24, sizeW, 18);
-    CGSize durFit = [self.durationLabel sizeThatFits:CGSizeMake(90, 18)];
-    self.durationLabel.frame = CGRectMake(r.origin.x + 6, r.origin.y + 6,
-                                          durFit.width + 12, 18);
-    self.favBadge.frame = CGRectMake(CGRectGetMaxX(r) - 24, r.origin.y + 6, 18, 18);
-    self.checkBadge.frame = CGRectMake(CGRectGetMaxX(r) - 30, r.origin.y + 6, 24, 24);
+        MAX(r.origin.y + 2, CGRectGetMaxY(r) - 24), sizeW,
+        MIN(18, MAX(10, r.size.height - 8)));
+    // Icon presence is a smooth function of thumbnail width:
+    // full at >=70pt (<=5 cols), gone at <=54pt (7-8 cols),
+    // shrinking/fading between -- pinch drives width every
+    // frame, so the transition is continuous, never a pop.
+    CGFloat iconT = MIN(MAX((r.size.width - 54) / 16.0, 0), 1);
+    iconT = iconT * iconT * (3 - 2 * iconT); // smoothstep
+    if (!self.badgeIconText.length) iconT = 0;
+    self.durationIcon.text = self.badgeIconText;
+    self.durationIcon.alpha = iconT;
+    CGSize textFit = [self.durationText sizeThatFits:CGSizeMake(90, 18)];
+    CGFloat iconW = 14 * iconT;
+    CGFloat pad = 6 + 2 * iconT;
+    CGFloat maxBadgeW = MAX(20, r.size.width - 12);
+    CGFloat badgeW = MIN(iconW + textFit.width + pad * 2, maxBadgeW);
+    CGFloat badgeH = MIN(18, MAX(12, r.size.height - 12));
+    self.durationBadge.frame = CGRectMake(r.origin.x + 6, r.origin.y + 6,
+                                          badgeW, badgeH);
+    self.durationIcon.frame = CGRectMake(pad - 2 * iconT, 0, iconW, badgeH);
+    self.durationText.frame = CGRectMake(pad + iconW, 0,
+        MAX(0, badgeW - pad * 2 - iconW), badgeH);
+    self.favBadge.frame = CGRectMake(
+        MAX(r.origin.x, CGRectGetMaxX(r) - 24), r.origin.y + 6, 18, 18);
+    self.checkBadge.frame = CGRectMake(
+        MAX(r.origin.x, CGRectGetMaxX(r) - 30), r.origin.y + 6, 24, 24);
 }
 - (void)configureWithItem:(NSDictionary *)item selecting:(BOOL)selecting selected:(BOOL)selected {
     NSInteger corner = [LAAppSettings sharedSettings].thumbCorner;
@@ -173,13 +220,18 @@ static os_log_t LASwitchLog(void){static os_log_t l;static dispatch_once_t o;dis
     }
     BOOL isLive = [LAStore isLiveItem:item];
     BOOL isGIF = [LAStore isGIFItem:item];
-    self.durationLabel.hidden = !(isVideo || isLive || isGIF) ||
+    self.durationBadge.hidden = !(isVideo || isLive || isGIF) ||
                                 !settings.badgeDuration;
-    if (isLive) self.durationLabel.text = @"◉ LIVE";
-    else if (isGIF) self.durationLabel.text = @"GIF";
-    else if (isVideo) {
-        self.durationLabel.text =
-            [NSString stringWithFormat:@"▶ %@", LAFormatDuration([item[@"duration"] doubleValue])];
+    if (isLive) {
+        self.badgeIconText = @"◉";
+        self.durationText.text = @"LIVE";
+    } else if (isGIF) {
+        self.badgeIconText = @"";
+        self.durationText.text = @"GIF";
+    } else if (isVideo) {
+        self.badgeIconText = @"▶";
+        self.durationText.text =
+            LAFormatDuration([item[@"duration"] doubleValue]);
     }
     self.favBadge.hidden = ![item[@"favorite"] boolValue] || selecting ||
         !settings.badgeFavorite;
