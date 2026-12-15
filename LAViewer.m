@@ -57,6 +57,8 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
 @property (nonatomic, strong, nullable) NSTimer *gifTimer;
 @property (nonatomic, assign) NSUInteger gifIndex;
 @property (nonatomic, strong, nullable) AVPlayerItem *preloadedItem;
+@property (nonatomic, assign) PHImageRequestID liveRequestID;
+@property (nonatomic, assign) PHImageRequestID videoRequestID;
 @property (nonatomic, assign) CGRect chromeAvailRect;
 @property (nonatomic, assign) CGRect mediaRect;
 @property (nonatomic, assign) CGFloat mediaBottomY;
@@ -356,8 +358,26 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
         target:self selector:@selector(stepGIF) userInfo:nil repeats:NO];
 }
 
+- (void)teardownLiveView {
+    if (self.liveRequestID != PHInvalidImageRequestID) {
+        [[PHImageManager defaultManager]
+            cancelImageRequest:self.liveRequestID];
+        self.liveRequestID = PHInvalidImageRequestID;
+    }
+    [self.liveView stopPlayback];
+    self.liveView.livePhoto = nil;
+    [self.liveView removeFromSuperview];
+    self.liveView = nil;
+    self.imageView.hidden = NO;
+}
 - (void)releasePlayer {
+    if (self.videoRequestID != PHInvalidImageRequestID) {
+        [[PHImageManager defaultManager]
+            cancelImageRequest:self.videoRequestID];
+        self.videoRequestID = PHInvalidImageRequestID;
+    }
     [self.player pause];
+    [self.player replaceCurrentItemWithPlayerItem:nil];
     [self.playerLayer removeFromSuperlayer];
     self.player = nil;
     self.playerLayer = nil;
@@ -387,7 +407,15 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
         // item was preloaded in configure, so activation does not
         // stall on asset loading (v2.9 open-stutter fix).
         LAStore *store = [LAStore sharedStore];
-        AVPlayerItem *item = self.preloadedItem;
+        // v2.53 crash: the preloaded AVPlayerItem was handed to a
+        // NEW AVPlayer on re-activation while the previous player
+        // could still be alive (the viewer's observedPlayer keeps
+        // a strong reference until the next attach). An item may
+        // only belong to one player at a time; reusing it throws.
+        // Always build a fresh item from the preloaded asset.
+        AVPlayerItem *item = self.preloadedItem
+            ? [AVPlayerItem playerItemWithAsset:self.preloadedItem.asset]
+            : nil;
         if (!item && [self.item[@"phAssetID"] length]) {
             // Preload request still in flight; its completion
             // re-activates the cell when the item lands.
@@ -396,7 +424,6 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
         if (!item || item.status == AVPlayerItemStatusFailed) {
             item = [AVPlayerItem playerItemWithURL:
                     [store fileURLForItem:self.item]];
-            self.preloadedItem = item;
         }
         // Reused preloaded item may sit at its end from a prior
         // activation; rewind so autoplay starts from the top.
@@ -432,10 +459,7 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     [self stopGIF];
     self.gifFrames = nil;
     self.gifDelays = nil;
-    [self.liveView stopPlayback];
-    [self.liveView removeFromSuperview];
-    self.liveView = nil;
-    self.imageView.hidden = NO;
+    [self teardownLiveView];
     self.scrollView.contentInset = UIEdgeInsetsZero;
     self.scrollView.contentOffset = CGPointZero;
     _active = NO;
@@ -564,7 +588,7 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
             if (asset) {
                 PHVideoRequestOptions *vo = [[PHVideoRequestOptions alloc] init];
                 vo.networkAccessAllowed = YES;
-                [[PHImageManager defaultManager]
+                self.videoRequestID = [[PHImageManager defaultManager]
                     requestPlayerItemForVideo:asset options:vo
                     resultHandler:^(AVPlayerItem *pi, NSDictionary *info) {
                         dispatch_async(dispatch_get_main_queue(), ^{
@@ -610,7 +634,7 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
                 PHLivePhotoRequestOptions *lo =
                     [[PHLivePhotoRequestOptions alloc] init];
                 lo.networkAccessAllowed = YES;
-                [[PHImageManager defaultManager]
+                self.liveRequestID = [[PHImageManager defaultManager]
                     requestLivePhotoForAsset:asset
                                   targetSize:CGSizeZero
                                  contentMode:PHImageContentModeAspectFit
@@ -836,10 +860,7 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     [self stopGIF];
     self.gifFrames = nil;
     self.gifDelays = nil;
-    [self.liveView stopPlayback];
-    [self.liveView removeFromSuperview];
-    self.liveView = nil;
-    self.imageView.hidden = NO;
+    [self teardownLiveView];
     [self releasePlayer];
     _active = NO;
     self.item = nil;
