@@ -25,6 +25,8 @@ static os_log_t LASwitchLog(void){static os_log_t l;static dispatch_once_t o;dis
 @property (nonatomic, strong) UILabel *durationIcon;
 @property (nonatomic, strong) UILabel *durationText;
 @property (nonatomic, copy) NSString *badgeIconText;
+@property (nonatomic, assign) NSInteger badgeKind; // 0 none 1 video 2 live 3 gif
+@property (nonatomic, strong) UIImageView *liveIcon;
 @property (nonatomic, strong) UIImageView *favBadge;
 @property (nonatomic, strong) UIImageView *checkBadge;
 @property (nonatomic, strong, nullable) NSUUID *thumbToken;
@@ -92,6 +94,17 @@ static os_log_t LASwitchLog(void){static os_log_t l;static dispatch_once_t o;dis
         self.durationText.minimumScaleFactor = 0.7;
         self.durationText.lineBreakMode = NSLineBreakByTruncatingTail;
         [self.durationBadge addSubview:self.durationText];
+        // v2.50: Live = small ring icon top-left only
+        // (benchmark measured ~18pt, inset ~6pt), no capsule.
+        self.liveIcon = [[UIImageView alloc]
+            initWithImage:LASymbolImage(@"livephoto", 18)];
+        self.liveIcon.tintColor = [UIColor whiteColor];
+        self.liveIcon.contentMode = UIViewContentModeScaleAspectFit;
+        self.liveIcon.layer.shadowColor = [UIColor blackColor].CGColor;
+        self.liveIcon.layer.shadowOpacity = 0.45;
+        self.liveIcon.layer.shadowRadius = 2;
+        self.liveIcon.layer.shadowOffset = CGSizeZero;
+        [self.contentView addSubview:self.liveIcon];
 
         self.favBadge = [[UIImageView alloc] initWithImage:LASymbolImage(@"heart.fill", 14)];
         self.favBadge.tintColor = [UIColor systemRedColor];
@@ -132,22 +145,33 @@ static os_log_t LASwitchLog(void){static os_log_t l;static dispatch_once_t o;dis
     // full at >=70pt (<=5 cols), gone at <=54pt (7-8 cols),
     // shrinking/fading between -- pinch drives width every
     // frame, so the transition is continuous, never a pop.
-    CGFloat iconT = MIN(MAX((r.size.width - 54) / 16.0, 0), 1);
-    iconT = iconT * iconT * (3 - 2 * iconT); // smoothstep
-    if (!self.badgeIconText.length) iconT = 0;
+    // v2.50: video 6/7/8 cols (tile <=~62pt) triangle only;
+    // duration text shrinks/fades smoothly 76->62pt as pinch
+    // narrows tiles, capsule follows, no pop. Live is the
+    // separate ring icon; GIF keeps its text capsule.
+    CGFloat textT = 1;
+    if (self.badgeKind == 1) {
+        textT = MIN(MAX((r.size.width - 62) / 14.0, 0), 1);
+        textT = textT * textT * (3 - 2 * textT);
+    }
     self.durationIcon.text = self.badgeIconText;
-    self.durationIcon.alpha = iconT;
+    self.durationIcon.alpha = 1;
+    self.durationText.alpha = textT;
     CGSize textFit = [self.durationText sizeThatFits:CGSizeMake(90, 18)];
-    CGFloat iconW = 14 * iconT;
-    CGFloat pad = 6 + 2 * iconT;
+    CGFloat iconW = self.badgeIconText.length ? 14 : 0;
+    CGFloat textW = textFit.width * textT;
+    CGFloat pad = 6;
     CGFloat maxBadgeW = MAX(20, r.size.width - 12);
-    CGFloat badgeW = MIN(iconW + textFit.width + pad * 2, maxBadgeW);
+    CGFloat badgeW = MIN(iconW + textW + pad * 2, maxBadgeW);
     CGFloat badgeH = MIN(18, MAX(12, r.size.height - 12));
     self.durationBadge.frame = CGRectMake(r.origin.x + 6, r.origin.y + 6,
                                           badgeW, badgeH);
-    self.durationIcon.frame = CGRectMake(pad - 2 * iconT, 0, iconW, badgeH);
+    self.durationIcon.frame = CGRectMake(pad - 2, 0, iconW, badgeH);
     self.durationText.frame = CGRectMake(pad + iconW, 0,
         MAX(0, badgeW - pad * 2 - iconW), badgeH);
+    CGFloat liveSize = MIN(18, MAX(12, r.size.width - 12));
+    self.liveIcon.frame = CGRectMake(r.origin.x + 6, r.origin.y + 6,
+                                     liveSize, liveSize);
     self.favBadge.frame = CGRectMake(
         MAX(r.origin.x, CGRectGetMaxX(r) - 24), r.origin.y + 6, 18, 18);
     self.checkBadge.frame = CGRectMake(
@@ -220,18 +244,20 @@ static os_log_t LASwitchLog(void){static os_log_t l;static dispatch_once_t o;dis
     }
     BOOL isLive = [LAStore isLiveItem:item];
     BOOL isGIF = [LAStore isGIFItem:item];
-    self.durationBadge.hidden = !(isVideo || isLive || isGIF) ||
+    self.badgeKind = isLive ? 2 : isGIF ? 3 : isVideo ? 1 : 0;
+    self.liveIcon.hidden = !isLive || !settings.badgeDuration;
+    self.durationBadge.hidden = !(isVideo || isGIF) ||
                                 !settings.badgeDuration;
-    if (isLive) {
-        self.badgeIconText = @"◉";
-        self.durationText.text = @"LIVE";
-    } else if (isGIF) {
+    if (isGIF) {
         self.badgeIconText = @"";
         self.durationText.text = @"GIF";
     } else if (isVideo) {
         self.badgeIconText = @"▶";
         self.durationText.text =
             LAFormatDuration([item[@"duration"] doubleValue]);
+    } else {
+        self.badgeIconText = @"";
+        self.durationText.text = @"";
     }
     self.favBadge.hidden = ![item[@"favorite"] boolValue] || selecting ||
         !settings.badgeFavorite;
@@ -1117,12 +1143,15 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 - (void)viewDidLoad {
     [super viewDidLoad];
     self.view.backgroundColor = [UIColor systemBackgroundColor];
-    self.scope = @{@"type": @"all"};
+    // v2.50: launch defaults to system library (benchmark
+    // opens on 最近项目), segment selected on system.
+    self.scope = @{@"type": @"system", @"smart": @"recent",
+                   @"title": @"最近项目", @"symbol": @"clock"};
     self.selectedIDs = [NSMutableSet set];
     self.dragAnchor = -1;
     self.dragLastIndex = -1;
     self.selectionFeedback = [[UISelectionFeedbackGenerator alloc] init];
-    self.libraryMode = 0;
+    self.libraryMode = 1;
     self.librarySessions = [NSMutableArray array];
     for (NSInteger i = 0; i < 3; i++)
         [self.librarySessions addObject:[NSMutableDictionary dictionary]];
@@ -1139,12 +1168,6 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
                                                 forKey:@"la_sort_v225"];
     }
     self.sortKey = settings.sortKey;
-    if (settings.launchDestination == 1 && settings.lastAlbumID.length) {
-        NSDictionary *album = [[LAStore sharedStore] albumWithID:settings.lastAlbumID];
-        if (album && ![album[@"private"] boolValue]) {
-            self.scope = @{@"type": @"album", @"albumId": settings.lastAlbumID};
-        }
-    }
 
     [[LAStore sharedStore] backfillMissingDimensions];
     [self buildGrid]; // grid first: top bar must sit above it
@@ -2523,7 +2546,10 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     if ([self.scope[@"type"] isEqualToString:@"album"]) {
         NSDictionary *album = [[LAStore sharedStore] albumWithID:self.scope[@"albumId"]];
         if (!album || ([album[@"private"] boolValue] && self.unlockMode == LAUnlockLocked)) {
-            self.scope = @{@"type": @"all"};
+            // v2.50: launch defaults to system library (benchmark
+    // opens on 最近项目), segment selected on system.
+    self.scope = @{@"type": @"system", @"smart": @"recent",
+                   @"title": @"最近项目", @"symbol": @"clock"};
         }
     }
     [self reloadGrid];
@@ -4727,7 +4753,10 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     }
     if ([self.scope[@"type"] isEqualToString:@"album"]) {
         NSDictionary *album = [[LAStore sharedStore] albumWithID:self.scope[@"albumId"]];
-        if ([album[@"private"] boolValue]) self.scope = @{@"type": @"all"};
+        if ([album[@"private"] boolValue]) // v2.50: launch defaults to system library (benchmark
+    // opens on 最近项目), segment selected on system.
+    self.scope = @{@"type": @"system", @"smart": @"recent",
+                   @"title": @"最近项目", @"symbol": @"clock"};
     }
     [self reloadAll];
     [self.view setNeedsLayout];
