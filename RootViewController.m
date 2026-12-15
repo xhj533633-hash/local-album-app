@@ -357,25 +357,25 @@ static os_log_t LASwitchLog(void){static os_log_t l;static dispatch_once_t o;dis
         CGFloat rowY = y;
         for (NSInteger start = 0; start < count; start += cols) {
             NSInteger n = MIN(cols, count - start);
+            // No per-row array alloc: pinch re-runs prepareLayout
+            // every Changed event over thousands of system items.
             CGFloat rowH = 0;
-            NSMutableArray<NSNumber *> *heights = [NSMutableArray array];
             for (NSInteger j = 0; j < n; j++) {
-                CGFloat h;
-                if (self.style == 2) {
-                    h = floor(colW * 1.08); // fixed box, photo fits inside
-                } else {
-                    h = floor(colW * [self aspectAt:start + j]);
-                }
-                [heights addObject:@(h)];
+                CGFloat h = self.style == 2
+                    ? floor(colW * 1.08) // fixed box, photo fits inside
+                    : floor(colW * [self aspectAt:start + j]);
                 rowH = MAX(rowH, h);
             }
             for (NSInteger j = 0; j < n; j++) {
+                CGFloat h = self.style == 2
+                    ? floor(colW * 1.08)
+                    : floor(colW * [self aspectAt:start + j]);
                 UICollectionViewLayoutAttributes *a = reuseAttrs
                     ? self.attrs[start + j]
                     : [UICollectionViewLayoutAttributes layoutAttributesForCellWithIndexPath:
                         [NSIndexPath indexPathForItem:start + j inSection:0]];
                 a.frame = CGRectMake(self.inset + j * (colW + self.spacing),
-                                     rowY, colW, [heights[j] doubleValue]);
+                                     rowY, colW, h);
                 if (!reuseAttrs) [self.attrs addObject:a];
             }
             rowY += rowH + MAX(self.spacing, 14);
@@ -1485,15 +1485,22 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     // stays under the fingers while columns change (v2.33 --
     // unanchored invalidateLayout kept the old offset, so the
     // content drifted/floated during pinch).
-    CGPoint loc = [pinch locationInView:self.collection];
+    // locationInView: on a scroll view already returns CONTENT
+    // coordinates (bounds.origin == contentOffset). v2.33-2.35
+    // added contentOffset a second time, so the anchor item was
+    // picked contentOffset points too deep and restore jumped --
+    // invisible on the small local library (tiny offset), glaring
+    // deep in the system library. loc = screen point in the
+    // collection's frame; contentLoc = point in content space.
+    CGPoint contentLoc = [pinch locationInView:self.collection];
+    CGPoint loc = CGPointMake(contentLoc.x - self.collection.contentOffset.x,
+                              contentLoc.y - self.collection.contentOffset.y);
     if (pinch.state == UIGestureRecognizerStateBegan) {
         self.pinchActive = YES;
         self.pendingScrollBottom = NO; // settle timer must not yank mid-pinch
         self.pinchAppliedWidth = 0;
         self.pinchStartColumns = self.columns;
         self.pinchStartColW = [self columnWidthForColumns:self.columns];
-        CGPoint contentLoc = CGPointMake(loc.x + self.collection.contentOffset.x,
-                                         loc.y + self.collection.contentOffset.y);
         self.pinchAnchorPath = [self.collection indexPathForItemAtPoint:contentLoc];
         if (!self.pinchAnchorPath && self.items.count) {
             // Nearest visible item to the pinch centre.
@@ -1517,7 +1524,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         CGFloat minW = [self columnWidthForColumns:8];
         CGFloat maxW = [self columnWidthForColumns:1];
         CGFloat w = MIN(MAX(self.pinchStartColW * pinch.scale, minW), maxW);
-        if (fabs(w - self.pinchAppliedWidth) < 1.0) return;
+        if (fabs(w - self.pinchAppliedWidth) < 0.25) return;
         self.pinchAppliedWidth = w;
         self.gridLayout.columnWidthOverride = w;
         [self.collection.collectionViewLayout invalidateLayout];
@@ -1538,9 +1545,18 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         self.applyingLocalChange = NO;
         [self applyGridSpacing];
         self.gridLayout.columnWidthOverride = 0;
-        [self.collection.collectionViewLayout invalidateLayout];
-        [self.collection layoutIfNeeded];
-        [self restorePinchAnchorAtLocation:loc];
+        // Snap to the final column count with the anchor pinned:
+        // animating layout + offset together keeps the item under
+        // the fingers instead of hard-jumping to the snapped grid.
+        [UIView animateWithDuration:0.28 delay:0
+            options:UIViewAnimationOptionCurveEaseOut |
+                    UIViewAnimationOptionBeginFromCurrentState |
+                    UIViewAnimationOptionAllowUserInteraction
+            animations:^{
+                [self.collection.collectionViewLayout invalidateLayout];
+                [self.collection layoutIfNeeded];
+                [self restorePinchAnchorAtLocation:loc];
+            } completion:nil];
         self.pinchAnchorPath = nil;
         self.pinchAnchorID = nil;
         self.pinchActive = NO;
