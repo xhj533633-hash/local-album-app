@@ -229,11 +229,15 @@ static NSMutableDictionary *LARefreshWaiters(void) {
     // v2.25: PHAssetResource per asset was the 所有照片 stall
     // (thousands of resource queries). Filename resolves lazily
     // for the single opened item in the viewer instead.
+    // v2.39: keep the filename for every asset (cheap KVC, no
+    // PHAssetResource query); only fileSize stays lazy (below).
     NSString *name = @"";
     @try {
         NSString *fn = [a valueForKey:@"filename"];
-        if ([fn.pathExtension.lowercaseString isEqualToString:@"gif"]) {
-            kind = @"gif"; name = fn;
+        if (fn.length) {
+            name = fn;
+            if ([fn.pathExtension.lowercaseString isEqualToString:@"gif"])
+                kind = @"gif";
         }
     } @catch (__unused NSException *e) {}
     BOOL live = (a.mediaSubtypes & PHAssetMediaSubtypePhotoLive) != 0;
@@ -403,6 +407,74 @@ static NSMutableDictionary *LARefreshWaiters(void) {
         exts = [NSSet setWithArray:@[@"mov", @"mp4", @"m4v", @"avi", @"mkv"]];
     });
     return [exts containsObject:path.pathExtension.lowercaseString];
+}
+
+
++ (void)resolveInfoForItem:(NSDictionary *)item
+                completion:(void (^)(NSString *, long long))completion {
+    static NSCache<NSString *, NSDictionary *> *cache;
+    static dispatch_queue_t queue;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        cache = [[NSCache alloc] init]; cache.countLimit = 4000;
+        queue = dispatch_queue_create("la.info.resolve",
+                                      DISPATCH_QUEUE_SERIAL);
+    });
+    NSString *key = item[@"id"] ?: @"";
+    NSDictionary *hit = [cache objectForKey:key];
+    if (hit) { completion(hit[@"name"], [hit[@"size"] longLongValue]); return; }
+    NSString *knownName = item[@"originalName"];
+    long long knownSize = [item[@"fileSize"] longLongValue];
+    if (knownName.length && knownSize > 0) {
+        [cache setObject:@{@"name": knownName, @"size": @(knownSize)}
+                  forKey:key];
+        completion(knownName, knownSize); return;
+    }
+    dispatch_async(queue, ^{
+        NSString *name = knownName.length ? knownName : nil;
+        long long size = knownSize;
+        NSString *source = item[@"source"];
+        if ([source isEqualToString:@"system"]) {
+            PHFetchResult<PHAsset *> *r =
+                [PHAsset fetchAssetsWithLocalIdentifiers:@[key] options:nil];
+            PHAsset *a = r.firstObject;
+            if (a) {
+                NSArray<PHAssetResource *> *res =
+                    [PHAssetResource assetResourcesForAsset:a];
+                PHAssetResource *primary = res.firstObject;
+                for (PHAssetResource *x in res)
+                    if (x.type == PHAssetResourceTypePhoto ||
+                        x.type == PHAssetResourceTypeVideo ||
+                        x.type == PHAssetResourceTypeFullSizePhoto ||
+                        x.type == PHAssetResourceTypeFullSizeVideo) {
+                        primary = x; break;
+                    }
+                if (primary.originalFilename.length)
+                    name = primary.originalFilename;
+                @try {
+                    NSNumber *n = [primary valueForKey:@"fileSize"];
+                    if (n) size = n.longLongValue;
+                } @catch (__unused NSException *e) {}
+            }
+        } else {
+            NSString *path = item[@"externalPath"];
+            if (!path.length && [source isEqualToString:@"external"])
+                path = key;
+            if (path.length) {
+                [self ensureExternalAccessForPath:path];
+                NSDictionary *attrs = [[NSFileManager defaultManager]
+                    attributesOfItemAtPath:path error:nil];
+                if (attrs) size = [attrs[NSFileSize] longLongValue];
+                if (!name.length) name = path.lastPathComponent;
+            }
+        }
+        if (name.length || size > 0)
+            [cache setObject:@{@"name": name ?: @"", @"size": @(size)}
+                      forKey:key];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            completion(name, size);
+        });
+    });
 }
 
 + (NSArray<NSDictionary *> *)externalItemsForSourceID:(NSString *)sourceID {

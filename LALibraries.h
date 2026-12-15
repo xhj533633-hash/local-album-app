@@ -54,6 +54,10 @@ extern NSNotificationName const LALibrariesSystemDidChangeNotification;
 + (void)requestSystemAuthorization:(void (^)(BOOL granted))completion;
 // Items for a system scope dict (collectionID or smart key).
 + (NSArray<NSDictionary *> *)systemItemsForScope:(NSDictionary *)scope;
+// v2.39 lazy filename/fileSize for grid badges (cached, background,
+// main-queue completion). Works for system/external/local items.
++ (void)resolveInfoForItem:(NSDictionary *)item
+                completion:(void (^)(NSString * _Nullable name, long long size))completion;
 
 // External sources persisted as security-scoped bookmarks.
 + (NSArray<NSDictionary *> *)externalSources; // @{id,name}

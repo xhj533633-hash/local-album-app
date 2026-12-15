@@ -155,14 +155,21 @@ static os_log_t LASwitchLog(void){static os_log_t l;static dispatch_once_t o;dis
                 ? [f stringFromDate:[NSDate dateWithTimeIntervalSince1970:ts]] : @"—";
             break;
         }
-        case 3:
+        case 3: {
             self.sizeLabel.hidden = NO;
-            self.sizeLabel.text = item[@"originalName"] ?: @"";
+            NSString *nm = item[@"originalName"];
+            self.sizeLabel.text = nm.length ? nm : @"…";
+            if (!nm.length) [self resolveInfoForItem:item];
             break;
-        default:
+        }
+        default: {
             self.sizeLabel.hidden = !settings.badgeFileSize;
-            self.sizeLabel.text = LAFormatBytes([item[@"fileSize"] longLongValue]);
+            long long sz = [item[@"fileSize"] longLongValue];
+            self.sizeLabel.text = sz > 0 ? LAFormatBytes(sz) : @"…";
+            if (sz <= 0 && !self.sizeLabel.hidden)
+                [self resolveInfoForItem:item];
             break;
+        }
     }
     BOOL isLive = [LAStore isLiveItem:item];
     BOOL isGIF = [LAStore isGIFItem:item];
@@ -187,6 +194,37 @@ static os_log_t LASwitchLog(void){static os_log_t l;static dispatch_once_t o;dis
         self.imageView.alpha = 1.0;
     }
     [self setNeedsLayout];
+}
+- (void)resolveInfoForItem:(NSDictionary *)item {
+    // v2.39: system items carry fileSize 0 / empty name in the
+    // grid (per-asset PHAssetResource for thousands was the old
+    // stall). Resolve only visible cells, cached, off-main.
+    NSString *itemID = self.itemID;
+    __weak typeof(self) weakSelf = self;
+    void (^apply)(NSString *, long long) = ^(NSString *name, long long size) {
+        if (![weakSelf.itemID isEqualToString:itemID]) return;
+        LAAppSettings *st = [LAAppSettings sharedSettings];
+        if (st.thumbInfo == 3 && name.length)
+            weakSelf.sizeLabel.text = name;
+        else if (st.thumbInfo == 0 && size > 0)
+            weakSelf.sizeLabel.text = LAFormatBytes(size);
+        [weakSelf setNeedsLayout];
+    };
+    if ([item[@"source"] isEqualToString:@"local"] ||
+        !item[@"source"]) {
+        // Local record missing size/name: stat the stored file.
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+            NSURL *url = [[LAStore sharedStore] fileURLForItem:item];
+            NSDictionary *attrs = [[NSFileManager defaultManager]
+                attributesOfItemAtPath:url.path error:nil];
+            long long size = [attrs[NSFileSize] longLongValue];
+            NSString *name = [item[@"originalName"] length]
+                ? item[@"originalName"] : url.lastPathComponent;
+            dispatch_async(dispatch_get_main_queue(), ^{ apply(name, size); });
+        });
+    } else {
+        [LALibraries resolveInfoForItem:item completion:apply];
+    }
 }
 - (void)prepareForReuse {
     [super prepareForReuse];
@@ -1491,29 +1529,26 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     return floor((width - inset * 2 - spacing * (cols - 1)) / MAX(1, cols));
 }
 - (void)pinched:(UIPinchGestureRecognizer *)pinch {
-    // Continuous preview, anchored: the item under the fingers
-    // stays under the fingers while columns change (v2.33 --
-    // unanchored invalidateLayout kept the old offset, so the
-    // content drifted/floated during pinch).
-    // locationInView: on a scroll view already returns CONTENT
-    // coordinates (bounds.origin == contentOffset). v2.33-2.35
-    // added contentOffset a second time, so the anchor item was
-    // picked contentOffset points too deep and restore jumped --
-    // invisible on the small local library (tiny offset), glaring
-    // deep in the system library. loc = screen point in the
-    // collection's frame; contentLoc = point in content space.
+    // v2.39 pinch redo (benchmark-measured): during the pinch the
+    // WHOLE grid scales as one picture via transform about the
+    // finger centre -- zero layout invalidation, zero cell
+    // recycling, tiles/badges scale continuously and the item
+    // under the fingers stays put. Only on release do we pick
+    // the target column count and animate layout+transform to
+    // the snapped grid with the anchor pinned. The old per-frame
+    // invalidateLayout rebuilt thousands of frames/cells per
+    // frame: flash frames and jumping tiles.
     CGPoint contentLoc = [pinch locationInView:self.collection];
     CGPoint loc = CGPointMake(contentLoc.x - self.collection.contentOffset.x,
                               contentLoc.y - self.collection.contentOffset.y);
     if (pinch.state == UIGestureRecognizerStateBegan) {
         self.pinchActive = YES;
-        self.pendingScrollBottom = NO; // settle timer must not yank mid-pinch
-        self.pinchAppliedWidth = 0;
+        self.pendingScrollBottom = NO;
+        self.collection.scrollEnabled = NO;
         self.pinchStartColumns = self.columns;
         self.pinchStartColW = [self columnWidthForColumns:self.columns];
         self.pinchAnchorPath = [self.collection indexPathForItemAtPoint:contentLoc];
         if (!self.pinchAnchorPath && self.items.count) {
-            // Nearest visible item to the pinch centre.
             CGFloat best = CGFLOAT_MAX;
             for (NSIndexPath *ip in self.collection.indexPathsForVisibleItems) {
                 CGRect f = [self.collection layoutAttributesForItemAtIndexPath:ip].frame;
@@ -1531,26 +1566,28 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
                 f.size.height > 0 ? MIN(MAX((contentLoc.y - f.origin.y) / f.size.height, 0), 1) : 0.5);
         }
     } else if (pinch.state == UIGestureRecognizerStateChanged) {
-        CGFloat minW = [self columnWidthForColumns:8];
-        CGFloat maxW = [self columnWidthForColumns:1];
-        CGFloat w = MIN(MAX(self.pinchStartColW * pinch.scale, minW), maxW);
-        if (fabs(w - self.pinchAppliedWidth) < 0.25) return;
-        self.pinchAppliedWidth = w;
-        self.gridLayout.columnWidthOverride = w;
-        [self.collection.collectionViewLayout invalidateLayout];
-        // v2.38: restore offset BEFORE layoutIfNeeded. Laying out
-        // first built cells for the wrong region (old offset, new
-        // layout), recycling visible cells and clearing their
-        // images -- whole-grid white flash frames in the recording.
-        // layoutAttributesForItemAtIndexPath: runs prepareLayout
-        // (frames only) without creating cells.
-        [self restorePinchAnchorAtLocation:loc];
-        [self.collection layoutIfNeeded];
+        CGFloat minS = [self columnWidthForColumns:8] / MAX(1, self.pinchStartColW);
+        CGFloat maxS = [self columnWidthForColumns:1] / MAX(1, self.pinchStartColW);
+        CGFloat sc = MIN(MAX(pinch.scale, minS), maxS);
+        // Scale about the finger centre: transform applies about
+        // the view centre, so translate by (1-s)*(finger-centre).
+        CGPoint c = CGPointMake(CGRectGetMidX(self.collection.bounds),
+                                CGRectGetMidY(self.collection.bounds));
+        // loc is in frame coords; bounds centre differs by offset.
+        CGPoint finger = CGPointMake(loc.x, loc.y);
+        CGPoint centre = CGPointMake(self.collection.frame.size.width / 2,
+                                     self.collection.frame.size.height / 2);
+        (void)c;
+        self.collection.transform = CGAffineTransformMake(
+            sc, 0, 0, sc,
+            (1 - sc) * (finger.x - centre.x),
+            (1 - sc) * (finger.y - centre.y));
+        self.pinchAppliedWidth = self.pinchStartColW * sc;
     } else if (pinch.state == UIGestureRecognizerStateEnded ||
                pinch.state == UIGestureRecognizerStateCancelled ||
                pinch.state == UIGestureRecognizerStateFailed) {
-        CGFloat w = self.gridLayout.columnWidthOverride;
-        if (w <= 0) { self.pinchAnchorPath = nil; return; }
+        CGFloat w = self.pinchAppliedWidth > 0
+            ? self.pinchAppliedWidth : self.pinchStartColW;
         CGFloat width = self.collection.bounds.size.width;
         CGFloat inset = self.gridLayout.inset, spacing = self.gridLayout.spacing;
         NSInteger cols = MAX(1, MIN(8, (NSInteger)llround(
@@ -1561,20 +1598,23 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         self.applyingLocalChange = NO;
         [self applyGridSpacing];
         self.gridLayout.columnWidthOverride = 0;
-        // Snap to the final column count with the anchor pinned:
-        // animating layout + offset together keeps the item under
-        // the fingers instead of hard-jumping to the snapped grid.
-        [UIView animateWithDuration:0.28 delay:0
-            options:UIViewAnimationOptionCurveEaseOut |
-                    UIViewAnimationOptionBeginFromCurrentState |
+        self.collection.scrollEnabled = YES;
+        // Transition to the snapped layout: new layout frames with
+        // the anchor restored under the fingers, transform easing
+        // back to identity in the same animation.
+        [self.collection.collectionViewLayout invalidateLayout];
+        [self restorePinchAnchorAtLocation:loc];
+        [UIView animateWithDuration:0.32 delay:0
+            usingSpringWithDamping:0.86 initialSpringVelocity:0
+            options:UIViewAnimationOptionBeginFromCurrentState |
                     UIViewAnimationOptionAllowUserInteraction
             animations:^{
-                [self.collection.collectionViewLayout invalidateLayout];
-                [self restorePinchAnchorAtLocation:loc];
+                self.collection.transform = CGAffineTransformIdentity;
                 [self.collection layoutIfNeeded];
             } completion:nil];
         self.pinchAnchorPath = nil;
         self.pinchAnchorID = nil;
+        self.pinchAppliedWidth = 0;
         self.pinchActive = NO;
         if (self.deferredGridRefresh) {
             void (^pending)(void) = self.deferredGridRefresh;
