@@ -2977,9 +2977,26 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
                      forState:UIControlStateNormal];
     }
 }
+- (void)ensurePlayerLink {
+    // v2.51: progress froze until a manual drag. The link could
+    // be dead while observedPlayer still matched (pauseAllCells
+    // invalidated it; attach early-returned without reviving),
+    // and scrub-end was the only path recreating it. Every
+    // attach/play path now guarantees a live link.
+    if (self.playerLink && !self.playerLink.paused) return;
+    [self.playerLink invalidate];
+    self.playerLink = [CADisplayLink displayLinkWithTarget:self
+                                                  selector:@selector(playerTick)];
+    [self.playerLink addToRunLoop:[NSRunLoop mainRunLoop]
+                          forMode:NSRunLoopCommonModes];
+}
 - (void)attachPlayerObserver {
     AVPlayer *player = [self currentCell].player;
-    if (player == self.observedPlayer) { [self updatePlayerTimeUI]; return; }
+    if (player && player == self.observedPlayer) {
+        [self ensurePlayerLink];
+        [self updatePlayerTimeUI];
+        return;
+    }
     if (self.timeObserver && self.observedPlayer)
         [self.observedPlayer removeTimeObserver:self.timeObserver];
     self.timeObserver = nil;
@@ -2994,23 +3011,23 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
         // refreshChrome). Killing the link here meant nobody
         // ever re-attached and the progress bar never moved.
         // Keep ticking; playerTick attaches when it appears.
-        if ([self.currentItem[@"kind"] isEqualToString:@"video"] &&
-            !self.playerLink) {
-            self.playerLink = [CADisplayLink
-                displayLinkWithTarget:self
-                             selector:@selector(playerTick)];
-            [self.playerLink addToRunLoop:[NSRunLoop mainRunLoop]
-                                  forMode:NSRunLoopCommonModes];
-        }
+        if ([self.currentItem[@"kind"] isEqualToString:@"video"])
+            [self ensurePlayerLink];
         return;
     }
     // CADisplayLink drives the progress bar at display rate
     // (120Hz) so it flows steplessly instead of stepping 4x/s.
-    [self.playerLink invalidate];
-    self.playerLink = [CADisplayLink displayLinkWithTarget:self
-                                                  selector:@selector(playerTick)];
-    [self.playerLink addToRunLoop:[NSRunLoop mainRunLoop]
-                          forMode:NSRunLoopCommonModes];
+    // Periodic observer is the belt-and-braces backup so the
+    // bar moves from playback start even if a link dies.
+    [self ensurePlayerLink];
+    __weak typeof(self) weakSelf = self;
+    self.timeObserver = [player
+        addPeriodicTimeObserverForInterval:CMTimeMake(1, 4)
+        queue:dispatch_get_main_queue()
+        usingBlock:^(CMTime t) { (void)t;
+            [weakSelf ensurePlayerLink];
+            [weakSelf updatePlayerTimeUI];
+        }];
     [[NSNotificationCenter defaultCenter] removeObserver:self
         name:AVPlayerItemDidPlayToEndTimeNotification object:nil];
     [[NSNotificationCenter defaultCenter] addObserver:self
@@ -3048,7 +3065,6 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     } else {
         self.hideControlsAt = 0;
     }
-    if (self.chromeHidden) return;
     [self updatePlayerTimeUI];
 }
 - (void)playerEnded:(NSNotification *)note {
@@ -3459,6 +3475,10 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
 
 - (void)pauseAllCells {
     [self.playerLink invalidate]; self.playerLink = nil;
+    if (self.timeObserver && self.observedPlayer)
+        [self.observedPlayer removeTimeObserver:self.timeObserver];
+    self.timeObserver = nil;
+    self.observedPlayer = nil;
     for (UICollectionViewCell *cell in self.collection.visibleCells) {
         if ([cell isKindOfClass:[LAViewerCell class]]) {
             [(LAViewerCell *)cell pause];
