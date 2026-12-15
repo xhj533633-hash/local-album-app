@@ -446,21 +446,29 @@ static os_log_t LASwitchLog(void){static os_log_t l;static dispatch_once_t o;dis
         CGFloat colsFloat = (width - self.inset * 2 + self.spacing) /
                             (self.columnWidthOverride + self.spacing);
         colsFloat = MAX(1, MIN(8, colsFloat));
+        // v2.46: the snapped target width is floored
+        // (columnWidthForColumns:), so colsFloat lands a hair
+        // above the integer. Snap it back: the final pinch
+        // frame must be geometrically IDENTICAL to the auto
+        // layout, or clearing the override at settle-end
+        // snaps every tile (the end-of-animation hitch).
+        if (fabs(colsFloat - llround(colsFloat)) < 0.025)
+            colsFloat = llround(colsFloat);
         NSInteger c0 = (NSInteger)floor(colsFloat);
         NSInteger c1 = (NSInteger)ceil(colsFloat);
         CGFloat t = colsFloat - c0; // 0 at c0, 1 at c1
         if (c0 == c1 || t < 0.001) {
             NSInteger c = MAX(1, c0);
-            CGFloat colW = (width - self.inset * 2 -
-                            self.spacing * (c - 1)) / c;
+            CGFloat colW = floor((width - self.inset * 2 -
+                            self.spacing * (c - 1)) / c);
             y = [self computeFramesForColumns:c colW:colW base:0
                                          into:frames count:count];
         } else {
             CGRect *other = malloc(sizeof(CGRect) * count);
-            CGFloat colW0 = (width - self.inset * 2 -
-                             self.spacing * (c0 - 1)) / c0;
-            CGFloat colW1 = (width - self.inset * 2 -
-                             self.spacing * (c1 - 1)) / c1;
+            CGFloat colW0 = floor((width - self.inset * 2 -
+                             self.spacing * (c0 - 1)) / c0);
+            CGFloat colW1 = floor((width - self.inset * 2 -
+                             self.spacing * (c1 - 1)) / c1);
             CGFloat y0 = [self computeFramesForColumns:c0 colW:colW0 base:0
                                                   into:frames count:count];
             CGFloat y1 = [self computeFramesForColumns:c1 colW:colW1 base:0
@@ -975,6 +983,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 @property (nonatomic, strong, nullable) CADisplayLink *pinchLink;
 @property (nonatomic, assign) CFTimeInterval pinchLastTick;
 @property (nonatomic, assign) BOOL pinchSettling;
+@property (nonatomic, assign) BOOL pinchFinalFrameShown;
 @property (nonatomic, assign) NSInteger pinchFinalColumns;
 @property (nonatomic, strong, nullable) void (^deferredGridRefresh)(void);
 @property (nonatomic, assign) CGPoint pinchAnchorFraction;
@@ -1635,41 +1644,59 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         ? MIN(MAX(now - self.pinchLastTick, 0), 0.05) : 1.0 / 120.0;
     self.pinchLastTick = now;
     CGFloat diff = self.pinchTargetWidth - self.pinchAppliedWidth;
+    if (self.pinchSettling && fabs(diff) < 0.1) {
+        // v2.46: show one frame at the exact final geometry
+        // first; state cleanup happens on the NEXT tick, so
+        // nothing visual shares a frame with the teardown.
+        if (!self.pinchFinalFrameShown) {
+            self.pinchFinalFrameShown = YES;
+            [self applyPinchWidth:self.pinchTargetWidth];
+            return;
+        }
+        [self finishPinchSettle];
+        return;
+    }
     if (fabs(diff) < 0.05) {
-        if (self.pinchSettling) [self finishPinchSettle];
-        else [self stopPinchLink];
+        [self stopPinchLink];
         return;
     }
     CGFloat alpha = 1.0 - exp(-dt / 0.09);
     [self applyPinchWidth:self.pinchAppliedWidth + diff * alpha];
 }
 - (void)finishPinchSettle {
+    // v2.46 seamless teardown. The final pinch frame is
+    // already geometrically identical to the auto layout
+    // (floored widths + integer snap in prepareLayout), so
+    // clearing the override needs NO invalidate/prepare/
+    // layoutIfNeeded -- doing them here was the hitch:
+    // a full relayout + indicator restore + deferred
+    // refresh all landed on the animation's last frame.
     [self stopPinchLink];
     self.pinchSettling = NO;
+    self.pinchFinalFrameShown = NO;
     self.columns = self.pinchFinalColumns;
-    self.applyingLocalChange = YES;
-    [LAAppSettings sharedSettings].columns = self.pinchFinalColumns;
-    self.applyingLocalChange = NO;
-    [self applyGridSpacing];
+    self.gridLayout.columns = self.pinchFinalColumns;
     self.gridLayout.columnWidthOverride = 0;
     self.collection.scrollEnabled = YES;
     self.collection.transform = CGAffineTransformIdentity;
-    [self.collection.collectionViewLayout invalidateLayout];
-    [self.gridLayout prepareLayout];
-    [self restorePinchAnchorAtLocation:self.pinchStartLoc];
-    [self.collection layoutIfNeeded];
-    self.collection.showsVerticalScrollIndicator = YES;
-    self.collection.showsHorizontalScrollIndicator = YES;
     self.pinchAnchorPath = nil;
     self.pinchAnchorID = nil;
     self.pinchAppliedWidth = 0;
     self.pinchTargetWidth = 0;
     self.pinchActive = NO;
-    if (self.deferredGridRefresh) {
-        void (^pending)(void) = self.deferredGridRefresh;
-        self.deferredGridRefresh = nil;
-        pending();
-    }
+    // Non-visual work one runloop turn later, off the
+    // animation's final frame entirely.
+    NSInteger cols = self.pinchFinalColumns;
+    void (^pending)(void) = self.deferredGridRefresh;
+    self.deferredGridRefresh = nil;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        self.applyingLocalChange = YES;
+        [LAAppSettings sharedSettings].columns = cols;
+        self.applyingLocalChange = NO;
+        self.collection.showsVerticalScrollIndicator = YES;
+        self.collection.showsHorizontalScrollIndicator = YES;
+        if (pending) pending();
+    });
 }
 - (void)pinched:(UIPinchGestureRecognizer *)pinch {
     CGPoint loc = [pinch locationInView:self.view];
@@ -1681,6 +1708,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         BOOL wasSettling = self.pinchSettling;
         [self stopPinchLink];
         self.pinchSettling = NO;
+        self.pinchFinalFrameShown = NO;
         self.pinchActive = YES;
         self.pendingScrollBottom = NO;
         self.collection.scrollEnabled = NO;
@@ -1732,6 +1760,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         self.pinchFinalColumns = cols;
         self.pinchTargetWidth = [self columnWidthForColumns:cols];
         self.pinchSettling = YES;
+        self.pinchFinalFrameShown = NO;
         [self startPinchLink];
     }
 }
