@@ -1863,6 +1863,12 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
                                    in:capsule.contentView];
     UIButton *more = [self barButton:@"ellipsis" action:nil
                                   in:capsule.contentView];
+    // Menu anchor must NOT live inside the glass capsule: the
+    // system menu morph snapshots the button through the glass
+    // clipping and the capsule rebounds square on close
+    // (v2.1/v2.24 root cause, viewer instance). Sibling above
+    // the capsule, same slot.
+    [self.bottomBar addSubview:more];
     more.tag = 35;
     LAIconButtonSetLabel(more, @"更多");
     self.moreButton = more;
@@ -1951,7 +1957,7 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     // Icon centres 27.5 / 82.5 / 137.5 (fig3 spacing), bare buttons.
     self.favButton.frame = CGRectMake(3.5, 1, 48, 48);
     self.infoButton.frame = CGRectMake(58.5, 1, 48, 48);
-    [mid viewWithTag:35].frame = CGRectMake(113.5, 1, 48, 48);
+    self.moreButton.frame = CGRectMake(mid.frame.origin.x + 113.5, 1, 48, 48);
     [self.bottomBar viewWithTag:33].frame = CGRectMake(bw - 50, 0, 50, 50);
     if (self.readOnly) {
         // System/external: no delete circle, no favourite, no
@@ -2681,6 +2687,7 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     if (!self.items.count) return;
     index = MAX(0, MIN(index, (NSInteger)self.items.count - 1));
     self.index = index;
+    [self activateCurrentCell]; // stop previous page audio now
     [self.collection setContentOffset:
         CGPointMake(index * self.view.bounds.size.width, 0) animated:YES];
     [self refreshChrome];
@@ -2728,6 +2735,30 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     if (self.chromeAnimating) return;
     [(LAViewerCell *)cell applyChromeFitAvailRect:
         [self chromeAvailRectForItem:self.items[indexPath.item]]];
+}
+- (void)scrollViewDidScroll:(UIScrollView *)scrollView {
+    if (scrollView != self.collection) return;
+    if (!scrollView.isDragging && !scrollView.isDecelerating) return;
+    CGFloat w = self.view.bounds.size.width;
+    if (w <= 0 || !self.items.count) return;
+    NSInteger page = (NSInteger)llround(scrollView.contentOffset.x / w);
+    page = MAX(0, MIN(page, (NSInteger)self.items.count - 1));
+    if (page == self.index) return;
+    // Crossed halfway: previous video/Live stops NOW, not at
+    // deceleration end (its audio kept playing over the new
+    // page). activateCurrentCell setActive:NOs every other
+    // visible cell, which pauses/releases its player.
+    self.index = page;
+    [self refreshChrome];
+    [self activateCurrentCell];
+}
+- (void)collectionView:(UICollectionView *)collectionView
+  didEndDisplayingCell:(UICollectionViewCell *)cell
+    forItemAtIndexPath:(NSIndexPath *)indexPath {
+    if (collectionView == self.collection &&
+        [cell isKindOfClass:[LAViewerCell class]] &&
+        indexPath.item != self.index)
+        [(LAViewerCell *)cell setActive:NO];
 }
 - (void)scrollViewDidEndDecelerating:(UIScrollView *)scrollView {
     if (scrollView == self.filmStrip) [self settleFilmStrip];
@@ -2858,6 +2889,9 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     self.thumbPlayhead.layer.shadowOpacity = 0.5;
     self.thumbPlayhead.layer.shadowRadius = 2;
     [self.thumbStrip addSubview:self.thumbPlayhead];
+    // Same menu-anchor rule as the bottom capsule: sibling
+    // above the glass bar, not inside its contentView.
+    [self.playerWrap addSubview:self.playerMoreBtn];
     UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc]
         initWithTarget:self action:@selector(thumbScrubbed:)];
     [self.thumbStrip addGestureRecognizer:pan];

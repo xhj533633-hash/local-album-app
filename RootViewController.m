@@ -2607,9 +2607,12 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
                 [filtered.firstObject[@"id"] isEqual:weakSelf.items.firstObject[@"id"]] &&
                 [filtered.lastObject[@"id"] isEqual:weakSelf.items.lastObject[@"id"]]) {
                 // Settle pending flags or the next reload jumps.
-                if (weakSelf.pendingScrollBottom)
+                if (weakSelf.pendingRestoreOffset) {
+                    CGFloat y = weakSelf.pendingRestoreOffset.doubleValue;
+                    weakSelf.pendingRestoreOffset = nil;
+                    [weakSelf restoreGridOffsetY:y];
+                } else if (weakSelf.pendingScrollBottom)
                     [weakSelf scrollGridToBottom];
-                weakSelf.pendingRestoreOffset = nil;
                 return; // unchanged
             }
             CGFloat asyncKeepY = weakSelf.collection.contentOffset.y;
@@ -2689,7 +2692,13 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         [self scrollGridToBottom]; // pending cleared on settle/drag
     } else if (self.pendingRestoreOffset) {
         CGFloat y = self.pendingRestoreOffset.doubleValue;
-        self.pendingRestoreOffset = nil;
+        // Read-only scopes reload again when the background
+        // refresh lands; consuming the pinned offset on this
+        // cache reload (whose content may be shorter) clamped
+        // it to the top and the async reload then kept the
+        // top -- the multi-select delete jump. Keep it pinned
+        // until the async completion applies it.
+        if (![self scopeReadOnly]) self.pendingRestoreOffset = nil;
         [self restoreGridOffsetY:y];
     } else if (keepOffset) {
         [self restoreGridOffsetY:keepY];
