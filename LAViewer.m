@@ -139,7 +139,12 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     // is undefined and shifted long media left on open (v2.11:
     // centred only after a double-tap re-centred the zoom).
     // Size via bounds + centre, which compose with transform.
-    self.scrollView.bounds = CGRectMake(0, 0, self.bounds.size.width,
+    // Preserve bounds.origin (= contentOffset): zeroing it in
+    // layout dragged zoomed media back / snapped it (v2.58,
+    // same class as the v2.35 grid jump-top).
+    self.scrollView.bounds = CGRectMake(self.scrollView.contentOffset.x,
+                                        self.scrollView.contentOffset.y,
+                                        self.bounds.size.width,
                                         self.bounds.size.height);
     self.scrollView.center = CGPointMake(CGRectGetMidX(self.bounds),
                                          CGRectGetMidY(self.bounds));
@@ -152,17 +157,11 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
         // leaving side blanks on super-long video).
         if (!CGRectIsEmpty(self.chromeAvailRect) && self.item)
             [self applyChromeFitAvailRect:self.chromeAvailRect];
-        else if (!CGRectIsEmpty(self.mediaRect))
-            self.imageView.frame = self.mediaRect;
         else
-            self.imageView.frame = self.bounds;
-        self.scrollView.contentSize = self.bounds.size;
+            [self applyFitLayout];
     }
     self.playerLayer.frame = self.imageView.bounds;
-    if (self.liveView && self.scrollView.zoomScale == 1.0) {
-        self.liveView.frame = CGRectIsEmpty(self.mediaRect)
-            ? self.bounds : self.mediaRect;
-    }
+    if (self.liveView) self.liveView.frame = self.imageView.bounds;
     self.playButton.frame = CGRectMake((self.bounds.size.width - 72) / 2,
                                        (self.bounds.size.height - 72) / 2, 72, 72);
     // First real layout may arrive after configure (cell created
@@ -177,12 +176,33 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
 }
 
 - (UIView *)viewForZoomingInScrollView:(UIScrollView *)scrollView {
-    return self.liveView ?: self.imageView;
+    return self.imageView; // Live rides inside imageView
 }
 // Centre play button keeps its own tap; cell taps ignore it.
 - (BOOL)gestureRecognizer:(UIGestureRecognizer *)gesture
        shouldReceiveTouch:(UITouch *)touch {
     return ![touch.view isKindOfClass:[UIButton class]];
+}
+// v2.58 free placement: the zoom content IS the media at its
+// fit size (origin zero), positioned by contentInset/offset.
+// Previously contentSize was the full screen with the media
+// offset inside it: zoom scaled that offset too, pushing
+// landscape media toward the bottom where offset clamping
+// snapped it; shrunk media could not be panned at all.
+// Applies to every kind (image/video/Live/GIF) and library:
+// one cell class serves all three.
+- (void)applyFitLayout {
+    CGRect r = CGRectIsEmpty(self.mediaRect) ? self.bounds : self.mediaRect;
+    self.imageView.frame = CGRectMake(0, 0, r.size.width, r.size.height);
+    if (self.liveView) self.liveView.frame = self.imageView.bounds;
+    self.playerLayer.frame = self.imageView.bounds;
+    self.scrollView.contentSize = r.size;
+    self.scrollView.contentInset = UIEdgeInsetsMake(
+        r.origin.y, r.origin.x,
+        self.bounds.size.height - CGRectGetMaxY(r),
+        self.bounds.size.width - CGRectGetMaxX(r));
+    self.scrollView.contentOffset = CGPointMake(-r.origin.x, -r.origin.y);
+    self.scrollView.panGestureRecognizer.enabled = NO;
 }
 - (void)applyChromeFitAvailRect:(CGRect)avail {
     self.chromeAvailRect = avail;
@@ -194,11 +214,7 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     self.mediaRect = LAMediaFitRect(b, avail, mw, mh, [self isVideo]);
     self.mediaBottomY = CGRectGetMaxY(self.mediaRect);
     self.scrollView.transform = CGAffineTransformIdentity;
-    if (self.scrollView.zoomScale == 1.0) {
-        self.imageView.frame = self.mediaRect;
-        if (self.liveView) self.liveView.frame = self.mediaRect;
-        self.playerLayer.frame = self.imageView.bounds;
-    }
+    if (self.scrollView.zoomScale == 1.0) [self applyFitLayout];
 }
 - (void)longPressed:(UILongPressGestureRecognizer *)press {
     if ([self isLive]) {
@@ -229,12 +245,17 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     // the pinch anchor/centre is preserved; reset at 1x so
     // the rule layout and paging are unaffected.
     CGFloat s = scrollView.zoomScale;
-    scrollView.contentInset = fabs(s - 1.0) > 0.01
-        ? UIEdgeInsetsMake(500, 500, 500, 500) : UIEdgeInsetsZero;
-    if (self.liveView) self.liveView.center = self.imageView.center;
-    // Below fit there is nothing to pan: hand horizontal drags
-    // back to paging so a shrunk page still swipes to the next.
-    scrollView.panGestureRecognizer.enabled = scrollView.zoomScale > 0.99;
+    // Generous inset while off-fit removes offset clamping in
+    // every direction, so zoomed-in AND shrunk media of any
+    // aspect stay wherever the gesture leaves them (v2.58).
+    // Only write on change: rewriting inset mid-gesture makes
+    // the scroll view re-clamp the offset (the bottom snap).
+    if (fabs(s - 1.0) > 0.01 &&
+        scrollView.contentInset.top < 1000)
+        scrollView.contentInset = UIEdgeInsetsMake(1200, 1200, 1200, 1200);
+    // Free placement at any off-fit scale; at fit, pan belongs
+    // to paging / swipe-down dismiss.
+    scrollView.panGestureRecognizer.enabled = fabs(s - 1.0) > 0.01;
     if (s > 1.05) [self loadFullResolutionIfNeeded];
 }
 // v2.47: zooming past fit loads the ORIGINAL once (system:
@@ -301,10 +322,10 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
                        withView:(UIView *)view atScale:(CGFloat)scale {
     (void)view;
     if (fabs(scale - 1.0) <= 0.01) {
-        scrollView.contentInset = UIEdgeInsetsZero;
-        scrollView.contentOffset = CGPointZero;
         if (!CGRectIsEmpty(self.chromeAvailRect) && self.item)
             [self applyChromeFitAvailRect:self.chromeAvailRect];
+        else
+            [self applyFitLayout];
     }
 }
 
@@ -478,7 +499,7 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     self.chromeFitBoundsSize = CGSizeZero;
     self.scrollView.transform = CGAffineTransformIdentity;
     [self.scrollView setZoomScale:1.0 animated:NO];
-    self.scrollView.panGestureRecognizer.enabled = YES;
+    self.scrollView.panGestureRecognizer.enabled = NO;
     LAStore *store = [LAStore sharedStore];
     BOOL isVideo = [self isVideo];
     // v2.25 lazy metadata: external scan no longer probes every
@@ -619,10 +640,12 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     if ([self isLive]) {
         // PHLivePhotoView over the still; the still stays as the
         // poster until the live photo object is ready.
-        self.liveView = [[PHLivePhotoView alloc] initWithFrame:CGRectIsEmpty(self.mediaRect) ? self.bounds : self.mediaRect];
+        self.liveView = [[PHLivePhotoView alloc] initWithFrame:self.imageView.bounds];
         self.liveView.contentMode = UIViewContentModeScaleAspectFit;
         self.liveView.muted = NO;
-        [self.scrollView addSubview:self.liveView];
+        self.liveView.autoresizingMask =
+            UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+        [self.imageView addSubview:self.liveView];
         NSUUID *token = self.loadToken;
         NSURL *still = [store fileURLForItem:item];
         NSURL *paired = [store pairedVideoURLForItem:item];
@@ -868,7 +891,7 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     self.imageView.image = nil;
     self.scrollView.transform = CGAffineTransformIdentity;
     [self.scrollView setZoomScale:1.0 animated:NO];
-    self.scrollView.panGestureRecognizer.enabled = YES;
+    self.scrollView.panGestureRecognizer.enabled = NO;
 }
 
 @end
