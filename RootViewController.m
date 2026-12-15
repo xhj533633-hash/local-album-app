@@ -281,17 +281,19 @@ static os_log_t LASwitchLog(void){static os_log_t l;static dispatch_once_t o;dis
 @property (nonatomic, assign) CGFloat inset;
 @property (nonatomic, assign) CGFloat columnWidthOverride; // pinch preview, 0=auto
 @property (nonatomic, strong) NSArray<NSNumber *> *aspects; // h/w
-@property (nonatomic, strong) NSMutableArray<UICollectionViewLayoutAttributes *> *attrs;
 @property (nonatomic, assign) CGSize contentSize;
 @property (nonatomic, assign) CGRect footerFrame;
 @property (nonatomic, copy, nullable) NSString *layoutSignature;
-// v2.43: frames for a window of items at an integer column
-// count, simulated from `start` (aligned so row grouping is
-// exact). Pinch overlay only ever touches a window, never
-// the whole library.
-- (NSData *)windowFramesForColumns:(NSInteger)cols
-                             start:(NSInteger)start
-                             count:(NSInteger)count;
+// v2.44: frames live in a C array; layoutAttributes objects
+// are created ONLY for the visible rect. prepareLayout is a
+// pure C loop (aspects precomputed into a C float array), so
+// a pinch frame relayouts the real grid at 120Hz without
+// O(library) ObjC work or cell churn -- the benchmark way:
+// continuous column width, every tile travels to its slot.
+@property (nonatomic, strong, nullable) NSData *framesData;
+@property (nonatomic, assign) NSInteger framesCount;
+@property (nonatomic, strong, nullable) NSData *aspectData;
+- (CGRect)frameForItem:(NSInteger)item;
 @end
 
 @implementation LANaturalGridLayout
@@ -300,12 +302,28 @@ static os_log_t LASwitchLog(void){static os_log_t l;static dispatch_once_t o;dis
     if (self) { _columns = 4; _spacing = 8; _inset = 12; _aspects = @[]; }
     return self;
 }
+- (void)setAspects:(NSArray<NSNumber *> *)aspects {
+    if (_aspects == aspects) return;
+    _aspects = aspects;
+    NSMutableData *d = [NSMutableData dataWithLength:
+        sizeof(float) * MAX(1, (NSInteger)aspects.count)];
+    float *f = d.mutableBytes;
+    for (NSInteger i = 0; i < (NSInteger)aspects.count; i++) {
+        double a = [aspects[i] doubleValue];
+        if (!(a > 0) || !isfinite(a)) a = 1;
+        f[i] = (float)MAX(0.3, MIN(2.6, a));
+    }
+    self.aspectData = d;
+    self.layoutSignature = nil;
+}
 - (CGFloat)aspectAt:(NSInteger)i {
     if (self.square) return 1;
-    CGFloat a = i < (NSInteger)self.aspects.count
-        ? [self.aspects[i] doubleValue] : 1;
-    if (!(a > 0) || !isfinite(a)) a = 1;
-    return MAX(0.3, MIN(2.6, a));
+    if (i < 0 || i >= (NSInteger)self.aspects.count) return 1;
+    return ((const float *)self.aspectData.bytes)[i];
+}
+- (CGRect)frameForItem:(NSInteger)item {
+    if (item < 0 || item >= self.framesCount) return CGRectZero;
+    return ((const CGRect *)self.framesData.bytes)[item];
 }
 - (CGFloat)computeFramesForColumns:(NSInteger)cols colW:(CGFloat)colW
                               base:(NSInteger)base
@@ -395,20 +413,6 @@ static os_log_t LASwitchLog(void){static os_log_t l;static dispatch_once_t o;dis
     }
     return y;
 }
-- (NSData *)windowFramesForColumns:(NSInteger)cols
-                             start:(NSInteger)start
-                             count:(NSInteger)count {
-    CGFloat width = self.collectionView.bounds.size.width;
-    CGFloat colW = floor((width - self.inset * 2 -
-                          self.spacing * (cols - 1)) / MAX(1, cols));
-    CGRect *frames = malloc(sizeof(CGRect) * MAX(1, count));
-    [self computeFramesForColumns:cols colW:colW base:start
-                             into:frames count:count];
-    NSData *data = [NSData dataWithBytes:frames
-                                  length:sizeof(CGRect) * count];
-    free(frames);
-    return data;
-}
 - (void)prepareLayout {
     [super prepareLayout];
     NSString *sig = [NSString stringWithFormat:
@@ -418,14 +422,14 @@ static os_log_t LASwitchLog(void){static os_log_t l;static dispatch_once_t o;dis
         self.columnWidthOverride,
         (long)[self.collectionView numberOfItemsInSection:0],
         (void *)self.aspects];
-    if ([sig isEqualToString:self.layoutSignature] && self.attrs.count)
+    if ([sig isEqualToString:self.layoutSignature] && self.framesData)
         return;
     self.layoutSignature = sig;
     NSInteger count = [self.collectionView numberOfItemsInSection:0];
-    BOOL reuseAttrs = (NSInteger)self.attrs.count == count && count > 0;
-    if (!reuseAttrs) self.attrs = [NSMutableArray array];
     CGFloat width = self.collectionView.bounds.size.width;
     if (count == 0) {
+        self.framesData = nil;
+        self.framesCount = 0;
         self.footerFrame = CGRectMake(0, 12, width, 0);
         self.contentSize = CGSizeMake(width, 12);
         return;
@@ -479,13 +483,10 @@ static os_log_t LASwitchLog(void){static os_log_t l;static dispatch_once_t o;dis
         y = [self computeFramesForColumns:cols colW:colW base:0
                                      into:frames count:count];
     }
-    for (NSInteger i = 0; i < count; i++) {
-        UICollectionViewLayoutAttributes *a = reuseAttrs ? self.attrs[i] :
-            [UICollectionViewLayoutAttributes layoutAttributesForCellWithIndexPath:
-                [NSIndexPath indexPathForItem:i inSection:0]];
-        a.frame = frames[i];
-        if (!reuseAttrs) [self.attrs addObject:a];
-    }
+    // C frames only; attrs are built per visible rect below.
+    self.framesData = [NSData dataWithBytes:frames
+                                     length:sizeof(CGRect) * count];
+    self.framesCount = count;
     free(frames);
     CGFloat footerH = 64;
     self.footerFrame = CGRectMake(0, y + 8, width, footerH);
@@ -494,25 +495,17 @@ static os_log_t LASwitchLog(void){static os_log_t l;static dispatch_once_t o;dis
 - (CGSize)collectionViewContentSize { return self.contentSize; }
 - (NSArray<UICollectionViewLayoutAttributes *> *)layoutAttributesForElementsInRect:(CGRect)rect {
     NSMutableArray *result = [NSMutableArray array];
-    // v2.34: row-wise styles have non-decreasing minY -- binary
-    // search the window instead of scanning thousands of attrs
-    // on every scroll/pinch frame (system library).
-    NSInteger lo = 0, hi = (NSInteger)self.attrs.count;
-    if (self.style == 0 || self.style == 2) {
-        NSInteger a = 0, b = hi;
-        while (a < b) {
-            NSInteger mid = (a + b) / 2;
-            if (CGRectGetMaxY(self.attrs[mid].frame) < CGRectGetMinY(rect))
-                a = mid + 1;
-            else b = mid;
-        }
-        lo = a;
-    }
-    for (NSInteger i = lo; i < hi; i++) {
-        UICollectionViewLayoutAttributes *a = self.attrs[i];
-        if ((self.style == 0 || self.style == 2) &&
-            CGRectGetMinY(a.frame) > CGRectGetMaxY(rect)) break;
-        if (CGRectIntersectsRect(a.frame, rect)) [result addObject:a];
+    // Visible window only: C scan over frames (thousands of
+    // rect checks, microseconds), ObjC attrs solely for the
+    // intersecting items the collection will actually show.
+    const CGRect *frames = (const CGRect *)self.framesData.bytes;
+    for (NSInteger i = 0; i < self.framesCount; i++) {
+        if (!CGRectIntersectsRect(frames[i], rect)) continue;
+        UICollectionViewLayoutAttributes *a =
+            [UICollectionViewLayoutAttributes layoutAttributesForCellWithIndexPath:
+                [NSIndexPath indexPathForItem:i inSection:0]];
+        a.frame = frames[i];
+        [result addObject:a];
     }
     if (CGRectIntersectsRect(self.footerFrame, rect) && self.footerFrame.size.height > 0) {
         UICollectionViewLayoutAttributes *f =
@@ -525,8 +518,11 @@ static os_log_t LASwitchLog(void){static os_log_t l;static dispatch_once_t o;dis
     return result;
 }
 - (UICollectionViewLayoutAttributes *)layoutAttributesForItemAtIndexPath:(NSIndexPath *)indexPath {
-    if (indexPath.item < (NSInteger)self.attrs.count) return self.attrs[indexPath.item];
-    return nil;
+    if (indexPath.item < 0 || indexPath.item >= self.framesCount) return nil;
+    UICollectionViewLayoutAttributes *a =
+        [UICollectionViewLayoutAttributes layoutAttributesForCellWithIndexPath:indexPath];
+    a.frame = [self frameForItem:indexPath.item];
+    return a;
 }
 - (UICollectionViewLayoutAttributes *)layoutAttributesForSupplementaryViewOfKind:(NSString *)kind
                                                                       atIndexPath:(NSIndexPath *)indexPath {
@@ -979,14 +975,6 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 @property (nonatomic, assign) CGPoint pinchAnchorFraction;
 @property (nonatomic, assign) CGPoint pinchStartOffset;
 @property (nonatomic, assign) CGPoint pinchStartLoc;
-// v2.43 pinch overlay: visible+buffer tiles only; the
-// collection itself never relayouts/recycles mid-pinch.
-@property (nonatomic, strong, nullable) UIView *pinchOverlay;
-@property (nonatomic, strong, nullable) NSArray<NSDictionary *> *pinchTiles;
-@property (nonatomic, strong, nullable) NSMutableDictionary<NSNumber *, NSData *> *pinchFrameCache;
-@property (nonatomic, assign) NSInteger pinchWindowStart;
-@property (nonatomic, assign) NSInteger pinchWindowEnd;
-@property (nonatomic, assign) CGFloat pinchStartColsFloat;
 @property (nonatomic, weak, nullable) UICollectionViewCell *pressCell;
 @property (nonatomic, assign) CGPoint pressStartPoint;
 @property (nonatomic, assign) BOOL pressProgressActive;
@@ -1597,259 +1585,16 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     CGFloat inset = self.gridLayout.inset, spacing = self.gridLayout.spacing;
     return floor((width - inset * 2 - spacing * (cols - 1)) / MAX(1, cols));
 }
-// v2.43 pinch, final form. Every earlier version relaid out
-// the whole collection per finger frame: prepareLayout is
-// O(library) (3454 items in the system library) plus cell
-// recycling, so it could not keep up -- white flash frames,
-// the grid running upward from the bottom, trajectories only
-// visible on a very slow pinch. Now the collection itself
-// never moves during the gesture. An overlay holds tiles for
-// the visible items plus a buffer window; each frame only
-// those tiles' frames interpolate between the neighbouring
-// integer-column layouts (window simulation, cached per
-// column count), anchor item pinned at the gesture-start
-// screen point, zoom in or out, anywhere. On release the
-// target layout is applied ONCE and tiles glide to their
-// exact final frames while the overlay fades out.
-- (CGFloat)pinchColsFloatForWidth:(CGFloat)w {
-    CGFloat width = self.collection.bounds.size.width;
-    CGFloat inset = self.gridLayout.inset, spacing = self.gridLayout.spacing;
-    CGFloat cf = (width - inset * 2 + spacing) / MAX(1, w + spacing);
-    return MAX(1, MIN(8, cf));
-}
-- (const CGRect *)pinchFramesForColumns:(NSInteger)cols {
-    NSData *data = self.pinchFrameCache[@(cols)];
-    if (!data) {
-        // Exact simulation from item 0: a window approximation
-        // put waterfall/mosaic tiles in wrong slots and they
-        // scattered as the correction decayed. Full simulation
-        // is cached per column count and (C bitmap mosaic)
-        // costs <1ms even for thousands of items.
-        data = [self.gridLayout windowFramesForColumns:cols
-                                                 start:0
-                                                 count:self.pinchWindowEnd + 1];
-        self.pinchFrameCache[@(cols)] = data;
-    }
-    return (const CGRect *)data.bytes;
-}
-// Interpolated frame (window content coords) for item idx at
-// a fractional column count.
-- (CGRect)pinchFrameForItem:(NSInteger)idx colsFloat:(CGFloat)cf {
-    NSInteger c0 = MAX(1, (NSInteger)floor(cf));
-    NSInteger c1 = MIN(8, (NSInteger)ceil(cf));
-    CGFloat t = cf - c0;
-    const CGRect *f0 = [self pinchFramesForColumns:c0];
-    CGRect a = f0[idx];
-    if (c0 == c1 || t < 0.001) return a;
-    const CGRect *f1 = [self pinchFramesForColumns:c1];
-    CGRect b = f1[idx];
-    return CGRectMake(a.origin.x + (b.origin.x - a.origin.x) * t,
-                      a.origin.y + (b.origin.y - a.origin.y) * t,
-                      a.size.width + (b.size.width - a.size.width) * t,
-                      a.size.height + (b.size.height - a.size.height) * t);
-}
-- (void)layoutPinchTile:(NSDictionary *)tile frame:(CGRect)frame {
-    UIView *v = tile[@"v"];
-    v.frame = frame;
-    UIImageView *iv = tile[@"iv"];
-    LAAppSettings *settings = [LAAppSettings sharedSettings];
-    CGRect r = v.bounds;
-    if (!settings.squareView && settings.layoutStyle != 1) {
-        CGFloat aspect = [tile[@"aspect"] doubleValue];
-        if (!(aspect > 0)) aspect = 1;
-        CGFloat h = MIN(r.size.height, r.size.width * aspect);
-        CGFloat w = h / aspect;
-        if (w > r.size.width) { w = r.size.width; h = w * aspect; }
-        r = CGRectMake((r.size.width - w) / 2, (r.size.height - h) / 2, w, h);
-    }
-    iv.frame = r;
-    // Badges are fixed-size and anchored to the image rect
-    // inside the same tile container: image + badge move as
-    // one unit, badge never stretches, shrinks or detaches.
-    UILabel *sizeL = tile[@"sizeL"], *durL = tile[@"durL"];
-    if (!sizeL.hidden)
-        sizeL.frame = CGRectMake(r.origin.x + 6, CGRectGetMaxY(r) - 24,
-                                 [tile[@"sizeW"] doubleValue], 18);
-    if (!durL.hidden)
-        durL.frame = CGRectMake(r.origin.x + 6, r.origin.y + 6,
-                                [tile[@"durW"] doubleValue], 18);
-    UIImageView *fav = tile[@"fav"];
-    if (!fav.hidden)
-        fav.frame = CGRectMake(CGRectGetMaxX(r) - 24, r.origin.y + 6, 18, 18);
-    UIImageView *check = tile[@"check"];
-    if (!check.hidden)
-        check.frame = CGRectMake(CGRectGetMaxX(r) - 30, r.origin.y + 6, 24, 24);
-}
-- (void)updatePinchOverlayColsFloat:(CGFloat)cf {
-    if (!self.pinchOverlay || !self.pinchAnchorPath) return;
-    CGRect anchor = [self pinchFrameForItem:self.pinchAnchorPath.item
-                                 colsFloat:cf];
-    // Anchor fraction point stays exactly at the gesture-start
-    // screen point: zoom in or out, any position, no drift.
-    CGPoint shift = CGPointMake(
-        self.pinchStartLoc.x - (anchor.origin.x +
-            self.pinchAnchorFraction.x * anchor.size.width),
-        self.pinchStartLoc.y - (anchor.origin.y +
-            self.pinchAnchorFraction.y * anchor.size.height));
-    // Correction captured at gesture start (waterfall/mosaic
-    // window simulation is approximate) decays over one column.
-    CGFloat decay = MAX(0, 1 - fabs(cf - self.pinchStartColsFloat));
-    for (NSDictionary *tile in self.pinchTiles) {
-        NSInteger idx = [tile[@"idx"] integerValue];
-        CGRect f = [self pinchFrameForItem:idx colsFloat:cf];
-        f.origin.x += shift.x + [tile[@"dx"] doubleValue] * decay;
-        f.origin.y += shift.y + [tile[@"dy"] doubleValue] * decay;
-        f.size.width += [tile[@"dw"] doubleValue] * decay;
-        f.size.height += [tile[@"dh"] doubleValue] * decay;
-        [self layoutPinchTile:tile frame:f];
-    }
-}
-- (void)beginPinchOverlay {
-    NSArray<NSIndexPath *> *visible =
-        [self.collection indexPathsForVisibleItems];
-    if (!visible.count || !self.pinchAnchorPath) return;
-    NSInteger lo = NSIntegerMax, hi = 0;
-    for (NSIndexPath *ip in visible) {
-        lo = MIN(lo, ip.item); hi = MAX(hi, ip.item);
-    }
-    // Buffer window: zooming out reveals several screens of
-    // new items; they must already be tiles, not pop in.
-    NSInteger pad = (hi - lo + 1) * 3 + 64;
-    NSInteger tileLo = MAX(0, lo - pad);
-    NSInteger tileHi = MIN((NSInteger)self.items.count - 1, hi + pad);
-    self.pinchWindowStart = 0;
-    self.pinchWindowEnd = tileHi;
-    self.pinchFrameCache = [NSMutableDictionary dictionary];
-    self.pinchStartColsFloat =
-        [self pinchColsFloatForWidth:self.pinchStartColW];
-
-    UIView *overlay = [[UIView alloc] initWithFrame:self.view.bounds];
-    overlay.backgroundColor = [UIColor systemBackgroundColor];
-    overlay.userInteractionEnabled = NO;
-    [self.view insertSubview:overlay aboveSubview:self.collection];
-    self.pinchOverlay = overlay;
-
-    NSMutableDictionary<NSNumber *, LAGridCell *> *cells =
-        [NSMutableDictionary dictionary];
-    for (NSIndexPath *ip in visible) {
-        UICollectionViewCell *c = [self.collection cellForItemAtIndexPath:ip];
-        if ([c isKindOfClass:[LAGridCell class]])
-            cells[@(ip.item)] = (LAGridCell *)c;
-    }
-    LAAppSettings *settings = [LAAppSettings sharedSettings];
-    NSInteger corner = settings.thumbCorner;
-    NSMutableArray *tiles = [NSMutableArray array];
-    for (NSInteger i = tileLo; i <= tileHi; i++) {
-        NSDictionary *item = self.items[i];
-        LAGridCell *cell = cells[@(i)];
-        UIView *v = [[UIView alloc] init];
-        UIImageView *iv = [[UIImageView alloc] init];
-        iv.contentMode = UIViewContentModeScaleAspectFill;
-        iv.clipsToBounds = YES;
-        iv.layer.cornerRadius = corner == 0 ? 0 : (corner == 2 ? 16 : 8);
-        iv.layer.cornerCurve = kCACornerCurveContinuous;
-        iv.backgroundColor = [UIColor tertiarySystemBackgroundColor];
-        iv.image = cell ? cell.imageView.image
-                        : [[LAStore sharedStore] cachedThumbnailForItem:item];
-        if (cell) iv.alpha = cell.imageView.alpha;
-        [v addSubview:iv];
-        if (!iv.image) {
-            NSString *itemID = item[@"id"];
-            __weak UIImageView *weakIV = iv;
-            [[LAStore sharedStore] loadThumbnailForItem:item
-                                             completion:^(UIImage *image) {
-                if (image) weakIV.image = image;
-                (void)itemID;
-            }];
-        }
-        UILabel *sizeL = [[UILabel alloc] init];
-        UILabel *durL = [[UILabel alloc] init];
-        UIImageView *fav = [[UIImageView alloc] init];
-        UIImageView *check = [[UIImageView alloc] init];
-        if (cell) {
-            for (NSArray *pair in @[@[sizeL, cell.sizeLabel],
-                                    @[durL, cell.durationLabel]]) {
-                UILabel *dst = pair[0], *src = pair[1];
-                dst.font = src.font;
-                dst.textColor = src.textColor;
-                dst.backgroundColor = src.backgroundColor;
-                dst.layer.cornerRadius = src.layer.cornerRadius;
-                dst.layer.cornerCurve = kCACornerCurveContinuous;
-                dst.clipsToBounds = YES;
-                dst.textAlignment = NSTextAlignmentCenter;
-                dst.lineBreakMode = NSLineBreakByTruncatingTail;
-                dst.text = src.text;
-                dst.hidden = src.hidden;
-            }
-            fav.image = cell.favBadge.image;
-            fav.tintColor = cell.favBadge.tintColor;
-            fav.hidden = cell.favBadge.hidden;
-            check.image = cell.checkBadge.image;
-            check.tintColor = cell.checkBadge.tintColor;
-            check.hidden = cell.checkBadge.hidden;
-        } else {
-            sizeL.hidden = YES;
-            fav.hidden = YES;
-            check.hidden = YES;
-            BOOL isVideo = [item[@"kind"] isEqualToString:@"video"];
-            BOOL isLive = [LAStore isLiveItem:item];
-            BOOL isGIF = [LAStore isGIFItem:item];
-            durL.hidden = !(isVideo || isLive || isGIF) ||
-                          !settings.badgeDuration;
-            if (!durL.hidden) {
-                durL.font = [UIFont monospacedDigitSystemFontOfSize:11
-                    weight:UIFontWeightSemibold];
-                durL.backgroundColor = [UIColor colorWithWhite:1 alpha:0.92];
-                durL.textColor = [UIColor blackColor];
-                durL.layer.cornerRadius = 6;
-                durL.layer.cornerCurve = kCACornerCurveContinuous;
-                durL.clipsToBounds = YES;
-                durL.textAlignment = NSTextAlignmentCenter;
-                durL.text = isLive ? @"◉ LIVE" : isGIF ? @"GIF" :
-                    [NSString stringWithFormat:@"▶ %@",
-                        LAFormatDuration([item[@"duration"] doubleValue])];
-            }
-        }
-        [v addSubview:sizeL];
-        [v addSubview:durL];
-        [v addSubview:fav];
-        [v addSubview:check];
-        [overlay addSubview:v];
-        double iw = [item[@"width"] doubleValue];
-        double ih = [item[@"height"] doubleValue];
-        [tiles addObject:@{
-            @"v": v, @"iv": iv, @"sizeL": sizeL, @"durL": durL,
-            @"fav": fav, @"check": check, @"idx": @(i),
-            @"aspect": @((iw > 0 && ih > 0) ? ih / iw : 1),
-            @"sizeW": @(sizeL.hidden ? 0 :
-                [sizeL sizeThatFits:CGSizeMake(200, 18)].width + 12),
-            @"durW": @(durL.hidden ? 0 :
-                [durL sizeThatFits:CGSizeMake(90, 18)].width + 12),
-            @"dx": @0, @"dy": @0, @"dw": @0, @"dh": @0,
-        }];
-    }
-    self.pinchTiles = tiles;
-    // Position at the start column count, then capture the
-    // per-tile correction against the real cell frames so the
-    // first changed frame cannot jump.
-    [self updatePinchOverlayColsFloat:self.pinchStartColsFloat];
-    NSMutableArray *corrected = [NSMutableArray arrayWithCapacity:tiles.count];
-    for (NSDictionary *tile in tiles) {
-        LAGridCell *cell = cells[tile[@"idx"]];
-        if (!cell) { [corrected addObject:tile]; continue; }
-        CGRect actual = [self.collection convertRect:cell.frame
-                                              toView:self.view];
-        CGRect computed = ((UIView *)tile[@"v"]).frame;
-        NSMutableDictionary *t = [tile mutableCopy];
-        t[@"dx"] = @(actual.origin.x - computed.origin.x);
-        t[@"dy"] = @(actual.origin.y - computed.origin.y);
-        t[@"dw"] = @(actual.size.width - computed.size.width);
-        t[@"dh"] = @(actual.size.height - computed.size.height);
-        [corrected addObject:t];
-        [self layoutPinchTile:t frame:actual];
-    }
-    self.pinchTiles = corrected;
-}
+// v2.44 pinch, benchmark form. HashPhotos relayouts the REAL
+// grid every finger frame: continuous column width, frames
+// interpolate between neighbouring integer-column layouts,
+// every tile visibly travels to its slot, release = already
+// done (zero settle delay). Earlier attempts flashed because
+// prepareLayout built O(library) ObjC attrs and cells were
+// recycled/cleared. Now frames are a C array, attrs exist
+// only for the visible rect, same-item cells never clear --
+// so each pinch frame is: set width, C relayout, pin anchor
+// offset, layout visible cells. No overlay, no fake tiles.
 - (void)pinched:(UIPinchGestureRecognizer *)pinch {
     CGPoint loc = [pinch locationInView:self.view];
     CGPoint contentLoc = CGPointMake(loc.x + self.collection.contentOffset.x,
@@ -1884,19 +1629,20 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
                 f.size.width > 0 ? MIN(MAX((contentLoc.x - f.origin.x) / f.size.width, 0), 1) : 0.5,
                 f.size.height > 0 ? MIN(MAX((contentLoc.y - f.origin.y) / f.size.height, 0), 1) : 0.5);
         }
-        [self beginPinchOverlay];
     } else if (pinch.state == UIGestureRecognizerStateChanged) {
-        if (!self.pinchOverlay) return;
+        if (!self.pinchActive) return;
         CGFloat minS = [self columnWidthForColumns:8] / MAX(1, self.pinchStartColW);
         CGFloat maxS = [self columnWidthForColumns:1] / MAX(1, self.pinchStartColW);
         CGFloat sc = MIN(MAX(pinch.scale, minS), maxS);
         CGFloat w = self.pinchStartColW * sc;
         if (fabs(w - self.pinchAppliedWidth) < 0.05) return;
         self.pinchAppliedWidth = w;
-        // Only overlay tiles move. No invalidateLayout, no
-        // prepareLayout, no cell recycling: cannot flash,
-        // cannot run away, trajectories always visible.
-        [self updatePinchOverlayColsFloat:[self pinchColsFloatForWidth:w]];
+        // Real grid, continuous width, this very frame.
+        self.gridLayout.columnWidthOverride = w;
+        [self.collection.collectionViewLayout invalidateLayout];
+        [self.gridLayout prepareLayout];
+        [self restorePinchAnchorAtLocation:self.pinchStartLoc];
+        [self.collection layoutIfNeeded];
     } else if (pinch.state == UIGestureRecognizerStateEnded ||
                pinch.state == UIGestureRecognizerStateCancelled ||
                pinch.state == UIGestureRecognizerStateFailed) {
@@ -1907,7 +1653,6 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         CGFloat inset = self.gridLayout.inset, spacing = self.gridLayout.spacing;
         NSInteger cols = MAX(1, MIN(8, (NSInteger)llround(
             (width - inset * 2 + spacing) / (w + spacing))));
-        BOOL changed = cols != self.pinchStartColumns;
         self.columns = cols;
         self.applyingLocalChange = YES;
         [LAAppSettings sharedSettings].columns = cols;
@@ -1916,46 +1661,14 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         self.gridLayout.columnWidthOverride = 0;
         self.collection.scrollEnabled = YES;
         self.collection.transform = CGAffineTransformIdentity;
-        UIView *overlay = self.pinchOverlay;
-        NSArray<NSDictionary *> *tiles = self.pinchTiles;
-        if (changed) {
-            // Apply the target layout exactly once, anchor
-            // pinned, while the overlay still covers the grid.
-            [self.collection.collectionViewLayout invalidateLayout];
-            [self.collection layoutIfNeeded];
-            [self restorePinchAnchorAtLocation:self.pinchStartLoc];
-        }
-        // Tiles glide to their exact final frames, then the
-        // overlay fades out over the identical real grid.
-        [UIView animateWithDuration:0.28 delay:0
-            usingSpringWithDamping:0.86 initialSpringVelocity:0
-            options:UIViewAnimationOptionBeginFromCurrentState |
-                    UIViewAnimationOptionAllowUserInteraction
-            animations:^{
-                for (NSDictionary *tile in tiles) {
-                    NSInteger idx = [tile[@"idx"] integerValue];
-                    if (idx >= (NSInteger)self.items.count) continue;
-                    NSIndexPath *ip =
-                        [NSIndexPath indexPathForItem:idx inSection:0];
-                    CGRect f = [self.collection
-                        layoutAttributesForItemAtIndexPath:ip].frame;
-                    if (CGRectIsEmpty(f)) continue;
-                    CGRect screen = [self.collection convertRect:f
-                                                          toView:self.view];
-                    [self layoutPinchTile:tile frame:screen];
-                }
-            } completion:^(BOOL finished) {
-                [UIView animateWithDuration:0.12 animations:^{
-                    overlay.alpha = 0;
-                } completion:^(BOOL done) {
-                    [overlay removeFromSuperview];
-                }];
-                self.collection.showsVerticalScrollIndicator = YES;
-                self.collection.showsHorizontalScrollIndicator = YES;
-            }];
-        self.pinchOverlay = nil;
-        self.pinchTiles = nil;
-        self.pinchFrameCache = nil;
+        // Snap columns only: the grid is already at the final
+        // frames, so this is one C relayout + anchor pin.
+        [self.collection.collectionViewLayout invalidateLayout];
+        [self.gridLayout prepareLayout];
+        [self restorePinchAnchorAtLocation:self.pinchStartLoc];
+        [self.collection layoutIfNeeded];
+        self.collection.showsVerticalScrollIndicator = YES;
+        self.collection.showsHorizontalScrollIndicator = YES;
         self.pinchAnchorPath = nil;
         self.pinchAnchorID = nil;
         self.pinchAppliedWidth = 0;
@@ -1985,10 +1698,10 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
             [NSIndexPath indexPathForItem:found inSection:0];
     }
     if (self.pinchAnchorPath.item >= (NSInteger)self.items.count) return;
-    CGRect f = [self.collection layoutAttributesForItemAtIndexPath:self.pinchAnchorPath].frame;
+    CGRect f = [self.gridLayout frameForItem:self.pinchAnchorPath.item];
     if (CGRectIsEmpty(f)) return;
     CGFloat maxY = MAX(-self.collection.contentInset.top,
-        self.collection.contentSize.height - self.collection.bounds.size.height +
+        self.gridLayout.contentSize.height - self.collection.bounds.size.height +
         self.collection.contentInset.bottom);
     CGFloat y = f.origin.y + self.pinchAnchorFraction.y * f.size.height - loc.y;
     y = MIN(MAX(y, -self.collection.contentInset.top), maxY);
