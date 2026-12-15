@@ -866,6 +866,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 @property (nonatomic, strong) NSMutableArray *sidebarCacheByMode;
 @property (nonatomic, strong) NSMutableArray *sidebarSigByMode;
 @property (nonatomic, assign) BOOL sidebarRefreshScheduled;
+@property (nonatomic, strong) NSMutableDictionary *sidebarMenusByMode;
 @property (nonatomic, assign) BOOL externalEmptyCached;
 @property (nonatomic, assign) NSUInteger countPhotos;
 @property (nonatomic, assign) NSUInteger countVideos;
@@ -1003,7 +1004,10 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 
     // Grid extends under the floating glass controls; insets keep
     // the first/last rows clear of the glass at rest.
-    self.collection.frame = b;
+    // bounds+center, never frame: collection carries the sidebar
+    // bg-scale transform and frame-under-transform is undefined.
+    self.collection.bounds = CGRectMake(0, 0, b.size.width, b.size.height);
+    self.collection.center = CGPointMake(b.size.width / 2, b.size.height / 2);
     CGFloat searchH = self.searchVisible ? 64 : 0;
     self.collection.contentInset = UIEdgeInsetsMake(safe.top + 66, 0,
                                                     safe.bottom + 84 + searchH, 0);
@@ -1045,7 +1049,14 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     // a transform translation only. Moving the frame every pan /
     // animation frame forced the liquid-glass layer to redraw
     // its refraction per frame (sidebar + switching stall).
-    self.sidebar.frame = CGRectMake(8, panelY, sideW, panelH);
+    // bounds+center at the OPEN position, never frame: the panel
+    // carries the progress translation transform, and setting
+    // frame under a transform shifts center to compensate --
+    // every layout pass (reloadData etc.) dragged the closing
+    // panel back on screen, so the sidebar could not close
+    // (v2.26 regression, user recording).
+    self.sidebar.bounds = CGRectMake(0, 0, sideW, panelH);
+    self.sidebar.center = CGPointMake(8 + sideW / 2, panelY + panelH / 2);
     self.dimView.frame = b;
     [self applySidebarProgress];
     [self layoutSidebar];
@@ -1753,9 +1764,24 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     if (self.selecting) [self setSelecting:NO];
     // v2.25: every album/library opens at the bottom (newest).
     self.pendingScrollBottom = YES;
-    [self reloadGrid];
-    [self scrollGridToBottom];
-    [self refreshTopBar];
+    // System-style cross-dissolve on the grid + title, synced
+    // with the sidebar close that follows (v2.27: hard cut
+    // behind the panel read as stiff). Snapshot dissolve only;
+    // no glass layer is scaled/faded.
+    void (^applyScope)(void) = ^{
+        [self reloadGrid];
+        [self scrollGridToBottom];
+        [self refreshTopBar];
+    };
+    if (UIAccessibilityIsReduceMotionEnabled()) {
+        applyScope();
+    } else {
+        [UIView transitionWithView:self.collection duration:0.3
+            options:UIViewAnimationOptionTransitionCrossDissolve |
+                    UIViewAnimationOptionBeginFromCurrentState |
+                    UIViewAnimationOptionAllowUserInteraction
+            animations:applyScope completion:nil];
+    }
     // Selection highlight refresh deferred past the sidebar
     // close animation; rebuild+reload here blocked it.
     [self scheduleSidebarRefresh];
@@ -2891,9 +2917,19 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     // this mode's cached sections in the same turn; rebuild +
     // background refresh are deferred past the animation and
     // coalesced, so switching never waits on fetch/count/cover.
-    LAAnimateSpring(0.34, 0.88, 0, ^{ [self layoutSidebar]; }, nil);
+    // Content first, same turn as the tap; pill slides over it.
+    // Animate ONLY the pill frame: animating layoutSidebar
+    // re-laid-out table/capsule/buttons every frame and redrew
+    // the segment glass (switch hitch).
+    CGRect pillFrom = self.segmentPill.frame;
     [self showCachedSidebarSections];
     [self refreshSidebarBottomMenus];
+    [self layoutSidebar];
+    CGRect pillTo = self.segmentPill.frame;
+    self.segmentPill.frame = pillFrom;
+    LAAnimateSpring(0.34, 0.88, 0, ^{
+        self.segmentPill.frame = pillTo;
+    }, nil);
     if (mode == 1 && ![LALibraries systemAuthorized]) {
         __weak typeof(self) weakSelf = self;
         [LALibraries requestSystemAuthorization:^(BOOL granted) {
@@ -2921,12 +2957,15 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     }
 }
 - (void)scheduleSidebarRefresh {
+    // Next runloop turn, NOT a timed delay: the v2.26 0.38s
+    // deferral read as switching lag (user). Cached sections
+    // already show synchronously; this only coalesces the
+    // signature-gated background refresh into the same frame
+    // turn, so pill + content switch together.
     if (self.sidebarRefreshScheduled) return;
     self.sidebarRefreshScheduled = YES;
     __weak typeof(self) weakSelf = self;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
-                     (int64_t)(0.38 * NSEC_PER_SEC)),
-                   dispatch_get_main_queue(), ^{
+    dispatch_async(dispatch_get_main_queue(), ^{
         weakSelf.sidebarRefreshScheduled = NO;
         [weakSelf rebuildSidebar]; // signature-gated reload
     });
@@ -2972,33 +3011,37 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 }
 - (void)refreshSidebarBottomMenus {
     if (!self.sidebarPlusButton) return;
+    // Menus are static per mode; rebuilding UIMenu/UIActions on
+    // every three-library tap was switch-turn waste. Cache the
+    // pair and re-attach only when the mode actually changes.
+    NSNumber *modeKey = @(self.libraryMode == 2 ? 2 : 0);
+    if (!self.sidebarMenusByMode)
+        self.sidebarMenusByMode = [NSMutableDictionary dictionary];
+    NSArray *cachedMenus = self.sidebarMenusByMode[modeKey];
+    if (cachedMenus) {
+        if (self.sidebarPlusButton.menu != cachedMenus[0]) {
+            LAAttachSystemMenu(self.sidebarPlusButton, cachedMenus[0]);
+            LAAttachSystemMenu(self.sidebarDotsButton, cachedMenus[1]);
+        }
+        return;
+    }
     __weak typeof(self) weakSelf = self;
     if (self.libraryMode == 2) {
-        LAAttachSystemMenu(self.sidebarPlusButton,
-            [UIMenu menuWithTitle:@"" children:@[
-                LAMenuAction(@"从「文件」添加文件夹", @"folder", nil,
-                             NO, NO, ^{ [weakSelf addExternalFolder]; }),
-            ]]);
-        LAAttachSystemMenu(self.sidebarDotsButton,
-            [UIMenu menuWithTitle:@"" children:@[
-                LAMenuAction(@"从「文件」添加文件夹", @"folder", nil,
-                             NO, NO, ^{ [weakSelf addExternalFolder]; }),
-            ]]);
+        UIMenu *m = [UIMenu menuWithTitle:@"" children:@[
+            LAMenuAction(@"从「文件」添加文件夹", @"folder", nil,
+                         NO, NO, ^{ [weakSelf addExternalFolder]; })]];
+        LAAttachSystemMenu(self.sidebarPlusButton, m);
+        LAAttachSystemMenu(self.sidebarDotsButton, m);
+        self.sidebarMenusByMode[modeKey] = @[m, m];
     } else {
-        LAAttachSystemMenu(self.sidebarPlusButton,
-            [UIMenu menuWithTitle:@"" children:@[
-                LAMenuAction(@"新建相册", @"folder.badge.plus", nil,
-                             NO, NO, ^{ [weakSelf createAlbumFlow]; }),
-                LAMenuAction(@"新建文件夹", @"folder", nil,
-                             NO, NO, ^{ [weakSelf createFolderFlow]; }),
-            ]]);
-        LAAttachSystemMenu(self.sidebarDotsButton,
-            [UIMenu menuWithTitle:@"" children:@[
-                LAMenuAction(@"新建相册", @"folder.badge.plus", nil,
-                             NO, NO, ^{ [weakSelf createAlbumFlow]; }),
-                LAMenuAction(@"新建文件夹", @"folder", nil,
-                             NO, NO, ^{ [weakSelf createFolderFlow]; }),
-            ]]);
+        UIMenu *m = [UIMenu menuWithTitle:@"" children:@[
+            LAMenuAction(@"新建相册", @"folder.badge.plus", nil,
+                         NO, NO, ^{ [weakSelf createAlbumFlow]; }),
+            LAMenuAction(@"新建文件夹", @"folder", nil,
+                         NO, NO, ^{ [weakSelf createFolderFlow]; })]];
+        LAAttachSystemMenu(self.sidebarPlusButton, m);
+        LAAttachSystemMenu(self.sidebarDotsButton, m);
+        self.sidebarMenusByMode[modeKey] = @[m, m];
     }
 }
 - (void)addExternalFolder {
@@ -3046,6 +3089,14 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
             self.dimView.hidden = progress <= 0;
         });
         return;
+    }
+    // Kill any in-flight open/close animator first: two property
+    // animators on the same transform fight and the older one
+    // can win, snapping the panel back open.
+    if (self.sidebarAnimator &&
+        self.sidebarAnimator.state == UIViewAnimatingStateActive) {
+        [self.sidebarAnimator stopAnimation:YES];
+        self.sidebarAnimator = nil;
     }
     CGFloat sideW = self.view.bounds.size.width * 0.65;
     CGFloat dir = progress >= prevProgress ? 1 : -1;
@@ -3339,11 +3390,15 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     [header addSubview:chev];
 
     // Circular … button: native liquid glass (v1.9 figure 2).
-    UIVisualEffectView *dotFill = LAGlassView(11, YES);
-    dotFill.hidden = self.libraryMode != 0;
-    dotFill.frame = CGRectMake(w - 84, 11, 22, 22);
-    dotFill.userInteractionEnabled = NO;
-    [header addSubview:dotFill];
+    // Glass dot only where it shows (local mode): creating a
+    // UIGlassEffect per header per reloadData was pure waste in
+    // system/external modes (three-library switch cost).
+    if (self.libraryMode == 0) {
+        UIVisualEffectView *dotFill = LAGlassView(11, YES);
+        dotFill.frame = CGRectMake(w - 84, 11, 22, 22);
+        dotFill.userInteractionEnabled = NO;
+        [header addSubview:dotFill];
+    }
     // Menu button sits in the header itself, NOT inside the
     // glass contentView: the system menu morphs from the button
     // and the glass container's clipping/transform stretched it
