@@ -29,6 +29,8 @@ static os_log_t LASwitchLog(void){static os_log_t l;static dispatch_once_t o;dis
 @property (nonatomic, strong) UIImageView *liveIcon;
 @property (nonatomic, strong) UIImageView *favBadge;
 @property (nonatomic, strong) UIImageView *checkBadge;
+@property (nonatomic, strong) UIView *selBorder;
+@property (nonatomic, assign) BOOL cellSelected;
 @property (nonatomic, strong, nullable) NSUUID *thumbToken;
 @property (nonatomic, copy, nullable) NSString *itemID;
 @property (nonatomic, assign) CGFloat aspect; // height / width
@@ -115,6 +117,15 @@ static os_log_t LASwitchLog(void){static os_log_t l;static dispatch_once_t o;dis
         [self.contentView addSubview:self.favBadge];
 
         self.checkBadge = [[UIImageView alloc] init];
+        // v2.51: selected = red ring around the photo + red
+        // check bottom-right (benchmark fig2), nothing else.
+        self.selBorder = [[UIView alloc] init];
+        self.selBorder.layer.borderColor = [UIColor systemRedColor].CGColor;
+        self.selBorder.layer.borderWidth = 2.5;
+        self.selBorder.layer.cornerCurve = kCACornerCurveContinuous;
+        self.selBorder.userInteractionEnabled = NO;
+        self.selBorder.hidden = YES;
+        [self.contentView addSubview:self.selBorder];
         [self.contentView addSubview:self.checkBadge];
     }
     return self;
@@ -162,20 +173,33 @@ static os_log_t LASwitchLog(void){static os_log_t l;static dispatch_once_t o;dis
     CGFloat textW = textFit.width * textT;
     CGFloat pad = 6;
     CGFloat maxBadgeW = MAX(20, r.size.width - 12);
-    CGFloat badgeW = MIN(iconW + textW + pad * 2, maxBadgeW);
+    // v2.51: triangle-only badge is 18x18 at inset 6 -- exactly
+    // the Live icon's size and position (benchmark fig1).
+    CGFloat badgeW = self.badgeKind == 1
+        ? MIN(18 + textW + (textT > 0 ? pad : 0), maxBadgeW)
+        : MIN(iconW + textW + pad * 2, maxBadgeW);
     CGFloat badgeH = MIN(18, MAX(12, r.size.height - 12));
     self.durationBadge.frame = CGRectMake(r.origin.x + 6, r.origin.y + 6,
                                           badgeW, badgeH);
-    self.durationIcon.frame = CGRectMake(pad - 2, 0, iconW, badgeH);
-    self.durationText.frame = CGRectMake(pad + iconW, 0,
-        MAX(0, badgeW - pad * 2 - iconW), badgeH);
+    CGFloat iconX = self.badgeKind == 1 ? 2 : pad - 2;
+    self.durationIcon.frame = CGRectMake(iconX, 0, iconW, badgeH);
+    self.durationText.frame = CGRectMake(iconX + iconW, 0,
+        MAX(0, badgeW - iconX - iconW - 4), badgeH);
     CGFloat liveSize = MIN(18, MAX(12, r.size.width - 12));
     self.liveIcon.frame = CGRectMake(r.origin.x + 6, r.origin.y + 6,
                                      liveSize, liveSize);
     self.favBadge.frame = CGRectMake(
         MAX(r.origin.x, CGRectGetMaxX(r) - 24), r.origin.y + 6, 18, 18);
-    self.checkBadge.frame = CGRectMake(
-        MAX(r.origin.x, CGRectGetMaxX(r) - 30), r.origin.y + 6, 24, 24);
+    self.selBorder.frame = r;
+    self.selBorder.layer.cornerRadius = self.imageView.layer.cornerRadius;
+    if (self.cellSelected) {
+        self.checkBadge.frame = CGRectMake(
+            MAX(r.origin.x, CGRectGetMaxX(r) - 30),
+            MAX(r.origin.y, CGRectGetMaxY(r) - 30), 24, 24);
+    } else {
+        self.checkBadge.frame = CGRectMake(
+            MAX(r.origin.x, CGRectGetMaxX(r) - 30), r.origin.y + 6, 24, 24);
+    }
 }
 - (void)configureWithItem:(NSDictionary *)item selecting:(BOOL)selecting selected:(BOOL)selected {
     NSInteger corner = [LAAppSettings sharedSettings].thumbCorner;
@@ -262,14 +286,14 @@ static os_log_t LASwitchLog(void){static os_log_t l;static dispatch_once_t o;dis
     self.favBadge.hidden = ![item[@"favorite"] boolValue] || selecting ||
         !settings.badgeFavorite;
     self.checkBadge.hidden = !selecting;
+    self.cellSelected = selecting && selected;
+    self.selBorder.hidden = !self.cellSelected;
+    self.imageView.alpha = 1.0;
     if (selecting) {
         self.checkBadge.image = LASymbolImage(
             selected ? @"checkmark.circle.fill" : @"circle", 22);
-        self.checkBadge.tintColor = selected ? [UIColor systemBlueColor]
+        self.checkBadge.tintColor = selected ? [UIColor systemRedColor]
                                              : [UIColor colorWithWhite:1 alpha:0.9];
-        self.imageView.alpha = selected ? 0.75 : 1.0;
-    } else {
-        self.imageView.alpha = 1.0;
     }
     [self setNeedsLayout];
 }
@@ -1052,7 +1076,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 @property (nonatomic, assign) BOOL searchVisible;
 @property (nonatomic, strong) UICollectionView *collection;
 @property (nonatomic, strong) LANaturalGridLayout *gridLayout;
-@property (nonatomic, strong) UIVisualEffectView *selectBar;
+@property (nonatomic, strong) UIView *selectBar;
 @property (nonatomic, strong) UILabel *emptyLabel;
 @property (nonatomic, weak, nullable) LAGridFooterView *countFooter;
 @property (nonatomic, strong) UIButton *moreButton;
@@ -1304,8 +1328,10 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 
     CGFloat bottomY = b.size.height - safe.bottom - 12 - 56;
     self.moreGlass.frame = CGRectMake(16, bottomY + 8, 48, 48);
-    CGFloat barW = MIN(340.0, b.size.width - 32);
-    self.selectBar.frame = CGRectMake((b.size.width - barW) / 2, bottomY, barW, 56);
+    // v2.51: multi-select bar = viewer bottom bar geometry:
+    // 50 tall flush on safe-area bottom, margins 16.
+    self.selectBar.frame = CGRectMake(16, b.size.height - safe.bottom - 50,
+                                      b.size.width - 32, 50);
     [self layoutSelectBar];
     self.searchBarGlass.frame = CGRectMake(16, bottomY - 64, b.size.width - 32, 52);
     self.searchBarGlass.hidden = !self.searchVisible;
@@ -2577,50 +2603,48 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     // v2.4: bottom-right search circle removed at user request.
     // Search bar machinery stays but is unreachable (no entry).
 
-    self.selectBar = LAGlassView(28, NO);
+    // v2.51: same style as the viewer bottom bar -- left glass
+    // circle (share), centre glass capsule (album/move +
+    // cancel), right glass circle (delete), icon-only.
+    self.selectBar = [[UIView alloc] init];
     self.selectBar.hidden = YES;
     [self.view addSubview:self.selectBar];
-    UIView *c = self.selectBar.contentView;
+    UIVisualEffectView *left = LAGlassView(25, YES); left.tag = 31;
+    UIVisualEffectView *capsule = LAGlassView(25, NO); capsule.tag = 30;
+    UIVisualEffectView *right = LAGlassView(25, YES); right.tag = 32;
+    [self.selectBar addSubview:left];
+    [self.selectBar addSubview:capsule];
+    [self.selectBar addSubview:right];
     NSArray *defs = @[
-        @[@"square.and.arrow.up", @"shareTapped", @"分享"],
-        @[@"folder", @"moveTapped", @"移动"],
-        @[@"trash", @"deleteTapped", @"删除"],
-        @[@"xmark", @"selectTapped", @"取消"],
+        @[@"square.and.arrow.up", @"shareTapped", @"分享", left],
+        @[@"folder", @"moveTapped", @"移动", capsule],
+        @[@"xmark", @"selectTapped", @"取消", capsule],
+        @[@"trash", @"deleteTapped", @"删除", right],
     ];
     NSInteger tag = 21;
     for (NSArray *def in defs) {
         UIButton *b = [[LAFeedbackButton alloc] initWithFrame:CGRectZero];
-        [b setImage:LASymbolImage(def[0], 19) forState:UIControlStateNormal];
-        [b setTitle:def[2] forState:UIControlStateNormal];
-        b.titleLabel.font = [UIFont systemFontOfSize:11 weight:UIFontWeightMedium];
+        [b setImage:LASymbolImage(def[0], 20) forState:UIControlStateNormal];
         b.tintColor = [UIColor labelColor];
-        [b setTitleColor:[UIColor labelColor] forState:UIControlStateNormal];
         b.tag = tag++;
         b.accessibilityLabel = def[2];
         [b addTarget:self action:NSSelectorFromString(def[1])
             forControlEvents:UIControlEventTouchUpInside];
-        [c addSubview:b];
+        [((UIVisualEffectView *)def[3]).contentView addSubview:b];
     }
 }
 
 - (void)layoutSelectBar {
-    UIView *c = self.selectBar.contentView;
-    CGFloat w = self.selectBar.bounds.size.width;
-    CGFloat slot = w / 4;
-    for (NSInteger tag = 21; tag <= 24; tag++) {
-        UIButton *b = [c viewWithTag:tag];
-        b.frame = CGRectMake((tag - 21) * slot, 4, slot, 48);
-        // v2.6 alignment grid: every slot equal width, icon centred
-        // on one baseline, label centred under it at one size.
-        // Insets derive from the actual image/title sizes so
-        // differing symbol widths never shift a column.
-        CGSize img = b.currentImage.size;
-        CGSize txt = [b.currentTitle sizeWithAttributes:
-            @{NSFontAttributeName: b.titleLabel.font}];
-        b.imageEdgeInsets = UIEdgeInsetsMake(-16, (txt.width) / 2, 0, -txt.width / 2);
-        b.titleEdgeInsets = UIEdgeInsetsMake(22, -img.width / 2, 0, img.width / 2);
-        b.contentHorizontalAlignment = UIControlContentHorizontalAlignmentCenter;
-    }
+    CGFloat bw = self.selectBar.bounds.size.width;
+    [self.selectBar viewWithTag:31].frame = CGRectMake(0, 0, 50, 50);
+    UIView *mid = [self.selectBar viewWithTag:30];
+    CGFloat midW = 110;
+    mid.frame = CGRectMake((bw - midW) / 2, 0, midW, 50);
+    [self.selectBar viewWithTag:32].frame = CGRectMake(bw - 50, 0, 50, 50);
+    [[self.selectBar viewWithTag:21] setFrame:CGRectMake(1, 1, 48, 48)];
+    [[self.selectBar viewWithTag:22] setFrame:CGRectMake(3.5, 1, 48, 48)];
+    [[self.selectBar viewWithTag:24] setFrame:CGRectMake(58.5, 1, 48, 48)];
+    [[self.selectBar viewWithTag:23] setFrame:CGRectMake(1, 1, 48, 48)];
 }
 
 - (void)refreshBottomBar {
@@ -2667,14 +2691,11 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
             self.selectBar.transform = CGAffineTransformIdentity;
         });
     }
-    UIView *c = self.selectBar.contentView;
-    UIButton *share = [c viewWithTag:21];
-    UIButton *move = [c viewWithTag:22];
-    UIButton *del = [c viewWithTag:23];
+    UIButton *share = [self.selectBar viewWithTag:21];
+    UIButton *move = [self.selectBar viewWithTag:22];
+    UIButton *del = [self.selectBar viewWithTag:23];
     BOOL systemLib = [self scopeSystem];
     [move setImage:LASymbolImage(trash ? @"arrow.uturn.backward" : @"folder", 19)
-          forState:UIControlStateNormal];
-    [move setTitle:trash ? @"恢复" : systemLib ? @"相册" : @"移动"
           forState:UIControlStateNormal];
     move.accessibilityLabel = trash ? @"恢复"
         : systemLib ? @"添加到相册" : @"移动到相册";
@@ -2685,7 +2706,6 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     move.alpha = move.enabled ? 1 : 0.3;
     del.alpha = del.enabled ? 1 : 0.3;
     del.tintColor = trash ? [UIColor systemRedColor] : [UIColor labelColor];
-    [del setTitleColor:del.tintColor forState:UIControlStateNormal];
     self.countFooter.label.text = [self countText];
 }
 
