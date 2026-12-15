@@ -2430,7 +2430,9 @@ static const BOOL kLATopBlurEnabled = YES;
                 NSSelectorFromString(@"filterWithType:")
                 withObject:@"gaussianBlur"];
 #pragma clang diagnostic pop
-            [filter setValue:@12.0 forKey:@"inputRadius"];
+            // v2.57: gentler radius so content under the
+            // strip stays recognisable, not washed out.
+            [filter setValue:@6.0 forKey:@"inputRadius"];
             [backdrop setValue:@[filter] forKey:@"filters"];
             [backdrop setValue:@YES forKey:@"windowServerAware"];
             // v2.57: backdrop layers default to flipped
