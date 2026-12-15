@@ -840,6 +840,8 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 @property (nonatomic, strong, nullable) UIViewPropertyAnimator *sidebarAnimator;
 @property (nonatomic, assign) NSInteger pinchStartColumns;
 @property (nonatomic, assign) CGFloat pinchStartColW;
+@property (nonatomic, strong) NSIndexPath *pinchAnchorPath;
+@property (nonatomic, assign) CGPoint pinchAnchorFraction;
 @property (nonatomic, weak, nullable) UICollectionViewCell *pressCell;
 @property (nonatomic, assign) CGPoint pressStartPoint;
 @property (nonatomic, assign) BOOL pressProgressActive;
@@ -1042,7 +1044,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     self.collection.bounds = CGRectMake(0, 0, b.size.width, b.size.height);
     self.collection.center = CGPointMake(b.size.width / 2, b.size.height / 2);
     CGFloat searchH = self.searchVisible ? 64 : 0;
-    self.collection.contentInset = UIEdgeInsetsMake(safe.top + 66, 0,
+    self.collection.contentInset = UIEdgeInsetsMake(safe.top + 8, 0,
                                                     safe.bottom + 84 + searchH, 0);
     self.collection.verticalScrollIndicatorInsets = self.collection.contentInset;
     self.emptyLabel.frame = CGRectInset(b, 32, 220);
@@ -1275,9 +1277,11 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         self.selecting ? @"xmark.circle" : @"checkmark.circle", 20)
                        forState:UIControlStateNormal];
     LAIconButtonSetLabel(self.selectButton, self.selecting ? @"取消选择" : @"选择");
-    BOOL titleBar = [LAAppSettings sharedSettings].gridTitleBar || self.selecting;
-    self.titleLabel.hidden = !titleBar;
-    self.titleIcon.hidden = !titleBar;
+    // v2.33 user: top-left circle + album icon/title removed;
+    // sidebar opens by left-edge swipe. Grid is full-screen.
+    self.sidebarButtonGlass.hidden = YES;
+    self.titleLabel.hidden = YES;
+    self.titleIcon.hidden = YES;
     // v2.32: top-right heart/tray/select circles removed at user
     // request (surfaced by v2.31 build-order fix). Functions stay:
     // import + favorites filter in the ... menu, select by long-press.
@@ -1286,8 +1290,8 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     self.importButton.hidden = YES;
     self.selectGlass.hidden = YES;
     self.selectButton.hidden = YES;
-    self.titleButton.hidden = !titleBar;
-    self.titleButton.enabled = !self.selecting && ![self scopeReadOnly];
+    self.titleButton.hidden = YES;
+    self.titleButton.enabled = NO;
     [self.favButton setImage:LASymbolImage(
         self.favFilter ? @"heart.fill" : @"heart", 20)
                     forState:UIControlStateNormal];
@@ -1439,12 +1443,33 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     return floor((width - inset * 2 - spacing * (cols - 1)) / MAX(1, cols));
 }
 - (void)pinched:(UIPinchGestureRecognizer *)pinch {
-    // Continuous preview: column width tracks the pinch 1:1
-    // (no stepped jumps), release snaps to the nearest column
-    // count with a spring.
+    // Continuous preview, anchored: the item under the fingers
+    // stays under the fingers while columns change (v2.33 --
+    // unanchored invalidateLayout kept the old offset, so the
+    // content drifted/floated during pinch).
+    CGPoint loc = [pinch locationInView:self.collection];
     if (pinch.state == UIGestureRecognizerStateBegan) {
         self.pinchStartColumns = self.columns;
         self.pinchStartColW = [self columnWidthForColumns:self.columns];
+        CGPoint contentLoc = CGPointMake(loc.x + self.collection.contentOffset.x,
+                                         loc.y + self.collection.contentOffset.y);
+        self.pinchAnchorPath = [self.collection indexPathForItemAtPoint:contentLoc];
+        if (!self.pinchAnchorPath && self.items.count) {
+            // Nearest visible item to the pinch centre.
+            CGFloat best = CGFLOAT_MAX;
+            for (NSIndexPath *ip in self.collection.indexPathsForVisibleItems) {
+                CGRect f = [self.collection layoutAttributesForItemAtIndexPath:ip].frame;
+                CGFloat d = hypot(CGRectGetMidX(f) - contentLoc.x,
+                                  CGRectGetMidY(f) - contentLoc.y);
+                if (d < best) { best = d; self.pinchAnchorPath = ip; }
+            }
+        }
+        if (self.pinchAnchorPath) {
+            CGRect f = [self.collection layoutAttributesForItemAtIndexPath:self.pinchAnchorPath].frame;
+            self.pinchAnchorFraction = CGPointMake(
+                f.size.width > 0 ? MIN(MAX((contentLoc.x - f.origin.x) / f.size.width, 0), 1) : 0.5,
+                f.size.height > 0 ? MIN(MAX((contentLoc.y - f.origin.y) / f.size.height, 0), 1) : 0.5);
+        }
     } else if (pinch.state == UIGestureRecognizerStateChanged) {
         CGFloat minW = [self columnWidthForColumns:8];
         CGFloat maxW = [self columnWidthForColumns:1];
@@ -1452,11 +1477,12 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         self.gridLayout.columnWidthOverride = w;
         [self.collection.collectionViewLayout invalidateLayout];
         [self.collection layoutIfNeeded];
+        [self restorePinchAnchorAtLocation:loc];
     } else if (pinch.state == UIGestureRecognizerStateEnded ||
                pinch.state == UIGestureRecognizerStateCancelled ||
                pinch.state == UIGestureRecognizerStateFailed) {
         CGFloat w = self.gridLayout.columnWidthOverride;
-        if (w <= 0) return;
+        if (w <= 0) { self.pinchAnchorPath = nil; return; }
         CGFloat width = self.collection.bounds.size.width;
         CGFloat inset = self.gridLayout.inset, spacing = self.gridLayout.spacing;
         NSInteger cols = MAX(1, MIN(8, (NSInteger)llround(
@@ -1467,11 +1493,23 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         self.applyingLocalChange = NO;
         [self applyGridSpacing];
         self.gridLayout.columnWidthOverride = 0;
-        LAAnimateSpring(0.38, 0.9, 0, ^{
-            [self.collection.collectionViewLayout invalidateLayout];
-            [self.collection layoutIfNeeded];
-        }, nil);
+        [self.collection.collectionViewLayout invalidateLayout];
+        [self.collection layoutIfNeeded];
+        [self restorePinchAnchorAtLocation:loc];
+        self.pinchAnchorPath = nil;
     }
+}
+- (void)restorePinchAnchorAtLocation:(CGPoint)loc {
+    if (!self.pinchAnchorPath ||
+        self.pinchAnchorPath.item >= (NSInteger)self.items.count) return;
+    CGRect f = [self.collection layoutAttributesForItemAtIndexPath:self.pinchAnchorPath].frame;
+    if (CGRectIsEmpty(f)) return;
+    CGFloat maxY = MAX(-self.collection.contentInset.top,
+        self.collection.contentSize.height - self.collection.bounds.size.height +
+        self.collection.contentInset.bottom);
+    CGFloat y = f.origin.y + self.pinchAnchorFraction.y * f.size.height - loc.y;
+    y = MIN(MAX(y, -self.collection.contentInset.top), maxY);
+    [self.collection setContentOffset:CGPointMake(0, y) animated:NO];
 }
 
 - (void)pressPreviewChanged:(UILongPressGestureRecognizer *)press {
@@ -1833,7 +1871,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 }
 - (void)switchToScope:(NSDictionary *)scope {
     self.pendingRestoreMode = -1;
-    if ([scope isEqual:self.scope]) return; // keep position/state
+    if ([scope isEqual:self.scope]) { [self scrollGridToBottom]; return; }
     if ([LAAppSettings sharedSettings].rememberScroll && self.scope) {
         NSString *key = [NSString stringWithFormat:@"la_scroll_%@_%@",
             self.scope[@"type"], self.scope[@"albumId"] ?: @""];
@@ -1855,6 +1893,18 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
             if (self.selecting) [self setSelecting:NO];
             [self refreshTopBar];
             [self scheduleSidebarRefresh];
+    // v2.33: settle at the bottom after the sidebar-close /
+    // cross-dissolve layout passes (they could clamp the offset
+    // set during reload when contentSize was still stale).
+    // Cleared early if the user drags the grid.
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+        (int64_t)(0.45 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        if (weakSelf.pendingScrollBottom) {
+            weakSelf.pendingScrollBottom = NO;
+            [weakSelf scrollGridToBottom];
+        }
+    });
             return;
         }
     }
@@ -1899,6 +1949,9 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     [self scheduleSidebarRefresh];
 }
 
+- (void)scrollViewWillBeginDragging:(UIScrollView *)scrollView {
+    if (scrollView == self.collection) self.pendingScrollBottom = NO;
+}
 - (void)scrollGridToBottom {
     [self.collection layoutIfNeeded];
     CGFloat maxY = MAX(-self.collection.contentInset.top,
@@ -1991,10 +2044,8 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
                 [filtered.firstObject[@"id"] isEqual:weakSelf.items.firstObject[@"id"]] &&
                 [filtered.lastObject[@"id"] isEqual:weakSelf.items.lastObject[@"id"]]) {
                 // Settle pending flags or the next reload jumps.
-                if (weakSelf.pendingScrollBottom) {
-                    weakSelf.pendingScrollBottom = NO;
+                if (weakSelf.pendingScrollBottom)
                     [weakSelf scrollGridToBottom];
-                }
                 weakSelf.pendingRestoreOffset = nil;
                 return; // unchanged
             }
@@ -2022,7 +2073,6 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
                         -weakSelf.collection.contentInset.top), maxY))
                                             animated:NO];
             } else if (weakSelf.pendingScrollBottom) {
-                weakSelf.pendingScrollBottom = NO;
                 [weakSelf scrollGridToBottom];
             }
         }];
@@ -2073,8 +2123,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     }
     [self refreshBottomBar];
     if (self.pendingScrollBottom && self.items.count) {
-        self.pendingScrollBottom = NO;
-        [self scrollGridToBottom];
+        [self scrollGridToBottom]; // pending cleared on settle/drag
     } else if (keepOffset) {
         [self restoreGridOffsetY:keepY];
     }
