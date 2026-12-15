@@ -3,6 +3,8 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
+extern NSNotificationName const LALibrariesSystemDidChangeNotification;
+
 // v2.24 three libraries (benchmark sidebar): local (LAStore),
 // system Photos (PhotoKit, editable) and external folders
 // (security-scoped bookmarks, read-only). System/external items
@@ -43,6 +45,11 @@ NS_ASSUME_NONNULL_BEGIN
 // Editable user albums from cache: @{id,name,count}; refreshes async if empty.
 + (NSArray<NSDictionary *> *)cachedSystemAlbums;
 + (void)invalidateSystemCaches;
+// v2.28 PhotoKit change coordinator: one observer, throttled
+// (0.5s coalesce). Posts LALibrariesSystemDidChangeNotification
+// on the main queue; the caller refreshes only if the system
+// library is current, otherwise marks it dirty until switched to.
++ (void)startSystemChangeMonitoring;
 + (BOOL)systemAuthorized;
 + (void)requestSystemAuthorization:(void (^)(BOOL granted))completion;
 // Items for a system scope dict (collectionID or smart key).

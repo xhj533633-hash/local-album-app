@@ -749,7 +749,11 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
             [LAAppSettings sharedSettings].sidebarNameLines;
         [self.contentView addSubview:self.nameLabel];
         self.countLabel = [[UILabel alloc] init];
-        self.countLabel.font = [UIFont systemFontOfSize:13];
+        // Tabular digits in a fixed-width right-aligned frame:
+        // count changes update in place, never reflow the row.
+        self.countLabel.font =
+            [UIFont monospacedDigitSystemFontOfSize:13
+                                             weight:UIFontWeightRegular];
         self.countLabel.adjustsFontForContentSizeCategory = YES;
         self.countLabel.textColor = [UIColor secondaryLabelColor];
         self.countLabel.textAlignment = NSTextAlignmentRight;
@@ -788,6 +792,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 #pragma mark - Root
 
 @interface RootViewController () <UICollectionViewDataSource, UICollectionViewDelegate,
+                                  UICollectionViewDataSourcePrefetching,
                                   UITableViewDataSource, UITableViewDelegate,
                                   UISearchBarDelegate, PHPickerViewControllerDelegate,
                                   UIDocumentPickerDelegate, UIGestureRecognizerDelegate,
@@ -868,6 +873,12 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 @property (nonatomic, assign) BOOL sidebarRefreshScheduled;
 @property (nonatomic, strong) NSMutableDictionary *sidebarMenusByMode;
 @property (nonatomic, assign) BOOL externalEmptyCached;
+// v2.28 per-library session snapshots (scroll/selection/filter
+// never leak across libraries) + PhotoKit dirty flag.
+@property (nonatomic, strong) NSMutableArray<NSMutableDictionary *> *librarySessions;
+@property (nonatomic, assign) BOOL systemLibraryDirty;
+@property (nonatomic, strong, nullable) NSNumber *pendingRestoreOffset;
+@property (nonatomic, strong) NSMutableDictionary<NSNumber *, NSUUID *> *prefetchTokens;
 @property (nonatomic, assign) NSUInteger countPhotos;
 @property (nonatomic, assign) NSUInteger countVideos;
 @property (nonatomic, copy, nullable) NSString *titleCoverKey;
@@ -891,6 +902,10 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     self.dragLastIndex = -1;
     self.selectionFeedback = [[UISelectionFeedbackGenerator alloc] init];
     self.libraryMode = 0;
+    self.librarySessions = [NSMutableArray array];
+    for (NSInteger i = 0; i < 3; i++)
+        [self.librarySessions addObject:[NSMutableDictionary dictionary]];
+    self.prefetchTokens = [NSMutableDictionary dictionary];
     self.expandedFolders = [NSMutableSet set];
     self.collapsedSections = [NSMutableSet set];
     self.unlockMode = LAUnlockLocked;
@@ -932,6 +947,11 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
                                              selector:@selector(settingsChanged)
                                                  name:LAAppSettingsDidChangeNotification
                                                object:nil];
+    [[NSNotificationCenter defaultCenter] addObserver:self
+                                             selector:@selector(systemLibraryChanged)
+                                                 name:LALibrariesSystemDidChangeNotification
+                                               object:nil];
+    [LALibraries startSystemChangeMonitoring];
     [self reloadAll];
     self.pendingScrollBottom = YES;
     // Prefetch system sections in background so the first
@@ -1308,6 +1328,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
                                          collectionViewLayout:self.gridLayout];
     self.collection.dataSource = self;
     self.collection.delegate = self;
+    self.collection.prefetchDataSource = self;
     self.collection.backgroundColor = [UIColor systemBackgroundColor];
     self.collection.alwaysBounceVertical = YES;
     [self applyGridSpacing];
@@ -1716,6 +1737,39 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     [self refreshBottomBar];
 }
 
+#pragma mark Thumbnail prefetch (v2.28)
+
+// Converged window: UICollectionView asks only around the
+// visible rect; cap in-flight prefetches and cancel the ones
+// that scroll away (real PhotoKit cancellation in LAStore).
+- (void)collectionView:(UICollectionView *)collectionView
+    prefetchItemsAtIndexPaths:(NSArray<NSIndexPath *> *)indexPaths {
+    if (self.prefetchTokens.count > 24) return;
+    for (NSIndexPath *ip in indexPaths) {
+        if (ip.item < 0 || ip.item >= (NSInteger)self.items.count) continue;
+        NSDictionary *item = self.items[ip.item];
+        if ([[LAStore sharedStore] cachedThumbnailForItem:item]) continue;
+        if (self.prefetchTokens[@(ip.item)]) continue;
+        __weak typeof(self) weakSelf = self;
+        NSUUID *token = [[LAStore sharedStore]
+            loadThumbnailForItem:item completion:^(UIImage *img) {
+                (void)img;
+                [weakSelf.prefetchTokens removeObjectForKey:@(ip.item)];
+            }];
+        self.prefetchTokens[@(ip.item)] = token;
+    }
+}
+- (void)collectionView:(UICollectionView *)collectionView
+    cancelPrefetchingForItemsAtIndexPaths:
+        (NSArray<NSIndexPath *> *)indexPaths {
+    for (NSIndexPath *ip in indexPaths) {
+        NSUUID *token = self.prefetchTokens[@(ip.item)];
+        if (token) {
+            [[LAStore sharedStore] cancelThumbnailLoad:token];
+            [self.prefetchTokens removeObjectForKey:@(ip.item)];
+        }
+    }
+}
 - (void)setSelecting:(BOOL)selecting {
     _selecting = selecting;
     if (!selecting) [self.selectedIDs removeAllObjects];
@@ -1733,6 +1787,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         [self setSelecting:NO];
 }
 - (void)switchToScope:(NSDictionary *)scope {
+    if ([scope isEqual:self.scope]) return; // keep position/state
     if ([LAAppSettings sharedSettings].rememberScroll && self.scope) {
         NSString *key = [NSString stringWithFormat:@"la_scroll_%@_%@",
             self.scope[@"type"], self.scope[@"albumId"] ?: @""];
@@ -1817,7 +1872,19 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
             [weakSelf.collection reloadData];
             weakSelf.countFooter.label.text = [weakSelf countText];
             weakSelf.emptyLabel.hidden = fresh.count > 0;
-            if (weakSelf.pendingScrollBottom) {
+            if (weakSelf.pendingRestoreOffset) {
+                CGFloat y = weakSelf.pendingRestoreOffset.doubleValue;
+                weakSelf.pendingRestoreOffset = nil;
+                [weakSelf.collection layoutIfNeeded];
+                CGFloat maxY = MAX(-weakSelf.collection.contentInset.top,
+                    weakSelf.collection.contentSize.height -
+                    weakSelf.collection.bounds.size.height +
+                    weakSelf.collection.contentInset.bottom);
+                [weakSelf.collection setContentOffset:
+                    CGPointMake(0, MIN(MAX(y,
+                        -weakSelf.collection.contentInset.top), maxY))
+                                            animated:NO];
+            } else if (weakSelf.pendingScrollBottom) {
                 weakSelf.pendingScrollBottom = NO;
                 [weakSelf scrollGridToBottom];
             }
@@ -2908,9 +2975,96 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         LASymbolImage(@"externaldrive", 18) forState:UIControlStateNormal];
     self.segmentButtons[2].tintColor = [UIColor labelColor];
 }
+#pragma mark Library sessions (v2.28)
+
+- (BOOL)scope:(NSDictionary *)scope belongsToMode:(NSInteger)mode {
+    NSString *type = scope[@"type"];
+    if (mode == 1) return [type isEqualToString:@"system"];
+    if (mode == 2) return [type isEqualToString:@"external"];
+    return ![type isEqualToString:@"system"] &&
+           ![type isEqualToString:@"external"];
+}
+- (void)saveLibrarySession {
+    if (!self.librarySessions) return;
+    NSMutableDictionary *s = self.librarySessions[self.libraryMode];
+    if ([self scope:self.scope belongsToMode:self.libraryMode])
+        s[@"scope"] = [self.scope copy];
+    s[@"offsetY"] = @(self.collection.contentOffset.y);
+    s[@"selecting"] = @(self.selecting);
+    s[@"selectedIDs"] = [self.selectedIDs copy] ?: [NSSet set];
+    s[@"favFilter"] = @(self.favFilter);
+    s[@"visited"] = @YES;
+}
+- (NSDictionary *)defaultScopeForMode:(NSInteger)mode {
+    if (mode == 1)
+        return @{@"type": @"system", @"smart": @"all",
+                 @"title": @"所有照片", @"symbol": @"photo.on.rectangle"};
+    if (mode == 2) {
+        NSDictionary *src = [LALibraries externalSources].firstObject;
+        if (src) return @{@"type": @"external", @"sourceId": src[@"id"],
+                          @"title": src[@"name"], @"symbol": @"folder"};
+        return @{@"type": @"external", @"title": @"外部来源",
+                 @"symbol": @"folder"};
+    }
+    return @{@"type": @"all"};
+}
+- (void)restoreLibrarySession {
+    NSMutableDictionary *s = self.librarySessions[self.libraryMode];
+    NSDictionary *scope = s[@"scope"];
+    if (!scope || ![self scope:scope belongsToMode:self.libraryMode])
+        scope = [self defaultScopeForMode:self.libraryMode];
+    // Locked private album must never resurrect via a snapshot.
+    if ([scope[@"type"] isEqualToString:@"album"]) {
+        NSDictionary *album =
+            [[LAStore sharedStore] albumWithID:scope[@"albumId"]];
+        if (!album || ([album[@"private"] boolValue] &&
+                       self.unlockMode == LAUnlockLocked))
+            scope = @{@"type": @"all"};
+    }
+    _scope = scope;
+    self.favFilter = [s[@"favFilter"] boolValue];
+    BOOL visited = [s[@"visited"] boolValue];
+    self.pendingScrollBottom = !visited;
+    self.pendingRestoreOffset = visited ? s[@"offsetY"] : nil;
+    [self reloadGrid]; // cache first, background refresh fills in
+    if (self.pendingRestoreOffset) {
+        CGFloat y = self.pendingRestoreOffset.doubleValue;
+        [self.collection layoutIfNeeded];
+        CGFloat maxY = MAX(-self.collection.contentInset.top,
+            self.collection.contentSize.height -
+            self.collection.bounds.size.height +
+            self.collection.contentInset.bottom);
+        [self.collection setContentOffset:
+            CGPointMake(0, MIN(MAX(y, -self.collection.contentInset.top),
+                               maxY)) animated:NO];
+    }
+    // Selection state restored after reload (reloadGrid prunes
+    // ids that no longer exist in this scope).
+    self.selectedIDs = [[s[@"selectedIDs"] mutableCopy]
+                        ?: [NSMutableSet set] mutableCopy];
+    BOOL selecting = [s[@"selecting"] boolValue];
+    if (selecting != self.selecting) [self setSelecting:selecting];
+    else { [self refreshTopBar]; [self refreshBottomBar]; }
+    if (self.libraryMode == 1 && self.systemLibraryDirty) {
+        self.systemLibraryDirty = NO;
+        [self scheduleSidebarRefresh]; // dirty syncs on arrival
+    }
+}
+- (void)systemLibraryChanged {
+    // Unified coordinator, throttled in LALibraries. Only the
+    // visible library refreshes; the others just go dirty.
+    if (self.libraryMode != 1) { self.systemLibraryDirty = YES; return; }
+    [self scheduleSidebarRefresh];
+    [self reloadGrid]; // cached items now, fresh in background
+}
 - (void)segmentTapped:(UIButton *)sender {
     NSInteger mode = sender.tag == 0 ? 1 : sender.tag == 1 ? 0 : 2;
-    if (mode == self.libraryMode) return;
+    if (mode == self.libraryMode) {
+        // Tapping the current library: close, keep position.
+        [self closeSidebar];
+        return;
+    }
+    [self saveLibrarySession];
     self.libraryMode = mode;
     LAHapticSelection();
     // v2.26: animation first, data after. Slide the pill and show
@@ -2938,6 +3092,14 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         }];
     }
     [self scheduleSidebarRefresh];
+    // First frame above changed only selection + pill + cached
+    // sections. The grid session swap runs next turn, behind
+    // the sidebar, from caches; data fills in asynchronously.
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (weakSelf.libraryMode == mode)
+            [weakSelf restoreLibrarySession];
+    });
 }
 - (void)showCachedSidebarSections {
     if (!self.sidebarCacheByMode) {

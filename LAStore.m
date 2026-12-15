@@ -811,11 +811,25 @@ static NSDictionary *LAAppGroupDiagnostics(void) {
     dispatch_once(&once, ^{ set = [NSMutableSet set]; });
     return set;
 }
++ (NSMutableDictionary<NSUUID *, NSNumber *> *)thumbRequestIDs {
+    static NSMutableDictionary *d; static dispatch_once_t once;
+    dispatch_once(&once, ^{ d = [NSMutableDictionary dictionary]; });
+    return d;
+}
 - (void)cancelThumbnailLoad:(NSUUID *)token {
     if (!token) return;
+    NSNumber *reqID;
     @synchronized ([LAStore cancelledThumbLoads]) {
         [[LAStore cancelledThumbLoads] addObject:token];
+        reqID = [LAStore thumbRequestIDs][token];
+        [[LAStore thumbRequestIDs] removeObjectForKey:token];
     }
+    // v2.28: actually cancel the PhotoKit request, not just
+    // drop the completion -- invisible cells must stop costing
+    // decode/network while scrolling or switching libraries.
+    if (reqID)
+        [[PHImageManager defaultManager]
+            cancelImageRequest:(PHImageRequestID)reqID.intValue];
 }
 - (NSUUID *)loadThumbnailForItem:(NSDictionary *)item
                       completion:(void (^)(UIImage * _Nullable))completion {
@@ -845,7 +859,7 @@ static NSDictionary *LAAppGroupDiagnostics(void) {
         opts.deliveryMode = PHImageRequestOptionsDeliveryModeOpportunistic;
         opts.resizeMode = PHImageRequestOptionsResizeModeFast;
         opts.networkAccessAllowed = YES;
-        [[PHImageManager defaultManager]
+        PHImageRequestID reqID = [[PHImageManager defaultManager]
             requestImageForAsset:asset
                       targetSize:CGSizeMake(512, 512)
                      contentMode:PHImageContentModeAspectFill
@@ -854,8 +868,14 @@ static NSDictionary *LAAppGroupDiagnostics(void) {
             if (img && key)
                 [[LAStore thumbCache] setObject:img forKey:key
                                            cost:[LAStore thumbCost:img]];
+            @synchronized ([LAStore cancelledThumbLoads]) {
+                [[LAStore thumbRequestIDs] removeObjectForKey:token];
+            }
             dispatch_async(dispatch_get_main_queue(), ^{ completion(img); });
         }];
+        @synchronized ([LAStore cancelledThumbLoads]) {
+            [LAStore thumbRequestIDs][token] = @(reqID);
+        }
         return token;
     }
     if ([item[@"externalPath"] length] && isVideo) {
@@ -872,7 +892,13 @@ static NSDictionary *LAAppGroupDiagnostics(void) {
             if (thumb && key)
                 [[LAStore thumbCache] setObject:thumb forKey:key
                                            cost:[LAStore thumbCost:thumb]];
-            dispatch_async(dispatch_get_main_queue(), ^{ completion(thumb); });
+            BOOL cancelled;
+            @synchronized ([LAStore cancelledThumbLoads]) {
+                cancelled = [[LAStore cancelledThumbLoads] containsObject:token];
+                [[LAStore cancelledThumbLoads] removeObject:token];
+            }
+            if (!cancelled)
+                dispatch_async(dispatch_get_main_queue(), ^{ completion(thumb); });
         });
         return token;
     }

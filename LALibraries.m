@@ -4,6 +4,30 @@
 #import <ImageIO/ImageIO.h>
 
 static NSString * const LAExternalSourcesKey = @"la_external_sources_v1";
+NSNotificationName const LALibrariesSystemDidChangeNotification =
+    @"LALibrariesSystemDidChangeNotification";
+
+// v2.28: single PHPhotoLibraryChangeObserver for the whole app.
+// Changes are coalesced for 0.5s (a burst import fires dozens);
+// caches are NOT dropped here -- stale sections/items keep the
+// switch instant, the background refresh replaces them.
+@interface LASystemChangeCoordinator : NSObject <PHPhotoLibraryChangeObserver>
+@property (nonatomic, assign) BOOL pending;
+@end
+@implementation LASystemChangeCoordinator
+- (void)photoLibraryDidChange:(PHChange *)changeInstance {
+    (void)changeInstance;
+    @synchronized (self) { if (self.pending) return; self.pending = YES; }
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                     (int64_t)(0.5 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        @synchronized (self) { self.pending = NO; }
+        [[NSNotificationCenter defaultCenter]
+            postNotificationName:LALibrariesSystemDidChangeNotification
+                          object:nil];
+    });
+}
+@end
 
 // v2.25 caches: sidebar/grid switch reads these instantly; the
 // expensive PhotoKit fetch + counting and external folder scan
@@ -543,6 +567,14 @@ static NSMutableDictionary *LARefreshWaiters(void) {
     }
     for (NSDictionary *s in [self externalSources])
         [self resolveSourceID:s[@"id"]];
+}
++ (void)startSystemChangeMonitoring {
+    static LASystemChangeCoordinator *coord;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        coord = [[LASystemChangeCoordinator alloc] init];
+        [[PHPhotoLibrary sharedPhotoLibrary] registerChangeObserver:coord];
+    });
 }
 + (void)invalidateSystemCaches {
     @synchronized (LACache()) {
