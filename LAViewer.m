@@ -753,7 +753,8 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
 @property (nonatomic, strong) UIButton *deleteButton;
 @property (nonatomic, strong, nullable) CADisplayLink *playerLink;
 @property (nonatomic, copy, nullable) NSString *playerIconState;
-@property (nonatomic, assign) BOOL chromeHidden;
+@property (nonatomic, assign) NSInteger chromeState; // 0 controls, 1 bottom filename, 2 no UI (v2.23)
+- (BOOL)chromeHidden;
 @property (nonatomic, assign) BOOL albumBarVisible;
 @property (nonatomic, strong) UIPanGestureRecognizer *dismissPan;
 @property (nonatomic, strong) UIVisualEffectView *deleteHint;
@@ -829,6 +830,7 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     return item ? [[LAStore sharedStore] thumbnailForItem:item] : nil;
 }
 - (BOOL)immersive { return self.chromeHidden; }
+- (BOOL)chromeHidden { return self.chromeState != 0; }
 - (UIColor *)backdropColor {
     // v2.18 benchmark logic: background does not change between
     // controls and immersive states (white stays white); only
@@ -1324,9 +1326,9 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     self.collection.layer.cornerRadius = 0;
     self.dismissCornerRadius = 0;
     // Settings 查看器·打开默认沉浸： straight to black, HUD hidden.
-    _chromeHidden = [LAAppSettings sharedSettings].defaultImmersive;
+    _chromeState = [LAAppSettings sharedSettings].defaultImmersive ? ([LAAppSettings sharedSettings].showImmersiveBottomInfo ? 1 : 2) : 0;
     self.view.backgroundColor = [self backdropColor];
-    for (UIView *v in [self chromeViews]) v.alpha = _chromeHidden ? 0 : 1;
+    for (UIView *v in [self chromeViews]) v.alpha = _chromeState ? 0 : 1;
     self.immersiveInfo.alpha = [self immersiveInfoAlpha];
     self.albumBadge.hidden = ![LAAppSettings sharedSettings].showAlbumBadge;
     [self setNeedsStatusBarAppearanceUpdate];
@@ -1403,7 +1405,10 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     // capsule at the bottom while chrome is hidden.
     self.immersiveInfo = LAGlassView(22, NO);
     self.immersiveInfo.alpha = 0;
-    self.immersiveInfo.userInteractionEnabled = NO;
+    self.immersiveInfo.userInteractionEnabled = YES;
+    [self.immersiveInfo addGestureRecognizer:
+        [[UITapGestureRecognizer alloc] initWithTarget:self
+            action:@selector(immersiveInfoTapped)]];
     self.immersiveNameLabel = [[UILabel alloc] init];
     self.immersiveNameLabel.font =
         [UIFont systemFontOfSize:15 weight:UIFontWeightSemibold];
@@ -1419,7 +1424,7 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     [self.view addSubview:self.immersiveInfo];
 }
 - (CGFloat)immersiveInfoAlpha {
-    return (self.chromeHidden &&
+    return (self.chromeState == 1 &&
             [LAAppSettings sharedSettings].showImmersiveBottomInfo) ? 1 : 0;
 }
 
@@ -1674,8 +1679,22 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
 }
 
 // Single tap = immersive toggle (5.5): white + HUD <-> black, no HUD.
-- (void)setChromeHidden:(BOOL)hidden {
-    _chromeHidden = hidden;
+- (void)immersiveInfoTapped {
+    // Filename capsule tap: hide it, full-screen no UI (v2.23).
+    if (self.chromeState == 1) [self setChromeState:2];
+}
+- (void)advanceChromeState {
+    // Controls -> bottom filename -> (capsule) no UI -> controls.
+    // Media tap in filename state returns to controls; with the
+    // bottom-info setting off, filename state is skipped.
+    if (self.chromeState == 0)
+        [self setChromeState:[LAAppSettings sharedSettings].showImmersiveBottomInfo ? 1 : 2];
+    else
+        [self setChromeState:0];
+}
+- (void)setChromeState:(NSInteger)state {
+    _chromeState = state;
+    BOOL hidden = state != 0;
     self.chromeAnimating = YES;
     [self setNeedsStatusBarAppearanceUpdate];
     // Alpha + 6pt drift (top up, bottom down), never a hard cut.
@@ -2024,7 +2043,7 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
         // AND video (controls + filename hide, black backdrop,
         // status bar hides; tap again restores). Play/pause lives
         // on the player bar / centre button, not the tap.
-        [weakSelf setChromeHidden:!weakSelf.chromeHidden];
+        [weakSelf advanceChromeState];
     };
     if (indexPath.item == self.index) [cell setActive:YES];
     return cell;
@@ -2119,9 +2138,8 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     self.curTimeLabel = [[UILabel alloc] init];
     self.remTimeLabel = [[UILabel alloc] init];
     for (UILabel *l in @[self.curTimeLabel, self.remTimeLabel]) {
-        // Digit height matches the 18pt side icons (v2.22):
-        // 25pt font -> ~18pt digit height.
-        l.font = [UIFont monospacedDigitSystemFontOfSize:25 weight:UIFontWeightMedium];
+        // HIG subheadline size (v2.23): 15pt tabular digits.
+        l.font = [UIFont monospacedDigitSystemFontOfSize:15 weight:UIFontWeightMedium];
         l.adjustsFontSizeToFitWidth = YES;
         l.minimumScaleFactor = 0.55;
         l.textColor = [UIColor labelColor];
@@ -2253,6 +2271,16 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
         (long)(t/3600), (long)((t/60)%60), (long)(t%60)];
     return [NSString stringWithFormat:@"%ld:%02ld", (long)(t/60), (long)(t%60)];
 }
+- (NSString *)timeTextMillis:(double)s {
+    if (!isfinite(s) || s < 0) s = 0;
+    NSInteger t = (NSInteger)s;
+    NSInteger ms = (NSInteger)llround((s - t) * 1000);
+    if (ms == 1000) { t++; ms = 0; }
+    if (t >= 3600) return [NSString stringWithFormat:@"%ld:%02ld:%02ld.%03ld",
+        (long)(t/3600), (long)((t/60)%60), (long)(t%60), (long)ms];
+    return [NSString stringWithFormat:@"%ld:%02ld.%03ld",
+        (long)(t/60), (long)(t%60), (long)ms];
+}
 - (void)updatePlayerTimeUI {
     AVPlayer *player = [self currentCell].player;
     double dur = CMTimeGetSeconds(player.currentItem.duration);
@@ -2260,9 +2288,10 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     double cur = player ? CMTimeGetSeconds(player.currentTime) : 0;
     if (!isfinite(cur)) cur = 0;
     if (self.scrubbing) cur = self.scrubTime;
-    // Elapsed / total, precise to the second even while
-    // scrubbing (v2.22: no milliseconds).
-    NSString *curText = [self timeText:cur];
+    // Elapsed / total: seconds while playing, milliseconds
+    // while scrubbing (v2.23).
+    NSString *curText = self.scrubbing ? [self timeTextMillis:cur]
+                                       : [self timeText:cur];
     self.curTimeLabel.text = [NSString stringWithFormat:@"%@ / %@",
                               curText, [self timeText:dur]];
     CGFloat frac = dur > 0 ? MIN(1, MAX(0, cur / dur)) : 0;
