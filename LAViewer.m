@@ -61,6 +61,8 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
 @property (nonatomic, assign) CGRect mediaRect;
 @property (nonatomic, assign) CGFloat mediaBottomY;
 @property (nonatomic, assign) CGSize chromeFitBoundsSize;
+@property (nonatomic, assign) BOOL fullResLoaded;
+@property (nonatomic, assign) BOOL fullResLoading;
 - (void)configureWithItem:(NSDictionary *)item;
 - (void)setActive:(BOOL)active; // video: create/release AVPlayer (4.5.5)
 - (void)play;
@@ -231,6 +233,67 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     // Below fit there is nothing to pan: hand horizontal drags
     // back to paging so a shrunk page still swipes to the next.
     scrollView.panGestureRecognizer.enabled = scrollView.zoomScale > 0.99;
+    if (s > 1.05) [self loadFullResolutionIfNeeded];
+}
+// v2.47: zooming past fit loads the ORIGINAL once (system:
+// PHImageManagerMaximumSize; local/external: full decode
+// capped 4096px) so pinch zoom stays sharp instead of
+// magnifying the screen-sized rendition.
+- (void)loadFullResolutionIfNeeded {
+    if (self.fullResLoaded || self.fullResLoading) return;
+    if ([self isVideo] || [self isLive] || [self isGIF]) return;
+    NSDictionary *item = self.item;
+    if (!item) return;
+    self.fullResLoading = YES;
+    NSUUID *token = self.loadToken;
+    __weak typeof(self) weakSelf = self;
+    void (^apply)(UIImage *) = ^(UIImage *img) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (![weakSelf.loadToken isEqual:token]) return;
+            weakSelf.fullResLoading = NO;
+            if (!img) return;
+            weakSelf.fullResLoaded = YES;
+            weakSelf.imageView.image = img;
+        });
+    };
+    if ([item[@"phAssetID"] length]) {
+        PHAsset *asset = [PHAsset fetchAssetsWithLocalIdentifiers:
+                          @[item[@"phAssetID"]] options:nil].firstObject;
+        if (!asset) { self.fullResLoading = NO; return; }
+        PHImageRequestOptions *o = [[PHImageRequestOptions alloc] init];
+        o.networkAccessAllowed = YES;
+        o.deliveryMode = PHImageRequestOptionsDeliveryModeHighQualityFormat;
+        o.resizeMode = PHImageRequestOptionsResizeModeNone;
+        [[PHImageManager defaultManager]
+            requestImageForAsset:asset
+                      targetSize:PHImageManagerMaximumSize
+                     contentMode:PHImageContentModeAspectFit
+                         options:o
+                   resultHandler:^(UIImage *img, NSDictionary *info) {
+                       if ([info[PHImageResultIsDegradedKey] boolValue]) return;
+                       apply(img);
+                   }];
+    } else {
+        NSURL *url = [[LAStore sharedStore] fileURLForItem:item];
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            CGImageSourceRef src = CGImageSourceCreateWithURL(
+                (__bridge CFURLRef)url, NULL);
+            UIImage *img = nil;
+            if (src) {
+                NSDictionary *opts = @{
+                    (id)kCGImageSourceCreateThumbnailFromImageAlways: @YES,
+                    (id)kCGImageSourceCreateThumbnailWithTransform: @YES,
+                    (id)kCGImageSourceThumbnailMaxPixelSize: @4096,
+                    (id)kCGImageSourceShouldCacheImmediately: @YES,
+                };
+                CGImageRef cg = CGImageSourceCreateThumbnailAtIndex(
+                    src, 0, (__bridge CFDictionaryRef)opts);
+                if (cg) { img = [UIImage imageWithCGImage:cg]; CGImageRelease(cg); }
+                CFRelease(src);
+            }
+            apply(img);
+        });
+    }
 }
 - (void)scrollViewDidEndZooming:(UIScrollView *)scrollView
                        withView:(UIView *)view atScale:(CGFloat)scale {
@@ -382,6 +445,8 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
         [LALibraries ensureExternalAccessForPath:item[@"externalPath"]];
     self.item = item;
     self.loadToken = [NSUUID UUID];
+    self.fullResLoaded = NO;
+    self.fullResLoading = NO;
     self.preloadedItem = nil;
     self.chromeAvailRect = CGRectZero;
     self.mediaRect = CGRectZero;
@@ -674,11 +739,16 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
             PHImageRequestOptions *o = [[PHImageRequestOptions alloc] init];
             o.networkAccessAllowed = YES;
             o.deliveryMode = PHImageRequestOptionsDeliveryModeHighQualityFormat;
+            // v2.47 blur fix: PHImageManager targetSize is in
+            // PIXELS. screen*2 = 880x1912px on a 1320x2868px
+            // panel is 0.67x native -- visibly soft vs Photos.
+            // Request native-resolution pixels.
             CGSize screen = [UIScreen mainScreen].bounds.size;
+            CGFloat native = [UIScreen mainScreen].nativeScale;
             [[PHImageManager defaultManager]
                 requestImageForAsset:asset
-                          targetSize:CGSizeMake(MIN(screen.width * 2, 2048),
-                                                MIN(screen.height * 2, 2048))
+                          targetSize:CGSizeMake(screen.width * native,
+                                                screen.height * native)
                          contentMode:PHImageContentModeAspectFit
                              options:o
                        resultHandler:^(UIImage *img, NSDictionary *info) {

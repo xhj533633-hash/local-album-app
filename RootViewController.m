@@ -473,13 +473,21 @@ static os_log_t LASwitchLog(void){static os_log_t l;static dispatch_once_t o;dis
                                                   into:frames count:count];
             CGFloat y1 = [self computeFramesForColumns:c1 colW:colW1 base:0
                                                   into:other count:count];
+            // v2.47: regrouping interpolation makes tiles cross
+            // each other (worst at 5+ columns, where a row
+            // regroup moves many tiles at once) -- visible as
+            // overlapping photos mid-pinch. Shrink each tile
+            // toward its centre mid-transition (benchmark
+            // tiles also pull in while travelling); endpoints
+            // t=0/1 are exact, so settle geometry is unchanged.
+            CGFloat pull = 1.0 - 0.30 * sin(M_PI * t);
             for (NSInteger i = 0; i < count; i++) {
                 CGRect a = frames[i], b = other[i];
-                frames[i] = CGRectMake(
-                    a.origin.x + (b.origin.x - a.origin.x) * t,
-                    a.origin.y + (b.origin.y - a.origin.y) * t,
-                    a.size.width + (b.size.width - a.size.width) * t,
-                    a.size.height + (b.size.height - a.size.height) * t);
+                CGFloat w = (a.size.width + (b.size.width - a.size.width) * t) * pull;
+                CGFloat h = (a.size.height + (b.size.height - a.size.height) * t) * pull;
+                CGFloat cx = CGRectGetMidX(a) + (CGRectGetMidX(b) - CGRectGetMidX(a)) * t;
+                CGFloat cy = CGRectGetMidY(a) + (CGRectGetMidY(b) - CGRectGetMidY(a)) * t;
+                frames[i] = CGRectMake(cx - w / 2, cy - h / 2, w, h);
             }
             y = y0 + (y1 - y0) * t;
             free(other);
