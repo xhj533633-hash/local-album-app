@@ -9,33 +9,31 @@
 #import <CoreLocation/CoreLocation.h>
 #import <objc/runtime.h>
 
-// Media fit rules (v2.21, user-specified):
+// Media fit rules (v2.22, user-specified):
 // - shorter than 9:16 (ratio < 16/9, landscape or portrait):
 //   centred on screen at full width
-// - video at least as tall as 9:16: snapped to the screen
-//   top, full width growing downward, in BOTH chrome and
-//   immersive states (never re-centres when chrome hides)
-// - super-long media shrink proportionally to show in full
+// - at least as tall as 9:16: snapped to the screen top,
+//   FULL WIDTH growing downward in BOTH chrome and immersive
+//   states; no distance limit above the player controls
+//   (v2.22: chrome-avoid span used to shrink 9:16 media to
+//   ~425pt wide; the full player bar was shortened 88->76
+//   so the full-width bottom clears it)
+// - super-long media (full-width height past the screen)
+//   shrink proportionally to show in full
 static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
                              BOOL isVideo) {
-    if (CGRectIsEmpty(avail)) avail = b;
-    BOOL immersive = avail.size.height >= b.size.height - 1;
+    (void)avail; (void)isVideo;
     double ratio = mh / mw;
     CGFloat fitW = b.size.width;
     CGFloat fitH = fitW * (CGFloat)ratio;
-    CGFloat spanH = immersive ? b.size.height : CGRectGetMaxY(avail);
-    if (ratio >= 16.0 / 9.0 && fitH > spanH) {
-        CGFloat k = spanH / fitH;
-        fitW *= k; fitH = spanH;
+    if (ratio >= 16.0 / 9.0 && fitH > b.size.height) {
+        CGFloat k = b.size.height / fitH;
+        fitW *= k; fitH = b.size.height;
     }
     CGFloat x = (b.size.width - fitW) / 2;
-    CGFloat y;
-    if (isVideo && ratio >= 16.0 / 9.0)
-        y = 0;                                    // top snap
-    else if (ratio >= 16.0 / 9.0 && !immersive)
-        y = CGRectGetMaxY(avail) - fitH;          // super-long photo
-    else
-        y = (b.size.height - fitH) / 2;          // centred
+    CGFloat y = ratio >= 16.0 / 9.0
+        ? 0                                       // top snap
+        : (b.size.height - fitH) / 2;             // centred
     return CGRectMake(x, y, fitW, fitH);
 }
 
@@ -216,6 +214,15 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     // snapping while pinching or panning; the media stays
     // wherever the gesture leaves it. Only returning to 1x
     // restores the rule layout (scrollViewDidEndZooming).
+    // Shrunk below fit, the zoomed content is smaller than
+    // the bounds and the scroll view clamped contentOffset
+    // to >= 0, snapping the media to the left edge (v2.22).
+    // A generous inset while zooming removes the clamp so
+    // the pinch anchor/centre is preserved; reset at 1x so
+    // the rule layout and paging are unaffected.
+    CGFloat s = scrollView.zoomScale;
+    scrollView.contentInset = fabs(s - 1.0) > 0.01
+        ? UIEdgeInsetsMake(500, 500, 500, 500) : UIEdgeInsetsZero;
     if (self.liveView) self.liveView.center = self.imageView.center;
     // Below fit there is nothing to pan: hand horizontal drags
     // back to paging so a shrunk page still swipes to the next.
@@ -224,9 +231,12 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
 - (void)scrollViewDidEndZooming:(UIScrollView *)scrollView
                        withView:(UIView *)view atScale:(CGFloat)scale {
     (void)view;
-    if (fabs(scale - 1.0) <= 0.01 &&
-        !CGRectIsEmpty(self.chromeAvailRect) && self.item)
-        [self applyChromeFitAvailRect:self.chromeAvailRect];
+    if (fabs(scale - 1.0) <= 0.01) {
+        scrollView.contentInset = UIEdgeInsetsZero;
+        scrollView.contentOffset = CGPointZero;
+        if (!CGRectIsEmpty(self.chromeAvailRect) && self.item)
+            [self applyChromeFitAvailRect:self.chromeAvailRect];
+    }
 }
 
 - (void)singleTapped { if (self.onTap) self.onTap(); }
@@ -2087,9 +2097,9 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
 }
 - (BOOL)playerIsFull { return [self playerIsFullForItem:self.currentItem]; }
 - (CGFloat)playerBarHeightForItem:(NSDictionary *)item {
-    return [self playerIsFullForItem:item] ? 88 : 48;
+    return [self playerIsFullForItem:item] ? 76 : 48;
 }
-- (CGFloat)playerBarHeight { return [self playerIsFull] ? 88 : 48; }
+- (CGFloat)playerBarHeight { return [self playerIsFull] ? 76 : 48; }
 - (BOOL)playerBarVisible {
     return [self.currentItem[@"kind"] isEqualToString:@"video"] &&
            !self.chromeHidden;
@@ -2109,7 +2119,11 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     self.curTimeLabel = [[UILabel alloc] init];
     self.remTimeLabel = [[UILabel alloc] init];
     for (UILabel *l in @[self.curTimeLabel, self.remTimeLabel]) {
-        l.font = [UIFont monospacedDigitSystemFontOfSize:12 weight:UIFontWeightMedium];
+        // Digit height matches the 18pt side icons (v2.22):
+        // 25pt font -> ~18pt digit height.
+        l.font = [UIFont monospacedDigitSystemFontOfSize:25 weight:UIFontWeightMedium];
+        l.adjustsFontSizeToFitWidth = YES;
+        l.minimumScaleFactor = 0.55;
         l.textColor = [UIColor labelColor];
     }
     self.remTimeLabel.textAlignment = NSTextAlignmentRight;
@@ -2211,7 +2225,7 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     CGFloat sx = full ? 16 : x + 4;
     CGFloat sw = full ? W - 32 : (W - 6 - 44 * (CGFloat)right.count) - sx - 4;
     if (thumb) {
-        self.thumbStrip.frame = CGRectMake(sx, full ? 4 : 8, sw, full ? 34 : barH - 16);
+        self.thumbStrip.frame = CGRectMake(sx, full ? 3 : 8, sw, full ? 28 : barH - 16);
         [self layoutThumbFrames];
     } else {
         self.progressSlider.frame = CGRectMake(sx, sliderY, sw, 32);
@@ -2246,12 +2260,9 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     double cur = player ? CMTimeGetSeconds(player.currentTime) : 0;
     if (!isfinite(cur)) cur = 0;
     if (self.scrubbing) cur = self.scrubTime;
-    // Elapsed / total (v2.21); while scrubbing the elapsed
-    // side shows frame-level time (m:ss.mmm).
-    NSString *curText = self.scrubbing
-        ? [NSString stringWithFormat:@"%@.%03ld", [self timeText:cur],
-           (long)llround((cur - floor(cur)) * 1000) % 1000]
-        : [self timeText:cur];
+    // Elapsed / total, precise to the second even while
+    // scrubbing (v2.22: no milliseconds).
+    NSString *curText = [self timeText:cur];
     self.curTimeLabel.text = [NSString stringWithFormat:@"%@ / %@",
                               curText, [self timeText:dur]];
     CGFloat frac = dur > 0 ? MIN(1, MAX(0, cur / dur)) : 0;
