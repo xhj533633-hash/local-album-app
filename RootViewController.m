@@ -181,7 +181,11 @@ static os_log_t LASwitchLog(void){static os_log_t l;static dispatch_once_t o;dis
     CGFloat badgeH = MIN(18, MAX(12, r.size.height - 12));
     self.durationBadge.frame = CGRectMake(r.origin.x + 6, r.origin.y + 6,
                                           badgeW, badgeH);
-    CGFloat iconX = self.badgeKind == 1 ? 2 : pad - 2;
+    // v2.52: triangle-only badge is a circle.
+    self.durationBadge.layer.cornerRadius =
+        (self.badgeKind == 1 && textT <= 0.01) ? badgeH / 2 : 6;
+    CGFloat iconX = (self.badgeKind == 1 && textT <= 0.01)
+        ? (badgeW - iconW) / 2 : (self.badgeKind == 1 ? 2 : pad - 2);
     self.durationIcon.frame = CGRectMake(iconX, 0, iconW, badgeH);
     self.durationText.frame = CGRectMake(iconX + iconW, 0,
         MAX(0, badgeW - iconX - iconW - 4), badgeH);
@@ -1080,6 +1084,15 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 @property (nonatomic, strong) UILabel *emptyLabel;
 @property (nonatomic, weak, nullable) LAGridFooterView *countFooter;
 @property (nonatomic, strong) UIButton *moreButton;
+@property (nonatomic, strong) UIVisualEffectView *scrollTopGlass;
+@property (nonatomic, strong) UIVisualEffectView *scrollBottomGlass;
+@property (nonatomic, strong) UIButton *scrollTopButton;
+@property (nonatomic, strong) UIButton *scrollBottomButton;
+@property (nonatomic, assign) CGFloat scrollTrackY;
+@property (nonatomic, assign) CGFloat scrollTrackStartY;
+@property (nonatomic, assign) NSTimeInterval scrollTrackStartTime;
+@property (nonatomic, assign) NSInteger scrollTrackDirection;
+@property (nonatomic, strong, nullable) NSTimer *scrollArrowTimer;
 @property (nonatomic, strong) UIButton *importButton;
 @property (nonatomic, copy, nullable) NSString *moreMenuSignature;
 @property (nonatomic, strong, nullable) UIViewPropertyAnimator *sidebarAnimator;
@@ -1338,6 +1351,10 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     self.searchBar.frame = self.searchBarGlass.bounds;
     self.importButton.frame = self.importGlass.frame;
     self.moreButton.frame = self.moreGlass.frame;
+    self.scrollTopGlass.frame = CGRectMake(b.size.width - 64, topY, 48, 48);
+    self.scrollTopButton.frame = self.scrollTopGlass.frame;
+    self.scrollBottomGlass.frame = CGRectMake(b.size.width - 64, bottomY + 8, 48, 48);
+    self.scrollBottomButton.frame = self.scrollBottomGlass.frame;
 
     // Floating glass sidebar panel: margins on every side, grid
     // visible (lightly dimmed) around it.
@@ -2369,6 +2386,55 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 - (void)scrollViewWillBeginDragging:(UIScrollView *)scrollView {
     if (scrollView == self.collection) self.pendingScrollBottom = NO;
 }
+- (void)hideScrollArrows {
+    self.scrollTopGlass.hidden = YES; self.scrollTopButton.hidden = YES;
+    self.scrollBottomGlass.hidden = YES; self.scrollBottomButton.hidden = YES;
+}
+- (void)scrollViewDidScroll:(UIScrollView *)scrollView {
+    if (scrollView != self.collection) return;
+    CGFloat y = scrollView.contentOffset.y;
+    CGFloat dy = y - self.scrollTrackY;
+    self.scrollTrackY = y;
+    if (fabs(dy) < 0.5) return;
+    NSInteger dir = dy > 0 ? 1 : -1; // 1 toward bottom, -1 toward top
+    NSTimeInterval now = [NSDate date].timeIntervalSince1970;
+    if (dir != self.scrollTrackDirection) {
+        self.scrollTrackDirection = dir;
+        self.scrollTrackStartY = y;
+        self.scrollTrackStartTime = now;
+        return;
+    }
+    // Sustained same-direction scroll: >500pt over >0.6s.
+    if (fabs(y - self.scrollTrackStartY) > 500 &&
+        now - self.scrollTrackStartTime > 0.6) {
+        CGFloat maxY = scrollView.contentSize.height -
+            scrollView.bounds.size.height + scrollView.contentInset.bottom;
+        BOOL showTop = dir < 0 && y > -scrollView.contentInset.top + 200;
+        BOOL showBottom = dir > 0 && y < maxY - 200 && !self.selecting;
+        self.scrollTopGlass.hidden = !showTop;
+        self.scrollTopButton.hidden = !showTop;
+        self.scrollBottomGlass.hidden = !showBottom;
+        self.scrollBottomButton.hidden = !showBottom;
+        [self.scrollArrowTimer invalidate];
+        self.scrollArrowTimer = [NSTimer
+            scheduledTimerWithTimeInterval:2.5 target:self
+            selector:@selector(hideScrollArrows) userInfo:nil repeats:NO];
+    }
+}
+- (void)scrollToTopTapped {
+    [self hideScrollArrows];
+    [self.collection setContentOffset:
+        CGPointMake(0, -self.collection.contentInset.top) animated:YES];
+}
+- (void)scrollToBottomTapped {
+    [self hideScrollArrows];
+    [self.collection layoutIfNeeded];
+    CGFloat maxY = MAX(-self.collection.contentInset.top,
+        self.collection.contentSize.height -
+        self.collection.bounds.size.height +
+        self.collection.contentInset.bottom);
+    [self.collection setContentOffset:CGPointMake(0, maxY) animated:YES];
+}
 - (void)scrollGridToBottom {
     [self.collection layoutIfNeeded];
     CGFloat maxY = MAX(-self.collection.contentInset.top,
@@ -2562,6 +2628,10 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     [self refreshBottomBar];
     if (self.pendingScrollBottom && self.items.count) {
         [self scrollGridToBottom]; // pending cleared on settle/drag
+    } else if (self.pendingRestoreOffset) {
+        CGFloat y = self.pendingRestoreOffset.doubleValue;
+        self.pendingRestoreOffset = nil;
+        [self restoreGridOffsetY:y];
     } else if (keepOffset) {
         [self restoreGridOffsetY:keepY];
     }
@@ -2598,6 +2668,28 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     more.frame = CGRectMake(16, 0, 48, 48);
     [self.view addSubview:more];
     self.moreButton = more;
+    // v2.52: sustained-scroll jump arrows (glass circles matching
+    // the bottom-left ... circle; bottom one mirrors it).
+    self.scrollTopGlass = LAGlassView(24, YES);
+    self.scrollBottomGlass = LAGlassView(24, YES);
+    self.scrollTopGlass.hidden = YES;
+    self.scrollBottomGlass.hidden = YES;
+    [self.view addSubview:self.scrollTopGlass];
+    [self.view addSubview:self.scrollBottomGlass];
+    self.scrollTopButton = LAIconButtonSized(@"chevron.up",
+        [UIColor labelColor], 20);
+    self.scrollBottomButton = LAIconButtonSized(@"chevron.down",
+        [UIColor labelColor], 20);
+    LAIconButtonSetLabel(self.scrollTopButton, @"到顶部");
+    LAIconButtonSetLabel(self.scrollBottomButton, @"到底部");
+    self.scrollTopButton.hidden = YES;
+    self.scrollBottomButton.hidden = YES;
+    [self.scrollTopButton addTarget:self action:@selector(scrollToTopTapped)
+        forControlEvents:UIControlEventTouchUpInside];
+    [self.scrollBottomButton addTarget:self action:@selector(scrollToBottomTapped)
+        forControlEvents:UIControlEventTouchUpInside];
+    [self.view addSubview:self.scrollTopButton];
+    [self.view addSubview:self.scrollBottomButton];
     [self refreshMoreMenu];
 
     // v2.4: bottom-right search circle removed at user request.
@@ -2638,13 +2730,16 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     CGFloat bw = self.selectBar.bounds.size.width;
     [self.selectBar viewWithTag:31].frame = CGRectMake(0, 0, 50, 50);
     UIView *mid = [self.selectBar viewWithTag:30];
-    CGFloat midW = 110;
+    CGFloat midW = 165;
     mid.frame = CGRectMake((bw - midW) / 2, 0, midW, 50);
     [self.selectBar viewWithTag:32].frame = CGRectMake(bw - 50, 0, 50, 50);
     [[self.selectBar viewWithTag:21] setFrame:CGRectMake(1, 1, 48, 48)];
-    [[self.selectBar viewWithTag:22] setFrame:CGRectMake(3.5, 1, 48, 48)];
-    [[self.selectBar viewWithTag:24] setFrame:CGRectMake(58.5, 1, 48, 48)];
-    [[self.selectBar viewWithTag:23] setFrame:CGRectMake(1, 1, 48, 48)];
+    // Tags: 21 share (left), 22 move + 23 cancel (capsule),
+    // 24 delete (right). v2.51 laid 24 in the capsule and 23 in
+    // the right circle -- wrong icons / blank right circle.
+    [[self.selectBar viewWithTag:22] setFrame:CGRectMake(17.25, 1, 48, 48)];
+    [[self.selectBar viewWithTag:23] setFrame:CGRectMake(99.75, 1, 48, 48)];
+    [[self.selectBar viewWithTag:24] setFrame:CGRectMake(1, 1, 48, 48)];
 }
 
 - (void)refreshBottomBar {
@@ -2693,7 +2788,9 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     }
     UIButton *share = [self.selectBar viewWithTag:21];
     UIButton *move = [self.selectBar viewWithTag:22];
-    UIButton *del = [self.selectBar viewWithTag:23];
+    UIButton *del = [self.selectBar viewWithTag:24];
+    UIButton *cancel = [self.selectBar viewWithTag:23];
+    cancel.alpha = 1;
     BOOL systemLib = [self scopeSystem];
     [move setImage:LASymbolImage(trash ? @"arrow.uturn.backward" : @"folder", 19)
           forState:UIControlStateNormal];
@@ -2944,6 +3041,21 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         settings.badgeFavorite = !settings.badgeFavorite;
         viewChange = YES;
     }
+    // v2.52: square-view toggle keeps the same photos at the
+    // same screen position (anchor topmost visible item).
+    NSIndexPath *squareAnchor = nil;
+    CGFloat squareAnchorScreenY = 0;
+    if ([key isEqualToString:@"squareView"]) {
+        NSArray *vis = [[self.collection indexPathsForVisibleItems]
+            sortedArrayUsingSelector:@selector(compare:)];
+        if (vis.count) {
+            squareAnchor = vis.firstObject;
+            UICollectionViewLayoutAttributes *at = [self.collection
+                layoutAttributesForItemAtIndexPath:squareAnchor];
+            squareAnchorScreenY = at.frame.origin.y -
+                self.collection.contentOffset.y;
+        }
+    }
     if (viewChange) {
         LAHapticSelection();
         BOOL sortChange = [key hasPrefix:@"sort:"];
@@ -2955,6 +3067,13 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
             // Every album starts at the bottom regardless of
             // sort direction (user rule, v2.31).
             [self scrollGridToBottom];
+        }
+        if (squareAnchor && squareAnchor.item < (NSInteger)self.items.count) {
+            [self.collection layoutIfNeeded];
+            UICollectionViewLayoutAttributes *at = [self.collection
+                layoutAttributesForItemAtIndexPath:squareAnchor];
+            if (at) [self restoreGridOffsetY:
+                at.frame.origin.y - squareAnchorScreenY];
         }
         [self refreshMoreMenu];
         return;
@@ -3330,6 +3449,10 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     [self presentViewController:nav animated:YES completion:nil];
 }
 - (void)deleteTapped {
+    // v2.52: deleting must not jump to the top. Pin the current
+    // offset across the PhotoKit/store change reloads.
+    self.pendingScrollBottom = NO;
+    self.pendingRestoreOffset = @(self.collection.contentOffset.y);
     if ([self scopeSystem]) {
         // PhotoKit shows the system delete confirmation itself;
         // no local confirm stacked on top.

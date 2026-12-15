@@ -3031,7 +3031,7 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     [[NSNotificationCenter defaultCenter] removeObserver:self
         name:AVPlayerItemDidPlayToEndTimeNotification object:nil];
     [[NSNotificationCenter defaultCenter] addObserver:self
-        selector:@selector(playerEnded)
+        selector:@selector(playerEnded:)
         name:AVPlayerItemDidPlayToEndTimeNotification
         object:player.currentItem];
     player.muted = self.viewerMuted;
@@ -3069,6 +3069,7 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
 }
 - (void)playerEnded:(NSNotification *)note {
     AVPlayer *player = [self currentCell].player;
+    if (!player) return;
     if (note.object && note.object != player.currentItem) return;
     if ([LAAppSettings sharedSettings].playerLoop) {
         [player seekToTime:kCMTimeZero];
@@ -3474,6 +3475,8 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
 }
 
 - (void)pauseAllCells {
+    [[NSNotificationCenter defaultCenter] removeObserver:self
+        name:AVPlayerItemDidPlayToEndTimeNotification object:nil];
     [self.playerLink invalidate]; self.playerLink = nil;
     if (self.timeObserver && self.observedPlayer)
         [self.observedPlayer removeTimeObserver:self.timeObserver];
