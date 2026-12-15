@@ -186,6 +186,8 @@ NSString * const LAAppSettingsDidChangeNotification = @"LAAppSettingsDidChange";
 - (void)setShowImageTopInfo:(BOOL)v { [self setBool:v forKey:@"la_image_top_info"]; }
 - (BOOL)showVideoTopInfo { return [self boolForKey:@"la_video_top_info" default:YES]; }
 - (void)setShowVideoTopInfo:(BOOL)v { [self setBool:v forKey:@"la_video_top_info"]; }
+- (BOOL)showImmersiveBottomInfo { return [self boolForKey:@"la_immersive_bottom_info" default:YES]; }
+- (void)setShowImmersiveBottomInfo:(BOOL)v { [self setBool:v forKey:@"la_immersive_bottom_info"]; }
 - (NSInteger)playerControlStyle { return [self intForKey:@"la_player_style" default:0]; }
 - (void)setPlayerControlStyle:(NSInteger)v { [self setInt:MAX(0,MIN(2,v)) forKey:@"la_player_style"]; }
 - (BOOL)playerSwapControls { return [self boolForKey:@"la_player_swap" default:NO]; }

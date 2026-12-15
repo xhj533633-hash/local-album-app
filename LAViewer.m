@@ -9,33 +9,33 @@
 #import <CoreLocation/CoreLocation.h>
 #import <objc/runtime.h>
 
-// Media fit rules (v2.20, user-specified):
-// - landscape media: centred on screen (never bottom-anchored)
-// - portrait video at least as tall as 9:16: snapped to the
-//   screen top, full width growing downward
-// - other portrait media: bottom-anchored 11pt above the
-//   chrome stack, full width growing upward
+// Media fit rules (v2.21, user-specified):
+// - shorter than 9:16 (ratio < 16/9, landscape or portrait):
+//   centred on screen at full width
+// - video at least as tall as 9:16: snapped to the screen
+//   top, full width growing downward, in BOTH chrome and
+//   immersive states (never re-centres when chrome hides)
 // - super-long media shrink proportionally to show in full
-// Immersive (avail == bounds) always centres.
 static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
                              BOOL isVideo) {
     if (CGRectIsEmpty(avail)) avail = b;
     BOOL immersive = avail.size.height >= b.size.height - 1;
+    double ratio = mh / mw;
     CGFloat fitW = b.size.width;
-    CGFloat fitH = fitW * (CGFloat)(mh / mw);
+    CGFloat fitH = fitW * (CGFloat)ratio;
     CGFloat spanH = immersive ? b.size.height : CGRectGetMaxY(avail);
-    if (fitH > spanH) {
+    if (ratio >= 16.0 / 9.0 && fitH > spanH) {
         CGFloat k = spanH / fitH;
         fitW *= k; fitH = spanH;
     }
     CGFloat x = (b.size.width - fitW) / 2;
     CGFloat y;
-    if (immersive || mw > mh)
-        y = (b.size.height - fitH) / 2;          // centred
-    else if (isVideo && mh / mw >= 16.0 / 9.0)
+    if (isVideo && ratio >= 16.0 / 9.0)
         y = 0;                                    // top snap
+    else if (ratio >= 16.0 / 9.0 && !immersive)
+        y = CGRectGetMaxY(avail) - fitH;          // super-long photo
     else
-        y = CGRectGetMaxY(avail) - fitH;          // bottom anchor
+        y = (b.size.height - fitH) / 2;          // centred
     return CGRectMake(x, y, fitW, fitH);
 }
 
@@ -212,24 +212,21 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     }
 }
 - (void)scrollViewDidZoom:(UIScrollView *)scrollView {
-    CGFloat w = MAX(scrollView.bounds.size.width, scrollView.contentSize.width);
-    CGFloat h = MAX(scrollView.bounds.size.height, scrollView.contentSize.height);
-    // While the zoomed media is still smaller than the screen,
-    // keep it centred horizontally and bottom-anchored, so
-    // pinching a super-long video grows it upward/outward until
-    // it fills the screen with no side blanks (v2.19). Once it
-    // exceeds the screen, standard content centring takes over.
-    UIView *zoomView = self.liveView ?: self.imageView;
-    CGFloat cx = w / 2;
-    CGFloat cy = h / 2;
-    if (zoomView.frame.size.height <= scrollView.bounds.size.height &&
-        self.mediaBottomY > 0)
-        cy = self.mediaBottomY - zoomView.frame.size.height / 2;
-    self.imageView.center = CGPointMake(cx, cy);
+    // Zoom position is free (v2.21): no centre/top/bottom
+    // snapping while pinching or panning; the media stays
+    // wherever the gesture leaves it. Only returning to 1x
+    // restores the rule layout (scrollViewDidEndZooming).
     if (self.liveView) self.liveView.center = self.imageView.center;
     // Below fit there is nothing to pan: hand horizontal drags
     // back to paging so a shrunk page still swipes to the next.
     scrollView.panGestureRecognizer.enabled = scrollView.zoomScale > 0.99;
+}
+- (void)scrollViewDidEndZooming:(UIScrollView *)scrollView
+                       withView:(UIView *)view atScale:(CGFloat)scale {
+    (void)view;
+    if (fabs(scale - 1.0) <= 0.01 &&
+        !CGRectIsEmpty(self.chromeAvailRect) && self.item)
+        [self applyChromeFitAvailRect:self.chromeAvailRect];
 }
 
 - (void)singleTapped { if (self.onTap) self.onTap(); }
@@ -734,6 +731,9 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
 @property (nonatomic, strong) UIButton *infoButton;
 @property (nonatomic, strong) UILabel *titleLabel;
 @property (nonatomic, strong) UILabel *subtitleLabel;
+@property (nonatomic, strong) UIVisualEffectView *immersiveInfo;
+@property (nonatomic, strong) UILabel *immersiveNameLabel;
+@property (nonatomic, strong) UILabel *immersiveSizeLabel;
 @property (nonatomic, assign) NSInteger filmCount;
 - (void)refreshChromeLight;
 - (void)refreshChromeHeavy;
@@ -908,11 +908,13 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     // waits for the flyer to land (v2.8 delay fix).
     self.collection.alpha = hidden ? 0 : 1;
     for (UIView *v in [self chromeViews]) v.alpha = self.chromeHidden ? 0 : 1;
+    self.immersiveInfo.alpha = hidden ? 0 : [self immersiveInfoAlpha];
     self.albumBar.alpha = (!hidden && !self.chromeHidden && self.albumBarVisible) ? 1 : 0;
 }
 - (void)fadeChromeForDismiss:(void (^)(void))completion {
     LAAnimateSpring(0.2, 0.92, 0, ^{
         for (UIView *v in [self chromeViews]) v.alpha = 0;
+        self.immersiveInfo.alpha = 0;
         self.albumBar.alpha = 0;
     }, ^(BOOL done) { if (completion) completion(); });
 }
@@ -1263,6 +1265,11 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
                                  animated:NO];
     }
     self.topBar.frame = CGRectMake(16, safe.top + 6, b.size.width - 32, 56);
+    CGFloat infoW = MIN(320, b.size.width - 48);
+    self.immersiveInfo.frame = CGRectMake((b.size.width - infoW) / 2,
+        b.size.height - safe.bottom - 60, infoW, 44);
+    self.immersiveNameLabel.frame = CGRectMake(16, 4, infoW - 32, 20);
+    self.immersiveSizeLabel.frame = CGRectMake(16, 24, infoW - 32, 16);
     self.videoBadge.frame = CGRectMake(16, safe.top + 74, 84, 32);
     self.liveBadgeButton.frame = self.videoBadge.bounds;
     self.albumBadge.frame = CGRectMake(b.size.width - 16 - 104, safe.top + 74, 104, 32);
@@ -1281,9 +1288,7 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     CGFloat filmH = showFilm ? filmSide + 12 : 0; // off: space reclaimed
     self.filmStrip.hidden = !showFilm;
     CGFloat playerExtra = [self playerBarVisible]
-        ? [self playerBarHeight] + 16 +
-          (([LAAppSettings sharedSettings].playerAlwaysShowTime || self.scrubbing) ? 20 : 0)
-        : 0;
+        ? [self playerBarHeight] + 16 : 0;
     self.filmStrip.frame = CGRectMake(0, bottomY - playerExtra - filmH - 8, b.size.width, filmH);
     CGFloat filmInset = MAX(0, (b.size.width - filmSide) / 2);
     self.filmStrip.contentInset = UIEdgeInsetsMake(0, filmInset, 0, filmInset);
@@ -1312,6 +1317,7 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     _chromeHidden = [LAAppSettings sharedSettings].defaultImmersive;
     self.view.backgroundColor = [self backdropColor];
     for (UIView *v in [self chromeViews]) v.alpha = _chromeHidden ? 0 : 1;
+    self.immersiveInfo.alpha = [self immersiveInfoAlpha];
     self.albumBadge.hidden = ![LAAppSettings sharedSettings].showAlbumBadge;
     [self setNeedsStatusBarAppearanceUpdate];
     self.dismissStartRect = CGRectZero;
@@ -1383,6 +1389,28 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     self.subtitleLabel.textAlignment = NSTextAlignmentCenter;
     self.subtitleLabel.lineBreakMode = NSLineBreakByTruncatingTail;
     [self.topBar addSubview:self.subtitleLabel];
+    // Immersive bottom info (v2.21): filename + size in a glass
+    // capsule at the bottom while chrome is hidden.
+    self.immersiveInfo = LAGlassView(22, NO);
+    self.immersiveInfo.alpha = 0;
+    self.immersiveInfo.userInteractionEnabled = NO;
+    self.immersiveNameLabel = [[UILabel alloc] init];
+    self.immersiveNameLabel.font =
+        [UIFont systemFontOfSize:15 weight:UIFontWeightSemibold];
+    self.immersiveNameLabel.textColor = [UIColor labelColor];
+    self.immersiveNameLabel.textAlignment = NSTextAlignmentCenter;
+    self.immersiveNameLabel.lineBreakMode = NSLineBreakByTruncatingMiddle;
+    [self.immersiveInfo.contentView addSubview:self.immersiveNameLabel];
+    self.immersiveSizeLabel = [[UILabel alloc] init];
+    self.immersiveSizeLabel.font = [UIFont systemFontOfSize:12];
+    self.immersiveSizeLabel.textColor = [UIColor secondaryLabelColor];
+    self.immersiveSizeLabel.textAlignment = NSTextAlignmentCenter;
+    [self.immersiveInfo.contentView addSubview:self.immersiveSizeLabel];
+    [self.view addSubview:self.immersiveInfo];
+}
+- (CGFloat)immersiveInfoAlpha {
+    return (self.chromeHidden &&
+            [LAAppSettings sharedSettings].showImmersiveBottomInfo) ? 1 : 0;
 }
 
 - (void)buildBadges {
@@ -1543,6 +1571,10 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     self.titleLabel.text = item[@"originalName"] ?: item[@"fileName"];
     self.subtitleLabel.text =
         LAFormatBytes([item[@"fileSize"] longLongValue]);
+    self.immersiveNameLabel.text = self.titleLabel.text;
+    self.immersiveSizeLabel.text = self.subtitleLabel.text;
+    if (!self.chromeAnimating)
+        self.immersiveInfo.alpha = [self immersiveInfoAlpha];
     [self layoutBarButtons];
     // Reverse-geocode EXIF GPS once, cache placeName on the record.
     if (!place.length && item[@"latitude"] && item[@"longitude"] &&
@@ -1653,6 +1685,7 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
             v.transform = hidden ? CGAffineTransformMakeTranslation(0, 6)
                                  : CGAffineTransformIdentity;
         }
+        self.immersiveInfo.alpha = [self immersiveInfoAlpha];
         self.bottomBar.alpha = hidden ? 0 : 1;
         self.filmStrip.alpha = hidden ? 0 : 1;
         self.playerWrap.alpha = hidden ? 0 : 1;
@@ -2078,11 +2111,16 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     for (UILabel *l in @[self.curTimeLabel, self.remTimeLabel]) {
         l.font = [UIFont monospacedDigitSystemFontOfSize:12 weight:UIFontWeightMedium];
         l.textColor = [UIColor labelColor];
-        [self.playerWrap addSubview:l];
     }
     self.remTimeLabel.textAlignment = NSTextAlignmentRight;
     self.playerBar = LAGlassView(24, NO);
     [self.playerWrap addSubview:self.playerBar];
+    // Elapsed / total time lives inside the bar, in the blank
+    // right of the fast-forward button (v2.21); no time row
+    // above the bar any more.
+    self.curTimeLabel.textAlignment = NSTextAlignmentCenter;
+    [self.playerBar.contentView addSubview:self.curTimeLabel];
+    [self.playerBar.contentView addSubview:self.remTimeLabel];
     self.playBtn = [self playerButton:@"play.fill" action:@selector(playerPlayTapped) label:@"播放或暂停"];
     self.backBtn = [self playerButton:@"gobackward" action:@selector(playerBackTapped) label:@"快退"];
     self.fwdBtn = [self playerButton:@"goforward" action:@selector(playerFwdTapped) label:@"快进"];
@@ -2131,14 +2169,9 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     CGFloat safeBottom = self.view.safeAreaInsets.bottom;
     CGFloat bottomY = b.size.height - safeBottom - 50; // bottomBar top
     CGFloat barH = [self playerBarHeight];
-    BOOL showTime = [LAAppSettings sharedSettings].playerAlwaysShowTime || self.scrubbing;
-    CGFloat timeH = showTime ? 20 : 0;
-    self.playerWrap.frame = CGRectMake(16, bottomY - 8 - timeH - barH,
-                                       b.size.width - 32, timeH + barH);
-    self.curTimeLabel.hidden = self.remTimeLabel.hidden = !showTime;
-    self.curTimeLabel.frame = CGRectMake(2, 0, 90, 18);
-    self.remTimeLabel.frame = CGRectMake(b.size.width - 32 - 92, 0, 90, 18);
-    self.playerBar.frame = CGRectMake(0, timeH, b.size.width - 32, barH);
+    self.playerWrap.frame = CGRectMake(16, bottomY - 8 - barH,
+                                       b.size.width - 32, barH);
+    self.playerBar.frame = CGRectMake(0, 0, b.size.width - 32, barH);
     BOOL full = [self playerIsFull];
     BOOL swap = [LAAppSettings sharedSettings].playerSwapControls;
     BOOL thumb = [LAAppSettings sharedSettings].playerThumbSlider;
@@ -2164,6 +2197,17 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     for (UIButton *btn in left) { btn.frame = CGRectMake(x, btnY, 44, 44); x += 44; }
     CGFloat rx = W - 6 - 44 * (CGFloat)right.count;
     for (UIButton *btn in right) { btn.frame = CGRectMake(rx, btnY, 44, 44); rx += 44; }
+    // Time text in the blank between the button groups (full
+    // layout only; compact has the slider there instead).
+    BOOL showTime = full &&
+        ([LAAppSettings sharedSettings].playerAlwaysShowTime || self.scrubbing);
+    self.curTimeLabel.hidden = !showTime;
+    self.remTimeLabel.hidden = YES;
+    if (showTime) {
+        CGFloat blankX = x + 2;
+        CGFloat blankW = MAX(0, (W - 6 - 44 * (CGFloat)right.count) - blankX - 2);
+        self.curTimeLabel.frame = CGRectMake(blankX, btnY, blankW, 44);
+    }
     CGFloat sx = full ? 16 : x + 4;
     CGFloat sw = full ? W - 32 : (W - 6 - 44 * (CGFloat)right.count) - sx - 4;
     if (thumb) {
@@ -2193,7 +2237,7 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     NSInteger t = (NSInteger)llround(s);
     if (t >= 3600) return [NSString stringWithFormat:@"%ld:%02ld:%02ld",
         (long)(t/3600), (long)((t/60)%60), (long)(t%60)];
-    return [NSString stringWithFormat:@"%02ld:%02ld", (long)(t/60), (long)(t%60)];
+    return [NSString stringWithFormat:@"%ld:%02ld", (long)(t/60), (long)(t%60)];
 }
 - (void)updatePlayerTimeUI {
     AVPlayer *player = [self currentCell].player;
@@ -2202,12 +2246,14 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     double cur = player ? CMTimeGetSeconds(player.currentTime) : 0;
     if (!isfinite(cur)) cur = 0;
     if (self.scrubbing) cur = self.scrubTime;
-    // While scrubbing, show frame-level time (mm:ss.mmm).
-    self.curTimeLabel.text = self.scrubbing
+    // Elapsed / total (v2.21); while scrubbing the elapsed
+    // side shows frame-level time (m:ss.mmm).
+    NSString *curText = self.scrubbing
         ? [NSString stringWithFormat:@"%@.%03ld", [self timeText:cur],
            (long)llround((cur - floor(cur)) * 1000) % 1000]
         : [self timeText:cur];
-    self.remTimeLabel.text = [NSString stringWithFormat:@"-%@", [self timeText:MAX(0, dur - cur)]];
+    self.curTimeLabel.text = [NSString stringWithFormat:@"%@ / %@",
+                              curText, [self timeText:dur]];
     CGFloat frac = dur > 0 ? MIN(1, MAX(0, cur / dur)) : 0;
     if (!self.scrubbing) self.progressSlider.value = frac;
     CGFloat w = self.thumbStrip.bounds.size.width;
@@ -2356,31 +2402,56 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
                 weakSelf.scrubSeekInFlight = NO;
                 double pending = weakSelf.scrubSeekPending;
                 weakSelf.scrubSeekPending = -1;
-                if (pending >= 0 && fabs(pending - t) > 0.0005)
+                if (weakSelf.scrubbing && pending >= 0 &&
+                    fabs(pending - t) > 0.0005)
                     [weakSelf issueScrubSeek:pending];
             });
         }];
 }
 - (void)scrubEnd {
     AVPlayer *p = [self currentCell].player;
-    // Land exactly on the quantised frame, then resume if the
-    // video was playing when the drag began.
-    if (p) {
-        self.scrubSeekPending = -1;
-        [p.currentItem cancelPendingSeeks];
-        self.scrubSeekInFlight = NO;
-        [p seekToTime:CMTimeMakeWithSeconds(self.scrubTime, NSEC_PER_SEC)
-            toleranceBefore:kCMTimeZero toleranceAfter:kCMTimeZero];
-        if (self.scrubWasPlaying)
-            [p playImmediatelyAtRate:
-                [LAAppSettings sharedSettings].playerRate];
-    }
+    BOOL wasPlaying = self.scrubWasPlaying;
+    // Clear scrubbing FIRST (v2.21 bug: progress dot stuck
+    // after scrubbing). The old code resumed playback while
+    // the zero-tolerance seek was still pending and left
+    // scrubbing set until after; a late ValueChanged could
+    // re-enter scrubBegin, and updatePlayerTimeUI kept
+    // suppressing slider updates while scrubbing. Now: clear
+    // state, land on the frame, resume in the seek
+    // completion, and make sure the display link is alive.
     self.scrubbing = NO;
     self.scrubWasPlaying = NO;
+    self.scrubSeekPending = -1;
+    self.scrubSeekInFlight = NO;
+    if (p) {
+        [p.currentItem cancelPendingSeeks];
+        __weak typeof(self) weakSelf = self;
+        [p seekToTime:CMTimeMakeWithSeconds(self.scrubTime, NSEC_PER_SEC)
+            toleranceBefore:kCMTimeZero toleranceAfter:kCMTimeZero
+            completionHandler:^(BOOL finished) {
+                (void)finished;
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    if (wasPlaying && !weakSelf.scrubbing)
+                        [p playImmediatelyAtRate:
+                            [LAAppSettings sharedSettings].playerRate];
+                    [weakSelf updatePlayerTimeUI];
+                });
+            }];
+    }
+    if (!self.playerLink && self.observedPlayer) {
+        self.playerLink = [CADisplayLink displayLinkWithTarget:self
+                                                      selector:@selector(playerTick)];
+        [self.playerLink addToRunLoop:[NSRunLoop mainRunLoop]
+                              forMode:NSRunLoopCommonModes];
+    }
     [self layoutPlayerBar];
     [self updatePlayerTimeUI];
 }
 - (void)sliderChanged:(UISlider *)s {
+    // Ignore a late ValueChanged delivered after touch-up:
+    // re-entering scrubBegin there re-paused playback and
+    // froze the progress dot (v2.21).
+    if (!s.tracking && !self.scrubbing) return;
     [self scrubBegin];
     [self scrubToFraction:s.value];
 }

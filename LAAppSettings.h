@@ -46,6 +46,7 @@ extern NSString * const LAAppSettingsDidChangeNotification;
 @property (nonatomic, assign) BOOL showAlbumBadge;      // default YES
 @property (nonatomic, assign) BOOL showImageTopInfo;    // default YES
 @property (nonatomic, assign) BOOL showVideoTopInfo;    // default YES
+@property (nonatomic, assign) BOOL showImmersiveBottomInfo; // default YES
 // 视频播放器 (v2.6)
 @property (nonatomic, assign) NSInteger playerControlStyle; // 0自动 1紧凑 2全部
 @property (nonatomic, assign) BOOL playerSwapControls;  // 交换控制位置
