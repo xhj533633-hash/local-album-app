@@ -1864,12 +1864,41 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
                        self.collection.contentInset.bottom);
     [self.collection setContentOffset:CGPointMake(0, maxY) animated:NO];
 }
+- (NSArray *)sortedItems:(NSArray *)items {
+    // v2.30: sort applies to ALL libraries. System/external
+    // items arrive date-ascending from their fetchers and used
+    // to ignore the menu sort entirely.
+    if (!items.count) return items;
+    NSComparator cmp;
+    if ([self.sortKey isEqualToString:@"dateDesc"]) {
+        cmp = ^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+            return [@([b[@"createdAt"] doubleValue])
+                compare:@([a[@"createdAt"] doubleValue])];
+        };
+    } else if ([self.sortKey isEqualToString:@"name"]) {
+        cmp = ^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+            return [(a[@"originalName"] ?: @"")
+                localizedStandardCompare:(b[@"originalName"] ?: @"")];
+        };
+    } else if ([self.sortKey isEqualToString:@"size"]) {
+        cmp = ^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+            return [@([b[@"fileSize"] longLongValue])
+                compare:@([a[@"fileSize"] longLongValue])];
+        };
+    } else { // dateAsc: oldest first, newest at bottom
+        cmp = ^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+            return [@([a[@"createdAt"] doubleValue])
+                compare:@([b[@"createdAt"] doubleValue])];
+        };
+    }
+    return [items sortedArrayUsingComparator:cmp];
+}
 - (void)reloadGrid {
     NSString *search = self.searchVisible ? self.searchBar.text : nil;
     if ([self scopeReadOnly]) {
         // v2.25: show cache instantly, refresh in background;
         // never fetch/scan on the main thread (switch stall).
-        self.items = [LALibraries cachedItemsForScope:self.scope];
+        self.items = [self sortedItems:[LALibraries cachedItemsForScope:self.scope]];
         NSUInteger token = ++self.gridLoadToken;
         NSDictionary *scopeCopy = [self.scope copy];
         __weak typeof(self) weakSelf = self;
@@ -1881,7 +1910,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
                 [fresh.firstObject[@"id"] isEqual:weakSelf.items.firstObject[@"id"]] &&
                 [fresh.lastObject[@"id"] isEqual:weakSelf.items.lastObject[@"id"]])
                 return; // unchanged
-            weakSelf.items = fresh;
+            weakSelf.items = [weakSelf sortedItems:fresh];
             [weakSelf applyGridSpacing];
             [weakSelf syncLayoutAspects];
             [weakSelf.collection reloadData];
@@ -1905,9 +1934,10 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
             }
         }];
     } else {
-        self.items = [[LAStore sharedStore] itemsForScope:self.scope
-                                                    search:search
-                                                      sort:self.sortKey];
+        self.items = [self sortedItems:
+            [[LAStore sharedStore] itemsForScope:self.scope
+                                          search:search
+                                            sort:self.sortKey]];
     }
     if (search.length && [self scopeReadOnly]) {
         NSMutableArray *f = [NSMutableArray array];
@@ -3018,9 +3048,13 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 }
 - (void)saveLibrarySession {
     if (!self.librarySessions) return;
-    NSMutableDictionary *s = self.librarySessions[self.libraryMode];
-    if ([self scope:self.scope belongsToMode:self.libraryMode])
-        s[@"scope"] = [self.scope copy];
+    // Grid may still show another library's album (segment tap
+    // no longer switches the grid, v2.30): save under the
+    // scope's own mode, not the sidebar segment mode.
+    NSInteger mode = [self.scope[@"type"] isEqualToString:@"system"] ? 1
+        : [self.scope[@"type"] isEqualToString:@"external"] ? 2 : 0;
+    NSMutableDictionary *s = self.librarySessions[mode];
+    s[@"scope"] = [self.scope copy];
     s[@"offsetY"] = @(self.collection.contentOffset.y);
     s[@"selecting"] = @(self.selecting);
     s[@"selectedIDs"] = [self.selectedIDs copy] ?: [NSSet set];
@@ -3129,22 +3163,10 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     // the sidebar, from caches; data fills in asynchronously.
     os_log(LASwitchLog(), "segment to %ld first-frame done",
            (long)mode);
-    // Grid session restore (full collection reloadData + forced
-    // layoutIfNeeded + local O(n log n) sort) must NOT run on
-    // the switch turn or the next one: it stole frames from
-    // the pill animation (v2.29 audit). Defer past the pill
-    // spring; closeSidebar flushes it after its own animation.
-    self.pendingRestoreMode = mode;
-    __weak typeof(self) weakSelf = self;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
-                     (int64_t)(0.45 * NSEC_PER_SEC)),
-                   dispatch_get_main_queue(), ^{
-        if (weakSelf.pendingRestoreMode == mode &&
-            weakSelf.libraryMode == mode) {
-            weakSelf.pendingRestoreMode = -1;
-            [weakSelf restoreLibrarySession];
-        }
-    });
+    // v2.30 (benchmark behaviour): segment tap swaps ONLY the
+    // sidebar list. The grid behind keeps showing the current
+    // album; it switches when a row is tapped. No grid reload,
+    // sort or session restore on this turn -- zero data work.
 }
 - (void)showCachedSidebarSections {
     if (!self.sidebarCacheByMode) {
@@ -3333,19 +3355,6 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 - (void)closeSidebar {
     self.sidebarOpen = NO;
     [self setSidebarProgress:0 animated:YES];
-    if (self.pendingRestoreMode >= 0) {
-        NSInteger mode = self.pendingRestoreMode;
-        __weak typeof(self) weakSelf = self;
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
-                         (int64_t)(0.45 * NSEC_PER_SEC)),
-                       dispatch_get_main_queue(), ^{
-            if (weakSelf.pendingRestoreMode == mode &&
-                weakSelf.libraryMode == mode) {
-                weakSelf.pendingRestoreMode = -1;
-                [weakSelf restoreLibrarySession];
-            }
-        });
-    }
 }
 
 #pragma mark Sidebar pan

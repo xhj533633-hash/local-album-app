@@ -1828,6 +1828,57 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     self.titleLabel.text = item[@"originalName"] ?: item[@"fileName"];
     self.subtitleLabel.text =
         LAFormatBytes([item[@"fileSize"] longLongValue]);
+    // v2.30: system items carry no filename/size (per-asset
+    // resource query was the grid stall). Resolve the single
+    // opened asset lazily and write it back into items[] so
+    // top info + immersive bottom capsule both show it. The
+    // cell probe alone never reached currentItem.
+    if ([item[@"phAssetID"] length] &&
+        (![item[@"originalName"] length] ||
+         [item[@"fileSize"] longLongValue] <= 0) &&
+        ![item[@"infoProbed"] boolValue]) {
+        NSMutableDictionary *marked = [item mutableCopy];
+        marked[@"infoProbed"] = @YES;
+        if (self.index < (NSInteger)self.items.count)
+            self.items[self.index] = marked;
+        NSString *assetID = item[@"phAssetID"];
+        __weak typeof(self) weakSelf = self;
+        dispatch_async(dispatch_get_global_queue(
+            QOS_CLASS_USER_INITIATED, 0), ^{
+            PHAsset *asset = [PHAsset
+                fetchAssetsWithLocalIdentifiers:@[assetID]
+                                        options:nil].firstObject;
+            NSArray<PHAssetResource *> *res = asset
+                ? [PHAssetResource assetResourcesForAsset:asset] : nil;
+            PHAssetResource *primary = nil;
+            for (PHAssetResource *r in res) {
+                if (r.type == PHAssetResourceTypePhoto ||
+                    r.type == PHAssetResourceTypeVideo ||
+                    r.type == PHAssetResourceTypeFullSizePhoto ||
+                    r.type == PHAssetResourceTypeFullSizeVideo) {
+                    primary = r; break;
+                }
+            }
+            if (!primary) primary = res.firstObject;
+            if (!primary) return;
+            NSString *name = primary.originalFilename;
+            NSNumber *size = nil;
+            @try { size = [primary valueForKey:@"fileSize"]; }
+            @catch (__unused NSException *e) {}
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (!weakSelf ||
+                    ![weakSelf.currentItem[@"phAssetID"]
+                        isEqualToString:assetID]) return;
+                NSMutableDictionary *m =
+                    [weakSelf.currentItem mutableCopy];
+                if (name.length) m[@"originalName"] = name;
+                if (size) m[@"fileSize"] = size;
+                if (weakSelf.index < (NSInteger)weakSelf.items.count)
+                    weakSelf.items[weakSelf.index] = m;
+                [weakSelf refreshChromeLight];
+            });
+        });
+    }
     self.immersiveNameLabel.text = self.titleLabel.text;
     self.immersiveSizeLabel.text = self.subtitleLabel.text;
     if (!self.chromeAnimating)
