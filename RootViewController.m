@@ -920,6 +920,8 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 @property (nonatomic, assign) CGFloat pinchAppliedWidth;
 @property (nonatomic, strong, nullable) void (^deferredGridRefresh)(void);
 @property (nonatomic, assign) CGPoint pinchAnchorFraction;
+@property (nonatomic, assign) CGPoint pinchStartOffset;
+@property (nonatomic, assign) CGPoint pinchStartLoc;
 @property (nonatomic, weak, nullable) UICollectionViewCell *pressCell;
 @property (nonatomic, assign) CGPoint pressStartPoint;
 @property (nonatomic, assign) BOOL pressProgressActive;
@@ -1553,6 +1555,22 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         self.pinchActive = YES;
         self.pendingScrollBottom = NO;
         self.collection.scrollEnabled = NO;
+        // v2.41: the scroll indicator is a subview of the
+        // collection, so the pinch transform scales/moves it
+        // with the grid -- zooming in at the very bottom, the
+        // thumb (parked at the bottom edge) rides the transform
+        // up toward the middle of the screen. Hide both
+        // indicators for the whole gesture and restore them
+        // after the snap-back animation; pin the offset too so
+        // nothing can drift the anchor mid-pinch.
+        self.pinchStartOffset = self.collection.contentOffset;
+        // Anchor screen point fixed at gesture start: scaling
+        // about the live finger centre lets centre drift drag
+        // the anchor item around; about the start point the
+        // anchor stays exactly where it was, zoom in or out.
+        self.pinchStartLoc = loc;
+        self.collection.showsVerticalScrollIndicator = NO;
+        self.collection.showsHorizontalScrollIndicator = NO;
         self.pinchStartColumns = self.columns;
         self.pinchStartColW = [self columnWidthForColumns:self.columns];
         self.pinchAnchorPath = [self.collection indexPathForItemAtPoint:contentLoc];
@@ -1582,7 +1600,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         CGPoint c = CGPointMake(CGRectGetMidX(self.collection.bounds),
                                 CGRectGetMidY(self.collection.bounds));
         // loc is in frame coords; bounds centre differs by offset.
-        CGPoint finger = CGPointMake(loc.x, loc.y);
+        CGPoint finger = self.pinchStartLoc;
         CGPoint centre = CGPointMake(self.collection.frame.size.width / 2,
                                      self.collection.frame.size.height / 2);
         (void)c;
@@ -1590,6 +1608,13 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
             sc, 0, 0, sc,
             (1 - sc) * (finger.x - centre.x),
             (1 - sc) * (finger.y - centre.y));
+        // Offset must not move while the transform does the
+        // scaling; any layout pass that nudges it would shift
+        // the anchor (and the indicator) under the fingers.
+        if (!CGPointEqualToPoint(self.collection.contentOffset,
+                                 self.pinchStartOffset))
+            [self.collection setContentOffset:self.pinchStartOffset
+                                     animated:NO];
         self.pinchAppliedWidth = self.pinchStartColW * sc;
     } else if (pinch.state == UIGestureRecognizerStateEnded ||
                pinch.state == UIGestureRecognizerStateCancelled ||
@@ -1611,7 +1636,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         // the anchor restored under the fingers, transform easing
         // back to identity in the same animation.
         [self.collection.collectionViewLayout invalidateLayout];
-        [self restorePinchAnchorAtLocation:loc];
+        [self restorePinchAnchorAtLocation:self.pinchStartLoc];
         // v2.40: lay out ONCE under the still-applied transform,
         // then animate transform only. layoutIfNeeded inside the
         // animation rebuilt visible cells every frame -- trivial
@@ -1623,7 +1648,12 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
                     UIViewAnimationOptionAllowUserInteraction
             animations:^{
                 self.collection.transform = CGAffineTransformIdentity;
-            } completion:nil];
+            } completion:^(BOOL finished) {
+                // Indicators back only once the transform is
+                // gone, at the snapped layout's true position.
+                self.collection.showsVerticalScrollIndicator = YES;
+                self.collection.showsHorizontalScrollIndicator = YES;
+            }];
         self.pinchAnchorPath = nil;
         self.pinchAnchorID = nil;
         self.pinchAppliedWidth = 0;
