@@ -271,7 +271,14 @@ static os_log_t LASwitchLog(void){static os_log_t l;static dispatch_once_t o;dis
     if ([sig isEqualToString:self.layoutSignature] && self.attrs.count)
         return;
     self.layoutSignature = sig;
-    self.attrs = [NSMutableArray array];
+    // v2.34: reuse attribute objects when the item count is
+    // unchanged -- pinch on a multi-thousand-item system library
+    // allocated thousands of attrs per Changed event, so frames
+    // lagged the fingers and the grid floated. Local (few items)
+    // never showed it.
+    NSInteger itemCount = [self.collectionView numberOfItemsInSection:0];
+    BOOL reuseAttrs = (NSInteger)self.attrs.count == itemCount && itemCount > 0;
+    if (!reuseAttrs) self.attrs = [NSMutableArray array];
     CGFloat width = self.collectionView.bounds.size.width;
     NSInteger cols = MAX(1, self.columns);
     NSInteger count = [self.collectionView numberOfItemsInSection:0];
@@ -292,12 +299,12 @@ static os_log_t LASwitchLog(void){static os_log_t l;static dispatch_once_t o;dis
             for (NSInteger c = 1; c < cols; c++)
                 if ([colY[c] doubleValue] < [colY[col] doubleValue]) col = c;
             CGFloat h = floor(colW * [self aspectAt:i]);
-            UICollectionViewLayoutAttributes *a =
+            UICollectionViewLayoutAttributes *a = reuseAttrs ? self.attrs[i] :
                 [UICollectionViewLayoutAttributes layoutAttributesForCellWithIndexPath:
                     [NSIndexPath indexPathForItem:i inSection:0]];
             a.frame = CGRectMake(self.inset + col * (colW + self.spacing),
                                  [colY[col] doubleValue], colW, h);
-            [self.attrs addObject:a];
+            if (!reuseAttrs) [self.attrs addObject:a];
             colY[col] = @([colY[col] doubleValue] + h + self.spacing);
         }
         y = 4;
@@ -336,14 +343,14 @@ static os_log_t LASwitchLog(void){static os_log_t l;static dispatch_once_t o;dis
             for (NSInteger dr = 0; dr < sh; dr++)
                 for (NSInteger dc = 0; dc < sw; dc++)
                     grid[placedRow + dr][placedCol + dc] = @YES;
-            UICollectionViewLayoutAttributes *a =
+            UICollectionViewLayoutAttributes *a = reuseAttrs ? self.attrs[i] :
                 [UICollectionViewLayoutAttributes layoutAttributesForCellWithIndexPath:
                     [NSIndexPath indexPathForItem:i inSection:0]];
             a.frame = CGRectMake(self.inset + placedCol * (unit + self.spacing),
                                  4 + placedRow * (unit + self.spacing),
                                  sw * unit + (sw - 1) * self.spacing,
                                  sh * unit + (sh - 1) * self.spacing);
-            [self.attrs addObject:a];
+            if (!reuseAttrs) [self.attrs addObject:a];
         }
         y = 4 + grid.count * (unit + self.spacing);
     } else { // 网格 (0) / 自然 (2): row-wise
@@ -363,12 +370,13 @@ static os_log_t LASwitchLog(void){static os_log_t l;static dispatch_once_t o;dis
                 rowH = MAX(rowH, h);
             }
             for (NSInteger j = 0; j < n; j++) {
-                UICollectionViewLayoutAttributes *a =
-                    [UICollectionViewLayoutAttributes layoutAttributesForCellWithIndexPath:
+                UICollectionViewLayoutAttributes *a = reuseAttrs
+                    ? self.attrs[start + j]
+                    : [UICollectionViewLayoutAttributes layoutAttributesForCellWithIndexPath:
                         [NSIndexPath indexPathForItem:start + j inSection:0]];
                 a.frame = CGRectMake(self.inset + j * (colW + self.spacing),
                                      rowY, colW, [heights[j] doubleValue]);
-                [self.attrs addObject:a];
+                if (!reuseAttrs) [self.attrs addObject:a];
             }
             rowY += rowH + MAX(self.spacing, 14);
         }
@@ -381,8 +389,26 @@ static os_log_t LASwitchLog(void){static os_log_t l;static dispatch_once_t o;dis
 - (CGSize)collectionViewContentSize { return self.contentSize; }
 - (NSArray<UICollectionViewLayoutAttributes *> *)layoutAttributesForElementsInRect:(CGRect)rect {
     NSMutableArray *result = [NSMutableArray array];
-    for (UICollectionViewLayoutAttributes *a in self.attrs)
+    // v2.34: row-wise styles have non-decreasing minY -- binary
+    // search the window instead of scanning thousands of attrs
+    // on every scroll/pinch frame (system library).
+    NSInteger lo = 0, hi = (NSInteger)self.attrs.count;
+    if (self.style == 0 || self.style == 2) {
+        NSInteger a = 0, b = hi;
+        while (a < b) {
+            NSInteger mid = (a + b) / 2;
+            if (CGRectGetMaxY(self.attrs[mid].frame) < CGRectGetMinY(rect))
+                a = mid + 1;
+            else b = mid;
+        }
+        lo = a;
+    }
+    for (NSInteger i = lo; i < hi; i++) {
+        UICollectionViewLayoutAttributes *a = self.attrs[i];
+        if ((self.style == 0 || self.style == 2) &&
+            CGRectGetMinY(a.frame) > CGRectGetMaxY(rect)) break;
         if (CGRectIntersectsRect(a.frame, rect)) [result addObject:a];
+    }
     if (CGRectIntersectsRect(self.footerFrame, rect) && self.footerFrame.size.height > 0) {
         UICollectionViewLayoutAttributes *f =
             [UICollectionViewLayoutAttributes layoutAttributesForSupplementaryViewOfKind:
@@ -841,6 +867,10 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 @property (nonatomic, assign) NSInteger pinchStartColumns;
 @property (nonatomic, assign) CGFloat pinchStartColW;
 @property (nonatomic, strong) NSIndexPath *pinchAnchorPath;
+@property (nonatomic, copy, nullable) NSString *pinchAnchorID;
+@property (nonatomic, assign) BOOL pinchActive;
+@property (nonatomic, assign) CGFloat pinchAppliedWidth;
+@property (nonatomic, strong, nullable) void (^deferredGridRefresh)(void);
 @property (nonatomic, assign) CGPoint pinchAnchorFraction;
 @property (nonatomic, weak, nullable) UICollectionViewCell *pressCell;
 @property (nonatomic, assign) CGPoint pressStartPoint;
@@ -1449,6 +1479,9 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     // content drifted/floated during pinch).
     CGPoint loc = [pinch locationInView:self.collection];
     if (pinch.state == UIGestureRecognizerStateBegan) {
+        self.pinchActive = YES;
+        self.pendingScrollBottom = NO; // settle timer must not yank mid-pinch
+        self.pinchAppliedWidth = 0;
         self.pinchStartColumns = self.columns;
         self.pinchStartColW = [self columnWidthForColumns:self.columns];
         CGPoint contentLoc = CGPointMake(loc.x + self.collection.contentOffset.x,
@@ -1464,6 +1497,8 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
                 if (d < best) { best = d; self.pinchAnchorPath = ip; }
             }
         }
+        self.pinchAnchorID = self.pinchAnchorPath
+            ? self.items[self.pinchAnchorPath.item][@"id"] : nil;
         if (self.pinchAnchorPath) {
             CGRect f = [self.collection layoutAttributesForItemAtIndexPath:self.pinchAnchorPath].frame;
             self.pinchAnchorFraction = CGPointMake(
@@ -1474,6 +1509,8 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         CGFloat minW = [self columnWidthForColumns:8];
         CGFloat maxW = [self columnWidthForColumns:1];
         CGFloat w = MIN(MAX(self.pinchStartColW * pinch.scale, minW), maxW);
+        if (fabs(w - self.pinchAppliedWidth) < 1.0) return;
+        self.pinchAppliedWidth = w;
         self.gridLayout.columnWidthOverride = w;
         [self.collection.collectionViewLayout invalidateLayout];
         [self.collection layoutIfNeeded];
@@ -1497,11 +1534,33 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         [self.collection layoutIfNeeded];
         [self restorePinchAnchorAtLocation:loc];
         self.pinchAnchorPath = nil;
+        self.pinchAnchorID = nil;
+        self.pinchActive = NO;
+        if (self.deferredGridRefresh) {
+            void (^pending)(void) = self.deferredGridRefresh;
+            self.deferredGridRefresh = nil;
+            pending();
+        }
     }
 }
 - (void)restorePinchAnchorAtLocation:(CGPoint)loc {
-    if (!self.pinchAnchorPath ||
-        self.pinchAnchorPath.item >= (NSInteger)self.items.count) return;
+    if (!self.pinchAnchorPath) return;
+    // Anchor by id: an async system refresh may have replaced
+    // items mid-pinch, shifting the anchor's index.
+    if (self.pinchAnchorID &&
+        (self.pinchAnchorPath.item >= (NSInteger)self.items.count ||
+         ![self.items[self.pinchAnchorPath.item][@"id"]
+             isEqual:self.pinchAnchorID])) {
+        NSInteger found = NSNotFound;
+        for (NSInteger i = 0; i < (NSInteger)self.items.count; i++)
+            if ([self.items[i][@"id"] isEqual:self.pinchAnchorID]) {
+                found = i; break;
+            }
+        if (found == NSNotFound) return;
+        self.pinchAnchorPath =
+            [NSIndexPath indexPathForItem:found inSection:0];
+    }
+    if (self.pinchAnchorPath.item >= (NSInteger)self.items.count) return;
     CGRect f = [self.collection layoutAttributesForItemAtIndexPath:self.pinchAnchorPath].frame;
     if (CGRectIsEmpty(f)) return;
     CGFloat maxY = MAX(-self.collection.contentInset.top,
@@ -1965,6 +2024,17 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     // items arrive date-ascending from their fetchers and used
     // to ignore the menu sort entirely.
     if (!items.count) return items;
+    // Fast paths: fetchers deliver date-ascending; avoid an
+    // O(n log n) boxed-comparator sort on the main thread for
+    // multi-thousand-item system scopes.
+    if ([self scopeReadOnly]) {
+        if (![self.sortKey isEqualToString:@"name"] &&
+            ![self.sortKey isEqualToString:@"size"]) {
+            if ([self.sortKey isEqualToString:@"dateDesc"])
+                return [[items reverseObjectEnumerator] allObjects];
+            return items;
+        }
+    }
     NSComparator cmp;
     if ([self.sortKey isEqualToString:@"dateDesc"]) {
         cmp = ^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
@@ -2019,6 +2089,16 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         [LALibraries refreshItemsForScope:scopeCopy
                                completion:^(NSArray *fresh) {
             if (!weakSelf || token != weakSelf.gridLoadToken) return;
+            if (weakSelf.pinchActive) {
+                // Replacing items + reloadData mid-pinch fought
+                // the anchor (system library only -- local has no
+                // async refresh). Apply after the pinch ends.
+                weakSelf.deferredGridRefresh = ^{
+                    if (token == weakSelf.gridLoadToken)
+                        [weakSelf reloadGrid];
+                };
+                return;
+            }
             if (![weakSelf.scope isEqual:scopeCopy]) return;
             // Re-apply search/fav filters: fresh is unfiltered,
             // assigning it raw dropped the filter while the
