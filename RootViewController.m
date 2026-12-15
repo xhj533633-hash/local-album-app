@@ -110,18 +110,25 @@ static os_log_t LASwitchLog(void){static os_log_t l;static dispatch_once_t o;dis
     NSInteger corner = [LAAppSettings sharedSettings].thumbCorner;
     self.imageView.layer.cornerRadius = corner == 0 ? 0 : (corner == 2 ? 16 : 8);
     LAStore *store = [LAStore sharedStore];
-    if (self.thumbToken) [store cancelThumbnailLoad:self.thumbToken];
+    // v2.38 flash fix: reconfiguring the SAME item (pinch layout
+    // churn recycles/reconfigures cells) must not cancel the
+    // in-flight thumb or clear the shown image -- that was the
+    // white blink. Only a different item starts a new load.
+    BOOL sameItem = [self.itemID isEqualToString:item[@"id"]];
+    if (!sameItem && self.thumbToken)
+        [store cancelThumbnailLoad:self.thumbToken];
     self.itemID = item[@"id"];
     double w = [item[@"width"] doubleValue];
     double h = [item[@"height"] doubleValue];
     self.aspect = (w > 0 && h > 0) ? (CGFloat)(h / w) : 1;
-    self.imageView.image = [store cachedThumbnailForItem:item];
-    if (!self.imageView.image) {
+    if (!sameItem || !self.imageView.image)
+        self.imageView.image = [store cachedThumbnailForItem:item];
+    if (!self.imageView.image && !sameItem) {
         NSString *itemID = self.itemID;
         __weak typeof(self) weakSelf = self;
         self.thumbToken = [store loadThumbnailForItem:item
                                            completion:^(UIImage *image) {
-            if ([weakSelf.itemID isEqualToString:itemID]) {
+            if (image && [weakSelf.itemID isEqualToString:itemID]) {
                 weakSelf.imageView.image = image;
                 if ((weakSelf.aspect == 1) && image.size.width > 0) {
                     weakSelf.aspect = image.size.height / image.size.width;
@@ -1531,8 +1538,14 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         self.pinchAppliedWidth = w;
         self.gridLayout.columnWidthOverride = w;
         [self.collection.collectionViewLayout invalidateLayout];
-        [self.collection layoutIfNeeded];
+        // v2.38: restore offset BEFORE layoutIfNeeded. Laying out
+        // first built cells for the wrong region (old offset, new
+        // layout), recycling visible cells and clearing their
+        // images -- whole-grid white flash frames in the recording.
+        // layoutAttributesForItemAtIndexPath: runs prepareLayout
+        // (frames only) without creating cells.
         [self restorePinchAnchorAtLocation:loc];
+        [self.collection layoutIfNeeded];
     } else if (pinch.state == UIGestureRecognizerStateEnded ||
                pinch.state == UIGestureRecognizerStateCancelled ||
                pinch.state == UIGestureRecognizerStateFailed) {
@@ -1557,8 +1570,8 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
                     UIViewAnimationOptionAllowUserInteraction
             animations:^{
                 [self.collection.collectionViewLayout invalidateLayout];
-                [self.collection layoutIfNeeded];
                 [self restorePinchAnchorAtLocation:loc];
+                [self.collection layoutIfNeeded];
             } completion:nil];
         self.pinchAnchorPath = nil;
         self.pinchAnchorID = nil;

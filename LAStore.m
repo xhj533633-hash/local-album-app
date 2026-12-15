@@ -766,11 +766,11 @@ static NSDictionary *LAAppGroupDiagnostics(void) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         cache = [[NSCache alloc] init];
-        cache.countLimit = 240;
+        cache.countLimit = 600; // v2.38: pinch across column counts keeps more thumbs resident, fewer blank reconfigures
         // 800px thumbs decode to ~1-2.6 MB each; 96 MB keeps a few
         // screens of 2-3 column grid resident without pressuring
         // the viewer (NSCache still evicts under memory pressure).
-        cache.totalCostLimit = 96 * 1024 * 1024;
+        cache.totalCostLimit = 128 * 1024 * 1024;
     });
     return cache;
 }
