@@ -190,6 +190,9 @@ static os_log_t LASwitchLog(void){static os_log_t l;static dispatch_once_t o;dis
     self.itemID = nil;
     self.imageView.image = nil;
     self.imageView.alpha = 1.0;
+    self.alpha = 1.0;
+    self.transform = CGAffineTransformIdentity;
+    [self.layer removeAllAnimations];
 }
 @end
 
@@ -874,6 +877,9 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 @property (nonatomic, assign) BOOL applyingLocalChange;
 @property (nonatomic, assign) BOOL pendingScrollBottom;
 @property (nonatomic, assign) NSUInteger gridLoadToken;
+@property (nonatomic, assign) NSUInteger bottomBarToken;
+@property (nonatomic, assign) BOOL bottomBarSelectingState;
+@property (nonatomic, assign) BOOL bottomBarStateKnown;
 @property (nonatomic, strong) NSMutableArray *sidebarCacheByMode;
 @property (nonatomic, strong) NSMutableArray *sidebarSigByMode;
 @property (nonatomic, assign) BOOL sidebarRefreshScheduled;
@@ -884,7 +890,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 @property (nonatomic, strong) NSMutableArray<NSMutableDictionary *> *librarySessions;
 @property (nonatomic, assign) BOOL systemLibraryDirty;
 @property (nonatomic, strong, nullable) NSNumber *pendingRestoreOffset;
-@property (nonatomic, strong) NSMutableDictionary<NSNumber *, NSUUID *> *prefetchTokens;
+@property (nonatomic, strong) NSMutableDictionary<NSString *, NSUUID *> *prefetchTokens;
 @property (nonatomic, assign) NSUInteger countPhotos;
 @property (nonatomic, assign) NSUInteger countVideos;
 @property (nonatomic, copy, nullable) NSString *titleCoverKey;
@@ -932,8 +938,8 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     }
 
     [[LAStore sharedStore] backfillMissingDimensions];
+    [self buildGrid]; // grid first: top bar must sit above it
     [self buildTopBar];
-    [self buildGrid];
     [self buildBottomControls];
     [self buildSidebar];
 
@@ -1017,6 +1023,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     self.sidebar.transform =
         CGAffineTransformMakeTranslation(-(1.0 - p) * (sideW + 8), 0);
     self.dimView.alpha = MAX(0, MIN(1, p));
+    self.sidebar.accessibilityElementsHidden = p < 0.01;
     CGFloat bgScale = 1.0 - 0.015 * MAX(0, MIN(1, p));
     self.collection.transform = CGAffineTransformMakeScale(bgScale, bgScale);
 }
@@ -1185,10 +1192,12 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 }
 - (NSString *)scopeTitle {
     NSString *type = self.scope[@"type"];
-    if ([type isEqualToString:@"uncategorized"]) return @"未分类";
+    if ([type isEqualToString:@"uncategorized"])
+        return self.favFilter ? @"未分类 · 收藏" : @"未分类";
     if ([type isEqualToString:@"favorites"]) return @"收藏夹";
     if ([type isEqualToString:@"all"] && self.favFilter) return @"收藏";
-    if ([type isEqualToString:@"trash"]) return @"最近删除";
+    if ([type isEqualToString:@"trash"])
+        return self.favFilter ? @"最近删除 · 收藏" : @"最近删除";
     if ([self scopeReadOnly]) return self.scope[@"title"] ?: @"图库";
     if ([type isEqualToString:@"album"]) {
         NSDictionary *album = [[LAStore sharedStore] albumWithID:self.scope[@"albumId"]];
@@ -1271,6 +1280,9 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     self.importGlass.hidden = !titleBar || [self scopeReadOnly];
     self.importButton.hidden = !titleBar || [self scopeReadOnly];
     self.selectGlass.hidden = !titleBar || [self scopeExternal];
+    self.selectButton.hidden = self.selectGlass.hidden;
+    self.titleButton.hidden = !titleBar;
+    self.titleButton.enabled = !self.selecting && ![self scopeReadOnly];
     [self.favButton setImage:LASymbolImage(
         self.favFilter ? @"heart.fill" : @"heart", 20)
                     forState:UIControlStateNormal];
@@ -1436,7 +1448,8 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         [self.collection.collectionViewLayout invalidateLayout];
         [self.collection layoutIfNeeded];
     } else if (pinch.state == UIGestureRecognizerStateEnded ||
-               pinch.state == UIGestureRecognizerStateCancelled) {
+               pinch.state == UIGestureRecognizerStateCancelled ||
+               pinch.state == UIGestureRecognizerStateFailed) {
         CGFloat w = self.gridLayout.columnWidthOverride;
         if (w <= 0) return;
         CGFloat width = self.collection.bounds.size.width;
@@ -1478,7 +1491,8 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
                   point.y - self.pressStartPoint.y) > 12)
             [self endPressPreviewFast];
     } else if (press.state == UIGestureRecognizerStateEnded ||
-               press.state == UIGestureRecognizerStateCancelled) {
+               press.state == UIGestureRecognizerStateCancelled ||
+               press.state == UIGestureRecognizerStateFailed) {
         [self endPressPreviewFast];
     }
 }
@@ -1498,6 +1512,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     CGPoint point = [press locationInView:self.collection];
     self.dragTouchInView = [press locationInView:self.view];
     if (press.state == UIGestureRecognizerStateBegan) {
+        if ([self scopeExternal]) return; // read-only: no multi-select
         NSIndexPath *path = [self.collection indexPathForItemAtPoint:point];
         if (!path) return;
         if (!self.selecting) [self setSelecting:YES];
@@ -1505,7 +1520,8 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     } else if (press.state == UIGestureRecognizerStateChanged) {
         [self updateDragSelectAtPoint:point];
     } else if (press.state == UIGestureRecognizerStateEnded ||
-               press.state == UIGestureRecognizerStateCancelled) {
+               press.state == UIGestureRecognizerStateCancelled ||
+               press.state == UIGestureRecognizerStateFailed) {
         [self endDragSelect];
     }
 }
@@ -1514,13 +1530,15 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     CGPoint point = [pan locationInView:self.collection];
     self.dragTouchInView = [pan locationInView:self.view];
     if (pan.state == UIGestureRecognizerStateBegan) {
+        if ([self scopeExternal] || !self.selecting) return;
         NSIndexPath *path = [self.collection indexPathForItemAtPoint:point];
         if (!path) return;
         [self beginDragSelectAtIndex:path.item];
     } else if (pan.state == UIGestureRecognizerStateChanged) {
         [self updateDragSelectAtPoint:point];
     } else if (pan.state == UIGestureRecognizerStateEnded ||
-               pan.state == UIGestureRecognizerStateCancelled) {
+               pan.state == UIGestureRecognizerStateCancelled ||
+               pan.state == UIGestureRecognizerStateFailed) {
         [self endDragSelect];
     }
 }
@@ -1607,7 +1625,8 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     CGFloat maxOffset = MAX(0, self.collection.contentSize.height +
                             self.collection.contentInset.bottom -
                             self.collection.bounds.size.height);
-    CGFloat offset = MIN(MAX(0, self.collection.contentOffset.y + delta), maxOffset);
+    CGFloat offset = MIN(MAX(-self.collection.contentInset.top,
+                             self.collection.contentOffset.y + delta), maxOffset);
     if (offset == self.collection.contentOffset.y) return;
     self.collection.contentOffset = CGPointMake(0, offset);
     CGPoint point = [self.view convertPoint:self.dragTouchInView
@@ -1649,10 +1668,13 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 }
 - (void)collectionView:(UICollectionView *)collectionView
     didSelectItemAtIndexPath:(NSIndexPath *)indexPath {
+    if (indexPath.item < 0 ||
+        indexPath.item >= (NSInteger)self.items.count) return;
     if (self.selecting) {
         [self toggleSelectionAtIndexPath:indexPath];
         return;
     }
+    if (self.presentedViewController) return;
     LAViewerViewController *viewer =
         [[LAViewerViewController alloc] initWithItems:self.items
                                            startIndex:indexPath.item
@@ -1741,6 +1763,8 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 }
 
 - (void)toggleSelectionAtIndexPath:(NSIndexPath *)indexPath {
+    if (indexPath.item < 0 ||
+        indexPath.item >= (NSInteger)self.items.count) return;
     NSString *itemID = self.items[indexPath.item][@"id"];
     if ([self.selectedIDs containsObject:itemID]) [self.selectedIDs removeObject:itemID];
     else [self.selectedIDs addObject:itemID];
@@ -1763,24 +1787,26 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         if (ip.item < 0 || ip.item >= (NSInteger)self.items.count) continue;
         NSDictionary *item = self.items[ip.item];
         if ([[LAStore sharedStore] cachedThumbnailForItem:item]) continue;
-        if (self.prefetchTokens[@(ip.item)]) continue;
+        if (self.prefetchTokens[item[@"id"]]) continue;
         __weak typeof(self) weakSelf = self;
         NSUUID *token = [[LAStore sharedStore]
             loadThumbnailForItem:item completion:^(UIImage *img) {
                 (void)img;
-                [weakSelf.prefetchTokens removeObjectForKey:@(ip.item)];
+                [weakSelf.prefetchTokens removeObjectForKey:item[@"id"]];
             }];
-        self.prefetchTokens[@(ip.item)] = token;
+        self.prefetchTokens[item[@"id"]] = token;
     }
 }
 - (void)collectionView:(UICollectionView *)collectionView
     cancelPrefetchingForItemsAtIndexPaths:
         (NSArray<NSIndexPath *> *)indexPaths {
     for (NSIndexPath *ip in indexPaths) {
-        NSUUID *token = self.prefetchTokens[@(ip.item)];
+        if (ip.item < 0 || ip.item >= (NSInteger)self.items.count) continue;
+        NSString *itemID = self.items[ip.item][@"id"];
+        NSUUID *token = self.prefetchTokens[itemID];
         if (token) {
             [[LAStore sharedStore] cancelThumbnailLoad:token];
-            [self.prefetchTokens removeObjectForKey:@(ip.item)];
+            [self.prefetchTokens removeObjectForKey:itemID];
         }
     }
 }
@@ -1832,8 +1858,19 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         [LAAppSettings sharedSettings].lastAlbumID = scope[@"albumId"];
     }
     if (self.selecting) [self setSelecting:NO];
-    // v2.25: every album/library opens at the bottom (newest).
+    // Every album opens at the bottom regardless of sort
+    // (user rule); 记住滚动位置 opt-in restores instead.
     self.pendingScrollBottom = YES;
+    if ([LAAppSettings sharedSettings].rememberScroll) {
+        NSString *key = [NSString stringWithFormat:@"la_scroll_%@_%@",
+            scope[@"type"], scope[@"albumId"] ?: @""];
+        NSNumber *saved = [[NSUserDefaults standardUserDefaults]
+            objectForKey:key];
+        if (saved) {
+            self.pendingScrollBottom = NO;
+            self.pendingRestoreOffset = saved;
+        }
+    }
     // System-style cross-dissolve on the grid + title, synced
     // with the sidebar close that follows (v2.27: hard cut
     // behind the panel read as stiff). Snapshot dissolve only;
@@ -1859,7 +1896,8 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 
 - (void)scrollGridToBottom {
     [self.collection layoutIfNeeded];
-    CGFloat maxY = MAX(0, self.collection.contentSize.height -
+    CGFloat maxY = MAX(-self.collection.contentInset.top,
+                       self.collection.contentSize.height -
                        self.collection.bounds.size.height +
                        self.collection.contentInset.bottom);
     [self.collection setContentOffset:CGPointMake(0, maxY) animated:NO];
@@ -1893,7 +1931,25 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     }
     return [items sortedArrayUsingComparator:cmp];
 }
+// Restore a captured grid offset, clamped to the new content.
+- (void)restoreGridOffsetY:(CGFloat)y {
+    [self.collection layoutIfNeeded];
+    CGFloat maxY = MAX(-self.collection.contentInset.top,
+        self.collection.contentSize.height -
+        self.collection.bounds.size.height +
+        self.collection.contentInset.bottom);
+    [self.collection setContentOffset:
+        CGPointMake(0, MIN(MAX(y, -self.collection.contentInset.top), maxY))
+                                animated:NO];
+}
 - (void)reloadGrid {
+    // v2.31: reloadData + layout invalidation used to drop the
+    // grid back to the top (tap ... / pick a view option, return
+    // from viewer/settings, store change). Capture and restore
+    // unless a scope change explicitly wants bottom/restore.
+    CGFloat keepY = self.collection.contentOffset.y;
+    BOOL keepOffset = self.items.count > 0 &&
+        !self.pendingScrollBottom && !self.pendingRestoreOffset;
     NSString *search = self.searchVisible ? self.searchBar.text : nil;
     if ([self scopeReadOnly]) {
         // v2.25: show cache instantly, refresh in background;
@@ -1906,16 +1962,48 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
                                completion:^(NSArray *fresh) {
             if (!weakSelf || token != weakSelf.gridLoadToken) return;
             if (![weakSelf.scope isEqual:scopeCopy]) return;
-            if (fresh.count == weakSelf.items.count &&
-                [fresh.firstObject[@"id"] isEqual:weakSelf.items.firstObject[@"id"]] &&
-                [fresh.lastObject[@"id"] isEqual:weakSelf.items.lastObject[@"id"]])
+            // Re-apply search/fav filters: fresh is unfiltered,
+            // assigning it raw dropped the filter while the
+            // title/heart still showed it (audit v2.31).
+            NSArray *filtered = [weakSelf sortedItems:fresh];
+            NSString *q = weakSelf.searchVisible
+                ? weakSelf.searchBar.text : nil;
+            if (q.length) {
+                NSMutableArray *f = [NSMutableArray array];
+                for (NSDictionary *i in filtered)
+                    if ([i[@"originalName"]
+                            localizedCaseInsensitiveContainsString:q])
+                        [f addObject:i];
+                filtered = f;
+            }
+            if (weakSelf.favFilter) {
+                NSMutableArray *f = [NSMutableArray array];
+                for (NSDictionary *i in filtered)
+                    if ([i[@"favorite"] boolValue]) [f addObject:i];
+                filtered = f;
+            }
+            if (filtered.count == weakSelf.items.count &&
+                [filtered.firstObject[@"id"] isEqual:weakSelf.items.firstObject[@"id"]] &&
+                [filtered.lastObject[@"id"] isEqual:weakSelf.items.lastObject[@"id"]]) {
+                // Settle pending flags or the next reload jumps.
+                if (weakSelf.pendingScrollBottom) {
+                    weakSelf.pendingScrollBottom = NO;
+                    [weakSelf scrollGridToBottom];
+                }
+                weakSelf.pendingRestoreOffset = nil;
                 return; // unchanged
-            weakSelf.items = [weakSelf sortedItems:fresh];
+            }
+            CGFloat asyncKeepY = weakSelf.collection.contentOffset.y;
+            BOOL asyncKeep = weakSelf.items.count > 0 &&
+                !weakSelf.pendingScrollBottom &&
+                !weakSelf.pendingRestoreOffset;
+            weakSelf.items = filtered;
             [weakSelf applyGridSpacing];
             [weakSelf syncLayoutAspects];
             [weakSelf.collection reloadData];
+            if (asyncKeep) [weakSelf restoreGridOffsetY:asyncKeepY];
             weakSelf.countFooter.label.text = [weakSelf countText];
-            weakSelf.emptyLabel.hidden = fresh.count > 0;
+            weakSelf.emptyLabel.hidden = filtered.count > 0;
             if (weakSelf.pendingRestoreOffset) {
                 CGFloat y = weakSelf.pendingRestoreOffset.doubleValue;
                 weakSelf.pendingRestoreOffset = nil;
@@ -1982,6 +2070,8 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     if (self.pendingScrollBottom && self.items.count) {
         self.pendingScrollBottom = NO;
         [self scrollGridToBottom];
+    } else if (keepOffset) {
+        [self restoreGridOffsetY:keepY];
     }
 }
 
@@ -2070,7 +2160,11 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     // Bottom controls cross-swap with a spring (scale+fade from
     // their resting spots) instead of a hidden hard-cut.
     BOOL selecting = self.selecting;
-    if (self.selectBar.hidden == selecting) {
+    if (!self.bottomBarStateKnown ||
+        self.bottomBarSelectingState != selecting) {
+        self.bottomBarStateKnown = YES;
+        self.bottomBarSelectingState = selecting;
+        NSUInteger token = ++self.bottomBarToken;
         // state actually changed (or first layout): animate
         if (!selecting) self.selectBar.hidden = NO;
         else { self.moreGlass.hidden = NO; self.moreButton.hidden = NO; }
@@ -2095,6 +2189,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
                 : CGAffineTransformMakeTranslation(0, 70);
         }, ^(BOOL done) {
             (void)done;
+            if (token != self.bottomBarToken) return; // superseded
             self.moreGlass.hidden = selecting;
             self.moreButton.hidden = selecting;
             self.selectBar.hidden = !selecting;
@@ -2151,7 +2246,11 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         MAX(0, MIN(3, [LAAppSettings sharedSettings].thumbInfo))];
 }
 - (NSString *)sortName {
-    NSDictionary *names = @{@"dateDesc": @"日期（新到旧）", @"dateAsc": @"日期（旧到新）",
+    // v2.31: label semantics per user -- "新到旧" puts the
+    // newest at the BOTTOM (old top -> new bottom, anchored at
+    // the bottom); "旧到新" is the reverse. Internal keys keep
+    // their comparator meaning; only labels map to placement.
+    NSDictionary *names = @{@"dateAsc": @"日期（新到旧）", @"dateDesc": @"日期（旧到新）",
                             @"name": @"名称", @"size": @"大小"};
     return names[self.sortKey] ?: @"日期（新到旧）";
 }
@@ -2224,8 +2323,8 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
                 chevron:NO separator:NO]];
         }
     } else if ([level isEqualToString:@"sort"]) {
-        NSArray *opts = @[@[@"dateDesc", @"日期（新到旧）"],
-                          @[@"dateAsc", @"日期（旧到新）"],
+        NSArray *opts = @[@[@"dateAsc", @"日期（新到旧）"],
+                          @[@"dateDesc", @"日期（旧到新）"],
                           @[@"name", @"名称"], @[@"size", @"大小"]];
         for (NSArray *opt in opts) {
             [items addObject:[self menuItem:opt[1] icon:nil
@@ -2286,9 +2385,9 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 - (void)refreshMoreMenu {
     if (!self.moreButton) return;
     LAAppSettings *st = [LAAppSettings sharedSettings];
-    NSString *sig = [NSString stringWithFormat:@"%ld|%d|%@|%ld|%d|%d",
+    NSString *sig = [NSString stringWithFormat:@"%ld|%d|%@|%ld|%d|%@",
         (long)st.layoutStyle, st.squareView, self.sortKey,
-        (long)st.thumbInfo, self.favFilter, [self scopeExternal]];
+        (long)st.thumbInfo, self.favFilter, self.scope[@"type"]];
     if ([sig isEqualToString:self.moreMenuSignature]) return;
     self.moreMenuSignature = sig;
     LAAttachSystemMenu(self.moreButton,
@@ -2301,8 +2400,11 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     self.sortKey = settings.sortKey;
     [self applyGridSpacing];
     [self syncLayoutAspects];
-    [self.collection reloadData];
+    // No second reloadData here: reloadGrid already reloaded,
+    // and reload+invalidate dropped the offset to the top.
+    CGFloat keepY = self.collection.contentOffset.y;
     [self.collection.collectionViewLayout invalidateLayout];
+    [self restoreGridOffsetY:keepY];
 }
 
 - (void)applyMenuKey:(NSString *)key {
@@ -2355,8 +2457,16 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     }
     if (viewChange) {
         LAHapticSelection();
+        BOOL sortChange = [key hasPrefix:@"sort:"];
+        if (sortChange)
+            self.pendingScrollBottom = YES; // always start at bottom
         [self reloadGrid];
         [self applyViewSettingChange];
+        if (sortChange) {
+            // Every album starts at the bottom regardless of
+            // sort direction (user rule, v2.31).
+            [self scrollGridToBottom];
+        }
         [self refreshMoreMenu];
         return;
     }
@@ -2648,8 +2758,15 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
                 PHAssetResource *res =
                     [PHAssetResource assetResourcesForAsset:asset].firstObject;
                 if (!res) return;
+                NSString *dir = [NSTemporaryDirectory()
+                    stringByAppendingPathComponent:
+                        [NSUUID UUID].UUIDString];
+                [[NSFileManager defaultManager]
+                    createDirectoryAtPath:dir
+                    withIntermediateDirectories:YES
+                                     attributes:nil error:nil];
                 NSURL *tmp = [NSURL fileURLWithPath:
-                    [NSTemporaryDirectory() stringByAppendingPathComponent:
+                    [dir stringByAppendingPathComponent:
                         res.originalFilename ?: @"media"]];
                 [[NSFileManager defaultManager] removeItemAtURL:tmp error:nil];
                 PHAssetResourceRequestOptions *o =
@@ -3119,7 +3236,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 - (void)systemLibraryChanged {
     // Unified coordinator, throttled in LALibraries. Only the
     // visible library refreshes; the others just go dirty.
-    if (self.libraryMode != 1) { self.systemLibraryDirty = YES; return; }
+    if (![self scopeSystem]) { self.systemLibraryDirty = YES; return; }
     [self scheduleSidebarRefresh];
     [self reloadGrid]; // cached items now, fresh in background
 }
@@ -3266,18 +3383,29 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         UIMenu *m = [UIMenu menuWithTitle:@"" children:@[
             LAMenuAction(@"从「文件」添加文件夹", @"folder", nil,
                          NO, NO, ^{ [weakSelf addExternalFolder]; })]];
+        UIMenu *dots = [UIMenu menuWithTitle:@"" children:@[
+            LAMenuAction(@"刷新外部来源", @"arrow.clockwise", nil,
+                         NO, NO, ^{
+                             [weakSelf scheduleSidebarRefresh];
+                             [weakSelf reloadGrid];
+                         })]];
         LAAttachSystemMenu(self.sidebarPlusButton, m);
-        LAAttachSystemMenu(self.sidebarDotsButton, m);
-        self.sidebarMenusByMode[modeKey] = @[m, m];
+        LAAttachSystemMenu(self.sidebarDotsButton, dots);
+        self.sidebarMenusByMode[modeKey] = @[m, dots];
     } else {
         UIMenu *m = [UIMenu menuWithTitle:@"" children:@[
             LAMenuAction(@"新建相册", @"folder.badge.plus", nil,
                          NO, NO, ^{ [weakSelf createAlbumFlow]; }),
             LAMenuAction(@"新建文件夹", @"folder", nil,
                          NO, NO, ^{ [weakSelf createFolderFlow]; })]];
+        UIMenu *dots = [UIMenu menuWithTitle:@"" children:@[
+            LAMenuAction(@"新建私密相册", @"lock", nil,
+                         NO, NO, ^{ [weakSelf createPrivateAlbumFlow]; }),
+            LAMenuAction(@"设置", @"gearshape", nil,
+                         NO, NO, ^{ [weakSelf settingsTapped]; })]];
         LAAttachSystemMenu(self.sidebarPlusButton, m);
-        LAAttachSystemMenu(self.sidebarDotsButton, m);
-        self.sidebarMenusByMode[modeKey] = @[m, m];
+        LAAttachSystemMenu(self.sidebarDotsButton, dots);
+        self.sidebarMenusByMode[modeKey] = @[m, dots];
     }
 }
 - (void)addExternalFolder {
@@ -3424,7 +3552,8 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         _sidebarProgress = progress;
         [self applySidebarProgress]; // transform only, no layout
     } else if (pan.state == UIGestureRecognizerStateEnded ||
-               pan.state == UIGestureRecognizerStateCancelled) {
+               pan.state == UIGestureRecognizerStateCancelled ||
+               pan.state == UIGestureRecognizerStateFailed) {
         CGFloat vx = [pan velocityInView:self.view].x;
         // Snap target from momentum projection, not release point.
         CGFloat projected = LAProjectedValue(self.sidebarProgress,
@@ -3661,7 +3790,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         UIButton *lock = LAIconButtonSized(locked ? @"lock.fill" : @"lock.open.fill",
                                       [UIColor systemRedColor], 15);
         LAIconButtonSetLabel(lock, locked ? @"解锁私密相册" : @"锁定私密相册");
-        lock.frame = CGRectMake(w - 130, 2, 44, 44);
+        lock.frame = CGRectMake(w - 140, 2, 44, 44);
         [lock addTarget:self action:@selector(lockButtonTapped)
        forControlEvents:UIControlEventTouchUpInside];
         [header addSubview:lock];
@@ -3747,6 +3876,8 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     cell.countLabel.hidden = NO;
     cell.iconView.backgroundColor = [UIColor clearColor];
     cell.nameLabel.text = row[@"name"];
+    cell.nameLabel.numberOfLines =
+        [LAAppSettings sharedSettings].sidebarNameLines;
 
     if ([kind isEqualToString:@"systemScope"] ||
         [kind isEqualToString:@"externalSource"] ||

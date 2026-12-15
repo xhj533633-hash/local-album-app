@@ -41,7 +41,7 @@
         @"• 双指捏合网格：改列数（1~8 列）\n"
         @"• 长按照片：进入多选，横向拖动扫选一排\n"
         @"• 点照片：飞入大图；下滑：跟手关闭\n"
-        @"• 大图单击：沉浸黑底/恢复工具栏；双击：以点击点为中心放大\n"
+        @"• 大图单击：控件→底部文件名→点文件名全屏；双击：以点击点为中心放大\n"
         @"• 大图左右滑换图，底部胶片条可拖动选图\n"
         @"• 点右上相册徽章：打开相册栏，点相册即移动当前照片\n\n"
         @"备份与数据警告\n"
@@ -189,20 +189,21 @@
             [self menuRow:@"缩略图尺寸" key:@"thumbSize" options:@[
                 @[@0, @"适应屏幕"], @[@1, @"完整宽度"], @[@2, @"一半宽度"],
                 @[@3, @"超大"], @[@4, @"大"], @[@5, @"中"], @[@6, @"小"],
-                @[@7, @"超小"]]],
+                @[@7, @"超小"], @[@-1, @"自定义"]]],
             [self switchRow:@"正方形视图" key:@"squareView"
                      detail:@"开启后缩略图裁成正方形"],
             [self menuRow:@"默认列数" key:@"columns" options:@[
                 @[@1, @"1 列"], @[@2, @"2 列"], @[@3, @"3 列"], @[@4, @"4 列"],
-                @[@5, @"5 列"], @[@6, @"6 列"], @[@8, @"8 列"]]],
+                @[@5, @"5 列"], @[@6, @"6 列"], @[@7, @"7 列"], @[@8, @"8 列"]]],
             [self menuRow:@"间距" key:@"gridSpacing" options:@[
                 @[@0, @"紧"], @[@1, @"中"], @[@2, @"宽"]]],
             [self menuRow:@"默认排序" key:@"sortKey" options:@[
-                @[@"dateDesc", @"日期（新到旧）"], @[@"dateAsc", @"日期（旧到新）"],
+                @[@"dateAsc", @"日期（新到旧）"], @[@"dateDesc", @"日期（旧到新）"],
                 @[@"name", @"名称"], @[@"size", @"大小"]]],
             [self menuRow:@"缩略图信息" key:@"thumbInfo" options:@[
                 @[@0, @"文件大小"], @[@1, @"无"], @[@2, @"日期"], @[@3, @"文件名"]]],
             [self switchRow:@"视频时长角标" key:@"badgeDuration" detail:nil],
+            [self switchRow:@"文件大小角标" key:@"badgeFileSize" detail:nil],
             [self switchRow:@"显示收藏标记" key:@"badgeFavorite" detail:nil],
             [self menuRow:@"圆角" key:@"thumbCorner" options:@[
                 @[@0, @"无"], @[@1, @"小"], @[@2, @"大"]]],
@@ -220,7 +221,7 @@
             [self switchRow:@"双击缩放" key:@"doubleTapZoom"
                      detail:@"关则双击不放大"],
             [self switchRow:@"打开默认沉浸" key:@"defaultImmersive"
-                     detail:@"进大图直接黑底隐藏工具栏，单击恢复"],
+                     detail:@"进大图直接隐藏控件，单击恢复"],
             [self switchRow:@"相册徽章" key:@"showAlbumBadge"
                      detail:@"右上角显示所属相册，点按移动"],
             [self switchRow:@"图片顶部信息" key:@"showImageTopInfo"
@@ -258,8 +259,6 @@
                 @[@0, @"列表末尾"], @[@1, @"列表顶部"]]],
             [self switchRow:@"删除前确认" key:@"confirmDelete"
                      detail:@"关则直接移到最近删除；永久删除始终确认"],
-            [self switchRow:@"24 小时制" key:@"use24Hour"
-                     detail:@"大图顶部时间用 24 小时显示"],
             [self switchRow:@"隐藏状态栏" key:@"hideStatusBar"
                      detail:@"主界面与大图非沉浸时隐藏顶部状态栏"],
         ]},

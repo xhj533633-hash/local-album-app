@@ -203,11 +203,14 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     }
     if ([self isVideo] && self.player &&
         [LAAppSettings sharedSettings].longPressDoubleSpeed) {
-        if (press.state == UIGestureRecognizerStateBegan)
-            self.player.rate = 2.0;
-        else if (press.state == UIGestureRecognizerStateEnded ||
-                 press.state == UIGestureRecognizerStateCancelled)
-            self.player.rate = [LAAppSettings sharedSettings].playerRate;
+        if (press.state == UIGestureRecognizerStateBegan) {
+            if (self.player.rate > 0) self.player.rate = 2.0;
+        } else if (press.state == UIGestureRecognizerStateEnded ||
+                 press.state == UIGestureRecognizerStateCancelled ||
+                 press.state == UIGestureRecognizerStateFailed) {
+            if (self.player.rate > 0)
+                self.player.rate = [LAAppSettings sharedSettings].playerRate;
+        }
     }
 }
 - (void)scrollViewDidZoom:(UIScrollView *)scrollView {
@@ -370,6 +373,8 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     [self.liveView removeFromSuperview];
     self.liveView = nil;
     self.imageView.hidden = NO;
+    self.scrollView.contentInset = UIEdgeInsetsZero;
+    self.scrollView.contentOffset = CGPointZero;
     _active = NO;
     // v2.25: external files need the folder's security scope
     // open before AVPlayer/ImageIO touch the path.
@@ -590,10 +595,12 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
                     [data writeToURL:tmp atomically:YES];
                     dispatch_async(dispatch_get_main_queue(), ^{
                         if (![weakSelf.loadToken isEqual:token]) return;
+                        BOOL wasActive = weakSelf.active;
                         NSMutableDictionary *m = [weakSelf.item mutableCopy];
                         m[@"externalPath"] = tmp.path;
                         [m removeObjectForKey:@"phAssetID"];
                         [weakSelf configureWithItem:m];
+                        if (wasActive) [weakSelf setActive:YES];
                     });
                 }];
         }
@@ -732,6 +739,11 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
 }
 - (void)play {
     if (!self.player) return;
+    double dur = CMTimeGetSeconds(self.player.currentItem.duration);
+    double cur = CMTimeGetSeconds(self.player.currentTime);
+    if (isfinite(dur) && dur > 0 && cur >= dur - 0.05)
+        [self.player seekToTime:kCMTimeZero
+            toleranceBefore:kCMTimeZero toleranceAfter:kCMTimeZero];
     // No centre pause-icon flash: the button simply hides the
     // moment playback starts (root cause of the v2.8 flash was
     // showing pause.circle.fill for 0.8s on every open).
@@ -776,7 +788,9 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
 @property (nonatomic, strong) UIImageView *imageView;
 - (void)configureWithItem:(NSDictionary *)item current:(BOOL)current;
 @end
-@implementation LAFilmCell
+@implementation LAFilmCell {
+    NSUUID *_thumbToken;
+}
 - (instancetype)initWithFrame:(CGRect)frame {
     self = [super initWithFrame:frame];
     if (self) {
@@ -794,7 +808,14 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
 - (void)configureWithItem:(NSDictionary *)item current:(BOOL)current {
     // Small display size; reuses the shared thumbnail cache (no
     // separate full-size decode for the strip).
-    self.imageView.image = [[LAStore sharedStore] thumbnailForItem:item];
+    self.imageView.image = [[LAStore sharedStore] cachedThumbnailForItem:item];
+    if (!self.imageView.image) {
+        __weak typeof(self) weakSelf = self;
+        _thumbToken = [[LAStore sharedStore]
+            loadThumbnailForItem:item completion:^(UIImage *img) {
+                if (img) weakSelf.imageView.image = img;
+            }];
+    }
     self.imageView.layer.borderWidth = current ? 2 : 0;
     self.imageView.layer.borderColor = [UIColor whiteColor].CGColor;
     self.transform = current ? CGAffineTransformMakeScale(1.18, 1.18)
@@ -842,6 +863,14 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     if ([self.item[@"placeName"] length]) {
         [rows addObject:@[@"地点", self.item[@"placeName"]]];
     }
+    if (![self isLocalItem]) {
+        NSMutableArray *kept = [NSMutableArray array];
+        for (NSArray *r in rows)
+            if (![r[0] isEqualToString:@"所在相册"] &&
+                ![r[0] isEqualToString:@"导入"])
+                [kept addObject:r];
+        rows = kept;
+    }
     _rows = rows;
 
     UITableView *table = [[UITableView alloc] initWithFrame:CGRectZero
@@ -856,7 +885,13 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
         [table.bottomAnchor constraintEqualToAnchor:self.view.bottomAnchor],
     ]];
 }
-- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView { return 2; }
+ - (BOOL)isLocalItem {
+    return ![self.item[@"phAssetID"] length] &&
+           ![self.item[@"externalPath"] length];
+}
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
+    return [self isLocalItem] ? 2 : 1;
+}
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
     return section == 0 ? (NSInteger)_rows.count : 1;
 }
@@ -908,6 +943,7 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
 @property (nonatomic, assign) LAUnlockMode unlockMode;
 @property (nonatomic, strong) UICollectionView *collection;
 @property (nonatomic, strong) UIView *topBar;
+@property (nonatomic, strong) UIVisualEffectView *viewerCloseGlass;
 @property (nonatomic, strong) UIView *bottomBar;
 @property (nonatomic, strong) UICollectionView *filmStrip;
 @property (nonatomic, strong) UIVisualEffectView *videoBadge;
@@ -961,6 +997,10 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
 @property (nonatomic, assign) double scrubSeekPending; // <0 = none
 @property (nonatomic, assign) BOOL chromeAnimating;
 @property (nonatomic, assign) CGFloat pinchCloseStartZoom;
+@property (nonatomic, assign) NSTimeInterval hideControlsAt;
+@property (nonatomic, assign) BOOL viewerAppearedOnce;
+@property (nonatomic, assign) BOOL viewerMuted;
+@property (nonatomic, assign) BOOL pendingPlayIntent;
 @property (nonatomic, copy, nullable) NSString *thumbItemID;
 @property (nonatomic, strong) UIButton *moreButton;
 @property (nonatomic, copy, nullable) NSString *playerMenuSignature;
@@ -1187,6 +1227,7 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     CGPoint v = [self.dismissPan velocityInView:self.view];
     if (fabs(v.y) <= fabs(v.x) * 1.3) return NO; // paging wins
     if (v.y > 0) return [LAAppSettings sharedSettings].swipeDownDismiss;
+    if (self.readOnly) return NO; // external: no delete, no fake hint
     return v.y < 0; // swipe-up delete (v2.3)
 }
 
@@ -1210,7 +1251,8 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
         self.collection.layer.cornerRadius = 24 * (1 - scale);
         self.collection.clipsToBounds = YES;
     } else if (pinch.state == UIGestureRecognizerStateEnded ||
-               pinch.state == UIGestureRecognizerStateCancelled) {
+               pinch.state == UIGestureRecognizerStateCancelled ||
+               pinch.state == UIGestureRecognizerStateFailed) {
         // Decision by momentum projection using pinch velocity.
         CGFloat projected = LAProjectedValue(pinch.scale, pinch.velocity);
         if (projected < 0.72 &&
@@ -1472,6 +1514,7 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
                                  animated:NO];
     }
     self.topBar.frame = CGRectMake(16, safe.top + 6, b.size.width - 32, 56);
+    self.viewerCloseGlass.frame = CGRectMake(16, safe.top + 6, 48, 48);
     CGFloat infoW = MIN(320, b.size.width - 48);
     self.immersiveInfo.frame = CGRectMake((b.size.width - infoW) / 2,
         b.size.height - safe.bottom - 60, infoW, 44);
@@ -1517,6 +1560,13 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
 
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
+    if (self.viewerAppearedOnce) {
+        // Returning from a modal (info/share/menu): keep chrome
+        // state and playback position instead of resetting.
+        [self refreshChromeLight];
+        return;
+    }
+    self.viewerAppearedOnce = YES;
     self.collection.transform = CGAffineTransformIdentity;
     self.collection.layer.cornerRadius = 0;
     self.dismissCornerRadius = 0;
@@ -1526,6 +1576,22 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     for (UIView *v in [self chromeViews]) v.alpha = _chromeState ? 0 : 1;
     self.immersiveInfo.alpha = [self immersiveInfoAlpha];
     self.albumBadge.hidden = self.readOnly || self.systemLibrary || ![LAAppSettings sharedSettings].showAlbumBadge;
+    if (!self.albumBadge.hidden) {
+        NSDictionary *alb = [[LAStore sharedStore]
+            albumWithID:self.currentItem[@"albumId"]];
+        [self.albumBadgeButton setTitle:
+            [NSString stringWithFormat:@"%@⌄", alb[@"name"] ?: @"未分类"]
+            forState:UIControlStateNormal];
+    }
+    self.viewerCloseGlass.hidden =
+        [LAAppSettings sharedSettings].swipeDownDismiss ||
+        self.chromeState != 0;
+    // Foreground follows backdrop, not system appearance.
+    NSInteger bg = [LAAppSettings sharedSettings].viewerBackground;
+    self.overrideUserInterfaceStyle = bg == 1
+        ? UIUserInterfaceStyleDark
+        : bg == 0 ? UIUserInterfaceStyleLight
+                  : UIUserInterfaceStyleUnspecified;
     [self setNeedsStatusBarAppearanceUpdate];
     self.dismissStartRect = CGRectZero;
     self.dismissBackdropAlpha = 0;
@@ -1584,6 +1650,10 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     // two lines: file name / file size.
     self.topBar = [[UIView alloc] init];
     [self.view addSubview:self.topBar];
+    // Exit when swipe-down dismiss is off (else trapped).
+    self.viewerCloseGlass = [self glassCircle:@"chevron.left"
+                                       action:@selector(closeTapped)];
+    [self.view addSubview:self.viewerCloseGlass];
     self.titleLabel = [[UILabel alloc] init];
     self.titleLabel.font = [UIFont systemFontOfSize:17 weight:UIFontWeightSemibold];
     self.titleLabel.textColor = [UIColor labelColor];
@@ -1664,6 +1734,7 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     layout.scrollDirection = UICollectionViewScrollDirectionHorizontal;
     layout.itemSize = CGSizeMake(44, 44);
     layout.minimumLineSpacing = 6;
+    layout.sectionInset = UIEdgeInsetsMake(6, 8, 6, 8);
     layout.minimumInteritemSpacing = 6;
     self.filmStrip = [[UICollectionView alloc] initWithFrame:CGRectZero
                                         collectionViewLayout:layout];
@@ -1879,6 +1950,62 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
             });
         });
     }
+    if ([item[@"externalPath"] length] &&
+        [item[@"width"] doubleValue] <= 0 &&
+        ![item[@"infoProbed"] boolValue]) {
+        NSMutableDictionary *marked = [item mutableCopy];
+        marked[@"infoProbed"] = @YES;
+        if (self.index < (NSInteger)self.items.count)
+            self.items[self.index] = marked;
+        NSString *path = item[@"externalPath"];
+        NSString *itemID = item[@"id"];
+        __weak typeof(self) weakSelf = self;
+        dispatch_async(dispatch_get_global_queue(
+            QOS_CLASS_USER_INITIATED, 0), ^{
+            NSURL *url = [NSURL fileURLWithPath:path];
+            NSMutableDictionary *m = [marked mutableCopy];
+            NSDictionary *attrs = [[NSFileManager defaultManager]
+                attributesOfItemAtPath:path error:nil];
+            if (attrs) m[@"fileSize"] = attrs[NSFileSize] ?: @0;
+            if ([marked[@"kind"] isEqualToString:@"video"]) {
+                AVURLAsset *asset =
+                    [AVURLAsset URLAssetWithURL:url options:nil];
+                double d = CMTimeGetSeconds(asset.duration);
+                if (isfinite(d)) m[@"duration"] = @(d);
+                AVAssetTrack *tr = [asset
+                    tracksWithMediaType:AVMediaTypeVideo].firstObject;
+                if (tr) {
+                    CGSize sz = CGSizeApplyAffineTransform(
+                        tr.naturalSize, tr.preferredTransform);
+                    m[@"width"] = @(fabs(sz.width));
+                    m[@"height"] = @(fabs(sz.height));
+                }
+            } else {
+                CGImageSourceRef src = CGImageSourceCreateWithURL(
+                    (__bridge CFURLRef)url, NULL);
+                if (src) {
+                    NSDictionary *props = (__bridge_transfer NSDictionary *)
+                        CGImageSourceCopyPropertiesAtIndex(src, 0, NULL);
+                    double w = [props[(id)kCGImagePropertyPixelWidth]
+                        doubleValue];
+                    double h = [props[(id)kCGImagePropertyPixelHeight]
+                        doubleValue];
+                    NSInteger ori = [props[
+                        (id)kCGImagePropertyOrientation] integerValue];
+                    if (ori >= 5 && ori <= 8) { double t = w; w = h; h = t; }
+                    m[@"width"] = @(w); m[@"height"] = @(h);
+                    CFRelease(src);
+                }
+            }
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (!weakSelf ||
+                    ![weakSelf.currentItem[@"id"] isEqual:itemID]) return;
+                if (weakSelf.index < (NSInteger)weakSelf.items.count)
+                    weakSelf.items[weakSelf.index] = m;
+                [weakSelf refreshChrome];
+            });
+        });
+    }
     self.immersiveNameLabel.text = self.titleLabel.text;
     self.immersiveSizeLabel.text = self.subtitleLabel.text;
     if (!self.chromeAnimating)
@@ -1916,6 +2043,21 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
             }];
     }
     self.albumBadge.hidden = self.readOnly || self.systemLibrary || ![LAAppSettings sharedSettings].showAlbumBadge;
+    if (!self.albumBadge.hidden) {
+        NSDictionary *alb = [[LAStore sharedStore]
+            albumWithID:item[@"albumId"]];
+        [self.albumBadgeButton setTitle:
+            [NSString stringWithFormat:@"%@⌄", alb[@"name"] ?: @"未分类"]
+            forState:UIControlStateNormal];
+    }
+    self.viewerCloseGlass.hidden =
+        [LAAppSettings sharedSettings].swipeDownDismiss ||
+        self.chromeState != 0;
+    NSInteger bgStyle = [LAAppSettings sharedSettings].viewerBackground;
+    self.overrideUserInterfaceStyle = bgStyle == 1
+        ? UIUserInterfaceStyleDark
+        : bgStyle == 0 ? UIUserInterfaceStyleLight
+                       : UIUserInterfaceStyleUnspecified;
     BOOL isVideo = [item[@"kind"] isEqualToString:@"video"];
     // Top filename/size per-kind switches (v2.20, default on).
     self.topBar.hidden = !(isVideo
@@ -1927,6 +2069,9 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     self.videoBadge.hidden = !(isLive || isGIF) || self.chromeHidden;
     if (isLive) [self.liveBadgeButton setTitle:@"◉ LIVE" forState:UIControlStateNormal];
     else if (isGIF) [self.liveBadgeButton setTitle:@"GIF" forState:UIControlStateNormal];
+    self.liveBadgeButton.enabled = isLive;
+    LAIconButtonSetLabel(self.liveBadgeButton,
+        isGIF ? @"GIF 动图" : @"实况照片，点按播放");
     BOOL fav = [item[@"favorite"] boolValue];
     [self.favButton setImage:LASymbolImage(fav ? @"heart.fill" : @"heart", 20)
                     forState:UIControlStateNormal];
@@ -2013,6 +2158,7 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
         self.playerWrap.alpha = hidden ? 0 : 1;
         self.albumBar.alpha = (!hidden && self.albumBarVisible) ? 1 : 0;
     }, ^(BOOL done) {
+        if (!done) return;
         self.chromeAnimating = NO;
         NSDictionary *cur = self.currentItem;
         self.videoBadge.hidden = hidden ||
@@ -2048,6 +2194,7 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
             ? CGAffineTransformIdentity
             : CGAffineTransformMakeTranslation(0, 60);
     }, ^(BOOL done) {
+        if (!done) return;
         if (!self.albumBarVisible) self.albumBar.hidden = YES;
         self.albumBar.transform = CGAffineTransformIdentity;
     });
@@ -2172,7 +2319,15 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     LAInfoViewController *info = [[LAInfoViewController alloc] init];
     info.item = item;
     __weak typeof(self) weakSelf = self;
-    info.onNoteSaved = ^{ if (weakSelf.onChange) weakSelf.onChange(); };
+    info.onNoteSaved = ^{
+        NSDictionary *updated =
+            [[LAStore sharedStore] itemWithID:item[@"id"]];
+        if (updated &&
+            [weakSelf.currentItem[@"id"] isEqual:item[@"id"]] &&
+            weakSelf.index < (NSInteger)weakSelf.items.count)
+            weakSelf.items[weakSelf.index] = updated;
+        if (weakSelf.onChange) weakSelf.onChange();
+    };
     UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:info];
     LAConfigureSheet(nav);
     [self presentViewController:nav animated:YES completion:nil];
@@ -2184,11 +2339,25 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     if ([item[@"phAssetID"] length]) {
         PHAsset *asset = [PHAsset fetchAssetsWithLocalIdentifiers:
                           @[item[@"phAssetID"]] options:nil].firstObject;
-        PHAssetResource *res =
+        PHAssetResource *res = nil;
+        for (PHAssetResource *r in
+             [PHAssetResource assetResourcesForAsset:asset]) {
+            if (r.type == PHAssetResourceTypePhoto ||
+                r.type == PHAssetResourceTypeVideo ||
+                r.type == PHAssetResourceTypeFullSizePhoto ||
+                r.type == PHAssetResourceTypeFullSizeVideo) {
+                res = r; break;
+            }
+        }
+        if (!res) res =
             [PHAssetResource assetResourcesForAsset:asset].firstObject;
-        if (!res) return;
+        if (!res) { LAShowToast(self.view, @"分享失败"); return; }
+        NSString *dir = [NSTemporaryDirectory()
+            stringByAppendingPathComponent:[NSUUID UUID].UUIDString];
+        [[NSFileManager defaultManager] createDirectoryAtPath:dir
+            withIntermediateDirectories:YES attributes:nil error:nil];
         NSURL *tmp = [NSURL fileURLWithPath:
-            [NSTemporaryDirectory() stringByAppendingPathComponent:
+            [dir stringByAppendingPathComponent:
                 res.originalFilename ?: @"media"]];
         [[NSFileManager defaultManager] removeItemAtURL:tmp error:nil];
         PHAssetResourceRequestOptions *o =
@@ -2199,7 +2368,10 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
             writeDataForAssetResource:res toFile:tmp options:o
             completionHandler:^(NSError *err) {
                 dispatch_async(dispatch_get_main_queue(), ^{
-                    if (err) return;
+                    if (err) {
+                        LAShowToast(weakSelf.view, @"分享失败");
+                        return;
+                    }
                     UIActivityViewController *share =
                         [[UIActivityViewController alloc]
                             initWithActivityItems:@[tmp]
@@ -2640,14 +2812,19 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     for (UIButton *btn in right) { btn.frame = CGRectMake(rx, btnY, 44, 44); rx += 44; }
     // Time text in the blank between the button groups (full
     // layout only; compact has the slider there instead).
-    BOOL showTime = full &&
-        ([LAAppSettings sharedSettings].playerAlwaysShowTime || self.scrubbing);
+    BOOL showTime = (full &&
+        [LAAppSettings sharedSettings].playerAlwaysShowTime) ||
+        self.scrubbing;
     self.curTimeLabel.hidden = !showTime;
     self.remTimeLabel.hidden = YES;
     if (showTime) {
-        CGFloat blankX = x + 2;
-        CGFloat blankW = MAX(0, (W - 6 - 44 * (CGFloat)right.count) - blankX - 2);
-        self.curTimeLabel.frame = CGRectMake(blankX, btnY, blankW, 44);
+        if (full) {
+            CGFloat blankX = x + 2;
+            CGFloat blankW = MAX(0, (W - 6 - 44 * (CGFloat)right.count) - blankX - 2);
+            self.curTimeLabel.frame = CGRectMake(blankX, btnY, blankW, 44);
+        } else {
+            self.curTimeLabel.frame = CGRectMake(0, -30, W, 24);
+        }
     }
     CGFloat sx = full ? 16 : x + 4;
     CGFloat sw = full ? W - 32 : (W - 6 - 44 * (CGFloat)right.count) - sx - 4;
@@ -2711,6 +2888,7 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     // Icons only when state changes: rebuilding SF symbols every
     // display frame was a jank source.
     BOOL playing = player && player.rate > 0;
+    if (player) self.viewerMuted = player.muted;
     NSInteger skip = [LAAppSettings sharedSettings].playerSkipSeconds;
     NSString *state = [NSString stringWithFormat:@"%d-%d-%ld",
         playing, player.muted, (long)skip];
@@ -2737,7 +2915,23 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     self.timeObserver = nil;
     self.observedPlayer = player;
     if (!player) {
-        [self.playerLink invalidate]; self.playerLink = nil;
+        if (![self.currentItem[@"kind"] isEqualToString:@"video"]) {
+            [self.playerLink invalidate]; self.playerLink = nil;
+            return;
+        }
+        // v2.31: system-library videos create their AVPlayer
+        // asynchronously (requestPlayerItemForVideo lands after
+        // refreshChrome). Killing the link here meant nobody
+        // ever re-attached and the progress bar never moved.
+        // Keep ticking; playerTick attaches when it appears.
+        if ([self.currentItem[@"kind"] isEqualToString:@"video"] &&
+            !self.playerLink) {
+            self.playerLink = [CADisplayLink
+                displayLinkWithTarget:self
+                             selector:@selector(playerTick)];
+            [self.playerLink addToRunLoop:[NSRunLoop mainRunLoop]
+                                  forMode:NSRunLoopCommonModes];
+        }
         return;
     }
     // CADisplayLink drives the progress bar at display rate
@@ -2753,14 +2947,43 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
         selector:@selector(playerEnded)
         name:AVPlayerItemDidPlayToEndTimeNotification
         object:player.currentItem];
+    player.muted = self.viewerMuted;
+    if (self.pendingPlayIntent) {
+        self.pendingPlayIntent = NO;
+        [[self currentCell] play];
+    }
     [self updatePlayerTimeUI];
 }
 - (void)playerTick {
-    if (!self.observedPlayer || self.chromeHidden) return;
+    AVPlayer *player = [self currentCell].player;
+    if (player && player != self.observedPlayer) {
+        [self attachPlayerObserver];
+        [self generateThumbFramesIfNeeded];
+        [self layoutPlayerBar];
+    }
+    if (!self.observedPlayer) return;
+    // 播放时隐藏控件 (was a dead setting): 3s after playback
+    // is running with controls up, drop to filename/no-UI.
+    if ([LAAppSettings sharedSettings].hideControlsPlaying &&
+        self.observedPlayer.rate > 0 && self.chromeState == 0 &&
+        !self.scrubbing && !self.presentedViewController) {
+        NSTimeInterval now = [NSDate date].timeIntervalSince1970;
+        if (self.hideControlsAt <= 0) self.hideControlsAt = now + 3.0;
+        else if (now >= self.hideControlsAt) {
+            self.hideControlsAt = 0;
+            [self setChromeState:
+                [LAAppSettings sharedSettings].showImmersiveBottomInfo
+                    ? 1 : 2];
+        }
+    } else {
+        self.hideControlsAt = 0;
+    }
+    if (self.chromeHidden) return;
     [self updatePlayerTimeUI];
 }
-- (void)playerEnded {
+- (void)playerEnded:(NSNotification *)note {
     AVPlayer *player = [self currentCell].player;
+    if (note.object && note.object != player.currentItem) return;
     if ([LAAppSettings sharedSettings].playerLoop) {
         [player seekToTime:kCMTimeZero];
         [player setRate:[LAAppSettings sharedSettings].playerRate];
@@ -2770,14 +2993,21 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     [self updatePlayerTimeUI];
 }
 - (void)playerPlayTapped {
+    if (![self currentCell].player &&
+        [[self currentCell] isVideo]) {
+        self.pendingPlayIntent = YES;
+        [[self currentCell] setActive:YES];
+        [self attachPlayerObserver];
+        return;
+    }
     [[self currentCell] togglePlayback];
     [self attachPlayerObserver];
     [self updatePlayerTimeUI];
 }
 - (void)playerMuteTapped {
+    self.viewerMuted = !self.viewerMuted;
     AVPlayer *p = [self currentCell].player;
-    if (!p) { [self playerPlayTapped]; p = [self currentCell].player; }
-    p.muted = !p.muted;
+    if (p) p.muted = self.viewerMuted;
     [self updatePlayerTimeUI];
 }
 - (void)playerSkip:(double)delta {
@@ -2880,7 +3110,8 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
             completionHandler:^(BOOL finished) {
                 (void)finished;
                 dispatch_async(dispatch_get_main_queue(), ^{
-                    if (wasPlaying && !weakSelf.scrubbing)
+                    if (wasPlaying && !weakSelf.scrubbing &&
+                        [weakSelf currentCell].player == p)
                         [p playImmediatelyAtRate:
                             [LAAppSettings sharedSettings].playerRate];
                     [weakSelf updatePlayerTimeUI];
@@ -2944,10 +3175,17 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
         if (v != self.thumbPlayhead) [v removeFromSuperview];
     NSURL *url = [[LAStore sharedStore] fileURLForItem:self.currentItem];
     double dur = [self.currentItem[@"duration"] doubleValue];
-    if (!url || dur <= 0) return;
+    // System items have no file URL; use the player item's asset.
+    AVAsset *playerAsset = [self.currentItem[@"phAssetID"] length]
+        ? [self currentCell].player.currentItem.asset : nil;
+    if (dur <= 0 || (!playerAsset &&
+        ([self.currentItem[@"phAssetID"] length] || !url))) {
+        self.thumbItemID = nil; // retry when the player lands
+        return;
+    }
     __weak typeof(self) weakSelf = self;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        AVAsset *asset = [AVAsset assetWithURL:url];
+        AVAsset *asset = playerAsset ?: [AVAsset assetWithURL:url];
         AVAssetImageGenerator *gen =
             [AVAssetImageGenerator assetImageGeneratorWithAsset:asset];
         gen.appliesPreferredTrackTransform = YES;
@@ -2976,12 +3214,17 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
 - (void)saveCurrentFrame {
     AVPlayer *p = [self currentCell].player;
     NSURL *url = [[LAStore sharedStore] fileURLForItem:self.currentItem];
-    if (!url) return;
+    AVAsset *playerAsset = [self.currentItem[@"phAssetID"] length]
+        ? p.currentItem.asset : nil;
+    if (!playerAsset && ([self.currentItem[@"phAssetID"] length] || !url)) {
+        LAShowToast(self.view, @"视频尚未就绪");
+        return;
+    }
     double cur = p ? CMTimeGetSeconds(p.currentTime) : 0;
     NSString *albumID = self.currentItem[@"albumId"] ?: @"";
     __weak typeof(self) weakSelf = self;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        AVAsset *asset = [AVAsset assetWithURL:url];
+        AVAsset *asset = playerAsset ?: [AVAsset assetWithURL:url];
         AVAssetImageGenerator *gen =
             [AVAssetImageGenerator assetImageGeneratorWithAsset:asset];
         gen.appliesPreferredTrackTransform = YES;
