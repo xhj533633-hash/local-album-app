@@ -1361,7 +1361,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     self.scrollBottomGlass.frame = CGRectMake(arrowX, bottomY + 8, 48, 48);
     self.scrollBottomButton.frame = self.scrollBottomGlass.frame;
     if (self.topBlurView) {
-        CGFloat blurH = safe.top + 36;
+        CGFloat blurH = safe.top + 84;
         self.topBlurView.frame = CGRectMake(0, 0, b.size.width, blurH);
         self.topBlurView.layer.mask.frame = self.topBlurView.bounds;
     }
@@ -2404,14 +2404,18 @@ static const BOOL kLATopBlurEnabled = YES;
 - (void)buildTopBlur {
     if (!kLATopBlurEnabled) return;
     UIBlurEffect *blur = [UIBlurEffect
-        effectWithStyle:UIBlurEffectStyleSystemUltraThinMaterial];
+        effectWithStyle:UIBlurEffectStyleSystemThinMaterial];
     self.topBlurView = [[UIVisualEffectView alloc] initWithEffect:blur];
     self.topBlurView.userInteractionEnabled = NO;
+    // v2.55 benchmark-measured: band ~140pt tall, full blur
+    // through ~90pt, then a long smooth fade to clear.
     CAGradientLayer *mask = [CAGradientLayer layer];
     mask.colors = @[(id)[UIColor blackColor].CGColor,
                     (id)[UIColor blackColor].CGColor,
+                    (id)[[UIColor blackColor]
+                        colorWithAlphaComponent:0.45].CGColor,
                     (id)[UIColor clearColor].CGColor];
-    mask.locations = @[@0.0, @0.55, @1.0];
+    mask.locations = @[@0.0, @0.62, @0.85, @1.0];
     self.topBlurView.layer.mask = mask;
     [self.view addSubview:self.topBlurView];
 }
