@@ -1093,6 +1093,8 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 @property (nonatomic, assign) NSTimeInterval scrollTrackStartTime;
 @property (nonatomic, assign) NSInteger scrollTrackDirection;
 @property (nonatomic, strong, nullable) NSTimer *scrollArrowTimer;
+@property (nonatomic, assign) BOOL scrollArrowTopShown;
+@property (nonatomic, strong, nullable) UIVisualEffectView *topBlurView;
 @property (nonatomic, strong) UIButton *importButton;
 @property (nonatomic, copy, nullable) NSString *moreMenuSignature;
 @property (nonatomic, strong, nullable) UIViewPropertyAnimator *sidebarAnimator;
@@ -1208,6 +1210,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 
     [[LAStore sharedStore] backfillMissingDimensions];
     [self buildGrid]; // grid first: top bar must sit above it
+    [self buildTopBlur];
     [self buildTopBar];
     [self buildBottomControls];
     [self buildSidebar];
@@ -1351,10 +1354,17 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     self.searchBar.frame = self.searchBarGlass.bounds;
     self.importButton.frame = self.importGlass.frame;
     self.moreButton.frame = self.moreGlass.frame;
-    self.scrollTopGlass.frame = CGRectMake(b.size.width - 64, topY, 48, 48);
+    // v2.54: both arrows bottom-centre, same row as ... circle.
+    CGFloat arrowX = (b.size.width - 48) / 2;
+    self.scrollTopGlass.frame = CGRectMake(arrowX, bottomY + 8, 48, 48);
     self.scrollTopButton.frame = self.scrollTopGlass.frame;
-    self.scrollBottomGlass.frame = CGRectMake(b.size.width - 64, bottomY + 8, 48, 48);
+    self.scrollBottomGlass.frame = CGRectMake(arrowX, bottomY + 8, 48, 48);
     self.scrollBottomButton.frame = self.scrollBottomGlass.frame;
+    if (self.topBlurView) {
+        CGFloat blurH = safe.top + 36;
+        self.topBlurView.frame = CGRectMake(0, 0, b.size.width, blurH);
+        self.topBlurView.layer.mask.frame = self.topBlurView.bounds;
+    }
 
     // Floating glass sidebar panel: margins on every side, grid
     // visible (lightly dimmed) around it.
@@ -2386,9 +2396,58 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 - (void)scrollViewWillBeginDragging:(UIScrollView *)scrollView {
     if (scrollView == self.collection) self.pendingScrollBottom = NO;
 }
+// v2.54: top progressive blur band under the Dynamic Island
+// (scroll-edge style): content scrolling under the top fades
+// into blur. Internal flag so it can be rolled back in one
+// line if the effect does not suit.
+static const BOOL kLATopBlurEnabled = YES;
+- (void)buildTopBlur {
+    if (!kLATopBlurEnabled) return;
+    UIBlurEffect *blur = [UIBlurEffect
+        effectWithStyle:UIBlurEffectStyleSystemUltraThinMaterial];
+    self.topBlurView = [[UIVisualEffectView alloc] initWithEffect:blur];
+    self.topBlurView.userInteractionEnabled = NO;
+    CAGradientLayer *mask = [CAGradientLayer layer];
+    mask.colors = @[(id)[UIColor blackColor].CGColor,
+                    (id)[UIColor blackColor].CGColor,
+                    (id)[UIColor clearColor].CGColor];
+    mask.locations = @[@0.0, @0.55, @1.0];
+    self.topBlurView.layer.mask = mask;
+    [self.view addSubview:self.topBlurView];
+}
+// v2.54: both jump arrows live bottom-centre on the same row
+// as the ... circle; appear/disappear with a native spring
+// (translation only -- glass never animates alpha/scale).
+- (void)setScrollArrowTop:(BOOL)top shown:(BOOL)shown {
+    UIVisualEffectView *glass = top ? self.scrollTopGlass
+                                    : self.scrollBottomGlass;
+    UIButton *button = top ? self.scrollTopButton
+                           : self.scrollBottomButton;
+    if (shown == !glass.hidden) return;
+    if (shown) {
+        glass.hidden = NO; button.hidden = NO;
+        glass.transform = CGAffineTransformMakeTranslation(0, 14);
+        button.transform = glass.transform;
+        LAAnimateSpring(0.38, 0.82, 0.4, ^{
+            glass.transform = CGAffineTransformIdentity;
+            button.transform = CGAffineTransformIdentity;
+        }, nil);
+    } else {
+        LAAnimateSpring(0.3, 0.9, 0, ^{
+            glass.transform = CGAffineTransformMakeTranslation(0, 14);
+            button.transform = glass.transform;
+        }, ^(BOOL finished) {
+            if (finished) {
+                glass.hidden = YES; button.hidden = YES;
+                glass.transform = CGAffineTransformIdentity;
+                button.transform = CGAffineTransformIdentity;
+            }
+        });
+    }
+}
 - (void)hideScrollArrows {
-    self.scrollTopGlass.hidden = YES; self.scrollTopButton.hidden = YES;
-    self.scrollBottomGlass.hidden = YES; self.scrollBottomButton.hidden = YES;
+    [self setScrollArrowTop:YES shown:NO];
+    [self setScrollArrowTop:NO shown:NO];
 }
 - (void)scrollViewDidScroll:(UIScrollView *)scrollView {
     if (scrollView != self.collection) return;
@@ -2411,10 +2470,8 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
             scrollView.bounds.size.height + scrollView.contentInset.bottom;
         BOOL showTop = dir < 0 && y > -scrollView.contentInset.top + 200;
         BOOL showBottom = dir > 0 && y < maxY - 200 && !self.selecting;
-        self.scrollTopGlass.hidden = !showTop;
-        self.scrollTopButton.hidden = !showTop;
-        self.scrollBottomGlass.hidden = !showBottom;
-        self.scrollBottomButton.hidden = !showBottom;
+        [self setScrollArrowTop:YES shown:showTop];
+        [self setScrollArrowTop:NO shown:showBottom];
         [self.scrollArrowTimer invalidate];
         self.scrollArrowTimer = [NSTimer
             scheduledTimerWithTimeInterval:2.5 target:self
