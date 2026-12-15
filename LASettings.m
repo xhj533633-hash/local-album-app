@@ -219,6 +219,8 @@
                      detail:@"开：上滑松手弹确认框；关：上滑直接删"],
             [self switchRow:@"双击缩放" key:@"doubleTapZoom"
                      detail:@"关则双击不放大"],
+            [self menuRow:@"打开媒体默认铺满" key:@"mediaFillDefault" options:@[
+                @[@0, @"左右铺满"], @[@1, @"上下铺满"]]],
             [self switchRow:@"打开默认沉浸" key:@"defaultImmersive"
                      detail:@"进大图直接隐藏控件，单击恢复"],
             [self switchRow:@"相册徽章" key:@"showAlbumBadge"
