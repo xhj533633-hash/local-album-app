@@ -1050,9 +1050,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     CGFloat topY = safe.top + 8;
     self.sidebarButtonGlass.frame = CGRectMake(16, topY, 48, 48);
     CGFloat titleX = 76;
-    BOOL favVisible = [self.scope[@"type"] isEqualToString:@"all"] ||
-                      [self scopeSystem];
-    CGFloat titleMaxX = b.size.width - (favVisible ? 184 : 128);
+    CGFloat titleMaxX = b.size.width - 16;
     self.titleIcon.frame = CGRectMake(titleX, topY + 11, 26, 26);
     self.titleLabel.frame = CGRectMake(titleX + 34, topY,
                                        MAX(40, titleMaxX - titleX - 34), 48);
@@ -1154,6 +1152,11 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
                                         action:@selector(selectTapped)
                                          label:@"选择"];
     self.selectButton = self.selectGlass.contentView.subviews.firstObject;
+    self.favGlass.hidden = YES;
+    self.importGlass.hidden = YES;
+    self.importButton.hidden = YES;
+    self.selectGlass.hidden = YES;
+    self.selectButton.hidden = YES;
 
     self.searchBarGlass = LAGlassView(26, NO);
     self.searchBarGlass.hidden = YES;
@@ -1272,15 +1275,17 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         self.selecting ? @"xmark.circle" : @"checkmark.circle", 20)
                        forState:UIControlStateNormal];
     LAIconButtonSetLabel(self.selectButton, self.selecting ? @"取消选择" : @"选择");
-    BOOL favVisible = [type isEqualToString:@"all"] || [self scopeSystem];
     BOOL titleBar = [LAAppSettings sharedSettings].gridTitleBar || self.selecting;
     self.titleLabel.hidden = !titleBar;
     self.titleIcon.hidden = !titleBar;
-    self.favGlass.hidden = !favVisible || !titleBar;
-    self.importGlass.hidden = !titleBar || [self scopeReadOnly];
-    self.importButton.hidden = !titleBar || [self scopeReadOnly];
-    self.selectGlass.hidden = !titleBar || [self scopeExternal];
-    self.selectButton.hidden = self.selectGlass.hidden;
+    // v2.32: top-right heart/tray/select circles removed at user
+    // request (surfaced by v2.31 build-order fix). Functions stay:
+    // import + favorites filter in the ... menu, select by long-press.
+    self.favGlass.hidden = YES;
+    self.importGlass.hidden = YES;
+    self.importButton.hidden = YES;
+    self.selectGlass.hidden = YES;
+    self.selectButton.hidden = YES;
     self.titleButton.hidden = !titleBar;
     self.titleButton.enabled = !self.selecting && ![self scopeReadOnly];
     [self.favButton setImage:LASymbolImage(
@@ -3383,12 +3388,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         UIMenu *m = [UIMenu menuWithTitle:@"" children:@[
             LAMenuAction(@"从「文件」添加文件夹", @"folder", nil,
                          NO, NO, ^{ [weakSelf addExternalFolder]; })]];
-        UIMenu *dots = [UIMenu menuWithTitle:@"" children:@[
-            LAMenuAction(@"刷新外部来源", @"arrow.clockwise", nil,
-                         NO, NO, ^{
-                             [weakSelf scheduleSidebarRefresh];
-                             [weakSelf reloadGrid];
-                         })]];
+        UIMenu *dots = m;
         LAAttachSystemMenu(self.sidebarPlusButton, m);
         LAAttachSystemMenu(self.sidebarDotsButton, dots);
         self.sidebarMenusByMode[modeKey] = @[m, dots];
@@ -3398,11 +3398,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
                          NO, NO, ^{ [weakSelf createAlbumFlow]; }),
             LAMenuAction(@"新建文件夹", @"folder", nil,
                          NO, NO, ^{ [weakSelf createFolderFlow]; })]];
-        UIMenu *dots = [UIMenu menuWithTitle:@"" children:@[
-            LAMenuAction(@"新建私密相册", @"lock", nil,
-                         NO, NO, ^{ [weakSelf createPrivateAlbumFlow]; }),
-            LAMenuAction(@"设置", @"gearshape", nil,
-                         NO, NO, ^{ [weakSelf settingsTapped]; })]];
+        UIMenu *dots = m;
         LAAttachSystemMenu(self.sidebarPlusButton, m);
         LAAttachSystemMenu(self.sidebarDotsButton, dots);
         self.sidebarMenusByMode[modeKey] = @[m, dots];
