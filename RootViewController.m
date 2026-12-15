@@ -971,6 +971,11 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 @property (nonatomic, copy, nullable) NSString *pinchAnchorID;
 @property (nonatomic, assign) BOOL pinchActive;
 @property (nonatomic, assign) CGFloat pinchAppliedWidth;
+@property (nonatomic, assign) CGFloat pinchTargetWidth;
+@property (nonatomic, strong, nullable) CADisplayLink *pinchLink;
+@property (nonatomic, assign) CFTimeInterval pinchLastTick;
+@property (nonatomic, assign) BOOL pinchSettling;
+@property (nonatomic, assign) NSInteger pinchFinalColumns;
 @property (nonatomic, strong, nullable) void (^deferredGridRefresh)(void);
 @property (nonatomic, assign) CGPoint pinchAnchorFraction;
 @property (nonatomic, assign) CGPoint pinchStartOffset;
@@ -1595,12 +1600,87 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 // only for the visible rect, same-item cells never clear --
 // so each pinch frame is: set width, C relayout, pin anchor
 // offset, layout visible cells. No overlay, no fake tiles.
+// v2.45: finger sets a TARGET width; a display-link spring
+// eases the applied width toward it (tau ~90ms). The lag is
+// small enough to stay responsive but stretches each tile's
+// travel so the trajectory is visible, like the benchmark.
+// Release retargets the spring at the snapped column width,
+// so settling takes ~0.35s instead of an instant jump.
+- (void)applyPinchWidth:(CGFloat)w {
+    self.pinchAppliedWidth = w;
+    self.gridLayout.columnWidthOverride = w;
+    [self.collection.collectionViewLayout invalidateLayout];
+    [self.gridLayout prepareLayout];
+    [self restorePinchAnchorAtLocation:self.pinchStartLoc];
+    [self.collection layoutIfNeeded];
+}
+- (void)startPinchLink {
+    if (self.pinchLink) return;
+    self.pinchLastTick = 0;
+    self.pinchLink = [CADisplayLink displayLinkWithTarget:self
+                                                 selector:@selector(pinchTick:)];
+    if (@available(iOS 15.0, *))
+        self.pinchLink.preferredFrameRateRange =
+            CAFrameRateRangeMake(80, 120, 120);
+    [self.pinchLink addToRunLoop:[NSRunLoop mainRunLoop]
+                         forMode:NSRunLoopCommonModes];
+}
+- (void)stopPinchLink {
+    [self.pinchLink invalidate];
+    self.pinchLink = nil;
+}
+- (void)pinchTick:(CADisplayLink *)link {
+    CFTimeInterval now = link.timestamp;
+    CFTimeInterval dt = self.pinchLastTick > 0
+        ? MIN(MAX(now - self.pinchLastTick, 0), 0.05) : 1.0 / 120.0;
+    self.pinchLastTick = now;
+    CGFloat diff = self.pinchTargetWidth - self.pinchAppliedWidth;
+    if (fabs(diff) < 0.05) {
+        if (self.pinchSettling) [self finishPinchSettle];
+        else [self stopPinchLink];
+        return;
+    }
+    CGFloat alpha = 1.0 - exp(-dt / 0.09);
+    [self applyPinchWidth:self.pinchAppliedWidth + diff * alpha];
+}
+- (void)finishPinchSettle {
+    [self stopPinchLink];
+    self.pinchSettling = NO;
+    self.columns = self.pinchFinalColumns;
+    self.applyingLocalChange = YES;
+    [LAAppSettings sharedSettings].columns = self.pinchFinalColumns;
+    self.applyingLocalChange = NO;
+    [self applyGridSpacing];
+    self.gridLayout.columnWidthOverride = 0;
+    self.collection.scrollEnabled = YES;
+    self.collection.transform = CGAffineTransformIdentity;
+    [self.collection.collectionViewLayout invalidateLayout];
+    [self.gridLayout prepareLayout];
+    [self restorePinchAnchorAtLocation:self.pinchStartLoc];
+    [self.collection layoutIfNeeded];
+    self.collection.showsVerticalScrollIndicator = YES;
+    self.collection.showsHorizontalScrollIndicator = YES;
+    self.pinchAnchorPath = nil;
+    self.pinchAnchorID = nil;
+    self.pinchAppliedWidth = 0;
+    self.pinchTargetWidth = 0;
+    self.pinchActive = NO;
+    if (self.deferredGridRefresh) {
+        void (^pending)(void) = self.deferredGridRefresh;
+        self.deferredGridRefresh = nil;
+        pending();
+    }
+}
 - (void)pinched:(UIPinchGestureRecognizer *)pinch {
     CGPoint loc = [pinch locationInView:self.view];
     CGPoint contentLoc = CGPointMake(loc.x + self.collection.contentOffset.x,
                                      loc.y + self.collection.contentOffset.y);
     if (pinch.state == UIGestureRecognizerStateBegan) {
         if (!self.items.count) return;
+        // Interrupt a settling spring: keep current applied width.
+        BOOL wasSettling = self.pinchSettling;
+        [self stopPinchLink];
+        self.pinchSettling = NO;
         self.pinchActive = YES;
         self.pendingScrollBottom = NO;
         self.collection.scrollEnabled = NO;
@@ -1609,8 +1689,11 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         self.collection.showsVerticalScrollIndicator = NO;
         self.collection.showsHorizontalScrollIndicator = NO;
         self.pinchStartColumns = self.columns;
-        self.pinchStartColW = [self columnWidthForColumns:self.columns];
+        self.pinchStartColW = wasSettling && self.pinchAppliedWidth > 0
+            ? self.pinchAppliedWidth
+            : [self columnWidthForColumns:self.columns];
         self.pinchAppliedWidth = self.pinchStartColW;
+        self.pinchTargetWidth = self.pinchStartColW;
         self.pinchAnchorPath = [self.collection indexPathForItemAtPoint:contentLoc];
         if (!self.pinchAnchorPath) {
             CGFloat best = CGFLOAT_MAX;
@@ -1630,54 +1713,26 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
                 f.size.height > 0 ? MIN(MAX((contentLoc.y - f.origin.y) / f.size.height, 0), 1) : 0.5);
         }
     } else if (pinch.state == UIGestureRecognizerStateChanged) {
-        if (!self.pinchActive) return;
+        if (!self.pinchActive || self.pinchSettling) return;
         CGFloat minS = [self columnWidthForColumns:8] / MAX(1, self.pinchStartColW);
         CGFloat maxS = [self columnWidthForColumns:1] / MAX(1, self.pinchStartColW);
         CGFloat sc = MIN(MAX(pinch.scale, minS), maxS);
-        CGFloat w = self.pinchStartColW * sc;
-        if (fabs(w - self.pinchAppliedWidth) < 0.05) return;
-        self.pinchAppliedWidth = w;
-        // Real grid, continuous width, this very frame.
-        self.gridLayout.columnWidthOverride = w;
-        [self.collection.collectionViewLayout invalidateLayout];
-        [self.gridLayout prepareLayout];
-        [self restorePinchAnchorAtLocation:self.pinchStartLoc];
-        [self.collection layoutIfNeeded];
+        self.pinchTargetWidth = self.pinchStartColW * sc;
+        [self startPinchLink];
     } else if (pinch.state == UIGestureRecognizerStateEnded ||
                pinch.state == UIGestureRecognizerStateCancelled ||
                pinch.state == UIGestureRecognizerStateFailed) {
-        if (!self.pinchActive) return;
-        CGFloat w = self.pinchAppliedWidth > 0
-            ? self.pinchAppliedWidth : self.pinchStartColW;
+        if (!self.pinchActive || self.pinchSettling) return;
+        CGFloat w = self.pinchTargetWidth > 0
+            ? self.pinchTargetWidth : self.pinchStartColW;
         CGFloat width = self.collection.bounds.size.width;
         CGFloat inset = self.gridLayout.inset, spacing = self.gridLayout.spacing;
         NSInteger cols = MAX(1, MIN(8, (NSInteger)llround(
             (width - inset * 2 + spacing) / (w + spacing))));
-        self.columns = cols;
-        self.applyingLocalChange = YES;
-        [LAAppSettings sharedSettings].columns = cols;
-        self.applyingLocalChange = NO;
-        [self applyGridSpacing];
-        self.gridLayout.columnWidthOverride = 0;
-        self.collection.scrollEnabled = YES;
-        self.collection.transform = CGAffineTransformIdentity;
-        // Snap columns only: the grid is already at the final
-        // frames, so this is one C relayout + anchor pin.
-        [self.collection.collectionViewLayout invalidateLayout];
-        [self.gridLayout prepareLayout];
-        [self restorePinchAnchorAtLocation:self.pinchStartLoc];
-        [self.collection layoutIfNeeded];
-        self.collection.showsVerticalScrollIndicator = YES;
-        self.collection.showsHorizontalScrollIndicator = YES;
-        self.pinchAnchorPath = nil;
-        self.pinchAnchorID = nil;
-        self.pinchAppliedWidth = 0;
-        self.pinchActive = NO;
-        if (self.deferredGridRefresh) {
-            void (^pending)(void) = self.deferredGridRefresh;
-            self.deferredGridRefresh = nil;
-            pending();
-        }
+        self.pinchFinalColumns = cols;
+        self.pinchTargetWidth = [self columnWidthForColumns:cols];
+        self.pinchSettling = YES;
+        [self startPinchLink];
     }
 }
 - (void)restorePinchAnchorAtLocation:(CGPoint)loc {
