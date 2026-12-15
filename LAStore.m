@@ -301,6 +301,18 @@ static NSDictionary *LAAppGroupDiagnostics(void) {
     }
     return n;
 }
+- (NSUInteger)countForScopeType:(NSString *)type {
+    NSUInteger n = 0;
+    for (NSDictionary *i in self.mutableItems) {
+        BOOL trashed = [i[@"deletedAt"] doubleValue] > 0;
+        if ([type isEqualToString:@"trash"]) { if (trashed) n++; continue; }
+        if (trashed || [self isPrivateAlbumID:i[@"albumId"]]) continue;
+        if ([type isEqualToString:@"favorites"] &&
+            ![i[@"favorite"] boolValue]) continue;
+        n++;
+    }
+    return n;
+}
 - (NSDictionary *)coverItemForAlbumID:(NSString *)albumID {
     albumID = albumID ?: @"";
     NSDictionary *best = nil;

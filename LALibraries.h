@@ -22,6 +22,13 @@ NS_ASSUME_NONNULL_BEGIN
 // Empty when photo access is not granted (caller shows the
 // authorization row instead).
 + (NSArray<NSDictionary *> *)systemSections;
+// v2.25: cached + background refresh (main thread never fetches).
++ (NSArray<NSDictionary *> *)cachedSystemSections;
++ (void)refreshSystemSections:(void (^ _Nullable)(NSArray<NSDictionary *> *))completion;
++ (NSArray<NSDictionary *> *)cachedItemsForScope:(NSDictionary *)scope;
++ (void)refreshItemsForScope:(NSDictionary *)scope
+                  completion:(void (^ _Nullable)(NSArray<NSDictionary *> *))completion;
++ (void)ensureExternalAccessForPath:(NSString *)path;
 + (BOOL)systemAuthorized;
 + (void)requestSystemAuthorization:(void (^)(BOOL granted))completion;
 // Items for a system scope dict (collectionID or smart key).

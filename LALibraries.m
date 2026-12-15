@@ -5,6 +5,29 @@
 
 static NSString * const LAExternalSourcesKey = @"la_external_sources_v1";
 
+// v2.25 caches: sidebar/grid switch reads these instantly; the
+// expensive PhotoKit fetch + counting and external folder scan
+// run on a background queue and refresh the cache.
+static NSMutableDictionary *LACache(void) {
+    static NSMutableDictionary *c; static dispatch_once_t once;
+    dispatch_once(&once, ^{ c = [NSMutableDictionary dictionary]; });
+    return c;
+}
+static dispatch_queue_t LAWorkQueue(void) {
+    static dispatch_queue_t q; static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        q = dispatch_queue_create("la.libraries", DISPATCH_QUEUE_SERIAL);
+    });
+    return q;
+}
+static NSString *LAScopeKey(NSDictionary *scope) {
+    if ([scope[@"type"] isEqualToString:@"external"])
+        return [@"ext:" stringByAppendingString:scope[@"sourceId"] ?: @""];
+    if (scope[@"collectionID"])
+        return [@"col:" stringByAppendingString:scope[@"collectionID"]];
+    return [@"smart:" stringByAppendingString:scope[@"smart"] ?: @"all"];
+}
+
 @implementation LALibraries
 
 #pragma mark System library
@@ -28,7 +51,7 @@ static NSString * const LAExternalSourcesKey = @"la_external_sources_v1";
 + (PHFetchOptions *)fetchOptions {
     PHFetchOptions *o = [[PHFetchOptions alloc] init];
     o.sortDescriptors = @[[NSSortDescriptor sortDescriptorWithKey:@"creationDate"
-                                                         ascending:NO]];
+                                                         ascending:YES]];
     return o;
 }
 + (NSUInteger)countForSmart:(PHAssetCollectionSubtype)subtype {
@@ -168,12 +191,16 @@ static NSString * const LAExternalSourcesKey = @"la_external_sources_v1";
 
 + (NSDictionary *)itemForAsset:(PHAsset *)a {
     NSString *kind = a.mediaType == PHAssetMediaTypeVideo ? @"video" : @"image";
-    NSString *name = nil;
-    NSArray<PHAssetResource *> *res = [PHAssetResource assetResourcesForAsset:a];
-    if (res.count) name = res.firstObject.originalFilename;
-    if (!name.length) name = a.localIdentifier;
-    if ([name.pathExtension.lowercaseString isEqualToString:@"gif"])
-        kind = @"gif";
+    // v2.25: PHAssetResource per asset was the 所有照片 stall
+    // (thousands of resource queries). Filename resolves lazily
+    // for the single opened item in the viewer instead.
+    NSString *name = @"";
+    @try {
+        NSString *fn = [a valueForKey:@"filename"];
+        if ([fn.pathExtension.lowercaseString isEqualToString:@"gif"]) {
+            kind = @"gif"; name = fn;
+        }
+    } @catch (__unused NSException *e) {}
     BOOL live = (a.mediaSubtypes & PHAssetMediaSubtypePhotoLive) != 0;
     return @{
         @"id": a.localIdentifier, @"phAssetID": a.localIdentifier,
@@ -273,7 +300,10 @@ static NSString * const LAExternalSourcesKey = @"la_external_sources_v1";
         static dispatch_once_t once;
         dispatch_once(&once, ^{ accessed = [NSMutableDictionary dictionary]; });
         if (!accessed[sourceID]) {
-            if (![url startAccessingSecurityScopedResource]) return nil;
+            // v2.25: NO here does not mean inaccessible (plain
+            // bookmarks / already-accessed URLs); failing made
+            // external folders read as empty and unplayable.
+            [url startAccessingSecurityScopedResource];
             accessed[sourceID] = url;
         }
         return accessed[sourceID];
@@ -326,32 +356,11 @@ static NSString * const LAExternalSourcesKey = @"la_external_sources_v1";
         NSString *kind = video ? @"video"
             : ([url.pathExtension.lowercaseString isEqualToString:@"gif"]
                    ? @"gif" : @"image");
+        // v2.25: no AVURLAsset/ImageIO probe per file during scan
+        // (that was the external switch stall). width/height/
+        // duration stay 0; grid aspect + viewer probe lazily.
         CGFloat w = 0, h = 0;
         double duration = 0;
-        if (video) {
-            AVURLAsset *asset = [AVURLAsset URLAssetWithURL:url options:nil];
-            duration = CMTimeGetSeconds(asset.duration);
-            AVAssetTrack *track =
-                [asset tracksWithMediaType:AVMediaTypeVideo].firstObject;
-            if (track) {
-                CGSize sz = CGSizeApplyAffineTransform(
-                    track.naturalSize, track.preferredTransform);
-                w = fabs(sz.width); h = fabs(sz.height);
-            }
-        } else {
-            CGImageSourceRef src = CGImageSourceCreateWithURL(
-                (__bridge CFURLRef)url, NULL);
-            if (src) {
-                NSDictionary *props = (__bridge_transfer NSDictionary *)
-                    CGImageSourceCopyPropertiesAtIndex(src, 0, NULL);
-                w = [props[(id)kCGImagePropertyPixelWidth] doubleValue];
-                h = [props[(id)kCGImagePropertyPixelHeight] doubleValue];
-                NSInteger ori =
-                    [props[(id)kCGImagePropertyOrientation] integerValue];
-                if (ori >= 5 && ori <= 8) { CGFloat t = w; w = h; h = t; }
-                CFRelease(src);
-            }
-        }
         [items addObject:@{
             @"id": url.path, @"externalPath": url.path,
             @"source": @"external", @"kind": kind,
@@ -367,12 +376,17 @@ static NSString * const LAExternalSourcesKey = @"la_external_sources_v1";
                                                    NSDictionary *b) {
         double ta = [a[@"createdAt"] doubleValue];
         double tb = [b[@"createdAt"] doubleValue];
-        return ta > tb ? NSOrderedAscending
-             : ta < tb ? NSOrderedDescending : NSOrderedSame;
+        return ta < tb ? NSOrderedAscending
+             : ta > tb ? NSOrderedDescending : NSOrderedSame;
     }];
     return items;
 }
 + (NSUInteger)externalCountForSourceID:(NSString *)sourceID {
+    @synchronized (LACache()) {
+        NSNumber *n = LACache()[[@"extcount:" stringByAppendingString:
+                                 sourceID ?: @""]];
+        if (n) return n.unsignedIntegerValue;
+    }
     NSURL *root = [self resolveSourceID:sourceID];
     if (!root) return 0;
     NSUInteger n = 0;
@@ -388,6 +402,56 @@ static NSString * const LAExternalSourcesKey = @"la_external_sources_v1";
         if (!isDir.boolValue && [self isMediaPath:url.path]) n++;
     }
     return n;
+}
+
+
+#pragma mark Cached async API (v2.25)
+
++ (NSArray<NSDictionary *> *)cachedSystemSections {
+    @synchronized (LACache()) { return LACache()[@"sections"] ?: @[]; }
+}
++ (void)refreshSystemSections:(void (^)(NSArray<NSDictionary *> *))completion {
+    dispatch_async(LAWorkQueue(), ^{
+        NSArray *sections = [self systemSections];
+        @synchronized (LACache()) { LACache()[@"sections"] = sections; }
+        if (completion) dispatch_async(dispatch_get_main_queue(), ^{
+            completion(sections);
+        });
+    });
+}
++ (NSArray<NSDictionary *> *)cachedItemsForScope:(NSDictionary *)scope {
+    @synchronized (LACache()) {
+        return LACache()[LAScopeKey(scope)] ?: @[];
+    }
+}
++ (void)refreshItemsForScope:(NSDictionary *)scope
+                  completion:(void (^)(NSArray<NSDictionary *> *))completion {
+    NSDictionary *scopeCopy = [scope copy];
+    dispatch_async(LAWorkQueue(), ^{
+        NSArray *items = [scopeCopy[@"type"] isEqualToString:@"external"]
+            ? [self externalItemsForSourceID:scopeCopy[@"sourceId"]]
+            : [self systemItemsForScope:scopeCopy];
+        @synchronized (LACache()) {
+            LACache()[LAScopeKey(scopeCopy)] = items;
+            if ([scopeCopy[@"type"] isEqualToString:@"external"])
+                LACache()[[@"extcount:" stringByAppendingString:
+                    scopeCopy[@"sourceId"] ?: @""]] = @(items.count);
+        }
+        if (completion) dispatch_async(dispatch_get_main_queue(), ^{
+            completion(items);
+        });
+    });
+}
++ (void)ensureExternalAccessForPath:(NSString *)path {
+    if (!path.length) return;
+    for (NSDictionary *s in [self externalSources]) {
+        NSURL *root = [self resolveSourceID:s[@"id"]];
+        if (root && [path hasPrefix:root.path]) return;
+    }
+    // Path may belong to a source whose root resolved differently;
+    // resolving every source keeps all scopes open for playback.
+    for (NSDictionary *s in [self externalSources])
+        [self resolveSourceID:s[@"id"]];
 }
 
 @end

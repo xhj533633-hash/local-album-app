@@ -64,6 +64,7 @@ extern NSString * const LAUncategorizedAlbumID; // legacy v1 pseudo-id, migratio
 - (NSArray<NSDictionary *> *)albumsPrivate:(BOOL)isPrivate space:(NSString *)space;
 - (NSArray<NSDictionary *> *)foldersPrivate:(BOOL)isPrivate space:(NSString *)space;
 - (NSUInteger)countForAlbumID:(NSString *)albumID;
+- (NSUInteger)countForScopeType:(NSString *)type; // fast, no sort
 - (nullable NSDictionary *)coverItemForAlbumID:(NSString *)albumID;
 - (void)touchAlbumID:(NSString *)albumID;
 

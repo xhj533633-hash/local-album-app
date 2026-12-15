@@ -844,6 +844,8 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 @property (nonatomic, strong) UISelectionFeedbackGenerator *selectionFeedback;
 @property (nonatomic, assign) NSTimeInterval backgroundedAt;
 @property (nonatomic, assign) BOOL applyingLocalChange;
+@property (nonatomic, assign) BOOL pendingScrollBottom;
+@property (nonatomic, assign) NSUInteger gridLoadToken;
 @end
 
 @implementation RootViewController
@@ -869,6 +871,12 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     self.unlockMode = LAUnlockLocked;
     LAAppSettings *settings = [LAAppSettings sharedSettings];
     self.columns = settings.columns;
+    // v2.25 placement: oldest top, newest bottom (benchmark).
+    if (![[NSUserDefaults standardUserDefaults] boolForKey:@"la_sort_v225"]) {
+        settings.sortKey = @"dateAsc";
+        [[NSUserDefaults standardUserDefaults] setBool:YES
+                                                forKey:@"la_sort_v225"];
+    }
     self.sortKey = settings.sortKey;
     if (settings.launchDestination == 1 && settings.lastAlbumID.length) {
         NSDictionary *album = [[LAStore sharedStore] albumWithID:settings.lastAlbumID];
@@ -900,6 +908,11 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
                                                  name:LAAppSettingsDidChangeNotification
                                                object:nil];
     [self reloadAll];
+    self.pendingScrollBottom = YES;
+    // Prefetch system sections in background so the first
+    // three-library switch is instant (v2.25).
+    if ([LALibraries systemAuthorized])
+        [LALibraries refreshSystemSections:nil];
 }
 
 - (void)viewWillAppear:(BOOL)animated {
@@ -1661,28 +1674,50 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         [LAAppSettings sharedSettings].lastAlbumID = scope[@"albumId"];
     }
     if (self.selecting) [self setSelecting:NO];
+    // v2.25: every album/library opens at the bottom (newest).
+    self.pendingScrollBottom = YES;
     [self reloadGrid];
-    if ([LAAppSettings sharedSettings].rememberScroll) {
-        NSString *key = [NSString stringWithFormat:@"la_scroll_%@_%@",
-            scope[@"type"], scope[@"albumId"] ?: @""];
-        double y = [[NSUserDefaults standardUserDefaults] doubleForKey:key];
-        [self.collection layoutIfNeeded];
-        CGFloat maxY = MAX(0, self.collection.contentSize.height -
-                           self.collection.bounds.size.height);
-        [self.collection setContentOffset:CGPointMake(0, MIN(y, maxY))
-                                 animated:NO];
-    }
+    [self scrollGridToBottom];
     [self refreshTopBar];
     [self rebuildSidebar];
     [self.sidebarTable reloadData];
 }
 
+- (void)scrollGridToBottom {
+    [self.collection layoutIfNeeded];
+    CGFloat maxY = MAX(0, self.collection.contentSize.height -
+                       self.collection.bounds.size.height +
+                       self.collection.contentInset.bottom);
+    [self.collection setContentOffset:CGPointMake(0, maxY) animated:NO];
+}
 - (void)reloadGrid {
     NSString *search = self.searchVisible ? self.searchBar.text : nil;
-    if ([self.scope[@"type"] isEqualToString:@"system"]) {
-        self.items = [LALibraries systemItemsForScope:self.scope];
-    } else if ([self.scope[@"type"] isEqualToString:@"external"]) {
-        self.items = [LALibraries externalItemsForSourceID:self.scope[@"sourceId"]];
+    if ([self scopeReadOnly]) {
+        // v2.25: show cache instantly, refresh in background;
+        // never fetch/scan on the main thread (switch stall).
+        self.items = [LALibraries cachedItemsForScope:self.scope];
+        NSUInteger token = ++self.gridLoadToken;
+        NSDictionary *scopeCopy = [self.scope copy];
+        __weak typeof(self) weakSelf = self;
+        [LALibraries refreshItemsForScope:scopeCopy
+                               completion:^(NSArray *fresh) {
+            if (!weakSelf || token != weakSelf.gridLoadToken) return;
+            if (![weakSelf.scope isEqual:scopeCopy]) return;
+            if (fresh.count == weakSelf.items.count &&
+                [fresh.firstObject[@"id"] isEqual:weakSelf.items.firstObject[@"id"]] &&
+                [fresh.lastObject[@"id"] isEqual:weakSelf.items.lastObject[@"id"]])
+                return; // unchanged
+            weakSelf.items = fresh;
+            [weakSelf applyGridSpacing];
+            [weakSelf syncLayoutAspects];
+            [weakSelf.collection reloadData];
+            weakSelf.countFooter.label.text = [weakSelf countText];
+            weakSelf.emptyLabel.hidden = fresh.count > 0;
+            if (weakSelf.pendingScrollBottom) {
+                weakSelf.pendingScrollBottom = NO;
+                [weakSelf scrollGridToBottom];
+            }
+        }];
     } else {
         self.items = [[LAStore sharedStore] itemsForScope:self.scope
                                                     search:search
@@ -1726,6 +1761,10 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         }
     }
     [self refreshBottomBar];
+    if (self.pendingScrollBottom && self.items.count) {
+        self.pendingScrollBottom = NO;
+        [self scrollGridToBottom];
+    }
 }
 
 - (void)reloadAll {
@@ -2817,7 +2856,13 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 - (void)rebuildSidebar {
     if (self.libraryMode == 1) {
         if ([LALibraries systemAuthorized]) {
-            self.sidebarSections = [LALibraries systemSections];
+            self.sidebarSections = [LALibraries cachedSystemSections];
+            __weak typeof(self) weakSelf = self;
+            [LALibraries refreshSystemSections:^(NSArray *sections) {
+                if (weakSelf.libraryMode != 1) return;
+                weakSelf.sidebarSections = sections;
+                [weakSelf.sidebarTable reloadData];
+            }];
         } else {
             self.sidebarSections = @[@{
                 @"title": @"系统图库", @"key": @"syslib", @"rows": @[
@@ -2833,7 +2878,18 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
             [rows addObject:@{
                 @"kind": @"externalSource", @"id": src[@"id"],
                 @"name": src[@"name"], @"symbol": @"folder",
-                @"count": @([LALibraries externalCountForSourceID:src[@"id"]])}];
+                @"count": @([LALibraries cachedItemsForScope:
+                    @{@"type": @"external", @"sourceId": src[@"id"]}].count)}];
+            __weak typeof(self) weakSelf = self;
+            [LALibraries refreshItemsForScope:
+                @{@"type": @"external", @"sourceId": src[@"id"]}
+                completion:^(NSArray *items) {
+                    (void)items;
+                    if (weakSelf.libraryMode == 2) {
+                        [weakSelf rebuildSidebar];
+                        [weakSelf.sidebarTable reloadData];
+                    }
+                }];
         }
         self.sidebarSections = rows.count
             ? @[@{@"title": @"外部来源", @"key": @"external",
@@ -3087,8 +3143,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         cell.iconView.image = LASymbolImage(row[@"symbol"], 15);
         cell.iconView.tintColor = [UIColor systemBlueColor];
         cell.iconView.contentMode = UIViewContentModeCenter;
-        NSUInteger n = [[store itemsForScope:@{@"type": row[@"scopeType"]}
-                                      search:nil sort:@"dateDesc"] count];
+        NSUInteger n = [store countForScopeType:row[@"scopeType"]];
         cell.countLabel.text = LAFormatCount(n);
         cell.rowSelected = [self.scope[@"type"] isEqualToString:row[@"scopeType"]];
     } else if ([kind isEqualToString:@"lockedPrivate"]) {

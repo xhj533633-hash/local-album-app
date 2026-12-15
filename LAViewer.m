@@ -2,6 +2,7 @@
 #import "LAUI.h"
 #import "LAPicker.h"
 #import "LAAppSettings.h"
+#import "LALibraries.h"
 #import <AVFoundation/AVFoundation.h>
 #import <Photos/Photos.h>
 #import <PhotosUI/PhotosUI.h>
@@ -370,6 +371,10 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     self.liveView = nil;
     self.imageView.hidden = NO;
     _active = NO;
+    // v2.25: external files need the folder's security scope
+    // open before AVPlayer/ImageIO touch the path.
+    if ([item[@"externalPath"] length])
+        [LALibraries ensureExternalAccessForPath:item[@"externalPath"]];
     self.item = item;
     self.loadToken = [NSUUID UUID];
     self.preloadedItem = nil;
@@ -382,6 +387,78 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     self.scrollView.panGestureRecognizer.enabled = YES;
     LAStore *store = [LAStore sharedStore];
     BOOL isVideo = [self isVideo];
+    // v2.25 lazy metadata: external scan no longer probes every
+    // file; probe only this page (dims/duration for layout+bar),
+    // and resolve system filename for the top info.
+    if (([item[@"externalPath"] length] &&
+         [item[@"width"] doubleValue] <= 0) ||
+        ([item[@"phAssetID"] length] &&
+         ![item[@"originalName"] length])) {
+        NSUUID *probeToken = nil; // set below via loadToken
+        (void)probeToken;
+        NSDictionary *probeItem = item;
+        __weak typeof(self) weakProbe = self;
+        dispatch_async(dispatch_get_global_queue(
+            QOS_CLASS_USER_INITIATED, 0), ^{
+            NSMutableDictionary *m = [probeItem mutableCopy];
+            if ([probeItem[@"externalPath"] length]) {
+                NSURL *url = [NSURL fileURLWithPath:
+                              probeItem[@"externalPath"]];
+                if ([probeItem[@"kind"] isEqualToString:@"video"]) {
+                    AVURLAsset *asset =
+                        [AVURLAsset URLAssetWithURL:url options:nil];
+                    double d = CMTimeGetSeconds(asset.duration);
+                    if (isfinite(d)) m[@"duration"] = @(d);
+                    AVAssetTrack *tr = [asset
+                        tracksWithMediaType:AVMediaTypeVideo].firstObject;
+                    if (tr) {
+                        CGSize sz = CGSizeApplyAffineTransform(
+                            tr.naturalSize, tr.preferredTransform);
+                        m[@"width"] = @(fabs(sz.width));
+                        m[@"height"] = @(fabs(sz.height));
+                    }
+                } else {
+                    CGImageSourceRef src = CGImageSourceCreateWithURL(
+                        (__bridge CFURLRef)url, NULL);
+                    if (src) {
+                        NSDictionary *props =
+                            (__bridge_transfer NSDictionary *)
+                            CGImageSourceCopyPropertiesAtIndex(src, 0, NULL);
+                        double w = [props[(id)kCGImagePropertyPixelWidth]
+                                    doubleValue];
+                        double h = [props[(id)kCGImagePropertyPixelHeight]
+                                    doubleValue];
+                        NSInteger ori = [props[
+                            (id)kCGImagePropertyOrientation] integerValue];
+                        if (ori >= 5 && ori <= 8) {
+                            double t = w; w = h; h = t;
+                        }
+                        m[@"width"] = @(w); m[@"height"] = @(h);
+                        CFRelease(src);
+                    }
+                }
+            } else if ([probeItem[@"phAssetID"] length]) {
+                PHAsset *asset = [PHAsset
+                    fetchAssetsWithLocalIdentifiers:
+                        @[probeItem[@"phAssetID"]] options:nil].firstObject;
+                NSArray<PHAssetResource *> *res = asset
+                    ? [PHAssetResource assetResourcesForAsset:asset] : nil;
+                if (res.count) {
+                    m[@"originalName"] = res.firstObject.originalFilename;
+                    m[@"fileSize"] = [res.firstObject
+                        valueForKey:@"fileSize"] ?: @0;
+                }
+            }
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (!weakProbe ||
+                    ![weakProbe.item[@"id"] isEqual:probeItem[@"id"]])
+                    return;
+                weakProbe.item = m;
+                [weakProbe setNeedsLayout];
+                [weakProbe layoutIfNeeded];
+            });
+        });
+    }
     self.scrollView.scrollEnabled = YES; // video pinch-zoom too (video5)
     // Poster/placeholder from the thumbnail first; the full image
     // decodes asynchronously, downsampled to ~2x screen size for
