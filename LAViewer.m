@@ -1739,6 +1739,10 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     LAViewerCell *cell = [self currentCell];
     CGPoint v = [self.dismissPan velocityInView:self.view];
     BOOL vertical = fabs(v.y) > fabs(v.x) * 1.3; // else paging wins
+    // v2.71: swipe-up within 45 degrees of vertical (either
+    // side) is delete, never paging: |x| <= |y| while moving up.
+    BOOL upWithin45 = v.y < 0 && fabs(v.x) <= fabs(v.y);
+    if (upWithin45) vertical = YES;
     NSInteger videoMode = cell ? [cell videoPanMode] : -1;
     if (videoMode >= 0) {
         // v2.61 video gestures. Enlarged past fill: single
@@ -1821,6 +1825,8 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
         // pan must not also drag the media (fill/shrunk video
         // has pan enabled at off-1x scales, v2.61).
         [[self currentCell] setScrollPanEnabled:NO];
+        // v2.71: diagonal swipe-up must not page sideways.
+        self.collection.scrollEnabled = NO;
         // Re-grab mid-rebound: capture presentation transform and
         // continue from the visible offset/scale, no jump.
         self.dismissBaseTX = 0; self.dismissBaseTY = 0;
@@ -1844,9 +1850,8 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
         !self.readOnly) {
         // v2.67 swipe-up delete: media fixed, no chrome/bg
         // change; only the trash circle rises, grows and its
-        // ring fills toward the threshold (70pt since v2.68;
-        // 120pt meant swiping too far to trigger).
-        CGFloat p = MIN(1.0, fabs(dy) / 35.0);
+        // ring fills toward the threshold (18pt since v2.71).
+        CGFloat p = MIN(1.0, fabs(dy) / 18.0);
         CGFloat h = self.view.bounds.size.height;
         self.deleteButtonGlass.hidden = NO;
         self.deleteButtonGlass.center = CGPointMake(
@@ -1887,6 +1892,7 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
                pan.state == UIGestureRecognizerStateCancelled ||
                pan.state == UIGestureRecognizerStateFailed) {
         [[self currentCell] restoreScrollPanEnabled];
+        self.collection.scrollEnabled = YES;
         CGPoint v = [pan velocityInView:self.view];
         CGFloat vy = v.y;
         BOOL needsConfirm =
@@ -1897,7 +1903,7 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
         CGFloat projected = LAProjectedValue(dy, vy);
         (void)needsConfirm;
         BOOL deleteFinish = pan.state == UIGestureRecognizerStateEnded &&
-            dy < -35; // v2.69: 35pt threshold; short = no popup
+            dy < -18; // v2.71: 18pt threshold; short = no popup
         self.deleteButtonGlass.hidden = YES;
         self.deleteButtonGlass.transform = CGAffineTransformIdentity;
         if (deleteFinish) {
