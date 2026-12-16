@@ -3332,9 +3332,9 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
 }
 - (BOOL)playerIsFull { return [self playerIsFullForItem:self.currentItem]; }
 - (CGFloat)playerBarHeightForItem:(NSDictionary *)item {
-    return [self playerIsFullForItem:item] ? 78 : 46;
+    return [self playerIsFullForItem:item] ? 76 : 52;
 }
-- (CGFloat)playerBarHeight { return [self playerIsFull] ? 78 : 46; }
+- (CGFloat)playerBarHeight { return [self playerIsFull] ? 76 : 52; }
 - (BOOL)playerBarVisible {
     return [self.currentItem[@"kind"] isEqualToString:@"video"] &&
            !self.chromeHidden;
