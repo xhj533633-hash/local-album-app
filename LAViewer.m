@@ -493,10 +493,12 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     if (mode < 0) return YES; // image/Live/GIF zoom pan
     if (mode == 1) return YES; // enlarged: drag moves
     if (mode == 0) return NO; // fill: paging + dismiss own it
-    // Shrunk: horizontal swipe pages to next/prev media;
-    // other directions drag the position (v2.61).
+    // Shrunk: horizontal pages, downward dismisses, only
+    // upward drags position. No requireFailure dependency
+    // (v2.64: dependencies accumulated across reused cells /
+    // dead viewer recognizers on open).
     CGPoint v = [(UIPanGestureRecognizer *)gesture velocityInView:self];
-    return fabs(v.y) > fabs(v.x);
+    return v.y < 0 && fabs(v.y) > fabs(v.x);
 }
 - (void)requireDismissPanToFail:(UIPanGestureRecognizer *)pan {
     if (!pan || self.dismissPanDependency == pan) return;
@@ -3042,7 +3044,6 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     }
     LAViewerCell *cell = [collectionView dequeueReusableCellWithReuseIdentifier:@"page"
                                                                    forIndexPath:indexPath];
-    [cell requireDismissPanToFail:self.dismissPan];
     [cell configureWithItem:self.items[indexPath.item]];
     [cell applyChromeFitAvailRect:
         [self chromeAvailRectForItem:self.items[indexPath.item]]];

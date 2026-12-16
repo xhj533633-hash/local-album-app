@@ -1079,6 +1079,8 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 @property (nonatomic, strong) UISearchBar *searchBar;
 @property (nonatomic, assign) BOOL searchVisible;
 @property (nonatomic, strong) UICollectionView *collection;
+@property (nonatomic, strong) UIView *topEdgeContainer;
+@property (nonatomic, assign) BOOL topEdgeInstalled;
 @property (nonatomic, strong) LANaturalGridLayout *gridLayout;
 @property (nonatomic, strong) UIView *selectBar;
 @property (nonatomic, strong) UILabel *emptyLabel;
@@ -1359,6 +1361,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     self.scrollTopButton.frame = self.scrollTopGlass.frame;
     self.scrollBottomGlass.frame = CGRectMake(arrowX, bottomY + 8, 48, 48);
     self.scrollBottomButton.frame = self.scrollBottomGlass.frame;
+    self.topEdgeContainer.frame = CGRectMake(0, 0, b.size.width, safe.top + 56);
     [self applyTopEdgeEffect];
 
     // Floating glass sidebar panel: margins on every side, grid
@@ -2398,57 +2401,38 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 // because iOS 27 can re-resolve automatic to hard after
 // the page appears.
 - (void)applyTopEdgeEffect {
-    if (!self.collection) return;
-    if (![self.collection respondsToSelector:
-            NSSelectorFromString(@"topEdgeEffect")]) return;
-    // v2.63 root cause of no blur: the style class is the
-    // nested UIScrollEdgeEffect.Style; NSClassFromString(
-    // @"UIScrollEdgeEffectStyle") is nil on device, so the old
-    // code returned silently every time. Try every plausible
-    // runtime name and both selector spellings (soft/softStyle),
-    // and set via the real setters, not KVC.
+    if (!self.collection || self.topEdgeInstalled) return;
     Class styleCls = NSClassFromString(@"UIScrollEdgeEffectStyle");
-    if (!styleCls) styleCls = NSClassFromString(@"UIScrollEdgeEffect.Style");
-    if (!styleCls) {
-        Class effectCls = NSClassFromString(@"UIScrollEdgeEffect");
-        if (effectCls) {
-            unsigned int count = 0;
-            Class *classes = objc_copyClassList(&count);
-            for (unsigned int i = 0; i < count && !styleCls; i++) {
-                if (class_getSuperclass(classes[i]) == effectCls ||
-                    [NSStringFromClass(classes[i]) hasSuffix:@"EdgeEffectStyle"])
-                    styleCls = classes[i];
-            }
-            free(classes);
-        }
-    }
+    Class interactionCls = NSClassFromString(@"UIScrollEdgeElementContainerInteraction");
+    if (!styleCls || !interactionCls) return;
+    if (![self.collection respondsToSelector:NSSelectorFromString(@"topEdgeEffect")]) return;
     @try {
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Warc-performSelector-leaks"
-        id effect = [self.collection performSelector:
-            NSSelectorFromString(@"topEdgeEffect")];
-        id soft = nil;
-        if (styleCls) {
-            if ([styleCls respondsToSelector:NSSelectorFromString(@"softStyle")])
-                soft = [styleCls performSelector:NSSelectorFromString(@"softStyle")];
-            else if ([styleCls respondsToSelector:NSSelectorFromString(@"soft")])
-                soft = [styleCls performSelector:NSSelectorFromString(@"soft")];
+        id effect = [self.collection performSelector:NSSelectorFromString(@"topEdgeEffect")];
+        id soft = [styleCls performSelector:NSSelectorFromString(@"softStyle")];
+        if (!effect || !soft) return;
+        [effect performSelector:NSSelectorFromString(@"setStyle:") withObject:soft];
+        // v2.64: style alone draws nothing without chrome over
+        // the edge (top bar was removed v2.33). Official custom
+        // container interaction shapes the effect behind an
+        // invisible top container (system Photos has title/
+        // buttons there; user wants blur only, nothing visible).
+        if (!self.topEdgeContainer) {
+            self.topEdgeContainer = [[UIView alloc] initWithFrame:CGRectZero];
+            self.topEdgeContainer.backgroundColor = [UIColor clearColor];
+            self.topEdgeContainer.userInteractionEnabled = NO;
+            UILabel *shape = [[UILabel alloc] initWithFrame:CGRectMake(16, 0, 200, 44)];
+            shape.text = @" ";
+            shape.textColor = [UIColor clearColor];
+            [self.topEdgeContainer addSubview:shape];
+            [self.view insertSubview:self.topEdgeContainer aboveSubview:self.collection];
+            id interaction = [[interactionCls alloc] init];
+            [interaction setValue:self.collection forKey:@"scrollView"];
+            [interaction setValue:@(UIRectEdgeTop) forKey:@"edge"];
+            [self.topEdgeContainer addInteraction:interaction];
         }
-        if (effect && soft &&
-            [effect respondsToSelector:NSSelectorFromString(@"setStyle:")])
-            [effect performSelector:NSSelectorFromString(@"setStyle:")
-                         withObject:soft];
-        if (effect &&
-            [effect respondsToSelector:NSSelectorFromString(@"setHidden:")]) {
-            NSMethodSignature *sig = [effect methodSignatureForSelector:
-                NSSelectorFromString(@"setHidden:")];
-            NSInvocation *inv = [NSInvocation invocationWithMethodSignature:sig];
-            inv.target = effect;
-            inv.selector = NSSelectorFromString(@"setHidden:");
-            BOOL hidden = NO;
-            [inv setArgument:&hidden atIndex:2];
-            [inv invoke];
-        }
+        self.topEdgeInstalled = YES;
 #pragma clang diagnostic pop
     } @catch (NSException *e) {}
 }
