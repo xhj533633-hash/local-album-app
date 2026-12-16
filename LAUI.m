@@ -78,6 +78,24 @@ UIView *LAFillView(CGFloat radius) {
 // press state): quick spring micro-shrink + dim while highlighted,
 // spring back on release — the system glass-button feel.
 @implementation LAFeedbackButton
+- (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
+    // v2.75: controls living inside a whole-bar menu anchor
+    // (so the morph carries the whole bar) must still receive
+    // their own taps; only the ... slot opens the menu.
+    if (self.showsMenuAsPrimaryAction &&
+        !CGRectIsEmpty(self.menuHitRect) && !self.hidden &&
+        self.alpha > 0.01 && self.userInteractionEnabled) {
+        for (UIView *sub in [self.subviews reverseObjectEnumerator]) {
+            if (sub == self.imageView ||
+                [sub isKindOfClass:[UIVisualEffectView class]]) continue;
+            UIView *hit = [sub hitTest:[self convertPoint:point toView:sub]
+                             withEvent:event];
+            if (hit) return hit;
+        }
+        return CGRectContainsPoint(self.menuHitRect, point) ? self : nil;
+    }
+    return [super hitTest:point withEvent:event];
+}
 - (BOOL)pointInside:(CGPoint)point withEvent:(UIEvent *)event {
     if (self.showsMenuAsPrimaryAction &&
         !CGRectIsEmpty(self.menuHitRect))

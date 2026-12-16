@@ -3332,9 +3332,9 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
 }
 - (BOOL)playerIsFull { return [self playerIsFullForItem:self.currentItem]; }
 - (CGFloat)playerBarHeightForItem:(NSDictionary *)item {
-    return [self playerIsFullForItem:item] ? 76 : 48;
+    return [self playerIsFullForItem:item] ? 78 : 46;
 }
-- (CGFloat)playerBarHeight { return [self playerIsFull] ? 76 : 48; }
+- (CGFloat)playerBarHeight { return [self playerIsFull] ? 78 : 46; }
 - (BOOL)playerBarVisible {
     return [self.currentItem[@"kind"] isEqualToString:@"video"] &&
            !self.chromeHidden;
@@ -3366,7 +3366,7 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     // Elapsed / total time lives inside the bar, in the blank
     // right of the fast-forward button (v2.21); no time row
     // above the bar any more.
-    self.curTimeLabel.textAlignment = NSTextAlignmentCenter;
+    self.curTimeLabel.textAlignment = NSTextAlignmentLeft;
     [self.playerWrap addSubview:self.curTimeLabel];
     [self.playerWrap addSubview:self.remTimeLabel];
     self.playBtn = [self playerButton:@"play.fill" action:@selector(playerPlayTapped) label:@"播放或暂停"];
@@ -3374,6 +3374,8 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     self.fwdBtn = [self playerButton:@"goforward" action:@selector(playerFwdTapped) label:@"快进"];
     self.muteBtn = [self playerButton:@"speaker.wave.2.fill" action:@selector(playerMuteTapped) label:@"静音"];
     self.playerMoreBtn = [self playerButton:@"ellipsis.circle" action:nil label:@"播放器选项"];
+    [self.playerMoreBtn setImage:LASymbolImage(@"ellipsis.circle", 26)
+                        forState:UIControlStateNormal];
     [self refreshPlayerMenu];
     self.progressSlider = [[UISlider alloc] init];
     self.progressSlider.minimumValue = 0; self.progressSlider.maximumValue = 1;
@@ -3423,102 +3425,80 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     if (!visible) return;
     CGRect b = self.view.bounds;
     CGFloat safeBottom = self.view.safeAreaInsets.bottom;
-    CGFloat bottomY = b.size.height - safeBottom - 50; // bottomBar top
+    CGFloat bottomY = b.size.height - safeBottom - 50;
     CGFloat barH = [self playerBarHeight];
-    self.playerWrap.frame = CGRectMake(16, bottomY - 8 - barH,
-                                       b.size.width - 32, barH);
+    // Benchmark (v2.75 recording, 720px wide, x0.611=pt):
+    // bar x~8 w~424, compact h~46 / full h~78; icon centres
+    // 28/72/116 (play/skip/skip) and 378/410 (mute/...);
+    // slider+times share the compact row, full slider on top
+    // with elapsed left / total right under its ends.
+    CGFloat W = b.size.width - 16;
+    self.playerWrap.frame = CGRectMake(8, bottomY - 8 - barH, W, barH);
     BOOL full = [self playerIsFull];
     BOOL swap = [LAAppSettings sharedSettings].playerSwapControls;
-    // v2.74: anchor narrowed toward the ... end (glass
-    // overflows it, unclipped) so the system menu lands near
-    // the ... slot instead of the bar centre (user recording:
-    // menu right edge ~348pt vs ... at ~410pt).
-    CGFloat barW = b.size.width - 32;
-    CGFloat shift = MIN(140, MAX(0, barW - 180));
+    // Anchor = right segment of the bar (menu lands right,
+    // near the ... slot, v2.74) but ALL controls now live
+    // inside it (v2.75): the system morph snapshot carries
+    // glass+controls away together like the benchmark,
+    // instead of leaving the bar standing behind the menu.
+    // LAFeedbackButton hitTest passes taps through to the
+    // controls; only the ... slot opens the menu.
+    CGFloat shift = MIN(140, MAX(0, W - 180));
     CGFloat anchorX = swap ? 0 : shift;
-    self.playerMoreBtn.frame = CGRectMake(anchorX, 0,
-                                          barW - shift, barH);
-    self.playerBar.frame = CGRectMake(-anchorX, 0, barW, barH);
+    self.playerMoreBtn.frame = CGRectMake(anchorX, 0, W - shift, barH);
+    self.playerBar.frame = CGRectMake(-anchorX, 0, W, barH);
     ((LAFeedbackButton *)self.playerMoreBtn).menuOverflow = YES;
     ((LAFeedbackButton *)self.playerMoreBtn).menuCornerRadius = 24;
-    for (UIView *v in @[self.curTimeLabel, self.remTimeLabel,
+    for (UIView *v in @[self.progressSlider, self.thumbStrip,
+                        self.curTimeLabel, self.remTimeLabel,
                         self.playBtn, self.backBtn, self.fwdBtn,
-                        self.muteBtn, self.progressSlider,
-                        self.thumbStrip]) {
-        // v2.72: siblings above the whole-bar anchor (same
-        // interception bug as the centre pill): inside it,
-        // play/skip/mute/slider taps all opened the menu.
-        // v2.74: re-adding the anchor in buildPlayerBar put
-        // its glass OVER these controls (frosted white icons);
-        // bring them to front every layout, not just reparent.
-        if (v.superview != self.playerWrap)
-            [self.playerWrap addSubview:v];
-        [self.playerWrap bringSubviewToFront:v];
+                        self.muteBtn]) {
+        if (v.superview != self.playerMoreBtn)
+            [self.playerMoreBtn addSubview:v];
+        [self.playerMoreBtn bringSubviewToFront:v];
     }
     BOOL thumb = [LAAppSettings sharedSettings].playerThumbSlider;
-    CGFloat W = b.size.width - 32;
     self.backBtn.hidden = self.fwdBtn.hidden = !full;
     self.progressSlider.hidden = thumb;
     self.thumbStrip.hidden = !thumb;
-    CGFloat sliderY = full ? 6 : (barH - 32) / 2;
     CGFloat btnY = full ? barH - 44 : (barH - 44) / 2;
-    // Order left->right; swap mirrors the whole row.
-    NSMutableArray<UIButton *> *left = [NSMutableArray array];
-    NSMutableArray<UIButton *> *right = [NSMutableArray array];
-    if (!swap) {
-        [left addObject:self.playBtn];
-        if (full) { [left addObject:self.backBtn]; [left addObject:self.fwdBtn]; }
-        [right addObject:self.muteBtn]; [right addObject:self.playerMoreBtn];
-    } else {
-        [left addObject:self.playerMoreBtn]; [left addObject:self.muteBtn];
-        if (full) { [right addObject:self.backBtn]; [right addObject:self.fwdBtn]; }
-        [right addObject:self.playBtn];
-    }
-    CGFloat x = 6;
-    // v2.70: playerMoreBtn is the whole-bar anchor; never shrink
-    // it to its 44pt slot (glyph placed via imageEdgeInsets).
-    for (UIButton *btn in left) {
-        if (btn != self.playerMoreBtn)
-            btn.frame = CGRectMake(x, btnY, 44, 44);
-        x += 44;
-    }
-    CGFloat rx = W - 6 - 44 * (CGFloat)right.count;
-    for (UIButton *btn in right) {
-        if (btn != self.playerMoreBtn)
-            btn.frame = CGRectMake(rx, btnY, 44, 44);
-        rx += 44;
-    }
-    // Ellipsis glyph sits in its 44pt slot, in anchor coords
-    // (anchor narrowed toward this end, v2.74).
-    CGFloat slotX = swap ? 6 : (W - shift) - 6 - 44;
+    // Icon centres in wrap coords; swap mirrors the row.
+    CGFloat playCX = swap ? W - 20 : 20;
+    CGFloat backCX = swap ? W - 64 : 64;
+    CGFloat fwdCX  = swap ? W - 108 : 108;
+    CGFloat muteCX = swap ? 54 : W - 54;
+    CGFloat moreCX = swap ? 22 : W - 22;
+    struct { UIButton *btn; CGFloat cx; } slots[] = {
+        {self.playBtn, playCX}, {self.backBtn, backCX},
+        {self.fwdBtn, fwdCX}, {self.muteBtn, muteCX}};
+    for (int i = 0; i < 4; i++)
+        slots[i].btn.frame = CGRectMake(slots[i].cx - 22 - anchorX,
+                                        btnY, 44, 44);
+    CGFloat slotX = moreCX - 22 - anchorX;
     ((LAFeedbackButton *)self.playerMoreBtn).menuHitRect =
         CGRectMake(slotX, btnY, 44, 44);
     CGFloat iw2 = self.playerMoreBtn.currentImage.size.width;
     self.playerMoreBtn.imageEdgeInsets = UIEdgeInsetsMake(
         btnY + 22 - barH / 2, slotX + (44 - iw2) / 2, 0, 0);
-    // Time text in the blank between the button groups (full
-    // layout only; compact has the slider there instead).
-    BOOL showTime = (full &&
-        [LAAppSettings sharedSettings].playerAlwaysShowTime) ||
-        self.scrubbing;
-    self.curTimeLabel.hidden = !showTime;
-    self.remTimeLabel.hidden = YES;
-    if (showTime) {
-        if (full) {
-            CGFloat blankX = x + 2;
-            CGFloat blankW = MAX(0, (W - 6 - 44 * (CGFloat)right.count) - blankX - 2);
-            self.curTimeLabel.frame = CGRectMake(blankX, btnY, blankW, 44);
-        } else {
-            self.curTimeLabel.frame = CGRectMake(0, -30, W, 24);
-        }
-    }
-    CGFloat sx = full ? 16 : x + 4;
-    CGFloat sw = full ? W - 32 : (W - 6 - 44 * (CGFloat)right.count) - sx - 4;
+    // Slider / thumbnail strip + time labels, one baseline grid.
+    CGFloat sx = full ? 16 : 54;
+    CGFloat sw = full ? W - 32 : W - 54 - 102;
     if (thumb) {
-        self.thumbStrip.frame = CGRectMake(sx, full ? 3 : 8, sw, full ? 28 : barH - 16);
+        self.thumbStrip.frame = CGRectMake(sx - anchorX,
+            full ? 3 : 6, sw, full ? 28 : barH - 12);
         [self layoutThumbFrames];
     } else {
-        self.progressSlider.frame = CGRectMake(sx, sliderY, sw, 32);
+        self.progressSlider.frame = CGRectMake(sx - anchorX,
+            full ? 2 : 2, sw, 24);
+    }
+    BOOL showTime = [LAAppSettings sharedSettings].playerAlwaysShowTime ||
+                    self.scrubbing;
+    self.curTimeLabel.hidden = self.remTimeLabel.hidden = !showTime;
+    if (showTime) {
+        CGFloat ty = full ? 25 : 24;
+        self.curTimeLabel.frame = CGRectMake(sx - anchorX, ty, 76, 18);
+        self.remTimeLabel.frame = CGRectMake(sx + sw - 76 - anchorX,
+                                             ty, 76, 18);
     }
     [self updatePlayerTimeUI];
 }
@@ -3564,8 +3544,8 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     // while scrubbing (v2.23).
     NSString *curText = self.scrubbing ? [self timeTextMillis:cur]
                                        : [self timeText:cur];
-    self.curTimeLabel.text = [NSString stringWithFormat:@"%@ / %@",
-                              curText, [self timeText:dur]];
+    self.curTimeLabel.text = curText;
+    self.remTimeLabel.text = [self timeText:dur];
     CGFloat frac = dur > 0 ? MIN(1, MAX(0, cur / dur)) : 0;
     if (!self.scrubbing) self.progressSlider.value = frac;
     CGFloat w = self.thumbStrip.bounds.size.width;
@@ -3583,13 +3563,13 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
         [self.playBtn setImage:LASymbolImage(playing ? @"pause.fill" : @"play.fill", 18)
                       forState:UIControlStateNormal];
         [self.muteBtn setImage:LASymbolImage(player.muted ? @"speaker.slash.fill"
-                                                           : @"speaker.wave.2.fill", 18)
+                                                           : @"speaker.wave.2.fill", 22)
                       forState:UIControlStateNormal];
         [self.backBtn setImage:LASymbolImage(
-            [NSString stringWithFormat:@"gobackward.%ld", (long)skip], 18)
+            [NSString stringWithFormat:@"gobackward.%ld", (long)skip], 22)
                       forState:UIControlStateNormal];
         [self.fwdBtn setImage:LASymbolImage(
-            [NSString stringWithFormat:@"goforward.%ld", (long)skip], 18)
+            [NSString stringWithFormat:@"goforward.%ld", (long)skip], 22)
                      forState:UIControlStateNormal];
     }
 }
