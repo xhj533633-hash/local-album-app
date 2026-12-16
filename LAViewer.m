@@ -109,6 +109,7 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
         self.backgroundColor = [UIColor clearColor];
         self.scrollView = [[UIScrollView alloc] initWithFrame:self.bounds];
         self.scrollView.delegate = self;
+        self.scrollView.panGestureRecognizer.delegate = self;
         // Pinch may shrink below fit (v2.9): wherever the user
         // lets go it stays, down to 0.3x; double-tap restores fit.
         self.scrollView.minimumZoomScale = 0.3;
@@ -485,6 +486,17 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     if (z > fillScale * 1.01) return 1; // enlarged: drag moves
     if (z < fillScale * 0.99) return 2; // shrunk: direction lock
     return 0; // back at fill scale: swipe down closes
+}
+- (BOOL)gestureRecognizerShouldBegin:(UIGestureRecognizer *)gesture {
+    if (gesture != self.scrollView.panGestureRecognizer) return YES;
+    NSInteger mode = [self videoPanMode];
+    if (mode < 0) return YES; // image/Live/GIF zoom pan
+    if (mode == 1) return YES; // enlarged: drag moves
+    if (mode == 0) return NO; // fill: paging + dismiss own it
+    // Shrunk: horizontal swipe pages to next/prev media;
+    // other directions drag the position (v2.61).
+    CGPoint v = [(UIPanGestureRecognizer *)gesture velocityInView:self];
+    return fabs(v.y) > fabs(v.x);
 }
 - (void)requireDismissPanToFail:(UIPanGestureRecognizer *)pan {
     if (!pan || self.dismissPanDependency == pan) return;
