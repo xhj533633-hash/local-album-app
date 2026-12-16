@@ -3064,6 +3064,34 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 - (void)applyMenuKey:(NSString *)key {
     LAAppSettings *settings = [LAAppSettings sharedSettings];
     BOOL viewChange = NO;
+    // v2.61: layout-style and square-view switches keep the
+    // same photos at the same screen position. Capture the
+    // anchor BEFORE the setting changes, choosing the item
+    // whose centre is nearest the screen centre: anchoring
+    // the topmost (often half-clipped) item made both
+    // non-square -> grid and square -> non-square jump up
+    // a little, and layout: switches had no anchor at all.
+    NSIndexPath *layoutAnchor = nil;
+    CGFloat layoutAnchorScreenMidY = 0;
+    if ([key hasPrefix:@"layout:"] ||
+        [key isEqualToString:@"squareView"]) {
+        CGFloat centreY = self.collection.contentOffset.y +
+            self.collection.bounds.size.height / 2;
+        CGFloat best = CGFLOAT_MAX;
+        for (NSIndexPath *ip in
+             [self.collection indexPathsForVisibleItems]) {
+            UICollectionViewLayoutAttributes *at = [self.collection
+                layoutAttributesForItemAtIndexPath:ip];
+            if (!at) continue;
+            CGFloat d = fabs(CGRectGetMidY(at.frame) - centreY);
+            if (d < best) {
+                best = d;
+                layoutAnchor = ip;
+                layoutAnchorScreenMidY = CGRectGetMidY(at.frame) -
+                    self.collection.contentOffset.y;
+            }
+        }
+    }
     if ([key hasPrefix:@"layout:"]) {
         settings.layoutStyle = [[key substringFromIndex:7] integerValue];
         viewChange = YES;
@@ -3109,21 +3137,6 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         settings.badgeFavorite = !settings.badgeFavorite;
         viewChange = YES;
     }
-    // v2.52: square-view toggle keeps the same photos at the
-    // same screen position (anchor topmost visible item).
-    NSIndexPath *squareAnchor = nil;
-    CGFloat squareAnchorScreenY = 0;
-    if ([key isEqualToString:@"squareView"]) {
-        NSArray *vis = [[self.collection indexPathsForVisibleItems]
-            sortedArrayUsingSelector:@selector(compare:)];
-        if (vis.count) {
-            squareAnchor = vis.firstObject;
-            UICollectionViewLayoutAttributes *at = [self.collection
-                layoutAttributesForItemAtIndexPath:squareAnchor];
-            squareAnchorScreenY = at.frame.origin.y -
-                self.collection.contentOffset.y;
-        }
-    }
     if (viewChange) {
         LAHapticSelection();
         BOOL sortChange = [key hasPrefix:@"sort:"];
@@ -3136,12 +3149,20 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
             // sort direction (user rule, v2.31).
             [self scrollGridToBottom];
         }
-        if (squareAnchor && squareAnchor.item < (NSInteger)self.items.count) {
+        if (layoutAnchor && layoutAnchor.item < (NSInteger)self.items.count) {
             [self.collection layoutIfNeeded];
             UICollectionViewLayoutAttributes *at = [self.collection
-                layoutAttributesForItemAtIndexPath:squareAnchor];
-            if (at) [self restoreGridOffsetY:
-                at.frame.origin.y - squareAnchorScreenY];
+                layoutAttributesForItemAtIndexPath:layoutAnchor];
+            if (at) {
+                CGFloat y = CGRectGetMidY(at.frame) -
+                    layoutAnchorScreenMidY;
+                [self restoreGridOffsetY:y];
+                // Read-only scopes reload again when the async
+                // refresh lands; pin the anchored offset so
+                // that reload cannot re-jump (v2.57 lesson).
+                if ([self scopeReadOnly])
+                    self.pendingRestoreOffset = @(y);
+            }
         }
         [self refreshMoreMenu];
         return;

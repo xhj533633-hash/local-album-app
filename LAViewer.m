@@ -80,6 +80,14 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
 - (void)playLive;
 - (void)togglePlayback;
 - (CGFloat)zoomScale;
+// Video gesture state (v2.61): 0 = fill mode (swipe down
+// closes), 1 = pinch-enlarged past fill (drag moves, incl.
+// down), 2 = shrunk below fill (only a gesture that STARTS
+// downward closes; any other start direction drags for the
+// whole gesture). -1 = not a video.
+- (NSInteger)videoPanMode;
+- (void)setScrollPanEnabled:(BOOL)enabled;
+- (void)restoreScrollPanEnabled;
 // Long media: shrink the whole canvas into the chrome-free rect
 // while controls show; identity (full-screen fit) in immersive.
 - (void)applyChromeFitAvailRect:(CGRect)avail;
@@ -441,6 +449,27 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
 }
 
 - (CGFloat)zoomScale { return self.scrollView.zoomScale; }
+- (NSInteger)videoPanMode {
+    if (![self isVideo]) return -1;
+    if (!self.manualZoom) return 0; // fill mode
+    CGFloat mw = self.mediaRect.size.width;
+    CGFloat mh = self.mediaRect.size.height;
+    if (mw <= 0 || mh <= 0 || self.bounds.size.width <= 0) return 0;
+    CGFloat fillScale = self.fillMode == 1
+        ? self.bounds.size.height / mh
+        : self.bounds.size.width / mw;
+    CGFloat z = self.scrollView.zoomScale;
+    if (z > fillScale * 1.01) return 1; // enlarged: drag moves
+    if (z < fillScale * 0.99) return 2; // shrunk: direction lock
+    return 0; // back at fill scale: swipe down closes
+}
+- (void)setScrollPanEnabled:(BOOL)enabled {
+    self.scrollView.panGestureRecognizer.enabled = enabled;
+}
+- (void)restoreScrollPanEnabled {
+    self.scrollView.panGestureRecognizer.enabled =
+        fabs(self.scrollView.zoomScale - 1.0) > 0.01;
+}
 - (BOOL)isVideo { return [self.item[@"kind"] isEqualToString:@"video"]; }
 - (BOOL)isLive { return [LAStore isLiveItem:self.item]; }
 - (BOOL)isGIF { return [LAStore isGIFItem:self.item]; }
@@ -1441,9 +1470,26 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
 - (BOOL)gestureRecognizerShouldBegin:(UIGestureRecognizer *)gesture {
     if (gesture != self.dismissPan) return YES;
     LAViewerCell *cell = [self currentCell];
-    if (cell && cell.zoomScale > 1.01) return NO; // zoomed: pan the image
     CGPoint v = [self.dismissPan velocityInView:self.view];
-    if (fabs(v.y) <= fabs(v.x) * 1.3) return NO; // paging wins
+    BOOL vertical = fabs(v.y) > fabs(v.x) * 1.3; // else paging wins
+    NSInteger videoMode = cell ? [cell videoPanMode] : -1;
+    if (videoMode >= 0) {
+        // v2.61 video gestures. Enlarged past fill: single
+        // finger drags the position in every direction,
+        // swipe down included -- never dismiss.
+        if (videoMode == 1) return NO;
+        if (!vertical) return NO;
+        if (v.y > 0) // fill or shrunk, starts downward: close
+            return [LAAppSettings sharedSettings].swipeDownDismiss;
+        // Shrunk and starts any other direction: drag moves
+        // for the whole gesture (hold, then down = still
+        // moving, because this recognizer never begins).
+        if (videoMode == 2) return NO;
+        if (self.readOnly) return NO;
+        return v.y < 0; // fill mode swipe-up delete (v2.3)
+    }
+    if (cell && cell.zoomScale > 1.01) return NO; // zoomed: pan the image
+    if (!vertical) return NO;
     if (v.y > 0) return [LAAppSettings sharedSettings].swipeDownDismiss;
     if (self.readOnly) return NO; // external: no delete, no fake hint
     return v.y < 0; // swipe-up delete (v2.3)
@@ -1491,6 +1537,10 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
 - (void)dismissPanned:(UIPanGestureRecognizer *)pan {
     CGPoint t = [pan translationInView:self.view];
     if (pan.state == UIGestureRecognizerStateBegan) {
+        // Dismiss/delete owns this finger: the cell scroll
+        // pan must not also drag the media (fill/shrunk video
+        // has pan enabled at off-1x scales, v2.61).
+        [[self currentCell] setScrollPanEnabled:NO];
         // Re-grab mid-rebound: capture presentation transform and
         // continue from the visible offset/scale, no jump.
         self.dismissBaseTX = 0; self.dismissBaseTY = 0;
@@ -1541,7 +1591,9 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
             self.deleteHint.hidden = YES;
         }
     } else if (pan.state == UIGestureRecognizerStateEnded ||
-               pan.state == UIGestureRecognizerStateCancelled) {
+               pan.state == UIGestureRecognizerStateCancelled ||
+               pan.state == UIGestureRecognizerStateFailed) {
+        [[self currentCell] restoreScrollPanEnabled];
         CGPoint v = [pan velocityInView:self.view];
         CGFloat vy = v.y;
         BOOL needsConfirm =
