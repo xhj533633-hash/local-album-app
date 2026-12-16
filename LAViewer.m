@@ -71,6 +71,9 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
 @property (nonatomic, assign) CGRect appliedFillMediaRect;
 @property (nonatomic, assign) BOOL manualZoom;
 @property (nonatomic, assign) BOOL programmaticZoom; // v2.66
+@property (nonatomic, assign) BOOL hasTapAnchor; // v2.73
+@property (nonatomic, assign) CGFloat tapAnchorMediaX;
+@property (nonatomic, assign) CGFloat tapAnchorScreenX;
 @property (nonatomic, weak, nullable) UIPanGestureRecognizer *dismissPanDependency;
 - (void)configureWithItem:(NSDictionary *)item;
 - (void)setActive:(BOOL)active; // video: create/release AVPlayer (4.5.5)
@@ -281,6 +284,15 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     if (self.fillMode == 1) { // 上下铺满: height fills, sides crop
         scale = H / mh;
         offsetX = (mw * scale - W) / 2; // centred horizontally
+        // v2.73: double-tap anchor -- the tapped media point
+        // stays under the finger after height-fill zoom
+        // (clamped to the cropped range).
+        if (animated && self.hasTapAnchor) {
+            offsetX = self.tapAnchorMediaX * scale -
+                      self.tapAnchorScreenX;
+            CGFloat maxX = MAX(0, mw * scale - W);
+            offsetX = MAX(0, MIN(maxX, offsetX));
+        }
         offsetY = 0;
     } else {                  // 左右铺满
         scale = W / mw;
@@ -319,6 +331,7 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     // scrollViewDidZoom sees top >= 1000 and never rewrites
     // the inset mid-animation again.
     self.scrollView.contentInset = UIEdgeInsetsMake(1200, 1200, 1200, 1200);
+    self.hasTapAnchor = NO;
     self.appliedFillMode = self.fillMode;
     self.appliedFillBoundsSize = self.bounds.size;
     self.appliedFillMediaRect = self.mediaRect;
@@ -489,8 +502,15 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
 - (void)singleTapped { if (self.onTap) self.onTap(); }
 - (void)doubleTapped:(UITapGestureRecognizer *)tap {
     if (![LAAppSettings sharedSettings].doubleTapZoom) return;
-    (void)tap;
     // Toggle 上下铺满 <-> 左右铺满 for every kind (v2.73).
+    // Anchor: media point under the tap (screen + offset) /
+    // zoom, so height-fill lands showing the tapped place.
+    CGPoint screenPt = [tap locationInView:self];
+    CGFloat z = MAX(0.01, self.scrollView.zoomScale);
+    self.tapAnchorMediaX =
+        (screenPt.x + self.scrollView.contentOffset.x) / z;
+    self.tapAnchorScreenX = screenPt.x;
+    self.hasTapAnchor = self.fillMode != 1;
     self.fillMode = self.fillMode == 1 ? 0 : 1;
     self.manualZoom = NO;
     self.appliedFillMode = -1;
