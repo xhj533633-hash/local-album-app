@@ -70,6 +70,7 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
 @property (nonatomic, assign) CGSize appliedFillBoundsSize;
 @property (nonatomic, assign) CGRect appliedFillMediaRect;
 @property (nonatomic, assign) BOOL manualZoom;
+@property (nonatomic, weak, nullable) UIPanGestureRecognizer *dismissPanDependency;
 - (void)configureWithItem:(NSDictionary *)item;
 - (void)setActive:(BOOL)active; // video: create/release AVPlayer (4.5.5)
 - (void)play;
@@ -86,6 +87,13 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
 // downward closes; any other start direction drags for the
 // whole gesture). -1 = not a video.
 - (NSInteger)videoPanMode;
+// The cell scroll pan must wait for the viewer's dismiss pan
+// to fail (v2.62): at fill/shrunk scales the scroll pan is
+// enabled and won exclusive recognition, so swipe-down to
+// close never began. Enlarged / shrunk-other-direction: the
+// dismiss recognizer fails in shouldBegin and the drag
+// proceeds; fill/shrunk downward: dismiss begins, drag fails.
+- (void)requireDismissPanToFail:(UIPanGestureRecognizer *)pan;
 - (void)setScrollPanEnabled:(BOOL)enabled;
 - (void)restoreScrollPanEnabled;
 // Long media: shrink the whole canvas into the chrome-free rect
@@ -261,17 +269,24 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     // the same mode, so cycling is stable forever. Landscape
     // takes the same formulas (mode 0 width-full top-snapped,
     // mode 1 height-full side-cropped centred).
-    CGFloat scale, offsetX;
+    CGFloat scale, offsetX, offsetY;
     if (self.fillMode == 1) { // 上下铺满: height fills, sides crop
         scale = H / mh;
         offsetX = (mw * scale - W) / 2; // centred horizontally
-    } else {                  // 左右铺满吸附顶部
+        offsetY = 0;
+    } else {                  // 左右铺满
         scale = W / mw;
         offsetX = 0;
+        // Shorter than 9:16 (incl. landscape): centred, NOT
+        // top-snapped (v2.62; LAMediaFitRect already centred
+        // it, this offset used to override to the top).
+        // At least 9:16 tall: top-snapped as before.
+        offsetY = (mh / mw >= 16.0 / 9.0)
+            ? 0 : (mh * scale - H) / 2;
     }
     scale = MAX(self.scrollView.minimumZoomScale,
                 MIN(self.scrollView.maximumZoomScale, scale));
-    CGPoint offset = CGPointMake(offsetX, 0); // top-snapped
+    CGPoint offset = CGPointMake(offsetX, offsetY);
     // Normalise the zoom content geometry without touching
     // frame under transform: bounds + centre are well-defined.
     // Frame origin stays 0 at the current scale, so this is a
@@ -462,6 +477,12 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     if (z > fillScale * 1.01) return 1; // enlarged: drag moves
     if (z < fillScale * 0.99) return 2; // shrunk: direction lock
     return 0; // back at fill scale: swipe down closes
+}
+- (void)requireDismissPanToFail:(UIPanGestureRecognizer *)pan {
+    if (!pan || self.dismissPanDependency == pan) return;
+    self.dismissPanDependency = pan;
+    [self.scrollView.panGestureRecognizer
+        requireGestureRecognizerToFail:pan];
 }
 - (void)setScrollPanEnabled:(BOOL)enabled {
     self.scrollView.panGestureRecognizer.enabled = enabled;
@@ -2883,6 +2904,7 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     }
     LAViewerCell *cell = [collectionView dequeueReusableCellWithReuseIdentifier:@"page"
                                                                    forIndexPath:indexPath];
+    [cell requireDismissPanToFail:self.dismissPan];
     [cell configureWithItem:self.items[indexPath.item]];
     [cell applyChromeFitAvailRect:
         [self chromeAvailRectForItem:self.items[indexPath.item]]];
