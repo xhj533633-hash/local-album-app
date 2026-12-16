@@ -1045,6 +1045,15 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 
 #pragma mark - Root
 
+@interface LAEdgeContainerView : UIView
+@end
+@implementation LAEdgeContainerView
+- (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
+    (void)point; (void)event;
+    return nil; // touches pass to the grid; blur only
+}
+@end
+
 @interface RootViewController () <UICollectionViewDataSource, UICollectionViewDelegate,
                                   UICollectionViewDataSourcePrefetching,
                                   UITableViewDataSource, UITableViewDelegate,
@@ -2401,7 +2410,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 // because iOS 27 can re-resolve automatic to hard after
 // the page appears.
 - (void)applyTopEdgeEffect {
-    if (!self.collection || self.topEdgeInstalled) return;
+    if (!self.collection) return;
     Class styleCls = NSClassFromString(@"UIScrollEdgeEffectStyle");
     Class interactionCls = NSClassFromString(@"UIScrollEdgeElementContainerInteraction");
     if (!styleCls || !interactionCls) return;
@@ -2410,29 +2419,50 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Warc-performSelector-leaks"
         id effect = [self.collection performSelector:NSSelectorFromString(@"topEdgeEffect")];
-        id soft = [styleCls performSelector:NSSelectorFromString(@"softStyle")];
+        id soft = nil;
+        if ([styleCls respondsToSelector:NSSelectorFromString(@"softStyle")])
+            soft = [styleCls performSelector:NSSelectorFromString(@"softStyle")];
+        if (!soft && [styleCls respondsToSelector:NSSelectorFromString(@"soft")])
+            soft = [styleCls performSelector:NSSelectorFromString(@"soft")];
         if (!effect || !soft) return;
+        // Re-apply on EVERY layout (v2.65): iOS 27 re-resolves
+        // automatic->hard after appear; the v2.64 one-shot
+        // topEdgeInstalled gate meant the soft style was set
+        // once (possibly before the window) and then lost.
         [effect performSelector:NSSelectorFromString(@"setStyle:") withObject:soft];
-        // v2.64: style alone draws nothing without chrome over
-        // the edge (top bar was removed v2.33). Official custom
-        // container interaction shapes the effect behind an
-        // invisible top container (system Photos has title/
-        // buttons there; user wants blur only, nothing visible).
+        if ([effect respondsToSelector:NSSelectorFromString(@"setHidden:")]) {
+            NSMethodSignature *sig = [effect methodSignatureForSelector:NSSelectorFromString(@"setHidden:")];
+            NSInvocation *inv = [NSInvocation invocationWithMethodSignature:sig];
+            [inv setTarget:effect];
+            [inv setSelector:NSSelectorFromString(@"setHidden:")];
+            BOOL no = NO;
+            [inv setArgument:&no atIndex:2];
+            [inv invoke];
+        }
         if (!self.topEdgeContainer) {
-            self.topEdgeContainer = [[UIView alloc] initWithFrame:CGRectZero];
+            // v2.65: container must be interaction-ENABLED for
+            // the interaction to shape the effect (v2.64 set
+            // userInteractionEnabled=NO, so nothing drew), and
+            // the shaping descendant must have non-clear
+            // content (a clear-text label is ignored). The
+            // container itself passes touches through via
+            // hitTest in LAEdgeContainerView; the shape label
+            // is near-invisible (alpha 0.01) -- blur only, no
+            // visible entry, per user instruction.
+            self.topEdgeContainer = [[LAEdgeContainerView alloc] initWithFrame:CGRectZero];
             self.topEdgeContainer.backgroundColor = [UIColor clearColor];
-            self.topEdgeContainer.userInteractionEnabled = NO;
-            UILabel *shape = [[UILabel alloc] initWithFrame:CGRectMake(16, 0, 200, 44)];
+            UILabel *shape = [[UILabel alloc] initWithFrame:CGRectMake(16, 0, 300, 44)];
             shape.text = @" ";
-            shape.textColor = [UIColor clearColor];
+            shape.textColor = [UIColor colorWithWhite:1 alpha:0.01];
+            shape.backgroundColor = [UIColor colorWithWhite:1 alpha:0.01];
             [self.topEdgeContainer addSubview:shape];
             [self.view insertSubview:self.topEdgeContainer aboveSubview:self.collection];
             id interaction = [[interactionCls alloc] init];
             [interaction setValue:self.collection forKey:@"scrollView"];
             [interaction setValue:@(UIRectEdgeTop) forKey:@"edge"];
             [self.topEdgeContainer addInteraction:interaction];
+            self.topEdgeInstalled = YES;
         }
-        self.topEdgeInstalled = YES;
 #pragma clang diagnostic pop
     } @catch (NSException *e) {}
 }

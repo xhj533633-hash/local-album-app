@@ -109,7 +109,11 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
         self.backgroundColor = [UIColor clearColor];
         self.scrollView = [[UIScrollView alloc] initWithFrame:self.bounds];
         self.scrollView.delegate = self;
-        self.scrollView.panGestureRecognizer.delegate = self;
+        // v2.65: do NOT override scrollView.panGestureRecognizer.delegate
+        // (v2.63 did, for direction arbitration; UIScrollView owns
+        // that delegate and overriding it broke gesture arbitration
+        // -- system-library pages crashed on open). Direction is
+        // arbitrated by pan enabled state below instead.
         // Pinch may shrink below fit (v2.9): wherever the user
         // lets go it stays, down to 0.3x; double-tap restores fit.
         self.scrollView.minimumZoomScale = 0.3;
@@ -326,8 +330,10 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
         self.scrollView.zoomScale = scale;
         self.scrollView.contentOffset = offset;
     }
-    self.scrollView.panGestureRecognizer.enabled =
-        fabs(scale - 1.0) > 0.01;
+    // Fill mode: cell pan OFF so paging + swipe-down close own
+    // the finger (v2.65). Enlarging via pinch re-enables it in
+    // scrollViewDidZoom (videoPanMode == 1).
+    self.scrollView.panGestureRecognizer.enabled = NO;
 }
 - (void)longPressed:(UILongPressGestureRecognizer *)press {
     if ([self isLive]) {
@@ -372,8 +378,15 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
         scrollView.contentInset.top < 1000)
         scrollView.contentInset = UIEdgeInsetsMake(1200, 1200, 1200, 1200);
     // Free placement at any off-fit scale; at fit, pan belongs
-    // to paging / swipe-down dismiss.
-    scrollView.panGestureRecognizer.enabled = fabs(s - 1.0) > 0.01;
+    // to paging / swipe-down dismiss. Video: pan only when
+    // enlarged past fill (mode 1); at fill/shrunk the paging
+    // collection and dismiss pan own horizontal/down swipes
+    // (v2.63 horizontal swipe moved the video instead of
+    // paging; v2.65 arbitrates by enabled state, no delegate).
+    if ([self isVideo])
+        scrollView.panGestureRecognizer.enabled = [self videoPanMode] == 1;
+    else
+        scrollView.panGestureRecognizer.enabled = fabs(s - 1.0) > 0.01;
     if (s > 1.05) [self loadFullResolutionIfNeeded];
 }
 // v2.47: zooming past fit loads the ORIGINAL once (system:
@@ -510,8 +523,9 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     self.scrollView.panGestureRecognizer.enabled = enabled;
 }
 - (void)restoreScrollPanEnabled {
-    self.scrollView.panGestureRecognizer.enabled =
-        fabs(self.scrollView.zoomScale - 1.0) > 0.01;
+    self.scrollView.panGestureRecognizer.enabled = [self isVideo]
+        ? [self videoPanMode] == 1
+        : fabs(self.scrollView.zoomScale - 1.0) > 0.01;
 }
 - (BOOL)isVideo { return [self.item[@"kind"] isEqualToString:@"video"]; }
 - (BOOL)isLive { return [LAStore isLiveItem:self.item]; }
@@ -727,9 +741,14 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
                 NSArray<PHAssetResource *> *res = asset
                     ? [PHAssetResource assetResourcesForAsset:asset] : nil;
                 if (res.count) {
-                    m[@"originalName"] = res.firstObject.originalFilename;
-                    m[@"fileSize"] = [res.firstObject
-                        valueForKey:@"fileSize"] ?: @0;
+                    m[@"originalName"] = res.firstObject.originalFilename ?: @"";
+                    // fileSize is private KVC; unguarded it can
+                    // throw NSUnknownKeyException on a background
+                    // queue and crash the open (v2.65 guard).
+                    NSNumber *sz = nil;
+                    @try { sz = [res.firstObject valueForKey:@"fileSize"]; }
+                    @catch (__unused NSException *e) {}
+                    m[@"fileSize"] = sz ?: @0;
                 }
             }
             dispatch_async(dispatch_get_main_queue(), ^{
