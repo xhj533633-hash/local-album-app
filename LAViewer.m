@@ -67,6 +67,8 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
 @property (nonatomic, assign) BOOL fullResLoading;
 @property (nonatomic, assign) NSInteger fillMode; // 0左右铺满吸附顶部 1上下铺满
 @property (nonatomic, assign) NSInteger appliedFillMode;
+@property (nonatomic, assign) CGSize appliedFillBoundsSize;
+@property (nonatomic, assign) CGRect appliedFillMediaRect;
 @property (nonatomic, assign) BOOL manualZoom;
 - (void)configureWithItem:(NSDictionary *)item;
 - (void)setActive:(BOOL)active; // video: create/release AVPlayer (4.5.5)
@@ -229,25 +231,71 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
 // keep the original double-tap zoom at the tap point.
 - (void)applyFillModeAnimated:(BOOL)animated {
     if (CGRectIsEmpty(self.mediaRect) || self.bounds.size.width <= 0) return;
+    // Idempotent re-apply (layoutSubviews fires constantly):
+    // same mode + same geometry = already there, whatever the
+    // current zoom is. The old guard required zoom != 1, so a
+    // mode landing exactly on 1x re-ran on every layout.
     if (!animated && self.appliedFillMode == self.fillMode &&
-        self.scrollView.zoomScale != 1.0) return;
-    [self applyFitLayout];
+        CGSizeEqualToSize(self.appliedFillBoundsSize, self.bounds.size) &&
+        CGRectEqualToRect(self.appliedFillMediaRect, self.mediaRect)) return;
     CGFloat W = self.bounds.size.width, H = self.bounds.size.height;
     CGFloat mw = self.mediaRect.size.width, mh = self.mediaRect.size.height;
-    CGRect rect;
+    if (mw <= 0 || mh <= 0) return;
+    // Deterministic target from mediaRect + bounds ONLY (v2.60).
+    // The old path ran applyFitLayout (writes imageView.frame,
+    // undefined under the zoom transform) then zoomToRect:,
+    // whose result depends on the incoming zoom/inset/offset;
+    // scrollViewDidZoom also swapped in the 1200pt inset
+    // mid-animation. State accumulated per toggle: portrait
+    // video open 左右铺满 -> 上下铺满 -> 左右铺满 were fine,
+    // the third double-tap ran to the top-left corner.
+    // Here every toggle recomputes the same scale + offset for
+    // the same mode, so cycling is stable forever. Landscape
+    // takes the same formulas (mode 0 width-full top-snapped,
+    // mode 1 height-full side-cropped centred).
+    CGFloat scale, offsetX;
     if (self.fillMode == 1) { // 上下铺满: height fills, sides crop
-        CGFloat rw = MIN(mw, mh * W / H);
-        rect = CGRectMake((mw - rw) / 2, 0, rw, mh);
+        scale = H / mh;
+        offsetX = (mw * scale - W) / 2; // centred horizontally
     } else {                  // 左右铺满吸附顶部
-        rect = CGRectMake(0, 0, mw, mw * H / W);
+        scale = W / mw;
+        offsetX = 0;
     }
+    scale = MAX(self.scrollView.minimumZoomScale,
+                MIN(self.scrollView.maximumZoomScale, scale));
+    CGPoint offset = CGPointMake(offsetX, 0); // top-snapped
+    // Normalise the zoom content geometry without touching
+    // frame under transform: bounds + centre are well-defined.
+    // Frame origin stays 0 at the current scale, so this is a
+    // no-op when healthy and repairs any accumulated drift.
+    CGFloat cur = self.scrollView.zoomScale;
+    self.imageView.bounds = CGRectMake(0, 0, mw, mh);
+    self.imageView.center = CGPointMake(mw * cur / 2, mh * cur / 2);
+    if (self.liveView) self.liveView.frame = self.imageView.bounds;
+    self.playerLayer.frame = self.imageView.bounds;
+    self.scrollView.contentSize = CGSizeMake(mw, mh);
+    // Generous inset BEFORE zooming: no offset clamping, and
+    // scrollViewDidZoom sees top >= 1000 and never rewrites
+    // the inset mid-animation again.
+    self.scrollView.contentInset = UIEdgeInsetsMake(1200, 1200, 1200, 1200);
     self.appliedFillMode = self.fillMode;
-    [self.scrollView zoomToRect:rect animated:animated];
-    if (!animated) {
-        // zoomToRect non-animated may leave pan state stale.
-        self.scrollView.panGestureRecognizer.enabled =
-            fabs(self.scrollView.zoomScale - 1.0) > 0.01;
+    self.appliedFillBoundsSize = self.bounds.size;
+    self.appliedFillMediaRect = self.mediaRect;
+    if (animated) {
+        [UIView animateWithDuration:0.3 delay:0
+            options:UIViewAnimationOptionBeginFromCurrentState |
+                    UIViewAnimationOptionAllowUserInteraction |
+                    UIViewAnimationOptionCurveEaseInOut
+            animations:^{
+                self.scrollView.zoomScale = scale;
+                self.scrollView.contentOffset = offset;
+            } completion:nil];
+    } else {
+        self.scrollView.zoomScale = scale;
+        self.scrollView.contentOffset = offset;
     }
+    self.scrollView.panGestureRecognizer.enabled =
+        fabs(scale - 1.0) > 0.01;
 }
 - (void)longPressed:(UILongPressGestureRecognizer *)press {
     if ([self isLive]) {
@@ -714,7 +762,11 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
                     dispatch_async(dispatch_get_main_queue(), ^{
                         if (![weakSelf.loadToken isEqual:token] || !live) return;
                         weakSelf.liveView.livePhoto = live;
-                        weakSelf.imageView.hidden = YES;
+                        // v2.60: never hide imageView here -- liveView
+                        // is its subview (rides the zoom, v2.58), so
+                        // hiding the parent hid the Live photo too
+                        // and the page opened blank. The still stays
+                        // as poster/fallback under the live view.
                         if (weakSelf.active) [weakSelf playLive];
                     });
                 }];
@@ -727,7 +779,11 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
                     dispatch_async(dispatch_get_main_queue(), ^{
                         if (![weakSelf.loadToken isEqual:token] || !live) return;
                         weakSelf.liveView.livePhoto = live;
-                        weakSelf.imageView.hidden = YES;
+                        // v2.60: never hide imageView here -- liveView
+                        // is its subview (rides the zoom, v2.58), so
+                        // hiding the parent hid the Live photo too
+                        // and the page opened blank. The still stays
+                        // as poster/fallback under the live view.
                         if (weakSelf.active) [weakSelf playLive];
                     });
                 }];
@@ -825,7 +881,7 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     }
     if (isVideo) {
         [self setPlayIcon:@"play.circle.fill"];
-    } else if ([item[@"phAssetID"] length] && ![self isLive]) {
+    } else if ([item[@"phAssetID"] length]) { // Live too: sharp still poster/fallback under liveView (v2.60)
         NSUUID *token = self.loadToken;
         PHAsset *asset = [PHAsset fetchAssetsWithLocalIdentifiers:
                           @[item[@"phAssetID"]] options:nil].firstObject;
