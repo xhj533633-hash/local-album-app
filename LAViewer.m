@@ -2023,6 +2023,7 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     if (!item) return;
     // PhotoKit presents the system delete confirmation; do not
     // stack our own confirm on top of it.
+    LAHapticLight(); // v2.71: haptic as confirm popup appears
     __weak typeof(self) weakSelf = self;
     [LALibraries deleteSystemAssetIDs:@[item[@"id"]]
         completion:^(BOOL ok, NSString *err) {
@@ -3102,6 +3103,7 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
 // delete confirmation is a centred system alert (v2.20).
 - (void)presentDeleteConfirmCentered:(BOOL)centered {
     if (self.systemLibrary) { [self deleteSystemCurrent]; return; }
+    LAHapticLight(); // v2.71: haptic as confirm popup appears
     NSDictionary *item = self.currentItem;
     if (!item) return;
     BOOL trashed = [item[@"deletedAt"] doubleValue] > 0;
