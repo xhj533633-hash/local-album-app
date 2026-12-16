@@ -24,6 +24,10 @@ UIImage * _Nullable LASymbolImage(NSString *symbol, CGFloat pointSize);
 // menu morph uses the oversized square bounds as its source
 // rect and leaves a square ring after dismissal (v2.2).
 @property (nonatomic) CGFloat hitSlop;
+// Whole-pill/bar menu anchor (v2.69 morph): only this rect
+// (the ... slot) responds, so sibling controls over the rest
+// of the pill keep their own taps (v2.72). Zero = full bounds.
+@property (nonatomic) CGRect menuHitRect;
 // Menu/list rows: native highlight background, no scale (HIG:
 // rows highlight, buttons shrink).
 @property (nonatomic) BOOL highlightOnly;

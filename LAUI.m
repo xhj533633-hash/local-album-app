@@ -79,6 +79,9 @@ UIView *LAFillView(CGFloat radius) {
 // spring back on release — the system glass-button feel.
 @implementation LAFeedbackButton
 - (BOOL)pointInside:(CGPoint)point withEvent:(UIEvent *)event {
+    if (self.showsMenuAsPrimaryAction &&
+        !CGRectIsEmpty(self.menuHitRect))
+        return CGRectContainsPoint(self.menuHitRect, point);
     if (self.hitSlop > 0)
         return CGRectContainsPoint(CGRectInset(self.bounds, -self.hitSlop,
                                                -self.hitSlop), point);
@@ -96,6 +99,11 @@ UIView *LAFillView(CGFloat radius) {
         self.clipsToBounds = YES;
         self.backgroundColor = [UIColor clearColor];
         if (@available(iOS 15.0, *)) self.configuration = nil;
+        // Glass capsule lives inside the anchor (v2.69); the
+        // button's own glyph was created before it and sat
+        // UNDER the glass, frosted grey-white (v2.72). Keep
+        // the glyph above the glass: solid label colour.
+        if (self.imageView) [self bringSubviewToFront:self.imageView];
     }
 }
 - (void)setHighlighted:(BOOL)highlighted {

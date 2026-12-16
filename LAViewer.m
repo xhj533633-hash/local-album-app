@@ -519,15 +519,14 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
 // v2.68: 上下铺满 with the sides actually cropped: a
 // horizontal swipe must move the video to reveal the cropped
 // part, not page to the neighbour. (左右铺满 keeps paging.)
-// Landscape video only (user scope): portrait height-fill
-// keeps paging. Super-tall video crops nothing horizontally
+// v2.72: portrait video too (user scope widened). Super-tall
+// video crops nothing horizontally
 // at height-fill, so it stays mode 0 either way.
 - (BOOL)isHeightFillCroppedVideo {
     if (![self isVideo] || self.manualZoom || self.fillMode != 1)
         return NO;
     CGFloat mw = self.mediaRect.size.width;
     CGFloat mh = self.mediaRect.size.height;
-    if (mw <= mh) return NO; // landscape only
     if (mw <= 0 || mh <= 0 || self.bounds.size.width <= 0) return NO;
     CGFloat scale = self.bounds.size.height / mh;
     return mw * scale > self.bounds.size.width + 0.5;
@@ -2349,10 +2348,16 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     capsule.userInteractionEnabled = NO;
     [more addSubview:capsule];
     [more sendSubviewToBack:capsule];
+    // v2.72: fav/info are SIBLINGS above the whole-pill menu
+    // anchor, not subviews of it: a showsMenuAsPrimaryAction
+    // button intercepts every touch in its bounds, so inside
+    // it fav/info taps all opened the menu (add-to-album).
+    // The anchor only responds in its ... slot (menuHitRect);
+    // morph source stays the whole pill.
     self.favButton = [self barButton:@"heart" action:@selector(favTapped)
-                                  in:more];
+                                  in:self.bottomBar];
     self.infoButton = [self barButton:@"info.circle" action:@selector(infoTapped)
-                                   in:more];
+                                   in:self.bottomBar];
     more.contentHorizontalAlignment =
         UIControlContentHorizontalAlignmentLeft;
     more.tag = 35;
@@ -2441,11 +2446,14 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     CGFloat bw = self.bottomBar.bounds.size.width;
     [self.bottomBar viewWithTag:34].frame = CGRectMake(0, 0, 50, 50);
     CGFloat midW = 165;
-    self.moreButton.frame = CGRectMake((bw - midW) / 2, 0, midW, 50);
+    CGFloat midX = (bw - midW) / 2;
+    self.moreButton.frame = CGRectMake(midX, 0, midW, 50);
     [self.moreButton viewWithTag:30].frame = self.moreButton.bounds;
+    ((LAFeedbackButton *)self.moreButton).menuHitRect =
+        CGRectMake(110, 0, 55, 50);
     // Icon centres 27.5 / 82.5 / 137.5 (fig3 spacing), bare buttons.
-    self.favButton.frame = CGRectMake(3.5, 1, 48, 48);
-    self.infoButton.frame = CGRectMake(58.5, 1, 48, 48);
+    self.favButton.frame = CGRectMake(midX + 3.5, 1, 48, 48);
+    self.infoButton.frame = CGRectMake(midX + 58.5, 1, 48, 48);
     CGFloat iw = self.moreButton.currentImage.size.width;
     self.moreButton.imageEdgeInsets =
         UIEdgeInsetsMake(0, 113.5 + (48 - iw) / 2, 0, 0);
@@ -2461,7 +2469,7 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
         self.moreButton.menu = nil;
         self.moreButton.showsMenuAsPrimaryAction = NO;
         [self.moreButton setImage:nil forState:UIControlStateNormal];
-        self.infoButton.frame = CGRectMake(58.5, 1, 48, 48);
+        self.infoButton.frame = CGRectMake(midX + 58.5, 1, 48, 48);
     }
 }
 
@@ -3429,8 +3437,11 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
                         self.playBtn, self.backBtn, self.fwdBtn,
                         self.muteBtn, self.progressSlider,
                         self.thumbStrip])
-        if (v.superview != self.playerMoreBtn)
-            [self.playerMoreBtn addSubview:v];
+        // v2.72: siblings above the whole-bar anchor (same
+        // interception bug as the centre pill): inside it,
+        // play/skip/mute/slider taps all opened the menu.
+        if (v.superview != self.playerWrap)
+            [self.playerWrap addSubview:v];
     BOOL full = [self playerIsFull];
     BOOL swap = [LAAppSettings sharedSettings].playerSwapControls;
     BOOL thumb = [LAAppSettings sharedSettings].playerThumbSlider;
@@ -3468,6 +3479,8 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     }
     // Ellipsis glyph sits in its 44pt slot of the full-bar anchor.
     CGFloat slotX = swap ? 6 : W - 6 - 44;
+    ((LAFeedbackButton *)self.playerMoreBtn).menuHitRect =
+        CGRectMake(slotX, btnY, 44, 44);
     CGFloat iw2 = self.playerMoreBtn.currentImage.size.width;
     self.playerMoreBtn.imageEdgeInsets = UIEdgeInsetsMake(
         btnY + 22 - barH / 2, slotX + (44 - iw2) / 2, 0, 0);
