@@ -1094,22 +1094,22 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
 
 #pragma mark - Info panel
 
-@interface LAInfoViewController : UIViewController <UITableViewDataSource>
+@interface LAInfoViewController : UIViewController <UITableViewDataSource, UITableViewDelegate>
 @property (nonatomic, strong) NSDictionary *item;
-@property (nonatomic, copy) void (^onNoteSaved)(void);
+@property (nonatomic, copy) void (^onItemUpdated)(NSDictionary *item);
 @end
 
 @implementation LAInfoViewController {
     NSArray *_rows;
     UITextField *_noteField;
+    UITableView *_table;
 }
-- (void)viewDidLoad {
-    [super viewDidLoad];
-    self.view.backgroundColor = [UIColor systemGroupedBackgroundColor];
-    self.title = @"信息";
-    self.navigationItem.rightBarButtonItem =
-        [[UIBarButtonItem alloc] initWithTitle:@"完成" style:UIBarButtonItemStyleDone
-                                        target:self action:@selector(doneTapped)];
+- (BOOL)isLocalItem {
+    return ![self.item[@"phAssetID"] length] &&
+           ![self.item[@"externalPath"] length];
+}
+- (BOOL)isSystemItem { return [self.item[@"phAssetID"] length] > 0; }
+- (void)rebuildRows {
     LAStore *store = [LAStore sharedStore];
     NSDictionary *album = [store albumWithID:self.item[@"albumId"]];
     BOOL isVideo = [self.item[@"kind"] isEqualToString:@"video"];
@@ -1124,13 +1124,11 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
         @[@"拍摄/创建", LAFormatDate([self.item[@"createdAt"] doubleValue])],
         @[@"导入", LAFormatDate([self.item[@"importedAt"] doubleValue])],
     ]];
-    if (isVideo) {
+    if (isVideo)
         [rows insertObject:@[@"时长", LAFormatDuration([self.item[@"duration"] doubleValue])]
                    atIndex:4];
-    }
-    if ([self.item[@"placeName"] length]) {
+    if ([self.item[@"placeName"] length])
         [rows addObject:@[@"地点", self.item[@"placeName"]]];
-    }
     if (![self isLocalItem]) {
         NSMutableArray *kept = [NSMutableArray array];
         for (NSArray *r in rows)
@@ -1140,22 +1138,124 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
         rows = kept;
     }
     _rows = rows;
-
-    UITableView *table = [[UITableView alloc] initWithFrame:CGRectZero
-                                                      style:UITableViewStyleInsetGrouped];
-    table.dataSource = self;
-    table.translatesAutoresizingMaskIntoConstraints = NO;
-    [self.view addSubview:table];
+}
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.view.backgroundColor = [UIColor systemGroupedBackgroundColor];
+    self.title = @"信息";
+    self.navigationItem.rightBarButtonItem =
+        [[UIBarButtonItem alloc] initWithTitle:@"完成" style:UIBarButtonItemStyleDone
+                                        target:self action:@selector(doneTapped)];
+    [self rebuildRows];
+    _table = [[UITableView alloc] initWithFrame:CGRectZero
+                                          style:UITableViewStyleInsetGrouped];
+    _table.dataSource = self;
+    _table.delegate = self;
+    _table.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.view addSubview:_table];
     [NSLayoutConstraint activateConstraints:@[
-        [table.topAnchor constraintEqualToAnchor:self.view.topAnchor],
-        [table.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
-        [table.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
-        [table.bottomAnchor constraintEqualToAnchor:self.view.bottomAnchor],
+        [_table.topAnchor constraintEqualToAnchor:self.view.topAnchor],
+        [_table.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
+        [_table.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
+        [_table.bottomAnchor constraintEqualToAnchor:self.view.bottomAnchor],
     ]];
 }
- - (BOOL)isLocalItem {
-    return ![self.item[@"phAssetID"] length] &&
-           ![self.item[@"externalPath"] length];
+- (void)applyUpdatedItem:(NSDictionary *)updated {
+    if (!updated) return;
+    self.item = updated;
+    [self rebuildRows];
+    [_table reloadData];
+    if (self.onItemUpdated) self.onItemUpdated(updated);
+}
+- (void)showMessage:(NSString *)message {
+    UIAlertController *a = [UIAlertController
+        alertControllerWithTitle:nil message:message
+                  preferredStyle:UIAlertControllerStyleAlert];
+    [a addAction:[UIAlertAction actionWithTitle:@"好"
+        style:UIAlertActionStyleDefault handler:nil]];
+    [self presentViewController:a animated:YES completion:nil];
+}
+- (void)editName {
+    if ([self isSystemItem]) {
+        [self showMessage:@"系统相册不允许修改文件名"]; return;
+    }
+    if (![self isLocalItem]) {
+        [self showMessage:@"外部文件只读，不能修改文件名"]; return;
+    }
+    UIAlertController *a = [UIAlertController
+        alertControllerWithTitle:@"修改文件名" message:nil
+                  preferredStyle:UIAlertControllerStyleAlert];
+    [a addTextFieldWithConfigurationHandler:^(UITextField *tf) {
+        tf.text = self.item[@"originalName"];
+        tf.clearButtonMode = UITextFieldViewModeWhileEditing;
+    }];
+    __weak typeof(self) weakSelf = self;
+    [a addAction:[UIAlertAction actionWithTitle:@"取消"
+        style:UIAlertActionStyleCancel handler:nil]];
+    [a addAction:[UIAlertAction actionWithTitle:@"保存"
+        style:UIAlertActionStyleDefault handler:^(UIAlertAction *act) {
+            (void)act;
+            NSString *name = [a.textFields.firstObject.text
+                stringByTrimmingCharactersInSet:
+                    [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+            if (!name.length) return;
+            [[LAStore sharedStore] setItemID:weakSelf.item[@"id"]
+                                originalName:name];
+            [weakSelf applyUpdatedItem:
+                [[LAStore sharedStore] itemWithID:weakSelf.item[@"id"]]];
+        }]];
+    [self presentViewController:a animated:YES completion:nil];
+}
+- (void)editDate {
+    if (![self isLocalItem] && ![self isSystemItem]) {
+        [self showMessage:@"外部文件只读，不能修改日期"]; return;
+    }
+    UIAlertController *a = [UIAlertController
+        alertControllerWithTitle:@"修改日期" message:@"\n\n\n\n\n\n\n\n"
+                  preferredStyle:UIAlertControllerStyleActionSheet];
+    UIDatePicker *picker = [[UIDatePicker alloc] init];
+    picker.datePickerMode = UIDatePickerModeDateAndTime;
+    picker.preferredDatePickerStyle = UIDatePickerStyleWheels;
+    picker.locale = [NSLocale localeWithLocaleIdentifier:@"zh_CN"];
+    double ts = [self.item[@"createdAt"] doubleValue];
+    picker.date = ts > 0 ? [NSDate dateWithTimeIntervalSince1970:ts]
+                         : [NSDate date];
+    picker.translatesAutoresizingMaskIntoConstraints = NO;
+    [a.view addSubview:picker];
+    [NSLayoutConstraint activateConstraints:@[
+        [picker.leadingAnchor constraintEqualToAnchor:a.view.leadingAnchor constant:8],
+        [picker.trailingAnchor constraintEqualToAnchor:a.view.trailingAnchor constant:-8],
+        [picker.topAnchor constraintEqualToAnchor:a.view.topAnchor constant:52],
+        [picker.heightAnchor constraintEqualToConstant:180],
+    ]];
+    __weak typeof(self) weakSelf = self;
+    [a addAction:[UIAlertAction actionWithTitle:@"取消"
+        style:UIAlertActionStyleCancel handler:nil]];
+    [a addAction:[UIAlertAction actionWithTitle:@"保存"
+        style:UIAlertActionStyleDefault handler:^(UIAlertAction *act) {
+            (void)act;
+            NSDate *date = picker.date;
+            if ([weakSelf isSystemItem]) {
+                [LALibraries setSystemAssetID:weakSelf.item[@"phAssetID"]
+                                 creationDate:date
+                                   completion:^(BOOL ok, NSString *msg) {
+                    if (!ok) { [weakSelf showMessage:msg ?: @"修改日期失败"]; return; }
+                    NSMutableDictionary *updated = [weakSelf.item mutableCopy];
+                    updated[@"createdAt"] = @(date.timeIntervalSince1970);
+                    [weakSelf applyUpdatedItem:updated];
+                }];
+            } else {
+                [[LAStore sharedStore] setItemID:weakSelf.item[@"id"]
+                                       createdAt:date.timeIntervalSince1970];
+                [weakSelf applyUpdatedItem:
+                    [[LAStore sharedStore] itemWithID:weakSelf.item[@"id"]]];
+            }
+        }]];
+    UIPopoverPresentationController *pop = a.popoverPresentationController;
+    pop.sourceView = _table;
+    pop.sourceRect = CGRectMake(_table.bounds.size.width / 2,
+                                _table.bounds.size.height / 2, 1, 1);
+    [self presentViewController:a animated:YES completion:nil];
 }
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
     return [self isLocalItem] ? 2 : 1;
@@ -1172,6 +1272,7 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     if (!cell) cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleValue1
                                               reuseIdentifier:@"info"];
     cell.selectionStyle = UITableViewCellSelectionStyleNone;
+    cell.accessoryType = UITableViewCellAccessoryNone;
     if (indexPath.section == 1) {
         cell.textLabel.text = nil;
         cell.detailTextLabel.text = nil;
@@ -1193,11 +1294,28 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     }
     cell.textLabel.text = _rows[indexPath.row][0];
     cell.detailTextLabel.text = _rows[indexPath.row][1];
+    NSString *label = _rows[indexPath.row][0];
+    if ([label isEqualToString:@"文件名"] ||
+        [label isEqualToString:@"拍摄/创建"]) {
+        cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+        cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+    }
     return cell;
 }
+- (void)tableView:(UITableView *)tableView
+    didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
+    [tableView deselectRowAtIndexPath:indexPath animated:YES];
+    if (indexPath.section != 0) return;
+    NSString *label = _rows[indexPath.row][0];
+    if ([label isEqualToString:@"文件名"]) [self editName];
+    else if ([label isEqualToString:@"拍摄/创建"]) [self editDate];
+}
 - (void)doneTapped {
-    [[LAStore sharedStore] setItemID:self.item[@"id"] note:_noteField.text ?: @""];
-    if (self.onNoteSaved) self.onNoteSaved();
+    if ([self isLocalItem]) {
+        [[LAStore sharedStore] setItemID:self.item[@"id"] note:_noteField.text ?: @""];
+        NSDictionary *updated = [[LAStore sharedStore] itemWithID:self.item[@"id"]];
+        if (updated && self.onItemUpdated) self.onItemUpdated(updated);
+    }
     [self dismissViewControllerAnimated:YES completion:nil];
 }
 @end
@@ -2616,13 +2734,13 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     LAInfoViewController *info = [[LAInfoViewController alloc] init];
     info.item = item;
     __weak typeof(self) weakSelf = self;
-    info.onNoteSaved = ^{
-        NSDictionary *updated =
-            [[LAStore sharedStore] itemWithID:item[@"id"]];
+    info.onItemUpdated = ^(NSDictionary *updated) {
         if (updated &&
             [weakSelf.currentItem[@"id"] isEqual:item[@"id"]] &&
-            weakSelf.index < (NSInteger)weakSelf.items.count)
+            weakSelf.index < (NSInteger)weakSelf.items.count) {
             weakSelf.items[weakSelf.index] = updated;
+            [weakSelf refreshChrome];
+        }
         if (weakSelf.onChange) weakSelf.onChange();
     };
     UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:info];

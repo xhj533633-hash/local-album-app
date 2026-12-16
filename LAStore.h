@@ -145,6 +145,8 @@ extern NSString * const LAUncategorizedAlbumID; // legacy v1 pseudo-id, migratio
 - (void)restoreItemIDs:(NSArray<NSString *> *)itemIDs;  // 最近删除 -> 原相册
 - (void)purgeItemIDs:(NSArray<NSString *> *)itemIDs;    // permanent, deletes files
 - (void)setItemID:(NSString *)itemID note:(NSString *)note;
+- (void)setItemID:(NSString *)itemID originalName:(NSString *)name;
+- (void)setItemID:(NSString *)itemID createdAt:(NSTimeInterval)createdAt;
 
 - (unsigned long long)totalMediaBytes;
 // Storage breakdown for Settings 数据： photoBytes/videoBytes are the

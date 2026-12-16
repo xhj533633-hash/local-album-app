@@ -34,6 +34,8 @@ extern NSNotificationName const LALibrariesSystemDidChangeNotification;
 // v2.26 system-library editing. Completion on main queue.
 + (void)setSystemAssetIDs:(NSArray<NSString *> *)ids favorite:(BOOL)favorite
                completion:(void (^ _Nullable)(BOOL ok, NSString * _Nullable message))completion;
++ (void)setSystemAssetID:(NSString *)assetID creationDate:(NSDate *)date
+              completion:(void (^ _Nullable)(BOOL ok, NSString * _Nullable message))completion;
 + (void)addSystemAssetIDs:(NSArray<NSString *> *)ids toCollectionID:(NSString *)collectionID
                completion:(void (^ _Nullable)(BOOL ok, NSString * _Nullable message))completion;
 + (void)removeSystemAssetIDs:(NSArray<NSString *> *)ids fromCollectionID:(NSString *)collectionID

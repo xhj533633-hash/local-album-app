@@ -1063,6 +1063,14 @@ static NSDictionary *LAAppGroupDiagnostics(void) {
     NSMutableDictionary *i = [self mutableItemWithID:itemID];
     if (i) { i[@"note"] = note ?: @""; [self save]; }
 }
+- (void)setItemID:(NSString *)itemID originalName:(NSString *)name {
+    NSMutableDictionary *i = [self mutableItemWithID:itemID];
+    if (i && name.length) { i[@"originalName"] = name; [self save]; }
+}
+- (void)setItemID:(NSString *)itemID createdAt:(NSTimeInterval)createdAt {
+    NSMutableDictionary *i = [self mutableItemWithID:itemID];
+    if (i) { i[@"createdAt"] = @(createdAt); [self save]; }
+}
 - (unsigned long long)totalMediaBytes {
     unsigned long long total = 0;
     for (NSDictionary *i in self.mutableItems)

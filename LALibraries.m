@@ -706,6 +706,17 @@ static NSMutableDictionary *LARefreshWaiters(void) {
             [PHAssetChangeRequest changeRequestForAsset:a].favorite = favorite;
     } completion:completion];
 }
++ (void)setSystemAssetID:(NSString *)assetID creationDate:(NSDate *)date
+              completion:(void (^)(BOOL, NSString *))completion {
+    NSArray<PHAsset *> *assets = [self assetsForIDs:@[assetID ?: @""]];
+    if (!assets.count) { if (completion) completion(NO, @"找不到这项"); return; }
+    if (![assets.firstObject canPerformEditOperation:PHAssetEditOperationProperties]) {
+        if (completion) completion(NO, @"这项不允许修改日期"); return;
+    }
+    [self performSystemChange:^{
+        [PHAssetChangeRequest changeRequestForAsset:assets.firstObject].creationDate = date;
+    } completion:completion];
+}
 + (PHAssetCollection *)collectionForID:(NSString *)cid {
     if (!cid.length) return nil;
     return [PHAssetCollection fetchAssetCollectionsWithLocalIdentifiers:@[cid]
