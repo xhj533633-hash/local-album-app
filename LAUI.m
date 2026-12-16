@@ -93,10 +93,12 @@ UIView *LAFillView(CGFloat radius) {
         // Menu source rect = button bounds: keep it the visible
         // circle (round corners, no background platter) so the
         // morph grows from the circle and leaves no square ring.
-        self.layer.cornerRadius = MIN(self.bounds.size.width,
-                                      self.bounds.size.height) / 2;
+        self.layer.cornerRadius = self.menuCornerRadius > 0
+            ? self.menuCornerRadius
+            : MIN(self.bounds.size.width,
+                  self.bounds.size.height) / 2;
         self.layer.cornerCurve = kCACornerCurveContinuous;
-        self.clipsToBounds = YES;
+        self.clipsToBounds = !self.menuOverflow;
         self.backgroundColor = [UIColor clearColor];
         if (@available(iOS 15.0, *)) self.configuration = nil;
         // Glass capsule lives inside the anchor (v2.69); the

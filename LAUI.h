@@ -28,6 +28,12 @@ UIImage * _Nullable LASymbolImage(NSString *symbol, CGFloat pointSize);
 // (the ... slot) responds, so sibling controls over the rest
 // of the pill keep their own taps (v2.72). Zero = full bounds.
 @property (nonatomic) CGRect menuHitRect;
+// Anchor narrower than its glass (player bar v2.74, so the
+// system menu lands near the ... slot): glass overflows the
+// anchor bounds and must not be clipped; corner radius then
+// matches the glass, not half the anchor height.
+@property (nonatomic) BOOL menuOverflow;
+@property (nonatomic) CGFloat menuCornerRadius;
 // Menu/list rows: native highlight background, no scale (HIG:
 // rows highlight, buttons shrink).
 @property (nonatomic) BOOL highlightOnly;

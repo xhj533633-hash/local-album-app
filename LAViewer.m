@@ -3427,19 +3427,34 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     CGFloat barH = [self playerBarHeight];
     self.playerWrap.frame = CGRectMake(16, bottomY - 8 - barH,
                                        b.size.width - 32, barH);
-    self.playerMoreBtn.frame = CGRectMake(0, 0, b.size.width - 32, barH);
-    self.playerBar.frame = self.playerMoreBtn.bounds;
+    BOOL full = [self playerIsFull];
+    BOOL swap = [LAAppSettings sharedSettings].playerSwapControls;
+    // v2.74: anchor narrowed toward the ... end (glass
+    // overflows it, unclipped) so the system menu lands near
+    // the ... slot instead of the bar centre (user recording:
+    // menu right edge ~348pt vs ... at ~410pt).
+    CGFloat barW = b.size.width - 32;
+    CGFloat shift = MIN(140, MAX(0, barW - 180));
+    CGFloat anchorX = swap ? 0 : shift;
+    self.playerMoreBtn.frame = CGRectMake(anchorX, 0,
+                                          barW - shift, barH);
+    self.playerBar.frame = CGRectMake(-anchorX, 0, barW, barH);
+    ((LAFeedbackButton *)self.playerMoreBtn).menuOverflow = YES;
+    ((LAFeedbackButton *)self.playerMoreBtn).menuCornerRadius = 24;
     for (UIView *v in @[self.curTimeLabel, self.remTimeLabel,
                         self.playBtn, self.backBtn, self.fwdBtn,
                         self.muteBtn, self.progressSlider,
-                        self.thumbStrip])
+                        self.thumbStrip]) {
         // v2.72: siblings above the whole-bar anchor (same
         // interception bug as the centre pill): inside it,
         // play/skip/mute/slider taps all opened the menu.
+        // v2.74: re-adding the anchor in buildPlayerBar put
+        // its glass OVER these controls (frosted white icons);
+        // bring them to front every layout, not just reparent.
         if (v.superview != self.playerWrap)
             [self.playerWrap addSubview:v];
-    BOOL full = [self playerIsFull];
-    BOOL swap = [LAAppSettings sharedSettings].playerSwapControls;
+        [self.playerWrap bringSubviewToFront:v];
+    }
     BOOL thumb = [LAAppSettings sharedSettings].playerThumbSlider;
     CGFloat W = b.size.width - 32;
     self.backBtn.hidden = self.fwdBtn.hidden = !full;
@@ -3473,8 +3488,9 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
             btn.frame = CGRectMake(rx, btnY, 44, 44);
         rx += 44;
     }
-    // Ellipsis glyph sits in its 44pt slot of the full-bar anchor.
-    CGFloat slotX = swap ? 6 : W - 6 - 44;
+    // Ellipsis glyph sits in its 44pt slot, in anchor coords
+    // (anchor narrowed toward this end, v2.74).
+    CGFloat slotX = swap ? 6 : (W - shift) - 6 - 44;
     ((LAFeedbackButton *)self.playerMoreBtn).menuHitRect =
         CGRectMake(slotX, btnY, 44, 44);
     CGFloat iw2 = self.playerMoreBtn.currentImage.size.width;
