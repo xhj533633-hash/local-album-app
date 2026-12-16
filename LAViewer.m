@@ -328,6 +328,12 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     // and pan arbitration judged enlarged: swipes moved the
     // video instead of paging / swipe-down closing.
     self.programmaticZoom = YES;
+    // v2.68 height-fill cropped: zero inset clamps the pan to
+    // exactly the cropped range horizontally and locks Y at
+    // 0, so the finger reveals the sides without drifting
+    // vertically (swipe-down close / swipe-up delete keep
+    // their vertical gestures via the viewer pan).
+    BOOL heightFillPan = [self isHeightFillCroppedVideo];
     if (animated) {
         [UIView animateWithDuration:0.3 delay:0
             options:UIViewAnimationOptionBeginFromCurrentState |
@@ -339,17 +345,22 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
             } completion:^(BOOL finished) {
                 (void)finished;
                 self.programmaticZoom = NO;
+                if (heightFillPan)
+                    self.scrollView.contentInset = UIEdgeInsetsZero;
                 [self restoreScrollPanEnabled];
             }];
     } else {
         self.scrollView.zoomScale = scale;
         self.scrollView.contentOffset = offset;
         self.programmaticZoom = NO;
+        if (heightFillPan)
+            self.scrollView.contentInset = UIEdgeInsetsZero;
     }
     // Fill mode: cell pan OFF so paging + swipe-down close own
-    // the finger (v2.65). Enlarging via pinch re-enables it in
-    // scrollViewDidZoom (videoPanMode == 1).
-    self.scrollView.panGestureRecognizer.enabled = NO;
+    // the finger (v2.65), except height-fill cropped where
+    // horizontal drags move the video (v2.68). Enlarging via
+    // pinch re-enables it in scrollViewDidZoom (mode 1).
+    self.scrollView.panGestureRecognizer.enabled = heightFillPan;
 }
 - (void)longPressed:(UILongPressGestureRecognizer *)press {
     if ([self isLive]) {
@@ -400,8 +411,10 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     // collection and dismiss pan own horizontal/down swipes
     // (v2.63 horizontal swipe moved the video instead of
     // paging; v2.65 arbitrates by enabled state, no delegate).
-    if ([self isVideo])
-        scrollView.panGestureRecognizer.enabled = [self videoPanMode] == 1;
+    if ([self isVideo]) {
+        NSInteger vm = [self videoPanMode];
+        scrollView.panGestureRecognizer.enabled = vm == 1 || vm == 3;
+    }
     else
         scrollView.panGestureRecognizer.enabled = fabs(s - 1.0) > 0.01;
     if (s > 1.05) [self loadFullResolutionIfNeeded];
@@ -503,9 +516,24 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
 }
 
 - (CGFloat)zoomScale { return self.scrollView.zoomScale; }
+// v2.68: 上下铺满 with the sides actually cropped: a
+// horizontal swipe must move the video to reveal the cropped
+// part, not page to the neighbour. (左右铺满 keeps paging.)
+// Super-tall video crops nothing horizontally at height-fill,
+// so it stays mode 0 and paging keeps the finger.
+- (BOOL)isHeightFillCroppedVideo {
+    if (![self isVideo] || self.manualZoom || self.fillMode != 1)
+        return NO;
+    CGFloat mw = self.mediaRect.size.width;
+    CGFloat mh = self.mediaRect.size.height;
+    if (mw <= 0 || mh <= 0 || self.bounds.size.width <= 0) return NO;
+    CGFloat scale = self.bounds.size.height / mh;
+    return mw * scale > self.bounds.size.width + 0.5;
+}
 - (NSInteger)videoPanMode {
     if (![self isVideo]) return -1;
-    if (!self.manualZoom) return 0; // fill mode
+    if (!self.manualZoom)
+        return [self isHeightFillCroppedVideo] ? 3 : 0; // fill
     CGFloat mw = self.mediaRect.size.width;
     CGFloat mh = self.mediaRect.size.height;
     if (mw <= 0 || mh <= 0 || self.bounds.size.width <= 0) return 0;
@@ -540,9 +568,14 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     self.scrollView.panGestureRecognizer.enabled = enabled;
 }
 - (void)restoreScrollPanEnabled {
-    self.scrollView.panGestureRecognizer.enabled = [self isVideo]
-        ? [self videoPanMode] == 1
-        : fabs(self.scrollView.zoomScale - 1.0) > 0.01;
+    if ([self isVideo]) {
+        NSInteger vm = [self videoPanMode];
+        self.scrollView.panGestureRecognizer.enabled =
+            vm == 1 || vm == 3;
+    } else {
+        self.scrollView.panGestureRecognizer.enabled =
+            fabs(self.scrollView.zoomScale - 1.0) > 0.01;
+    }
 }
 - (BOOL)isVideo { return [self.item[@"kind"] isEqualToString:@"video"]; }
 - (BOOL)isLive { return [LAStore isLiveItem:self.item]; }
@@ -1726,6 +1759,18 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     return v.y < 0; // swipe-up delete (v2.3)
 }
 
+// v2.68: in 上下铺满 the cell pan is enabled for horizontal
+// reveal; the vertical dismiss/delete pan must still begin
+// alongside it (cell Y is clamped, so no visual fight, and
+// dismissPanned disables the cell pan once it owns the
+// finger). Horizontal swipes never begin dismissPan
+// (shouldBegin gates vertical), so paging is unaffected.
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)gesture
+    shouldRecognizeSimultaneouslyWithGestureRecognizer:
+        (UIGestureRecognizer *)other {
+    (void)other;
+    return gesture == self.dismissPan;
+}
 - (void)pinchCloseChanged:(UIPinchGestureRecognizer *)pinch {
     if (![LAAppSettings sharedSettings].pinchClose) return;
     LAViewerCell *cell = [self currentCell];
@@ -1795,8 +1840,9 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
         !self.readOnly) {
         // v2.67 swipe-up delete: media fixed, no chrome/bg
         // change; only the trash circle rises, grows and its
-        // ring fills toward the 120pt threshold.
-        CGFloat p = MIN(1.0, fabs(dy) / 120.0);
+        // ring fills toward the threshold (70pt since v2.68;
+        // 120pt meant swiping too far to trigger).
+        CGFloat p = MIN(1.0, fabs(dy) / 70.0);
         CGFloat h = self.view.bounds.size.height;
         self.deleteButtonGlass.hidden = NO;
         self.deleteButtonGlass.center = CGPointMake(
@@ -1847,7 +1893,7 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
         CGFloat projected = LAProjectedValue(dy, vy);
         (void)needsConfirm;
         BOOL deleteFinish = pan.state == UIGestureRecognizerStateEnded &&
-            dy < -120; // v2.67: short swipe = no popup, no delete
+            dy < -70; // v2.68: 70pt threshold; short = no popup
         self.deleteButtonGlass.hidden = YES;
         self.deleteButtonGlass.transform = CGAffineTransformIdentity;
         if (deleteFinish) {

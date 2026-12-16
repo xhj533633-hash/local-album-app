@@ -691,8 +691,15 @@ static NSMutableDictionary *LARefreshWaiters(void) {
     [[PHPhotoLibrary sharedPhotoLibrary] performChanges:change
         completionHandler:^(BOOL ok, NSError *error) {
         if (ok) [self invalidateSystemCaches];
+        // v2.68: user tapping 取消 in the system delete
+        // confirmation comes back as PHPhotosErrorDomain
+        // 3072 (user cancelled) -- that is not a failure,
+        // pass nil so no 「未能完成操作」 toast appears.
+        BOOL cancelled = !ok &&
+            [error.domain isEqualToString:@"PHPhotosErrorDomain"] &&
+            error.code == 3072;
         dispatch_async(dispatch_get_main_queue(), ^{
-            if (completion) completion(ok, ok ? nil :
+            if (completion) completion(ok, (ok || cancelled) ? nil :
                 (error.localizedDescription ?: @"操作失败"));
         });
     }];
