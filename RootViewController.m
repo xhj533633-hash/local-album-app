@@ -1349,11 +1349,11 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     self.titleButton.frame = CGRectMake(titleX, topY,
                                         MAX(74, titleMaxX - titleX), 48);
     self.favGlass.frame = CGRectMake(b.size.width - 176, topY, 48, 48);
-    self.importGlass.frame = CGRectMake(b.size.width - 120, topY, 48, 48);
+    self.importGlass.frame = CGRectMake(0, 0, 48, 48);
     self.selectGlass.frame = CGRectMake(b.size.width - 64, topY, 48, 48);
 
     CGFloat bottomY = b.size.height - safe.bottom - 12 - 56;
-    self.moreGlass.frame = CGRectMake(16, bottomY + 8, 48, 48);
+    self.moreGlass.frame = self.moreButton.bounds;
     // v2.51: multi-select bar = viewer bottom bar geometry:
     // 50 tall flush on safe-area bottom, margins 16.
     self.selectBar.frame = CGRectMake(16, b.size.height - safe.bottom - 50,
@@ -1362,7 +1362,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     self.searchBarGlass.frame = CGRectMake(16, bottomY - 64, b.size.width - 32, 52);
     self.searchBarGlass.hidden = !self.searchVisible;
     self.searchBar.frame = self.searchBarGlass.bounds;
-    self.importButton.frame = self.importGlass.frame;
+    self.importButton.frame = CGRectMake(b.size.width - 120, topY, 48, 48);
     self.moreButton.frame = self.moreGlass.frame;
     // v2.54: both arrows bottom-centre, same row as ... circle.
     CGFloat arrowX = (b.size.width - 48) / 2;
@@ -1444,8 +1444,11 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     self.importGlass = [self glassCircleButton:@"tray"
                                         action:nil label:@"导入"];
     UIButton *add = self.importGlass.contentView.subviews.firstObject;
-    // Menu anchor lives OUTSIDE the glass container (v2.1 lesson):
-    // the system menu morphs from the button frame itself.
+    // v2.69: glass inside the anchor so the morph deforms it.
+    [add addSubview:self.importGlass];
+    [add sendSubviewToBack:self.importGlass];
+    self.importGlass.userInteractionEnabled = NO;
+    self.importGlass.frame = CGRectMake(0, 0, 48, 48);
     [self.view addSubview:add];
     self.importButton = add;
     [self refreshImportMenu];
@@ -2776,13 +2779,15 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     // Reference bottom row: "…" circle bottom-left, search circle
     // bottom-right. Multi-select swaps in a floating glass capsule.
     self.moreGlass = LAGlassView(24, YES);
-    [self.view addSubview:self.moreGlass];
+    self.moreGlass.userInteractionEnabled = NO;
     UIButton *more = LAIconButtonSized(@"ellipsis", [UIColor labelColor], 20);
     LAIconButtonSetLabel(more, @"更多操作");
-    // Frame == the 48pt glass circle, sibling above the glass (not
-    // inside its contentView) so the system UIMenu morphs from the
-    // visible circle with no square ring (v2.1/v2.2 lessons).
+    // v2.69: glass inside the anchor (frame == visible circle)
+    // so the menu morph deforms the circle itself.
     more.frame = CGRectMake(16, 0, 48, 48);
+    [more addSubview:self.moreGlass];
+    [more sendSubviewToBack:self.moreGlass];
+    self.moreGlass.frame = more.bounds;
     [self.view addSubview:more];
     self.moreButton = more;
     // v2.52: sustained-scroll jump arrows (glass circles matching
@@ -3744,16 +3749,26 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     // Bottom-right … + capsule (benchmark): external mode adds
     // sources from Files; local mode creates album/folder. Menu
     // anchors live OUTSIDE the glass container (square-morph).
+    // v2.69: one full-capsule anchor (… and + menus are the
+    // same) with glass + both glyphs inside, so the menu morph
+    // deforms the whole capsule benchmark-style.
     self.sidebarBottomCapsule = LAGlassView(22, YES);
-    [panel addSubview:self.sidebarBottomCapsule];
-    self.sidebarDotsButton = LAIconButtonSized(@"ellipsis",
-                                               [UIColor labelColor], 16);
-    LAIconButtonSetLabel(self.sidebarDotsButton, @"更多");
-    [panel addSubview:self.sidebarDotsButton];
+    self.sidebarBottomCapsule.userInteractionEnabled = NO;
     self.sidebarPlusButton = LAIconButtonSized(@"plus",
                                                [UIColor labelColor], 18);
     LAIconButtonSetLabel(self.sidebarPlusButton, @"添加");
+    [self.sidebarPlusButton addSubview:self.sidebarBottomCapsule];
+    [self.sidebarPlusButton sendSubviewToBack:self.sidebarBottomCapsule];
+    UIImageView *dotsIcon = [[UIImageView alloc]
+        initWithImage:LASymbolImage(@"ellipsis", 16)];
+    dotsIcon.tintColor = [UIColor labelColor];
+    dotsIcon.contentMode = UIViewContentModeCenter;
+    dotsIcon.tag = 44;
+    [self.sidebarPlusButton addSubview:dotsIcon];
+    self.sidebarPlusButton.contentHorizontalAlignment =
+        UIControlContentHorizontalAlignmentLeft;
     [panel addSubview:self.sidebarPlusButton];
+    self.sidebarDotsButton = self.sidebarPlusButton;
     [self refreshSidebarBottomMenus];
 
     // External empty state (benchmark).
@@ -3830,14 +3845,14 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
                              b.size.height - 70 - bottomH);
     UIView *gearFill = [panel viewWithTag:43];
     gearFill.frame = CGRectMake(16, b.size.height - 60, 44, 44);
-    self.sidebarBottomCapsule.frame =
+    self.sidebarPlusButton.frame =
         CGRectMake(b.size.width - 16 - 104, b.size.height - 60, 104, 44);
-    self.sidebarBottomCapsule.hidden = self.libraryMode == 1;
-    CGFloat capX = self.sidebarBottomCapsule.frame.origin.x;
-    CGFloat capY = self.sidebarBottomCapsule.frame.origin.y;
-    self.sidebarDotsButton.frame = CGRectMake(capX, capY, 52, 44);
-    self.sidebarPlusButton.frame = CGRectMake(capX + 52, capY, 52, 44);
-    self.sidebarDotsButton.hidden = self.libraryMode == 1;
+    self.sidebarBottomCapsule.frame = self.sidebarPlusButton.bounds;
+    [self.sidebarPlusButton viewWithTag:44].frame =
+        CGRectMake(0, 0, 52, 44);
+    CGFloat piw = self.sidebarPlusButton.currentImage.size.width;
+    self.sidebarPlusButton.imageEdgeInsets =
+        UIEdgeInsetsMake(0, 52 + (52 - piw) / 2, 0, 0);
     self.sidebarPlusButton.hidden = self.libraryMode == 1;
     BOOL extEmpty = self.libraryMode == 2 && self.externalEmptyCached;
     self.externalEmptyView.hidden = !extEmpty;
@@ -4518,11 +4533,11 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     // Glass dot only where it shows (local mode): creating a
     // UIGlassEffect per header per reloadData was pure waste in
     // system/external modes (three-library switch cost).
+    UIVisualEffectView *dotFill = nil;
     if (self.libraryMode == 0) {
-        UIVisualEffectView *dotFill = LAGlassView(11, YES);
-        dotFill.frame = CGRectMake(w - 84, 11, 22, 22);
+        dotFill = LAGlassView(11, YES);
+        dotFill.frame = CGRectMake(0, 0, 22, 22);
         dotFill.userInteractionEnabled = NO;
-        [header addSubview:dotFill];
     }
     // Menu button sits in the header itself, NOT inside the
     // glass contentView: the system menu morphs from the button
@@ -4536,6 +4551,10 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     dots.frame = CGRectMake(w - 84, 11, 22, 22);
     ((LAFeedbackButton *)dots).hitSlop = 11;
     dots.tag = 2000 + section;
+    if (dotFill) { // v2.69 glass inside anchor: morph deforms it
+        [dots addSubview:dotFill];
+        [dots sendSubviewToBack:dotFill];
+    }
     [header addSubview:dots];
     [self attachSectionMenu:dots section:section];
 
