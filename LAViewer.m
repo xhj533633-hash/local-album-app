@@ -519,13 +519,15 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
 // v2.68: 上下铺满 with the sides actually cropped: a
 // horizontal swipe must move the video to reveal the cropped
 // part, not page to the neighbour. (左右铺满 keeps paging.)
-// Super-tall video crops nothing horizontally at height-fill,
-// so it stays mode 0 and paging keeps the finger.
+// Landscape video only (user scope): portrait height-fill
+// keeps paging. Super-tall video crops nothing horizontally
+// at height-fill, so it stays mode 0 either way.
 - (BOOL)isHeightFillCroppedVideo {
     if (![self isVideo] || self.manualZoom || self.fillMode != 1)
         return NO;
     CGFloat mw = self.mediaRect.size.width;
     CGFloat mh = self.mediaRect.size.height;
+    if (mw <= mh) return NO; // landscape only
     if (mw <= 0 || mh <= 0 || self.bounds.size.width <= 0) return NO;
     CGFloat scale = self.bounds.size.height / mh;
     return mw * scale > self.bounds.size.width + 0.5;
