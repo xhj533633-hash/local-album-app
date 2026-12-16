@@ -178,8 +178,8 @@ NSString * const LAAppSettingsDidChangeNotification = @"LAAppSettingsDidChange";
 - (void)setUse24Hour:(BOOL)v { [self setBool:v forKey:@"la_24hour"]; }
 - (BOOL)doubleTapZoom { return [self boolForKey:@"la_double_tap_zoom" default:YES]; }
 - (void)setDoubleTapZoom:(BOOL)v { [self setBool:v forKey:@"la_double_tap_zoom"]; }
-- (NSInteger)mediaFillDefault { return [self intForKey:@"la_media_fill_default" default:0]; }
-- (void)setMediaFillDefault:(NSInteger)v { [self setInt:MAX(0,MIN(1,v)) forKey:@"la_media_fill_default"]; }
+- (NSInteger)videoFillDefault { return [self intForKey:@"la_media_fill_default" default:0]; }
+- (void)setVideoFillDefault:(NSInteger)v { [self setInt:MAX(0,MIN(1,v)) forKey:@"la_media_fill_default"]; }
 - (BOOL)defaultImmersive { return [self boolForKey:@"la_default_immersive" default:NO]; }
 - (void)setDefaultImmersive:(BOOL)v { [self setBool:v forKey:@"la_default_immersive"]; }
 - (BOOL)showAlbumBadge { return [self boolForKey:@"la_album_badge" default:YES]; }

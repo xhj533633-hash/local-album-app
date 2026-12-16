@@ -217,11 +217,16 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     self.mediaRect = LAMediaFitRect(b, avail, mw, mh, [self isVideo]);
     self.mediaBottomY = CGRectGetMaxY(self.mediaRect);
     self.scrollView.transform = CGAffineTransformIdentity;
-    if (!self.manualZoom) [self applyFillModeAnimated:NO];
+    // Fill modes are video-only (v2.59 scope fix): image/Live/GIF
+    // open at the original centred/top-snap fit layout.
+    if ([self isVideo] && !self.manualZoom)
+        [self applyFillModeAnimated:NO];
+    else if (!self.manualZoom)
+        [self applyFitLayout];
 }
-// Double-tap toggles 上下铺满 <-> 左右铺满吸附顶部 (v2.59);
-// opening default from 设置→查看器. Same path for image,
-// video, Live, GIF in all three libraries (one cell class).
+// Video double-tap toggles 上下铺满 <-> 左右铺满吸附顶部
+// (v2.59); opening default from 设置→查看器. Image/Live/GIF
+// keep the original double-tap zoom at the tap point.
 - (void)applyFillModeAnimated:(BOOL)animated {
     if (CGRectIsEmpty(self.mediaRect) || self.bounds.size.width <= 0) return;
     if (!animated && self.appliedFillMode == self.fillMode &&
@@ -364,13 +369,27 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
 
 - (void)singleTapped { if (self.onTap) self.onTap(); }
 - (void)doubleTapped:(UITapGestureRecognizer *)tap {
-    (void)tap;
     if (![LAAppSettings sharedSettings].doubleTapZoom) return;
-    // Toggle 上下铺满 <-> 左右铺满吸附顶部.
-    self.fillMode = self.fillMode == 1 ? 0 : 1;
-    self.manualZoom = NO;
-    self.appliedFillMode = -1;
-    [self applyFillModeAnimated:YES];
+    if ([self isVideo]) {
+        // Toggle 上下铺满 <-> 左右铺满吸附顶部.
+        self.fillMode = self.fillMode == 1 ? 0 : 1;
+        self.manualZoom = NO;
+        self.appliedFillMode = -1;
+        [self applyFillModeAnimated:YES];
+        return;
+    }
+    // Image/Live/GIF: original double-tap zoom at the tap
+    // point (2.5x); double-tap again restores fit.
+    self.manualZoom = YES;
+    if (fabs(self.scrollView.zoomScale - 1.0) > 0.01) {
+        [self.scrollView setZoomScale:1.0 animated:YES];
+        return;
+    }
+    CGPoint loc = [tap locationInView:self.scrollView];
+    CGFloat w = self.bounds.size.width / 2.5;
+    CGFloat h = self.bounds.size.height / 2.5;
+    [self.scrollView zoomToRect:CGRectMake(loc.x - w / 2, loc.y - h / 2, w, h)
+                       animated:YES];
 }
 
 - (CGFloat)zoomScale { return self.scrollView.zoomScale; }
@@ -519,7 +538,7 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     self.fullResLoaded = NO;
     self.fullResLoading = NO;
     self.preloadedItem = nil;
-    self.fillMode = [LAAppSettings sharedSettings].mediaFillDefault;
+    self.fillMode = [LAAppSettings sharedSettings].videoFillDefault;
     self.appliedFillMode = -1;
     self.manualZoom = NO;
     self.chromeAvailRect = CGRectZero;
