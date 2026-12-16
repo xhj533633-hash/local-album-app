@@ -1363,7 +1363,10 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     self.searchBarGlass.hidden = !self.searchVisible;
     self.searchBar.frame = self.searchBarGlass.bounds;
     self.importButton.frame = CGRectMake(b.size.width - 120, topY, 48, 48);
-    self.moreButton.frame = self.moreGlass.frame;
+    // v2.70: glass is inside the button now; position the
+    // button itself (moreGlass.frame is its bounds, 0,0).
+    self.moreButton.frame = CGRectMake(16, bottomY + 8, 48, 48);
+    self.moreGlass.frame = self.moreButton.bounds;
     // v2.54: both arrows bottom-centre, same row as ... circle.
     CGFloat arrowX = (b.size.width - 48) / 2;
     self.scrollTopGlass.frame = CGRectMake(arrowX, bottomY + 8, 48, 48);
@@ -1445,6 +1448,10 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
                                         action:nil label:@"导入"];
     UIButton *add = self.importGlass.contentView.subviews.firstObject;
     // v2.69: glass inside the anchor so the morph deforms it.
+    // v2.70: detach the button from the glass first -- adding
+    // the glass (its ancestor) into the button formed a view
+    // hierarchy cycle and crashed on launch (buildTopBar).
+    [add removeFromSuperview];
     [add addSubview:self.importGlass];
     [add sendSubviewToBack:self.importGlass];
     self.importGlass.userInteractionEnabled = NO;
@@ -1458,8 +1465,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
                                          label:@"选择"];
     self.selectButton = self.selectGlass.contentView.subviews.firstObject;
     self.favGlass.hidden = YES;
-    self.importGlass.hidden = YES;
-    self.importButton.hidden = YES;
+    self.importButton.hidden = YES; // glass inside it
     self.selectGlass.hidden = YES;
     self.selectButton.hidden = YES;
 
@@ -1589,8 +1595,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     // request (surfaced by v2.31 build-order fix). Functions stay:
     // import + favorites filter in the ... menu, select by long-press.
     self.favGlass.hidden = YES;
-    self.importGlass.hidden = YES;
-    self.importButton.hidden = YES;
+    self.importButton.hidden = YES; // glass inside it
     self.selectGlass.hidden = YES;
     self.selectButton.hidden = YES;
     self.titleButton.hidden = YES;

@@ -3445,9 +3445,19 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
         [right addObject:self.playBtn];
     }
     CGFloat x = 6;
-    for (UIButton *btn in left) { btn.frame = CGRectMake(x, btnY, 44, 44); x += 44; }
+    // v2.70: playerMoreBtn is the whole-bar anchor; never shrink
+    // it to its 44pt slot (glyph placed via imageEdgeInsets).
+    for (UIButton *btn in left) {
+        if (btn != self.playerMoreBtn)
+            btn.frame = CGRectMake(x, btnY, 44, 44);
+        x += 44;
+    }
     CGFloat rx = W - 6 - 44 * (CGFloat)right.count;
-    for (UIButton *btn in right) { btn.frame = CGRectMake(rx, btnY, 44, 44); rx += 44; }
+    for (UIButton *btn in right) {
+        if (btn != self.playerMoreBtn)
+            btn.frame = CGRectMake(rx, btnY, 44, 44);
+        rx += 44;
+    }
     // Ellipsis glyph sits in its 44pt slot of the full-bar anchor.
     CGFloat slotX = swap ? 6 : W - 6 - 44;
     CGFloat iw2 = self.playerMoreBtn.currentImage.size.width;
