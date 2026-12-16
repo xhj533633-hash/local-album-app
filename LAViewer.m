@@ -281,8 +281,16 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
         // top-snapped (v2.62; LAMediaFitRect already centred
         // it, this offset used to override to the top).
         // At least 9:16 tall: top-snapped as before.
-        offsetY = (mh / mw >= 16.0 / 9.0)
-            ? 0 : (mh * scale - H) / 2;
+        if (mh / mw >= 16.0 / 9.0) {
+            offsetY = 0;
+        } else {
+            // v2.63 short-video placement (settings): centred /
+            // centred-up (media centre at 42% height) / top.
+            NSInteger place = [LAAppSettings sharedSettings].shortVideoPlacement;
+            offsetY = place == 2 ? 0
+                    : place == 1 ? mh * scale / 2 - H * 0.42
+                                 : (mh * scale - H) / 2;
+        }
     }
     scale = MAX(self.scrollView.minimumZoomScale,
                 MIN(self.scrollView.maximumZoomScale, scale));

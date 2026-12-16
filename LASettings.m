@@ -221,6 +221,8 @@
                      detail:@"关则双击不放大"],
             [self menuRow:@"打开视频默认铺满" key:@"videoFillDefault" options:@[
                 @[@0, @"左右铺满"], @[@1, @"上下铺满"]]],
+            [self menuRow:@"短视频摆放位置" key:@"shortVideoPlacement" options:@[
+                @[@0, @"居中"], @[@1, @"居中往上"], @[@2, @"置顶"]]],
             [self switchRow:@"打开默认沉浸" key:@"defaultImmersive"
                      detail:@"进大图直接隐藏控件，单击恢复"],
             [self switchRow:@"相册徽章" key:@"showAlbumBadge"

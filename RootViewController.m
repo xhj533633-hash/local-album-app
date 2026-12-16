@@ -2401,20 +2401,55 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     if (!self.collection) return;
     if (![self.collection respondsToSelector:
             NSSelectorFromString(@"topEdgeEffect")]) return;
+    // v2.63 root cause of no blur: the style class is the
+    // nested UIScrollEdgeEffect.Style; NSClassFromString(
+    // @"UIScrollEdgeEffectStyle") is nil on device, so the old
+    // code returned silently every time. Try every plausible
+    // runtime name and both selector spellings (soft/softStyle),
+    // and set via the real setters, not KVC.
     Class styleCls = NSClassFromString(@"UIScrollEdgeEffectStyle");
-    if (!styleCls) return;
+    if (!styleCls) styleCls = NSClassFromString(@"UIScrollEdgeEffect.Style");
+    if (!styleCls) {
+        Class effectCls = NSClassFromString(@"UIScrollEdgeEffect");
+        if (effectCls) {
+            unsigned int count = 0;
+            Class *classes = objc_copyClassList(&count);
+            for (unsigned int i = 0; i < count && !styleCls; i++) {
+                if (class_getSuperclass(classes[i]) == effectCls ||
+                    [NSStringFromClass(classes[i]) hasSuffix:@"EdgeEffectStyle"])
+                    styleCls = classes[i];
+            }
+            free(classes);
+        }
+    }
     @try {
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Warc-performSelector-leaks"
         id effect = [self.collection performSelector:
             NSSelectorFromString(@"topEdgeEffect")];
-        id soft = [styleCls performSelector:
-            NSSelectorFromString(@"softStyle")];
-#pragma clang diagnostic pop
-        if (effect && soft) {
-            [effect setValue:soft forKey:@"style"];
-            [effect setValue:@NO forKey:@"hidden"];
+        id soft = nil;
+        if (styleCls) {
+            if ([styleCls respondsToSelector:NSSelectorFromString(@"softStyle")])
+                soft = [styleCls performSelector:NSSelectorFromString(@"softStyle")];
+            else if ([styleCls respondsToSelector:NSSelectorFromString(@"soft")])
+                soft = [styleCls performSelector:NSSelectorFromString(@"soft")];
         }
+        if (effect && soft &&
+            [effect respondsToSelector:NSSelectorFromString(@"setStyle:")])
+            [effect performSelector:NSSelectorFromString(@"setStyle:")
+                         withObject:soft];
+        if (effect &&
+            [effect respondsToSelector:NSSelectorFromString(@"setHidden:")]) {
+            NSMethodSignature *sig = [effect methodSignatureForSelector:
+                NSSelectorFromString(@"setHidden:")];
+            NSInvocation *inv = [NSInvocation invocationWithMethodSignature:sig];
+            inv.target = effect;
+            inv.selector = NSSelectorFromString(@"setHidden:");
+            BOOL hidden = NO;
+            [inv setArgument:&hidden atIndex:2];
+            [inv invoke];
+        }
+#pragma clang diagnostic pop
     } @catch (NSException *e) {}
 }
 // v2.54: both jump arrows live bottom-centre on the same row
