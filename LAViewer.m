@@ -3374,7 +3374,7 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     self.fwdBtn = [self playerButton:@"goforward" action:@selector(playerFwdTapped) label:@"快进"];
     self.muteBtn = [self playerButton:@"speaker.wave.2.fill" action:@selector(playerMuteTapped) label:@"静音"];
     self.playerMoreBtn = [self playerButton:@"ellipsis.circle" action:nil label:@"播放器选项"];
-    [self.playerMoreBtn setImage:LASymbolImage(@"ellipsis.circle", 26)
+    [self.playerMoreBtn setImage:LASymbolImage(@"ellipsis.circle", 18)
                         forState:UIControlStateNormal];
     [self refreshPlayerMenu];
     self.progressSlider = [[UISlider alloc] init];
@@ -3436,13 +3436,11 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     self.playerWrap.frame = CGRectMake(8, bottomY - 8 - barH, W, barH);
     BOOL full = [self playerIsFull];
     BOOL swap = [LAAppSettings sharedSettings].playerSwapControls;
-    // Anchor = right segment of the bar (menu lands right,
-    // near the ... slot, v2.74) but ALL controls now live
-    // inside it (v2.75): the system morph snapshot carries
-    // glass+controls away together like the benchmark,
-    // instead of leaving the bar standing behind the menu.
-    // LAFeedbackButton hitTest passes taps through to the
-    // controls; only the ... slot opens the menu.
+    // v2.76 rollback: controls are siblings in playerWrap
+    // (pre-v2.75 layout). Putting them inside the narrow
+    // right-segment anchor left the bar clipped/half after
+    // the menu morph. Anchor stays right segment so the
+    // menu lands right near the ... slot (v2.74).
     CGFloat shift = MIN(140, MAX(0, W - 180));
     CGFloat anchorX = swap ? 0 : shift;
     self.playerMoreBtn.frame = CGRectMake(anchorX, 0, W - shift, barH);
@@ -3453,9 +3451,9 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
                         self.curTimeLabel, self.remTimeLabel,
                         self.playBtn, self.backBtn, self.fwdBtn,
                         self.muteBtn]) {
-        if (v.superview != self.playerMoreBtn)
-            [self.playerMoreBtn addSubview:v];
-        [self.playerMoreBtn bringSubviewToFront:v];
+        if (v.superview != self.playerWrap)
+            [self.playerWrap addSubview:v];
+        [self.playerWrap bringSubviewToFront:v];
     }
     BOOL thumb = [LAAppSettings sharedSettings].playerThumbSlider;
     self.backBtn.hidden = self.fwdBtn.hidden = !full;
@@ -3472,7 +3470,7 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
         {self.playBtn, playCX}, {self.backBtn, backCX},
         {self.fwdBtn, fwdCX}, {self.muteBtn, muteCX}};
     for (int i = 0; i < 4; i++)
-        slots[i].btn.frame = CGRectMake(slots[i].cx - 22 - anchorX,
+        slots[i].btn.frame = CGRectMake(slots[i].cx - 22,
                                         btnY, 44, 44);
     CGFloat slotX = moreCX - 22 - anchorX;
     ((LAFeedbackButton *)self.playerMoreBtn).menuHitRect =
@@ -3484,11 +3482,11 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     CGFloat sx = full ? 16 : 54;
     CGFloat sw = full ? W - 32 : W - 54 - 102;
     if (thumb) {
-        self.thumbStrip.frame = CGRectMake(sx - anchorX,
+        self.thumbStrip.frame = CGRectMake(sx,
             full ? 3 : 6, sw, full ? 28 : barH - 12);
         [self layoutThumbFrames];
     } else {
-        self.progressSlider.frame = CGRectMake(sx - anchorX,
+        self.progressSlider.frame = CGRectMake(sx,
             full ? 2 : 2, sw, 24);
     }
     BOOL showTime = [LAAppSettings sharedSettings].playerAlwaysShowTime ||
@@ -3496,9 +3494,9 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     self.curTimeLabel.hidden = self.remTimeLabel.hidden = !showTime;
     if (showTime) {
         CGFloat ty = full ? 25 : 24;
-        self.curTimeLabel.frame = CGRectMake(sx - anchorX, ty, 76, 18);
-        self.remTimeLabel.frame = CGRectMake(sx + sw - 76 - anchorX,
-                                             ty, 76, 18);
+        self.curTimeLabel.frame = CGRectMake(sx, ty, 76, 18);
+        CGFloat remRight = full ? W - 102 : sx + sw;
+        self.remTimeLabel.frame = CGRectMake(remRight - 76, ty, 76, 18);
     }
     [self updatePlayerTimeUI];
 }
