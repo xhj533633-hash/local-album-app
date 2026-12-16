@@ -1422,7 +1422,8 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
 @property (nonatomic, strong) UIPanGestureRecognizer *dismissPan;
 @property (nonatomic, strong) UIVisualEffectView *deleteHint;
 @property (nonatomic, strong) UILabel *deleteHintLabel;
-@property (nonatomic, strong) UIVisualEffectView *deleteButtonGlass;
+@property (nonatomic, strong) UIView *deleteButtonGlass;
+@property (nonatomic, strong) CAShapeLayer *deleteRingLayer;
 @property (nonatomic) NSUInteger deleteButtonToken;
 // v2.6 video player bar + options menu
 @property (nonatomic, strong) UIView *playerWrap;
@@ -1650,21 +1651,48 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     [self.deleteHint.contentView addSubview:self.deleteHintLabel];
     [self.view addSubview:self.deleteHint];
 
-    // Swipe-up reveals this red glass delete button; only
-    // tapping it deletes (user correction, v2.3).
-    self.deleteButtonGlass = LAGlassView(26, YES);
+    // Swipe-up delete indicator (v2.67, benchmark): media
+    // stays fixed; a dark trash circle rises from below the
+    // media and grows (~30->56pt) while a progress ring
+    // fills with the swipe. Release past the threshold pops
+    // the delete confirmation; short of it, nothing happens.
+    self.deleteButtonGlass = [[UIView alloc] initWithFrame:
+        CGRectMake(0, 0, 56, 56)];
+    self.deleteButtonGlass.backgroundColor =
+        [UIColor colorWithWhite:0.12 alpha:0.82];
+    self.deleteButtonGlass.layer.cornerRadius = 28;
+    self.deleteButtonGlass.layer.cornerCurve = kCACornerCurveContinuous;
+    self.deleteButtonGlass.userInteractionEnabled = NO;
     self.deleteButtonGlass.hidden = YES;
-    UIButton *delBtn = [[LAFeedbackButton alloc] init];
-    [delBtn setTitle:@"🗑 删除" forState:UIControlStateNormal];
-    [delBtn setTitleColor:[UIColor systemRedColor]
-                 forState:UIControlStateNormal];
-    delBtn.titleLabel.font = [UIFont systemFontOfSize:17
-                                               weight:UIFontWeightSemibold];
-    LAIconButtonSetLabel(delBtn, @"删除当前照片");
-    delBtn.tag = 61;
-    [delBtn addTarget:self action:@selector(swipeDeleteButtonTapped)
-     forControlEvents:UIControlEventTouchUpInside];
-    [self.deleteButtonGlass.contentView addSubview:delBtn];
+    UIImageView *trashIcon = [[UIImageView alloc] initWithImage:
+        [UIImage systemImageNamed:@"trash"
+            withConfiguration:[UIImageSymbolConfiguration
+                configurationWithPointSize:22
+                                    weight:UIImageSymbolWeightMedium]]];
+    trashIcon.tintColor = [UIColor whiteColor];
+    trashIcon.contentMode = UIViewContentModeCenter;
+    trashIcon.frame = self.deleteButtonGlass.bounds;
+    trashIcon.autoresizingMask =
+        UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    [self.deleteButtonGlass addSubview:trashIcon];
+    CAShapeLayer *ringBg = [CAShapeLayer layer];
+    ringBg.frame = self.deleteButtonGlass.bounds;
+    ringBg.path = [UIBezierPath bezierPathWithArcCenter:
+        CGPointMake(28, 28) radius:25.5
+        startAngle:-M_PI_2 endAngle:M_PI * 1.5 clockwise:YES].CGPath;
+    ringBg.fillColor = [UIColor clearColor].CGColor;
+    ringBg.strokeColor = [UIColor colorWithWhite:1 alpha:0.25].CGColor;
+    ringBg.lineWidth = 3;
+    [self.deleteButtonGlass.layer addSublayer:ringBg];
+    self.deleteRingLayer = [CAShapeLayer layer];
+    self.deleteRingLayer.frame = self.deleteButtonGlass.bounds;
+    self.deleteRingLayer.path = ringBg.path;
+    self.deleteRingLayer.fillColor = [UIColor clearColor].CGColor;
+    self.deleteRingLayer.strokeColor = [UIColor systemPinkColor].CGColor;
+    self.deleteRingLayer.lineWidth = 3;
+    self.deleteRingLayer.lineCap = kCALineCapRound;
+    self.deleteRingLayer.strokeEnd = 0;
+    [self.deleteButtonGlass.layer addSublayer:self.deleteRingLayer];
     [self.view addSubview:self.deleteButtonGlass];
 }
 
@@ -1763,7 +1791,32 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     CGFloat dy = self.dismissBaseTY + t.y; // down = dismiss, up = delete
     CGFloat dx = self.dismissBaseTX + t.x * 0.4;
     CGFloat progress = MIN(fabs(dy) / 150.0, 1.0);
+    if (pan.state == UIGestureRecognizerStateChanged && dy < 0 &&
+        !self.readOnly) {
+        // v2.67 swipe-up delete: media fixed, no chrome/bg
+        // change; only the trash circle rises, grows and its
+        // ring fills toward the 120pt threshold.
+        CGFloat p = MIN(1.0, fabs(dy) / 120.0);
+        CGFloat h = self.view.bounds.size.height;
+        self.deleteButtonGlass.hidden = NO;
+        self.deleteButtonGlass.center = CGPointMake(
+            self.view.bounds.size.width / 2,
+            h * (0.68 - 0.16 * p));
+        CGFloat scale = 0.54 + 0.46 * p;
+        self.deleteButtonGlass.transform =
+            CGAffineTransformMakeScale(scale, scale);
+        self.deleteButtonGlass.alpha = MIN(1.0, p * 3.0);
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        self.deleteRingLayer.strokeEnd = p;
+        self.deleteRingLayer.strokeColor = (p >= 1.0
+            ? [UIColor systemBlueColor]
+            : [UIColor systemPinkColor]).CGColor;
+        [CATransaction commit];
+        return;
+    }
     if (pan.state == UIGestureRecognizerStateChanged) {
+        self.deleteButtonGlass.hidden = YES;
         CGFloat scale = self.dismissBaseScale * (1.0 - 0.22 * progress);
         scale = MAX(0.6, MIN(1.0, scale));
         CGAffineTransform transform =
@@ -1780,19 +1833,6 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
         CGFloat chrome = (self.chromeHidden ? 0 : 1.0) * MAX(0, 1.0 - progress * 2.8);
         for (UIView *v in [self chromeViews]) v.alpha = chrome;
         self.albumBar.alpha = self.albumBarVisible ? chrome : 0;
-        if (dy < 0) {
-            self.deleteHint.hidden = NO;
-            self.deleteHint.alpha = MIN(1.0, progress * 1.6);
-            BOOL needsConfirm =
-                [LAAppSettings sharedSettings].swipeDeleteNeedsConfirm;
-            BOOL armed = dy < (needsConfirm ? -50 : -110);
-            self.deleteHintLabel.text = needsConfirm
-                ? (armed ? @"松手确认删除" : @"上滑删除")
-                : (armed ? @"松手删除" : @"上滑删除");
-        } else {
-            self.deleteHint.alpha = 0;
-            self.deleteHint.hidden = YES;
-        }
     } else if (pan.state == UIGestureRecognizerStateEnded ||
                pan.state == UIGestureRecognizerStateCancelled ||
                pan.state == UIGestureRecognizerStateFailed) {
@@ -1805,8 +1845,11 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
         // flick dismisses/deletes even from a short drag; a slow
         // drag past the line with reverse velocity springs back.
         CGFloat projected = LAProjectedValue(dy, vy);
+        (void)needsConfirm;
         BOOL deleteFinish = pan.state == UIGestureRecognizerStateEnded &&
-            dy < 0 && (needsConfirm ? projected < -50 : projected < -110);
+            dy < -120; // v2.67: short swipe = no popup, no delete
+        self.deleteButtonGlass.hidden = YES;
+        self.deleteButtonGlass.transform = CGAffineTransformIdentity;
         if (deleteFinish) {
             [self swipeUpDeleteWithVelocity:vy offset:dy];
             return;
@@ -2020,10 +2063,9 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     self.deleteHint.frame = CGRectMake((b.size.width - 140) / 2,
                                        safe.top + 70, 140, 36);
     self.deleteHintLabel.frame = self.deleteHint.bounds;
-    self.deleteButtonGlass.frame =
-        CGRectMake((b.size.width - 160) / 2, bottomY - playerExtra - filmH - (filmH ? 72 : 64), 160, 52);
-    [self.deleteButtonGlass viewWithTag:61].frame =
-        self.deleteButtonGlass.bounds;
+    if (self.deleteButtonGlass.hidden)
+        self.deleteButtonGlass.center =
+            CGPointMake(b.size.width / 2, b.size.height * 0.68);
     [self layoutBarButtons];
     [self layoutPlayerBar];
     // Keep long media clear of the chrome; skip mid-animation so
