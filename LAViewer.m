@@ -70,6 +70,7 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
 @property (nonatomic, assign) CGSize appliedFillBoundsSize;
 @property (nonatomic, assign) CGRect appliedFillMediaRect;
 @property (nonatomic, assign) BOOL manualZoom;
+@property (nonatomic, assign) BOOL programmaticZoom; // v2.66
 @property (nonatomic, weak, nullable) UIPanGestureRecognizer *dismissPanDependency;
 - (void)configureWithItem:(NSDictionary *)item;
 - (void)setActive:(BOOL)active; // video: create/release AVPlayer (4.5.5)
@@ -246,6 +247,10 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
         [self applyFillModeAnimated:NO];
     else if (!self.manualZoom)
         [self applyFitLayout];
+    // v2.66: sync pan arbitration with the state just applied.
+    // On open the fill layout must own the finger-off state:
+    // paging + swipe-down close, never cell pan moving video.
+    [self restoreScrollPanEnabled];
 }
 // Video double-tap toggles 上下铺满 <-> 左右铺满吸附顶部
 // (v2.59); opening default from 设置→查看器. Image/Live/GIF
@@ -317,6 +322,12 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     self.appliedFillMode = self.fillMode;
     self.appliedFillBoundsSize = self.bounds.size;
     self.appliedFillMediaRect = self.mediaRect;
+    // v2.66: programmatic zoom must not mark manualZoom via
+    // scrollViewWillBeginZooming -- on open that made the cell
+    // think the user had pinched, so fill layout never applied
+    // and pan arbitration judged enlarged: swipes moved the
+    // video instead of paging / swipe-down closing.
+    self.programmaticZoom = YES;
     if (animated) {
         [UIView animateWithDuration:0.3 delay:0
             options:UIViewAnimationOptionBeginFromCurrentState |
@@ -325,10 +336,15 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
             animations:^{
                 self.scrollView.zoomScale = scale;
                 self.scrollView.contentOffset = offset;
-            } completion:nil];
+            } completion:^(BOOL finished) {
+                (void)finished;
+                self.programmaticZoom = NO;
+                [self restoreScrollPanEnabled];
+            }];
     } else {
         self.scrollView.zoomScale = scale;
         self.scrollView.contentOffset = offset;
+        self.programmaticZoom = NO;
     }
     // Fill mode: cell pan OFF so paging + swipe-down close own
     // the finger (v2.65). Enlarging via pinch re-enables it in
@@ -355,7 +371,8 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
 - (void)scrollViewWillBeginZooming:(UIScrollView *)scrollView
                             withView:(UIView *)view {
     (void)scrollView; (void)view;
-    self.manualZoom = YES; // pinch placement wins over fill mode
+    if (!self.programmaticZoom)
+        self.manualZoom = YES; // pinch placement wins over fill mode
 }
 - (void)scrollViewDidZoom:(UIScrollView *)scrollView {
     // Zoom position is free (v2.21): no centre/top/bottom
@@ -680,7 +697,10 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     self.mediaBottomY = 0;
     self.chromeFitBoundsSize = CGSizeZero;
     self.scrollView.transform = CGAffineTransformIdentity;
+    self.programmaticZoom = YES;
     [self.scrollView setZoomScale:1.0 animated:NO];
+    self.programmaticZoom = NO;
+    self.manualZoom = NO;
     self.scrollView.panGestureRecognizer.enabled = NO;
     LAStore *store = [LAStore sharedStore];
     BOOL isVideo = [self isVideo];
@@ -1085,7 +1105,10 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     self.preloadedItem = nil;
     self.imageView.image = nil;
     self.scrollView.transform = CGAffineTransformIdentity;
+    self.programmaticZoom = YES;
     [self.scrollView setZoomScale:1.0 animated:NO];
+    self.programmaticZoom = NO;
+    self.manualZoom = NO;
     self.scrollView.panGestureRecognizer.enabled = NO;
 }
 
