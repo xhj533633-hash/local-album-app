@@ -2331,31 +2331,21 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     left.tag = 34;
     [self.bottomBar addSubview:left];
 
-    // v2.69 benchmark morph: the menu source view IS the whole
-    // capsule (glass + icons inside the anchor button), so the
-    // system UIMenu deforms the pill itself into the menu and
-    // back. A small slot anchor beside sibling glass left the
-    // pill fixed. (Inverse of the v2.1 square bug, where the
-    // anchor lived inside the glass contentView.)
-    UIButton *more = [self barButton:@"ellipsis" action:nil
-                                  in:self.bottomBar];
     UIVisualEffectView *capsule = LAGlassView(25, NO);
     capsule.tag = 30;
-    capsule.userInteractionEnabled = NO;
-    [more addSubview:capsule];
-    [more sendSubviewToBack:capsule];
-    // v2.72: fav/info are SIBLINGS above the whole-pill menu
-    // anchor, not subviews of it: a showsMenuAsPrimaryAction
-    // button intercepts every touch in its bounds, so inside
-    // it fav/info taps all opened the menu (add-to-album).
-    // The anchor only responds in its ... slot (menuHitRect);
-    // morph source stays the whole pill.
+    [self.bottomBar addSubview:capsule];
     self.favButton = [self barButton:@"heart" action:@selector(favTapped)
-                                  in:self.bottomBar];
+                                  in:capsule.contentView];
     self.infoButton = [self barButton:@"info.circle" action:@selector(infoTapped)
-                                   in:self.bottomBar];
-    more.contentHorizontalAlignment =
-        UIControlContentHorizontalAlignmentLeft;
+                                   in:capsule.contentView];
+    UIButton *more = [self barButton:@"ellipsis" action:nil
+                                  in:capsule.contentView];
+    // Menu anchor must NOT live inside the glass capsule: the
+    // system menu morph snapshots the button through the glass
+    // clipping and the capsule rebounds square on close
+    // (v2.1/v2.24 root cause, viewer instance). Sibling above
+    // the capsule, same slot.
+    [self.bottomBar addSubview:more];
     more.tag = 35;
     LAIconButtonSetLabel(more, @"更多");
     self.moreButton = more;
@@ -2371,9 +2361,6 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
 
 - (void)refreshViewerMenu {
     if (!self.moreButton) return;
-    if (!self.moreButton.currentImage)
-        [self.moreButton setImage:LASymbolImage(@"ellipsis", 20)
-                         forState:UIControlStateNormal];
     __weak typeof(self) weakSelf = self;
     if (self.systemLibrary) {
         NSMutableArray *items = [NSMutableArray arrayWithObject:
@@ -2441,31 +2428,21 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
 
     CGFloat bw = self.bottomBar.bounds.size.width;
     [self.bottomBar viewWithTag:34].frame = CGRectMake(0, 0, 50, 50);
+    UIView *mid = [self.bottomBar viewWithTag:30];
     CGFloat midW = 165;
-    CGFloat midX = (bw - midW) / 2;
-    self.moreButton.frame = CGRectMake(midX, 0, midW, 50);
-    [self.moreButton viewWithTag:30].frame = self.moreButton.bounds;
-    ((LAFeedbackButton *)self.moreButton).menuHitRect =
-        CGRectMake(110, 0, 55, 50);
+    mid.frame = CGRectMake((bw - midW) / 2, 0, midW, 50);
     // Icon centres 27.5 / 82.5 / 137.5 (fig3 spacing), bare buttons.
-    self.favButton.frame = CGRectMake(midX + 3.5, 1, 48, 48);
-    self.infoButton.frame = CGRectMake(midX + 58.5, 1, 48, 48);
-    CGFloat iw = self.moreButton.currentImage.size.width;
-    self.moreButton.imageEdgeInsets =
-        UIEdgeInsetsMake(0, 113.5 + (48 - iw) / 2, 0, 0);
+    self.favButton.frame = CGRectMake(3.5, 1, 48, 48);
+    self.infoButton.frame = CGRectMake(58.5, 1, 48, 48);
+    self.moreButton.frame = CGRectMake(mid.frame.origin.x + 113.5, 1, 48, 48);
     [self.bottomBar viewWithTag:33].frame = CGRectMake(bw - 50, 0, 50, 50);
     if (self.readOnly) {
         // System/external: no delete circle, no favourite, no
         // move/save menu. Share + info remain.
         [self.bottomBar viewWithTag:33].hidden = YES;
         self.favButton.hidden = YES;
-        // Capsule lives inside moreButton: keep it visible,
-        // just drop the menu + ellipsis glyph.
-        self.moreButton.hidden = NO;
-        self.moreButton.menu = nil;
-        self.moreButton.showsMenuAsPrimaryAction = NO;
-        [self.moreButton setImage:nil forState:UIControlStateNormal];
-        self.infoButton.frame = CGRectMake(midX + 58.5, 1, 48, 48);
+        self.moreButton.hidden = YES;
+        self.infoButton.frame = CGRectMake(58.5, 1, 48, 48);
     }
 }
 
@@ -3332,9 +3309,9 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
 }
 - (BOOL)playerIsFull { return [self playerIsFullForItem:self.currentItem]; }
 - (CGFloat)playerBarHeightForItem:(NSDictionary *)item {
-    return [self playerIsFullForItem:item] ? 76 : 52;
+    return [self playerIsFullForItem:item] ? 76 : 48;
 }
-- (CGFloat)playerBarHeight { return [self playerIsFull] ? 76 : 52; }
+- (CGFloat)playerBarHeight { return [self playerIsFull] ? 76 : 48; }
 - (BOOL)playerBarVisible {
     return [self.currentItem[@"kind"] isEqualToString:@"video"] &&
            !self.chromeHidden;
@@ -3344,7 +3321,7 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     LAIconButtonSetLabel(b, label);
     if (action) [b addTarget:self action:action
             forControlEvents:UIControlEventTouchUpInside];
-    [self.playerWrap addSubview:b];
+    [self.playerBar.contentView addSubview:b];
     return b;
 }
 - (void)buildPlayerBar {
@@ -3362,20 +3339,18 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     }
     self.remTimeLabel.textAlignment = NSTextAlignmentRight;
     self.playerBar = LAGlassView(24, NO);
-    self.playerBar.userInteractionEnabled = NO;
+    [self.playerWrap addSubview:self.playerBar];
     // Elapsed / total time lives inside the bar, in the blank
     // right of the fast-forward button (v2.21); no time row
     // above the bar any more.
-    self.curTimeLabel.textAlignment = NSTextAlignmentLeft;
-    [self.playerWrap addSubview:self.curTimeLabel];
-    [self.playerWrap addSubview:self.remTimeLabel];
+    self.curTimeLabel.textAlignment = NSTextAlignmentCenter;
+    [self.playerBar.contentView addSubview:self.curTimeLabel];
+    [self.playerBar.contentView addSubview:self.remTimeLabel];
     self.playBtn = [self playerButton:@"play.fill" action:@selector(playerPlayTapped) label:@"播放或暂停"];
     self.backBtn = [self playerButton:@"gobackward" action:@selector(playerBackTapped) label:@"快退"];
     self.fwdBtn = [self playerButton:@"goforward" action:@selector(playerFwdTapped) label:@"快进"];
     self.muteBtn = [self playerButton:@"speaker.wave.2.fill" action:@selector(playerMuteTapped) label:@"静音"];
     self.playerMoreBtn = [self playerButton:@"ellipsis.circle" action:nil label:@"播放器选项"];
-    [self.playerMoreBtn setImage:LASymbolImage(@"ellipsis.circle", 18)
-                        forState:UIControlStateNormal];
     [self refreshPlayerMenu];
     self.progressSlider = [[UISlider alloc] init];
     self.progressSlider.minimumValue = 0; self.progressSlider.maximumValue = 1;
@@ -3390,28 +3365,23 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
                   forControlEvents:UIControlEventTouchUpInside |
                                    UIControlEventTouchUpOutside |
                                    UIControlEventTouchCancel];
-    [self.playerWrap addSubview:self.progressSlider];
+    [self.playerBar.contentView addSubview:self.progressSlider];
     // Thumbnail scrub strip: frame thumbnails + playhead line.
     self.thumbStrip = [[UIView alloc] init];
     self.thumbStrip.layer.cornerRadius = 8;
     self.thumbStrip.layer.cornerCurve = kCACornerCurveContinuous;
     self.thumbStrip.clipsToBounds = YES;
     self.thumbStrip.backgroundColor = [UIColor tertiarySystemFillColor];
-    [self.playerWrap addSubview:self.thumbStrip];
+    [self.playerBar.contentView addSubview:self.thumbStrip];
     self.thumbPlayhead = [[UIView alloc] init];
     self.thumbPlayhead.backgroundColor = [UIColor whiteColor];
     self.thumbPlayhead.layer.shadowColor = [UIColor blackColor].CGColor;
     self.thumbPlayhead.layer.shadowOpacity = 0.5;
     self.thumbPlayhead.layer.shadowRadius = 2;
     [self.thumbStrip addSubview:self.thumbPlayhead];
-    // v2.69: anchor = whole play bar (glass inside it, other
-    // controls reparented into it below in layout) so the menu
-    // morph deforms the bar itself, benchmark-style.
+    // Same menu-anchor rule as the bottom capsule: sibling
+    // above the glass bar, not inside its contentView.
     [self.playerWrap addSubview:self.playerMoreBtn];
-    [self.playerMoreBtn addSubview:self.playerBar];
-    [self.playerMoreBtn sendSubviewToBack:self.playerBar];
-    self.playerMoreBtn.contentHorizontalAlignment =
-        UIControlContentHorizontalAlignmentLeft;
     UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc]
         initWithTarget:self action:@selector(thumbScrubbed:)];
     [self.thumbStrip addGestureRecognizer:pan];
@@ -3425,78 +3395,59 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     if (!visible) return;
     CGRect b = self.view.bounds;
     CGFloat safeBottom = self.view.safeAreaInsets.bottom;
-    CGFloat bottomY = b.size.height - safeBottom - 50;
+    CGFloat bottomY = b.size.height - safeBottom - 50; // bottomBar top
     CGFloat barH = [self playerBarHeight];
-    // Benchmark (v2.75 recording, 720px wide, x0.611=pt):
-    // bar x~8 w~424, compact h~46 / full h~78; icon centres
-    // 28/72/116 (play/skip/skip) and 378/410 (mute/...);
-    // slider+times share the compact row, full slider on top
-    // with elapsed left / total right under its ends.
-    CGFloat W = b.size.width - 16;
-    self.playerWrap.frame = CGRectMake(8, bottomY - 8 - barH, W, barH);
+    self.playerWrap.frame = CGRectMake(16, bottomY - 8 - barH,
+                                       b.size.width - 32, barH);
+    self.playerBar.frame = CGRectMake(0, 0, b.size.width - 32, barH);
     BOOL full = [self playerIsFull];
     BOOL swap = [LAAppSettings sharedSettings].playerSwapControls;
-    // v2.76 rollback: controls are siblings in playerWrap
-    // (pre-v2.75 layout). Putting them inside the narrow
-    // right-segment anchor left the bar clipped/half after
-    // the menu morph. Anchor stays right segment so the
-    // menu lands right near the ... slot (v2.74).
-    CGFloat shift = MIN(140, MAX(0, W - 180));
-    CGFloat anchorX = swap ? 0 : shift;
-    self.playerMoreBtn.frame = CGRectMake(anchorX, 0, W - shift, barH);
-    self.playerBar.frame = CGRectMake(-anchorX, 0, W, barH);
-    ((LAFeedbackButton *)self.playerMoreBtn).menuOverflow = YES;
-    ((LAFeedbackButton *)self.playerMoreBtn).menuCornerRadius = 24;
-    for (UIView *v in @[self.progressSlider, self.thumbStrip,
-                        self.curTimeLabel, self.remTimeLabel,
-                        self.playBtn, self.backBtn, self.fwdBtn,
-                        self.muteBtn]) {
-        if (v.superview != self.playerWrap)
-            [self.playerWrap addSubview:v];
-        [self.playerWrap bringSubviewToFront:v];
-    }
     BOOL thumb = [LAAppSettings sharedSettings].playerThumbSlider;
+    CGFloat W = b.size.width - 32;
     self.backBtn.hidden = self.fwdBtn.hidden = !full;
     self.progressSlider.hidden = thumb;
     self.thumbStrip.hidden = !thumb;
+    CGFloat sliderY = full ? 6 : (barH - 32) / 2;
     CGFloat btnY = full ? barH - 44 : (barH - 44) / 2;
-    // Icon centres in wrap coords; swap mirrors the row.
-    CGFloat playCX = swap ? W - 20 : 20;
-    CGFloat backCX = swap ? W - 64 : 64;
-    CGFloat fwdCX  = swap ? W - 108 : 108;
-    CGFloat muteCX = swap ? 54 : W - 54;
-    CGFloat moreCX = swap ? 22 : W - 22;
-    struct { UIButton *btn; CGFloat cx; } slots[] = {
-        {self.playBtn, playCX}, {self.backBtn, backCX},
-        {self.fwdBtn, fwdCX}, {self.muteBtn, muteCX}};
-    for (int i = 0; i < 4; i++)
-        slots[i].btn.frame = CGRectMake(slots[i].cx - 22,
-                                        btnY, 44, 44);
-    CGFloat slotX = moreCX - 22 - anchorX;
-    ((LAFeedbackButton *)self.playerMoreBtn).menuHitRect =
-        CGRectMake(slotX, btnY, 44, 44);
-    CGFloat iw2 = self.playerMoreBtn.currentImage.size.width;
-    self.playerMoreBtn.imageEdgeInsets = UIEdgeInsetsMake(
-        btnY + 22 - barH / 2, slotX + (44 - iw2) / 2, 0, 0);
-    // Slider / thumbnail strip + time labels, one baseline grid.
-    CGFloat sx = full ? 16 : 54;
-    CGFloat sw = full ? W - 32 : W - 54 - 102;
+    // Order left->right; swap mirrors the whole row.
+    NSMutableArray<UIButton *> *left = [NSMutableArray array];
+    NSMutableArray<UIButton *> *right = [NSMutableArray array];
+    if (!swap) {
+        [left addObject:self.playBtn];
+        if (full) { [left addObject:self.backBtn]; [left addObject:self.fwdBtn]; }
+        [right addObject:self.muteBtn]; [right addObject:self.playerMoreBtn];
+    } else {
+        [left addObject:self.playerMoreBtn]; [left addObject:self.muteBtn];
+        if (full) { [right addObject:self.backBtn]; [right addObject:self.fwdBtn]; }
+        [right addObject:self.playBtn];
+    }
+    CGFloat x = 6;
+    for (UIButton *btn in left) { btn.frame = CGRectMake(x, btnY, 44, 44); x += 44; }
+    CGFloat rx = W - 6 - 44 * (CGFloat)right.count;
+    for (UIButton *btn in right) { btn.frame = CGRectMake(rx, btnY, 44, 44); rx += 44; }
+    // Time text in the blank between the button groups (full
+    // layout only; compact has the slider there instead).
+    BOOL showTime = (full &&
+        [LAAppSettings sharedSettings].playerAlwaysShowTime) ||
+        self.scrubbing;
+    self.curTimeLabel.hidden = !showTime;
+    self.remTimeLabel.hidden = YES;
+    if (showTime) {
+        if (full) {
+            CGFloat blankX = x + 2;
+            CGFloat blankW = MAX(0, (W - 6 - 44 * (CGFloat)right.count) - blankX - 2);
+            self.curTimeLabel.frame = CGRectMake(blankX, btnY, blankW, 44);
+        } else {
+            self.curTimeLabel.frame = CGRectMake(0, -30, W, 24);
+        }
+    }
+    CGFloat sx = full ? 16 : x + 4;
+    CGFloat sw = full ? W - 32 : (W - 6 - 44 * (CGFloat)right.count) - sx - 4;
     if (thumb) {
-        self.thumbStrip.frame = CGRectMake(sx,
-            full ? 3 : 6, sw, full ? 28 : barH - 12);
+        self.thumbStrip.frame = CGRectMake(sx, full ? 3 : 8, sw, full ? 28 : barH - 16);
         [self layoutThumbFrames];
     } else {
-        self.progressSlider.frame = CGRectMake(sx,
-            full ? 2 : 2, sw, 24);
-    }
-    BOOL showTime = [LAAppSettings sharedSettings].playerAlwaysShowTime ||
-                    self.scrubbing;
-    self.curTimeLabel.hidden = self.remTimeLabel.hidden = !showTime;
-    if (showTime) {
-        CGFloat ty = full ? 25 : 24;
-        self.curTimeLabel.frame = CGRectMake(sx, ty, 76, 18);
-        CGFloat remRight = full ? W - 102 : sx + sw;
-        self.remTimeLabel.frame = CGRectMake(remRight - 76, ty, 76, 18);
+        self.progressSlider.frame = CGRectMake(sx, sliderY, sw, 32);
     }
     [self updatePlayerTimeUI];
 }
@@ -3542,8 +3493,8 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     // while scrubbing (v2.23).
     NSString *curText = self.scrubbing ? [self timeTextMillis:cur]
                                        : [self timeText:cur];
-    self.curTimeLabel.text = curText;
-    self.remTimeLabel.text = [self timeText:dur];
+    self.curTimeLabel.text = [NSString stringWithFormat:@"%@ / %@",
+                              curText, [self timeText:dur]];
     CGFloat frac = dur > 0 ? MIN(1, MAX(0, cur / dur)) : 0;
     if (!self.scrubbing) self.progressSlider.value = frac;
     CGFloat w = self.thumbStrip.bounds.size.width;
@@ -3561,13 +3512,13 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
         [self.playBtn setImage:LASymbolImage(playing ? @"pause.fill" : @"play.fill", 18)
                       forState:UIControlStateNormal];
         [self.muteBtn setImage:LASymbolImage(player.muted ? @"speaker.slash.fill"
-                                                           : @"speaker.wave.2.fill", 22)
+                                                           : @"speaker.wave.2.fill", 18)
                       forState:UIControlStateNormal];
         [self.backBtn setImage:LASymbolImage(
-            [NSString stringWithFormat:@"gobackward.%ld", (long)skip], 22)
+            [NSString stringWithFormat:@"gobackward.%ld", (long)skip], 18)
                       forState:UIControlStateNormal];
         [self.fwdBtn setImage:LASymbolImage(
-            [NSString stringWithFormat:@"goforward.%ld", (long)skip], 22)
+            [NSString stringWithFormat:@"goforward.%ld", (long)skip], 18)
                      forState:UIControlStateNormal];
     }
 }

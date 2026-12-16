@@ -78,28 +78,7 @@ UIView *LAFillView(CGFloat radius) {
 // press state): quick spring micro-shrink + dim while highlighted,
 // spring back on release — the system glass-button feel.
 @implementation LAFeedbackButton
-- (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
-    // v2.75: controls living inside a whole-bar menu anchor
-    // (so the morph carries the whole bar) must still receive
-    // their own taps; only the ... slot opens the menu.
-    if (self.showsMenuAsPrimaryAction &&
-        !CGRectIsEmpty(self.menuHitRect) && !self.hidden &&
-        self.alpha > 0.01 && self.userInteractionEnabled) {
-        for (UIView *sub in [self.subviews reverseObjectEnumerator]) {
-            if (sub == self.imageView ||
-                [sub isKindOfClass:[UIVisualEffectView class]]) continue;
-            UIView *hit = [sub hitTest:[self convertPoint:point toView:sub]
-                             withEvent:event];
-            if (hit) return hit;
-        }
-        return CGRectContainsPoint(self.menuHitRect, point) ? self : nil;
-    }
-    return [super hitTest:point withEvent:event];
-}
 - (BOOL)pointInside:(CGPoint)point withEvent:(UIEvent *)event {
-    if (self.showsMenuAsPrimaryAction &&
-        !CGRectIsEmpty(self.menuHitRect))
-        return CGRectContainsPoint(self.menuHitRect, point);
     if (self.hitSlop > 0)
         return CGRectContainsPoint(CGRectInset(self.bounds, -self.hitSlop,
                                                -self.hitSlop), point);
@@ -111,19 +90,12 @@ UIView *LAFillView(CGFloat radius) {
         // Menu source rect = button bounds: keep it the visible
         // circle (round corners, no background platter) so the
         // morph grows from the circle and leaves no square ring.
-        self.layer.cornerRadius = self.menuCornerRadius > 0
-            ? self.menuCornerRadius
-            : MIN(self.bounds.size.width,
-                  self.bounds.size.height) / 2;
+        self.layer.cornerRadius = MIN(self.bounds.size.width,
+                                      self.bounds.size.height) / 2;
         self.layer.cornerCurve = kCACornerCurveContinuous;
-        self.clipsToBounds = !self.menuOverflow;
+        self.clipsToBounds = YES;
         self.backgroundColor = [UIColor clearColor];
         if (@available(iOS 15.0, *)) self.configuration = nil;
-        // Glass capsule lives inside the anchor (v2.69); the
-        // button's own glyph was created before it and sat
-        // UNDER the glass, frosted grey-white (v2.72). Keep
-        // the glyph above the glass: solid label colour.
-        if (self.imageView) [self bringSubviewToFront:self.imageView];
     }
 }
 - (void)setHighlighted:(BOOL)highlighted {
