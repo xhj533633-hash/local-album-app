@@ -364,11 +364,11 @@ void LAAttachSystemMenu(UIButton *button, UIMenu *menu) {
 }
 @end
 
-void LAPresentAnchoredConfirm(UIView *sourceView, CGRect sourceRect, UIViewController *presenter,
+void LAPresentAnchoredConfirm(UIButton *button, UIViewController *presenter,
                               NSString *title, NSString *message,
                               NSString *destructiveTitle,
                               void (^handler)(void)) {
-    if (!sourceView || !presenter) return;
+    if (!button || !presenter) return;
     LAAnchoredConfirmVC *vc = [[LAAnchoredConfirmVC alloc] init];
     vc.confirmTitle = title;
     vc.confirmMessage = message;
@@ -377,8 +377,8 @@ void LAPresentAnchoredConfirm(UIView *sourceView, CGRect sourceRect, UIViewContr
     vc.preferredContentSize = CGSizeMake(280, 162);
     vc.modalPresentationStyle = UIModalPresentationPopover;
     UIPopoverPresentationController *pop = vc.popoverPresentationController;
-    pop.sourceView = sourceView;
-    pop.sourceRect = sourceRect;
+    pop.sourceView = button;
+    pop.sourceRect = button.bounds;
     pop.permittedArrowDirections = UIPopoverArrowDirectionDown;
     pop.delegate = vc;
     [presenter presentViewController:vc animated:YES completion:nil];

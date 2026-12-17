@@ -87,7 +87,7 @@ void LAConfigureSheet(UIViewController *vc);
 // Destructive confirmation as a system popover anchored to its
 // trigger button (arrow points at the button, card grows from it,
 // tap outside cancels) instead of a centred alert.
-void LAPresentAnchoredConfirm(UIView *sourceView, CGRect sourceRect,
+void LAPresentAnchoredConfirm(UIButton *button,
                               UIViewController *presenter,
                               NSString *title, NSString *message,
                               NSString *destructiveTitle,

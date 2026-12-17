@@ -1130,8 +1130,10 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 
 @property (nonatomic, strong) UIView *dimView;
 @property (nonatomic, strong) UIVisualEffectView *sidebar;
-@property (nonatomic, strong) UISegmentedControl *librarySegment;
+@property (nonatomic, strong) UIView *segmentCapsule;
 @property (nonatomic, assign) NSInteger libraryMode; // 0 local 1 system 2 external
+@property (nonatomic, strong) UIView *segmentPill;
+@property (nonatomic, strong) NSArray<UIButton *> *segmentButtons;
 @property (nonatomic, strong) UIVisualEffectView *sidebarBottomCapsule;
 @property (nonatomic, strong) UIButton *sidebarDotsButton;
 @property (nonatomic, strong) UIButton *sidebarPlusButton;
@@ -3662,25 +3664,34 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     [self.view addSubview:self.sidebar];
     UIView *panel = self.sidebar.contentView;
 
-    // v2.78: native UISegmentedControl (preview 03), three icon
-    // segments -- system Photos (flower), local (gradient ring),
-    // external (drive). Touch-down switching preserved (v2.37):
-    // valueChanged only fires on finger lift (~0.4s late), so
-    // TouchDown/TouchDragInside compute the segment from x and
-    // switch the same frame; valueChanged dedupes.
-    self.librarySegment = [[UISegmentedControl alloc]
-        initWithItems:@[[self flowerIcon], [self ringIcon],
-                        LASymbolImage(@"externaldrive", 18)]];
-    self.librarySegment.accessibilityLabel = @"图库切换";
-    self.librarySegment.tintColor = [UIColor labelColor];
-    [self.librarySegment addTarget:self
-        action:@selector(librarySegmentTouch:event:)
-        forControlEvents:UIControlEventTouchDown |
-                         UIControlEventTouchDragInside];
-    [self.librarySegment addTarget:self
-        action:@selector(librarySegmentChanged:)
-        forControlEvents:UIControlEventValueChanged];
-    [panel addSubview:self.librarySegment];
+    // Top capsule (v2.24 three libraries, benchmark recording):
+    // one glass capsule, three icon segments -- system Photos
+    // (flower), local library (gradient ring), external sources
+    // (drive) -- selected segment on a fill pill that slides.
+    // Measured: capsule inset 16, height 44, segments equal thirds.
+    self.segmentCapsule = LAGlassView(22, YES);
+    [panel addSubview:self.segmentCapsule];
+    UIView *segContent = ((UIVisualEffectView *)self.segmentCapsule).contentView;
+    self.segmentPill = LAFillView(18);
+    [segContent addSubview:self.segmentPill];
+    NSMutableArray<UIButton *> *segBtns = [NSMutableArray array];
+    NSArray *segLabels = @[@"系统图库", @"本地图库", @"外部来源"];
+    for (NSInteger i = 0; i < 3; i++) {
+        // v2.37: plain button, switch on touch-DOWN. The old
+        // TouchUpInside + press-shrink meant highlight flashed
+        // on touch-down but pill+list waited for finger lift
+        // (recording: 12-13 frames / ~0.4s gap, three times).
+        // Benchmark segments respond on touch-down.
+        UIButton *b = [UIButton buttonWithType:UIButtonTypeCustom];
+        b.tag = i;
+        b.accessibilityLabel = segLabels[i];
+        [b addTarget:self action:@selector(segmentTapped:)
+            forControlEvents:UIControlEventTouchDown];
+        [segContent addSubview:b];
+        [segBtns addObject:b];
+    }
+    self.segmentButtons = segBtns;
+    [self refreshSegmentIcons];
 
     // v2.29: three pre-built sidebar tables, one per library.
     // Switching toggles hidden only -- no reloadData, no cell/
@@ -3806,9 +3817,13 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 - (void)layoutSidebar {
     CGRect b = self.sidebar.bounds;
     UIView *panel = self.sidebar.contentView;
-    self.librarySegment.frame = CGRectMake(16, 14, b.size.width - 32, 44);
-    self.librarySegment.selectedSegmentIndex =
-        self.libraryMode == 0 ? 1 : self.libraryMode == 1 ? 0 : 2;
+    self.segmentCapsule.frame = CGRectMake(16, 14, b.size.width - 32, 44);
+    CGFloat segW = self.segmentCapsule.bounds.size.width / 3;
+    NSInteger sel = self.libraryMode == 0 ? 1
+                  : self.libraryMode == 1 ? 0 : 2;
+    self.segmentPill.frame = CGRectMake(sel * segW + 3, 3, segW - 6, 38);
+    for (NSInteger i = 0; i < 3; i++)
+        self.segmentButtons[i].frame = CGRectMake(i * segW, 0, segW, 44);
     CGFloat bottomH = 72;
     for (UITableView *t in self.sidebarTables)
         t.frame = CGRectMake(8, 70, b.size.width - 16,
@@ -3883,6 +3898,16 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     }];
     cached = img;
     return cached;
+}
+- (void)refreshSegmentIcons {
+    if (self.segmentButtons.count < 3) return;
+    [self.segmentButtons[0] setImage:[self flowerIcon]
+                             forState:UIControlStateNormal];
+    [self.segmentButtons[1] setImage:[self ringIcon]
+                             forState:UIControlStateNormal];
+    [self.segmentButtons[2] setImage:
+        LASymbolImage(@"externaldrive", 18) forState:UIControlStateNormal];
+    self.segmentButtons[2].tintColor = [UIColor labelColor];
 }
 #pragma mark Library sessions (v2.28)
 
@@ -3970,38 +3995,33 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     [self scheduleSidebarRefresh];
     [self reloadGrid]; // cached items now, fresh in background
 }
-- (void)librarySegmentTouch:(UISegmentedControl *)seg
-                      event:(UIEvent *)event {
-    UITouch *touch = event.allTouches.anyObject;
-    if (!touch || seg.bounds.size.width <= 0) return;
-    CGFloat x = [touch locationInView:seg].x;
-    NSInteger idx = MAX(0, MIN(2,
-        (NSInteger)(x / (seg.bounds.size.width / 3))));
-    NSInteger mode = idx == 0 ? 1 : idx == 1 ? 0 : 2;
+- (void)segmentTapped:(UIButton *)sender {
+    NSInteger mode = sender.tag == 0 ? 1 : sender.tag == 1 ? 0 : 2;
     if (mode == self.libraryMode) {
-        // Touch-down on current library closes (old behaviour);
-        // drag back onto it does not.
-        if (touch.phase == UITouchPhaseBegan) [self closeSidebar];
+        // Tapping the current library: close, keep position.
+        [self closeSidebar];
         return;
     }
-    seg.selectedSegmentIndex = idx;
-    [self switchToLibraryMode:mode];
-}
-- (void)librarySegmentChanged:(UISegmentedControl *)seg {
-    // VoiceOver / lift path; touch path already switched.
-    NSInteger idx = seg.selectedSegmentIndex;
-    NSInteger mode = idx == 0 ? 1 : idx == 1 ? 0 : 2;
-    if (mode != self.libraryMode) [self switchToLibraryMode:mode];
-}
-- (void)switchToLibraryMode:(NSInteger)mode {
     [self saveLibrarySession];
     self.libraryMode = mode;
     LAHapticSelection();
-    // Cached sections switch this frame; background refresh is
-    // deferred past the segment animation and coalesced.
+    // v2.26: animation first, data after. Slide the pill and show
+    // this mode's cached sections in the same turn; rebuild +
+    // background refresh are deferred past the animation and
+    // coalesced, so switching never waits on fetch/count/cover.
+    // Content first, same turn as the tap; pill slides over it.
+    // Animate ONLY the pill frame: animating layoutSidebar
+    // re-laid-out table/capsule/buttons every frame and redrew
+    // the segment glass (switch hitch).
+    CGRect pillFrom = self.segmentPill.frame;
     [self showCachedSidebarSections];
     [self refreshSidebarBottomMenus];
     [self layoutSidebar];
+    CGRect pillTo = self.segmentPill.frame;
+    self.segmentPill.frame = pillFrom;
+    LAAnimateSpring(0.34, 0.88, 0, ^{
+        self.segmentPill.frame = pillTo;
+    }, nil);
     if (mode == 1 && ![LALibraries systemAuthorized]) {
         __weak typeof(self) weakSelf = self;
         [LALibraries requestSystemAuthorization:^(BOOL granted) {
@@ -4009,16 +4029,24 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
             [weakSelf rebuildSidebar];
         }];
     }
+    // Background refresh AFTER the pill animation: the cached
+    // list already switched this frame; rebuildSidebar on the
+    // next runloop competed with the pill spring for frames.
     __weak typeof(self) weakSelf2 = self;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
                    (int64_t)(0.4 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
         [weakSelf2 rebuildSidebar];
     });
+    // First frame above changed only selection + pill + cached
+    // sections. The grid session swap runs next turn, behind
+    // the sidebar, from caches; data fills in asynchronously.
     os_log(LASwitchLog(), "segment to %ld first-frame done",
            (long)mode);
-    // v2.30: segment tap swaps ONLY the sidebar list; the grid
-    // switches when a row is tapped.
+    // v2.30 (benchmark behaviour): segment tap swaps ONLY the
+    // sidebar list. The grid behind keeps showing the current
+    // album; it switches when a row is tapped. No grid reload,
+    // sort or session restore on this turn -- zero data work.
 }
 - (void)showCachedSidebarSections {
     if (!self.sidebarCacheByMode) {

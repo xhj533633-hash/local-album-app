@@ -1424,13 +1424,14 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
 @property (nonatomic, strong) UICollectionView *collection;
 @property (nonatomic, strong) UIView *topBar;
 @property (nonatomic, strong) UIVisualEffectView *viewerCloseGlass;
-@property (nonatomic, strong) UIToolbar *bottomBar;
+@property (nonatomic, strong) UIView *bottomBar;
 @property (nonatomic, strong) UICollectionView *filmStrip;
 @property (nonatomic, strong) UIVisualEffectView *videoBadge;
 @property (nonatomic, strong) UIVisualEffectView *albumBadge;
 @property (nonatomic, strong) UILabel *videoBadgeLabel;
 @property (nonatomic, strong) UIButton *albumBadgeButton;
 @property (nonatomic, strong) UIButton *liveBadgeButton;
+@property (nonatomic, strong) UIButton *infoButton;
 @property (nonatomic, strong) UILabel *titleLabel;
 @property (nonatomic, strong) UILabel *subtitleLabel;
 @property (nonatomic, strong) UIVisualEffectView *immersiveInfo;
@@ -1441,7 +1442,8 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
 - (void)refreshChromeHeavy;
 @property (nonatomic, strong) UIVisualEffectView *albumBar;
 @property (nonatomic, strong) UIScrollView *albumScroll;
-@property (nonatomic, strong) UIBarButtonItem *favItem;
+@property (nonatomic, strong) UIButton *favButton;
+@property (nonatomic, strong) UIButton *deleteButton;
 @property (nonatomic, strong, nullable) CADisplayLink *playerLink;
 @property (nonatomic, copy, nullable) NSString *playerIconState;
 @property (nonatomic, assign) NSInteger chromeState; // 0 controls, 1 bottom filename, 2 no UI (v2.23)
@@ -1482,7 +1484,7 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
 @property (nonatomic, assign) BOOL viewerMuted;
 @property (nonatomic, assign) BOOL pendingPlayIntent;
 @property (nonatomic, copy, nullable) NSString *thumbItemID;
-@property (nonatomic, strong) UIBarButtonItem *moreItem;
+@property (nonatomic, strong) UIButton *moreButton;
 @property (nonatomic, copy, nullable) NSString *playerMenuSignature;
 @property (nonatomic, strong, nullable) UIViewPropertyAnimator *dismissAnimator;
 @property (nonatomic, assign) CGFloat dismissBaseTX;
@@ -1573,7 +1575,9 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     // grows upward to the very top of the screen; only
     // super-long media shrink to fit that span in full.
     CGFloat bottomY = b.size.height - safe.bottom - 50;
-    CGFloat filmH = 0; // v2.78: filmstrip not shown
+    CGFloat filmSide = [LAAppSettings sharedSettings].filmstripItemSide;
+    CGFloat filmH = [LAAppSettings sharedSettings].showFilmstrip
+        ? filmSide + 12 : 0;
     BOOL isVideo = [item[@"kind"] isEqualToString:@"video"];
     CGFloat playerH = isVideo ? [self playerBarHeightForItem:item] : 0;
     CGFloat stackTop;
@@ -2090,7 +2094,7 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     self.albumBadge.frame = CGRectMake(b.size.width - 16 - 104, safe.top + 74, 104, 32);
     self.albumBadgeButton.frame = self.albumBadge.bounds;
     CGFloat bottomY = b.size.height - safe.bottom - 50;
-    self.bottomBar.frame = CGRectMake(8, bottomY, b.size.width - 16, 50);
+    self.bottomBar.frame = CGRectMake(16, bottomY, b.size.width - 32, 50);
     // Settings 查看器·胶片条尺寸： 44/56/72 item side.
     CGFloat filmSide = [LAAppSettings sharedSettings].filmstripItemSide;
     UICollectionViewFlowLayout *filmLayout =
@@ -2099,7 +2103,7 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
         filmLayout.itemSize = CGSizeMake(filmSide, filmSide);
         [filmLayout invalidateLayout];
     }
-    BOOL showFilm = NO; // v2.78: filmstrip not shown
+    BOOL showFilm = [LAAppSettings sharedSettings].showFilmstrip;
     CGFloat filmH = showFilm ? filmSide + 12 : 0; // off: space reclaimed
     self.filmStrip.hidden = !showFilm;
     CGFloat playerExtra = [self playerBarVisible]
@@ -2315,52 +2319,48 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
 }
 
 - (void)buildBottomBar {
-    // v2.78 (preview 02): system UIToolbar, iOS 26 liquid-glass
-    // groups [share] [favourite info ...] [delete]; menu is a
-    // native bar-item menu. Player bar untouched.
-    self.bottomBar = [[UIToolbar alloc] init];
-    self.bottomBar.tintColor = [UIColor labelColor];
+    // v2.7 fig3 metrics: 50pt tall row sitting on the safe-area
+    // bottom; left share pure circle (50x50), centre capsule
+    // favourite/info/... with fig3 icon spacing (~55pt centres),
+    // right delete circle 50. All glass, same baseline.
+    self.bottomBar = [[UIView alloc] init];
     [self.view addSubview:self.bottomBar];
-    UIBarButtonItem *share = [[UIBarButtonItem alloc]
-        initWithImage:LASymbolImage(@"square.and.arrow.up", 20)
-                style:UIBarButtonItemStylePlain
-               target:self action:@selector(shareTapped)];
-    share.accessibilityLabel = @"分享";
-    self.favItem = [[UIBarButtonItem alloc]
-        initWithImage:LASymbolImage(@"heart", 20)
-                style:UIBarButtonItemStylePlain
-               target:self action:@selector(favTapped)];
-    self.favItem.accessibilityLabel = @"收藏";
-    UIBarButtonItem *info = [[UIBarButtonItem alloc]
-        initWithImage:LASymbolImage(@"info.circle", 20)
-                style:UIBarButtonItemStylePlain
-               target:self action:@selector(infoTapped)];
-    info.accessibilityLabel = @"信息";
-    self.moreItem = [[UIBarButtonItem alloc]
-        initWithImage:LASymbolImage(@"ellipsis", 20) menu:nil];
-    self.moreItem.accessibilityLabel = @"更多";
-    UIBarButtonItem *del = [[UIBarButtonItem alloc]
-        initWithImage:LASymbolImage(@"trash", 20)
-                style:UIBarButtonItemStylePlain
-               target:self action:@selector(deleteTapped)];
-    del.accessibilityLabel = @"删除";
-    UIBarButtonItem *flex = [[UIBarButtonItem alloc]
-        initWithBarButtonSystemItem:UIBarButtonSystemItemFlexibleSpace
-                             target:nil action:nil];
-    UIBarButtonItem *gap = [[UIBarButtonItem alloc]
-        initWithBarButtonSystemItem:UIBarButtonSystemItemFixedSpace
-                             target:nil action:nil];
-    gap.width = 28;
-    // External read-only: share + info only (as before).
-    self.bottomBar.items = self.readOnly
-        ? @[share, flex, info, flex]
-        : @[share, flex, self.favItem, gap, info, gap,
-            self.moreItem, flex, del];
+    UIVisualEffectView *left = [self glassCircle:@"square.and.arrow.up"
+                                          action:@selector(shareTapped)
+                                        diameter:50];
+    left.tag = 34;
+    [self.bottomBar addSubview:left];
+
+    UIVisualEffectView *capsule = LAGlassView(25, NO);
+    capsule.tag = 30;
+    [self.bottomBar addSubview:capsule];
+    self.favButton = [self barButton:@"heart" action:@selector(favTapped)
+                                  in:capsule.contentView];
+    self.infoButton = [self barButton:@"info.circle" action:@selector(infoTapped)
+                                   in:capsule.contentView];
+    UIButton *more = [self barButton:@"ellipsis" action:nil
+                                  in:capsule.contentView];
+    // Menu anchor must NOT live inside the glass capsule: the
+    // system menu morph snapshots the button through the glass
+    // clipping and the capsule rebounds square on close
+    // (v2.1/v2.24 root cause, viewer instance). Sibling above
+    // the capsule, same slot.
+    [self.bottomBar addSubview:more];
+    more.tag = 35;
+    LAIconButtonSetLabel(more, @"更多");
+    self.moreButton = more;
     [self refreshViewerMenu];
+
+    UIVisualEffectView *del = [self glassCircle:@"trash"
+                                         action:@selector(deleteTapped)
+                                       diameter:50];
+    del.tag = 33;
+    self.deleteButton = del.contentView.subviews.firstObject;
+    [self.bottomBar addSubview:del];
 }
 
 - (void)refreshViewerMenu {
-    if (!self.moreItem) return;
+    if (!self.moreButton) return;
     __weak typeof(self) weakSelf = self;
     if (self.systemLibrary) {
         NSMutableArray *items = [NSMutableArray arrayWithObject:
@@ -2371,17 +2371,17 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
                 @"folder.badge.minus", nil, NO, NO,
                 ^{ [weakSelf removeFromSystemAlbum]; })];
         }
-        self.moreItem.menu =
-            [UIMenu menuWithTitle:@"" children:items];
+        LAAttachSystemMenu(self.moreButton,
+            [UIMenu menuWithTitle:@"" children:items]);
         return;
     }
-    self.moreItem.menu = [UIMenu menuWithTitle:@""
+    LAAttachSystemMenu(self.moreButton, [UIMenu menuWithTitle:@""
         children:@[
         LAMenuAction(@"存回系统相册", @"photo.badge.plus", nil, NO, NO,
                      ^{ [weakSelf saveToPhotos]; }),
         LAMenuAction(@"移动到相册", @"folder", nil, NO, NO,
                      ^{ [weakSelf moveTapped]; }),
-    ]];
+    ]]);
 }
 - (void)removeFromSystemAlbum {
     NSDictionary *item = self.currentItem;
@@ -2426,6 +2426,24 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     self.titleLabel.frame = CGRectMake(textX, 4, textW, 22);
     self.subtitleLabel.frame = CGRectMake(textX, 28, textW, 18);
 
+    CGFloat bw = self.bottomBar.bounds.size.width;
+    [self.bottomBar viewWithTag:34].frame = CGRectMake(0, 0, 50, 50);
+    UIView *mid = [self.bottomBar viewWithTag:30];
+    CGFloat midW = 165;
+    mid.frame = CGRectMake((bw - midW) / 2, 0, midW, 50);
+    // Icon centres 27.5 / 82.5 / 137.5 (fig3 spacing), bare buttons.
+    self.favButton.frame = CGRectMake(3.5, 1, 48, 48);
+    self.infoButton.frame = CGRectMake(58.5, 1, 48, 48);
+    self.moreButton.frame = CGRectMake(mid.frame.origin.x + 113.5, 1, 48, 48);
+    [self.bottomBar viewWithTag:33].frame = CGRectMake(bw - 50, 0, 50, 50);
+    if (self.readOnly) {
+        // System/external: no delete circle, no favourite, no
+        // move/save menu. Share + info remain.
+        [self.bottomBar viewWithTag:33].hidden = YES;
+        self.favButton.hidden = YES;
+        self.moreButton.hidden = YES;
+        self.infoButton.frame = CGRectMake(58.5, 1, 48, 48);
+    }
 }
 
 - (NSString *)viewerDateText:(double)ts {
@@ -2629,10 +2647,9 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     LAIconButtonSetLabel(self.liveBadgeButton,
         isGIF ? @"GIF 动图" : @"实况照片，点按播放");
     BOOL fav = [item[@"favorite"] boolValue];
-    self.favItem.image =
-        LASymbolImage(fav ? @"heart.fill" : @"heart", 20);
-    self.favItem.tintColor =
-        fav ? [UIColor systemRedColor] : [UIColor labelColor];
+    [self.favButton setImage:LASymbolImage(fav ? @"heart.fill" : @"heart", 20)
+                    forState:UIControlStateNormal];
+    self.favButton.tintColor = fav ? [UIColor systemRedColor] : [UIColor labelColor];
     if (!self.chromeAnimating) [self applyMediaFit];
     [self.view setNeedsLayout];
     [self layoutPlayerBar];
@@ -3109,10 +3126,7 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
                                                 }]];
         [self presentViewController:alert animated:YES completion:nil];
     } else {
-        CGFloat bw = self.bottomBar.bounds.size.width;
-        LAPresentAnchoredConfirm(self.bottomBar,
-            CGRectMake(bw - 56, 0, 56, self.bottomBar.bounds.size.height),
-            self,
+        LAPresentAnchoredConfirm(self.deleteButton, self,
                                  title, message, confirm, doDelete);
     }
 }
