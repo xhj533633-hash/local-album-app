@@ -2100,7 +2100,11 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     self.albumBadge.frame = CGRectMake(b.size.width - 16 - 104, safe.top + 74, 104, 32);
     self.albumBadgeButton.frame = self.albumBadge.bounds;
     CGFloat bottomY = b.size.height - safe.bottom - 50;
-    self.bottomBar.frame = CGRectMake(16, bottomY, b.size.width - 32, 50);
+    // bounds+center, never frame: v2.79 fullscreen slides the
+    // bar out via transform, and writing frame under a transform
+    // snapped it back under the player glass (v2.80 fix).
+    self.bottomBar.bounds = CGRectMake(0, 0, b.size.width - 32, 50);
+    self.bottomBar.center = CGPointMake(b.size.width / 2, bottomY + 25);
     // Settings 查看器·胶片条尺寸： 44/56/72 item side.
     CGFloat filmSide = [LAAppSettings sharedSettings].filmstripItemSide;
     UICollectionViewFlowLayout *filmLayout =
@@ -2718,6 +2722,10 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     if (self.videoFullscreenChrome == on) return;
     self.videoFullscreenChrome = on;
     CGFloat dy = 50 + self.view.safeAreaInsets.bottom + 16;
+    // v2.80: truly gone once slid out -- hidden, so nothing
+    // shows through the sunken player bar's glass. Unhide
+    // before sliding back.
+    if (!on) self.bottomBar.hidden = NO;
     void (^apply)(void) = ^{
         self.bottomBar.transform = on
             ? CGAffineTransformMakeTranslation(0, dy)
@@ -2725,9 +2733,13 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
         [self layoutPlayerBar]; // frame sinks / rises with state
     };
     if (animated && self.chromeState == 0) {
-        LAAnimateSpring(0.35, 0.88, 0, apply, nil);
+        LAAnimateSpring(0.35, 0.88, 0, apply, ^(BOOL done) {
+            if (done && self.videoFullscreenChrome)
+                self.bottomBar.hidden = YES;
+        });
     } else {
         apply();
+        if (on) self.bottomBar.hidden = YES;
     }
 }
 - (void)setChromeState:(NSInteger)state {
@@ -2767,6 +2779,8 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     }, ^(BOOL done) {
         if (!done) return;
         self.chromeAnimating = NO;
+        // v2.80: fullscreen action bar stays truly hidden.
+        if (self.videoFullscreenChrome) self.bottomBar.hidden = YES;
         NSDictionary *cur = self.currentItem;
         self.videoBadge.hidden = hidden ||
             !([LAStore isLiveItem:cur] || [LAStore isGIFItem:cur]);
