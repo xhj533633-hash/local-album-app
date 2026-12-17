@@ -48,6 +48,7 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
 @property (nonatomic, strong) AVPlayerLayer *playerLayer;
 @property (nonatomic, strong) UIButton *playButton;
 @property (nonatomic, copy) void (^onTap)(void);
+@property (nonatomic, copy, nullable) void (^onFillModeChanged)(NSInteger fillMode); // v2.79 video fullscreen chrome
 @property (nonatomic, strong, nullable) NSDictionary *item;
 @property (nonatomic, assign) BOOL active;
 @property (nonatomic, strong, nullable) NSUUID *loadToken;
@@ -515,6 +516,10 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     self.manualZoom = NO;
     self.appliedFillMode = -1;
     [self applyFillModeAnimated:YES];
+    // v2.79: video height-fill = fullscreen chrome (bottom
+    // action bar hides, player bar sinks); width-fill restores.
+    if ([self isVideo] && self.onFillModeChanged)
+        self.onFillModeChanged(self.fillMode);
 }
 
 - (CGFloat)zoomScale { return self.scrollView.zoomScale; }
@@ -1447,6 +1452,7 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
 @property (nonatomic, strong, nullable) CADisplayLink *playerLink;
 @property (nonatomic, copy, nullable) NSString *playerIconState;
 @property (nonatomic, assign) NSInteger chromeState; // 0 controls, 1 bottom filename, 2 no UI (v2.23)
+@property (nonatomic, assign) BOOL videoFullscreenChrome; // v2.79
 - (BOOL)chromeHidden;
 @property (nonatomic, assign) BOOL albumBarVisible;
 @property (nonatomic, strong) UIPanGestureRecognizer *dismissPan;
@@ -2704,6 +2710,26 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     else
         [self setChromeState:0];
 }
+// v2.79: video double-tap height-fill (fullscreen) hides the
+// bottom action bar and sinks the player bar to the bottom;
+// double-tap back to width-fill restores both. One native
+// spring, translation/frame only -- glass never alpha/scale.
+- (void)setVideoFullscreenChrome:(BOOL)on animated:(BOOL)animated {
+    if (self.videoFullscreenChrome == on) return;
+    self.videoFullscreenChrome = on;
+    CGFloat dy = 50 + self.view.safeAreaInsets.bottom + 16;
+    void (^apply)(void) = ^{
+        self.bottomBar.transform = on
+            ? CGAffineTransformMakeTranslation(0, dy)
+            : CGAffineTransformIdentity;
+        [self layoutPlayerBar]; // frame sinks / rises with state
+    };
+    if (animated && self.chromeState == 0) {
+        LAAnimateSpring(0.35, 0.88, 0, apply, nil);
+    } else {
+        apply();
+    }
+}
 - (void)setChromeState:(NSInteger)state {
     _chromeState = state;
     BOOL hidden = state != 0;
@@ -2723,8 +2749,15 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
                                  : CGAffineTransformIdentity;
         }
         for (UIView *v in bottomViews) {
-            v.transform = hidden ? CGAffineTransformMakeTranslation(0, 6)
-                                 : CGAffineTransformIdentity;
+            if (v == self.bottomBar && !hidden &&
+                self.videoFullscreenChrome) {
+                // v2.79: stay slid out while video is height-fill.
+                CGFloat dy = 50 + self.view.safeAreaInsets.bottom + 16;
+                v.transform = CGAffineTransformMakeTranslation(0, dy);
+            } else {
+                v.transform = hidden ? CGAffineTransformMakeTranslation(0, 6)
+                                     : CGAffineTransformIdentity;
+            }
         }
         self.immersiveInfo.alpha = [self immersiveInfoAlpha];
         self.bottomBar.alpha = hidden ? 0 : 1;
@@ -3176,6 +3209,7 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     if (!self.items.count) return;
     index = MAX(0, MIN(index, (NSInteger)self.items.count - 1));
     self.index = index;
+    [self setVideoFullscreenChrome:NO animated:NO];
     [self activateCurrentCell]; // stop previous page audio now
     [self.collection setContentOffset:
         CGPointMake(index * self.view.bounds.size.width, 0) animated:YES];
@@ -3213,6 +3247,10 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
         // on the player bar / centre button, not the tap.
         [weakSelf advanceChromeState];
     };
+    cell.onFillModeChanged = ^(NSInteger fillMode) {
+        [weakSelf setVideoFullscreenChrome:(fillMode == 1)
+                                  animated:YES];
+    };
     if (indexPath.item == self.index && !self.dismissing)
         [cell setActive:YES];
     return cell;
@@ -3239,6 +3277,7 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     // page). activateCurrentCell setActive:NOs every other
     // visible cell, which pauses/releases its player.
     self.index = page;
+    [self setVideoFullscreenChrome:NO animated:NO];
     [self refreshChrome];
     [self activateCurrentCell];
 }
@@ -3397,7 +3436,11 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     CGFloat safeBottom = self.view.safeAreaInsets.bottom;
     CGFloat bottomY = b.size.height - safeBottom - 50; // bottomBar top
     CGFloat barH = [self playerBarHeight];
-    self.playerWrap.frame = CGRectMake(16, bottomY - 8 - barH,
+    // v2.79: fullscreen sinks the player bar into the hidden
+    // bottom bar's slot (bottomY); otherwise it sits above it.
+    CGFloat wrapY = self.videoFullscreenChrome
+        ? bottomY + 50 - barH : bottomY - 8 - barH;
+    self.playerWrap.frame = CGRectMake(16, wrapY,
                                        b.size.width - 32, barH);
     self.playerBar.frame = CGRectMake(0, 0, b.size.width - 32, barH);
     BOOL full = [self playerIsFull];
