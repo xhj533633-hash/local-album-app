@@ -15,7 +15,7 @@ NSString * const LAUncategorizedAlbumID = @"uncategorized";
 // pixels. The old pipeline generated 400px thumbs and then decoded
 // them at 200x200, so 2-3 column grids upscaled ~2-3x and looked
 // soft. Thumbs are now generated/decoded at 800px max side.
-static const CGFloat LAThumbMaxPixel = 800;
+static const CGFloat LAThumbMaxPixel = 1200; // v2.91 sharper grid previews
 
 // ImageIO downsample: decodes straight to <=maxPixel without ever
 // materialising the full original. Returned image has scale 1, so
@@ -673,7 +673,7 @@ static NSDictionary *LAAppGroupDiagnostics(void) {
     NSString *thumbName = @"";
     if (thumbSource) {
         UIImage *thumb = [self scaledImage:thumbSource maxSide:LAThumbMaxPixel];
-        NSData *jpeg = UIImageJPEGRepresentation(thumb, 0.85);
+        NSData *jpeg = UIImageJPEGRepresentation(thumb, 0.9);
         if (jpeg) {
             thumbName = [itemID stringByAppendingPathExtension:@"jpg"];
             [jpeg writeToURL:[self.thumbURL URLByAppendingPathComponent:thumbName] atomically:YES];
@@ -766,11 +766,11 @@ static NSDictionary *LAAppGroupDiagnostics(void) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         cache = [[NSCache alloc] init];
-        cache.countLimit = 600; // v2.38: pinch across column counts keeps more thumbs resident, fewer blank reconfigures
+        cache.countLimit = 500; // v2.38: pinch across column counts keeps more thumbs resident, fewer blank reconfigures
         // 800px thumbs decode to ~1-2.6 MB each; 96 MB keeps a few
         // screens of 2-3 column grid resident without pressuring
         // the viewer (NSCache still evicts under memory pressure).
-        cache.totalCostLimit = 128 * 1024 * 1024;
+        cache.totalCostLimit = 192 * 1024 * 1024;
     });
     return cache;
 }
@@ -956,17 +956,23 @@ static NSDictionary *LAAppGroupDiagnostics(void) {
         // Grid cells are ~100pt: 800px high-quality requests for
         // every visible cell saturated PhotoKit while scrolling.
         opts.deliveryMode = PHImageRequestOptionsDeliveryModeOpportunistic;
-        opts.resizeMode = PHImageRequestOptionsResizeModeFast;
+        opts.resizeMode = PHImageRequestOptionsResizeModeExact;
         opts.networkAccessAllowed = YES;
         // v2.83: opportunistic may deliver degraded after the
         // final (or a cancelled request may still call back);
         // neither may overwrite the cached/shown thumbnail with
         // a smaller one. Track the best delivery per request.
+        // v2.91: request ~2x the cell's device pixels (fewer
+        // columns = bigger cells = higher target), clamped.
+        NSInteger cols = MAX(1, [LAAppSettings sharedSettings].columns);
+        CGFloat cellPx = [UIScreen mainScreen].bounds.size.width / cols *
+                         [UIScreen mainScreen].nativeScale;
+        CGFloat thumbPx = MIN(1280, MAX(768, cellPx * 2));
         __block CGFloat bestThumbArea = 0;
         __block BOOL thumbFinalDelivered = NO;
         PHImageRequestID reqID = [[PHImageManager defaultManager]
             requestImageForAsset:asset
-                      targetSize:CGSizeMake(512, 512)
+                      targetSize:CGSizeMake(thumbPx, thumbPx)
                      contentMode:PHImageContentModeAspectFill
                          options:opts
                    resultHandler:^(UIImage *img, NSDictionary *info) {
@@ -993,7 +999,7 @@ static NSDictionary *LAAppGroupDiagnostics(void) {
                 }
             }
             if (cancelled) return;
-            if (accept && key)
+            if (accept && key && !degraded)
                 [[LAStore thumbCache] setObject:img forKey:key
                                            cost:[LAStore thumbCost:img]];
             if (accept || !img)
@@ -1045,7 +1051,7 @@ static NSDictionary *LAAppGroupDiagnostics(void) {
         if (!thumb && !isVideo) {
             thumb = LADownsampledImage(fileURL, LAThumbMaxPixel);
             if (thumb && thumbURL && (!thumbExists || stale)) {
-                NSData *jpeg = UIImageJPEGRepresentation(thumb, 0.85);
+                NSData *jpeg = UIImageJPEGRepresentation(thumb, 0.9);
                 [jpeg writeToURL:thumbURL atomically:YES];
             }
         }
