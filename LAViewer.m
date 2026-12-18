@@ -63,6 +63,17 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
 @property (nonatomic, assign) PHImageRequestID imageRequestID; // v2.82
 @property (nonatomic, assign) BOOL systemImageRetried; // v2.82
 @property (nonatomic, assign) BOOL systemVideoRetried; // v2.82
+// v2.83: monotonic display quality. Several async paths race
+// to fill imageView (thumbnail, opportunistic degraded/final,
+// retry, local decode, full-res on zoom); every one used to
+// assign unconditionally, so a late degraded/thumbnail
+// delivery overwrote the sharp final image -- "clear, then
+// blurry again". Only a delivery at least as large (pixel
+// area), or an equal-size final replacing a degraded, may
+// replace what is shown.
+@property (nonatomic, assign) CGFloat displayedImagePixelArea;
+@property (nonatomic, assign) BOOL displayedImageIsFinal;
+@property (nonatomic, assign) BOOL livePhotoIsFinal;
 @property (nonatomic, assign) CGRect chromeAvailRect;
 @property (nonatomic, assign) CGRect mediaRect;
 @property (nonatomic, assign) CGFloat mediaBottomY;
@@ -80,6 +91,7 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
 @property (nonatomic, assign) CGFloat tapAnchorScreenX;
 @property (nonatomic, weak, nullable) UIPanGestureRecognizer *dismissPanDependency;
 - (void)configureWithItem:(NSDictionary *)item;
+- (BOOL)applyDisplayedImage:(UIImage *)img final:(BOOL)final; // v2.83
 - (void)requestSystemVideoPreload; // v2.82
 - (void)setActive:(BOOL)active; // video: create/release AVPlayer (4.5.5)
 - (void)play;
@@ -433,6 +445,24 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     scrollView.panGestureRecognizer.enabled = vm == 1 || vm == 3;
     if (s > 1.05) [self loadFullResolutionIfNeeded];
 }
+// v2.83: see displayedImagePixelArea. Returns YES if applied.
+- (BOOL)applyDisplayedImage:(UIImage *)img final:(BOOL)final {
+    if (!img) return NO;
+    CGFloat area = img.size.width * img.scale *
+                   img.size.height * img.scale;
+    if (self.imageView.image) {
+        if (area < self.displayedImagePixelArea * 0.99) return NO;
+        BOOL equalSize = area <= self.displayedImagePixelArea * 1.01;
+        if (equalSize && self.displayedImageIsFinal && !final)
+            return NO; // degraded never overwrites the final
+        if (equalSize) final = final || self.displayedImageIsFinal;
+    }
+    self.imageView.image = img;
+    self.displayedImagePixelArea = MAX(area,
+                                       self.displayedImagePixelArea);
+    self.displayedImageIsFinal = final;
+    return YES;
+}
 // v2.47: zooming past fit loads the ORIGINAL once (system:
 // PHImageManagerMaximumSize; local/external: full decode
 // capped 4096px) so pinch zoom stays sharp instead of
@@ -451,7 +481,7 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
             weakSelf.fullResLoading = NO;
             if (!img) return;
             weakSelf.fullResLoaded = YES;
-            weakSelf.imageView.image = img;
+            [weakSelf applyDisplayedImage:img final:YES]; // v2.83
         });
     };
     if ([item[@"phAssetID"] length]) {
@@ -784,7 +814,17 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
         }];
 }
 - (void)configureWithItem:(NSDictionary *)item {
+    // v2.83: reconfiguring the SAME item must not drop back to
+    // the 512px thumbnail poster (clear -> blurry -> clear).
+    BOOL sameItem = [self.item[@"id"] isEqual:item[@"id"]] &&
+                    self.imageView.image != nil;
+    UIImage *keptImage = sameItem ? self.imageView.image : nil;
+    CGFloat keptArea = sameItem ? self.displayedImagePixelArea : 0;
+    BOOL keptFinal = sameItem && self.displayedImageIsFinal;
     [self cancelMediaRequests]; // v2.82: stale requests starve current page
+    self.displayedImagePixelArea = keptArea;
+    self.displayedImageIsFinal = keptFinal;
+    self.livePhotoIsFinal = NO;
     self.systemImageRetried = NO;
     self.systemVideoRetried = NO;
     [self releasePlayer];
@@ -903,14 +943,21 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     // zoom headroom, so paging never blocks on a huge original.
     // Memory-cache only on the open path: a synchronous file
     // read + decode here (x3 cells) delayed tap-to-open (v2.19).
-    self.imageView.image = [store cachedThumbnailForItem:item];
+    self.imageView.image = keptImage ?:
+        [store cachedThumbnailForItem:item];
+    if (self.imageView.image && !keptImage) {
+        UIImage *thumb = self.imageView.image;
+        self.displayedImagePixelArea =
+            thumb.size.width * thumb.scale *
+            thumb.size.height * thumb.scale;
+        self.displayedImageIsFinal = NO;
+    }
     if (!self.imageView.image) {
         NSUUID *thumbToken = self.loadToken;
         __weak typeof(self) weakCell = self;
         [store loadThumbnailForItem:item completion:^(UIImage *img) {
-            if (img && [weakCell.loadToken isEqual:thumbToken] &&
-                !weakCell.imageView.image)
-                weakCell.imageView.image = img;
+            if (img && [weakCell.loadToken isEqual:thumbToken])
+                [weakCell applyDisplayedImage:img final:NO]; // v2.83
         }];
     }
     // Centre play icon only when autoplay is off; with autoplay
@@ -970,7 +1017,13 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
                                resultHandler:^(PHLivePhoto *live, NSDictionary *info) {
                     dispatch_async(dispatch_get_main_queue(), ^{
                         if (![weakSelf.loadToken isEqual:token] || !live) return;
+                        // v2.83: degraded Live delivery must not
+                        // replace the final one.
+                        BOOL degraded =
+                            [info[PHImageResultIsDegradedKey] boolValue];
+                        if (degraded && weakSelf.livePhotoIsFinal) return;
                         weakSelf.liveView.livePhoto = live;
+                        if (!degraded) weakSelf.livePhotoIsFinal = YES;
                         // v2.60: never hide imageView here -- liveView
                         // is its subview (rides the zoom, v2.58), so
                         // hiding the parent hid the Live photo too
@@ -987,7 +1040,13 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
                 resultHandler:^(PHLivePhoto *live, NSDictionary *info) {
                     dispatch_async(dispatch_get_main_queue(), ^{
                         if (![weakSelf.loadToken isEqual:token] || !live) return;
+                        // v2.83: degraded Live delivery must not
+                        // replace the final one.
+                        BOOL degraded =
+                            [info[PHImageResultIsDegradedKey] boolValue];
+                        if (degraded && weakSelf.livePhotoIsFinal) return;
                         weakSelf.liveView.livePhoto = live;
+                        if (!degraded) weakSelf.livePhotoIsFinal = YES;
                         // v2.60: never hide imageView here -- liveView
                         // is its subview (rides the zoom, v2.58), so
                         // hiding the parent hid the Live photo too
@@ -1119,10 +1178,19 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
                        resultHandler:^(UIImage *img, NSDictionary *info) {
                     dispatch_async(dispatch_get_main_queue(), ^{
                         if (![weakSelf.loadToken isEqual:token]) return;
-                        if (img) { weakSelf.imageView.image = img; return; }
+                        if (img) {
+                            // v2.83: degraded after final is dropped
+                            // by the quality guard, not assigned.
+                            BOOL degraded =
+                                [info[PHImageResultIsDegradedKey] boolValue];
+                            [weakSelf applyDisplayedImage:img
+                                                    final:!degraded];
+                            return;
+                        }
                         // v2.82: failed final image -> one retry
                         // at high quality instead of staying blurry.
                         if (info[PHImageErrorKey] &&
+                            !weakSelf.displayedImageIsFinal &&
                             !weakSelf.systemImageRetried) {
                             weakSelf.systemImageRetried = YES;
                             PHImageRequestOptions *o2 =
@@ -1142,8 +1210,13 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
                                                            NSDictionary *info2) {
                                 dispatch_async(dispatch_get_main_queue(), ^{
                                     if (img2 &&
-                                        [weakSelf.loadToken isEqual:token])
-                                        weakSelf.imageView.image = img2;
+                                        [weakSelf.loadToken isEqual:token]) {
+                                        BOOL degraded2 =
+                                            [info2[PHImageResultIsDegradedKey]
+                                                boolValue];
+                                        [weakSelf applyDisplayedImage:img2
+                                                                final:!degraded2];
+                                    }
                                 });
                             }];
                         }
@@ -1184,7 +1257,7 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
             dispatch_async(dispatch_get_main_queue(), ^{
                 if (!decoded) return;
                 if (![weakSelf.loadToken isEqual:token]) return;
-                weakSelf.imageView.image = decoded;
+                [weakSelf applyDisplayedImage:decoded final:YES]; // v2.83
             });
         });
     }
@@ -1252,6 +1325,9 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     self.item = nil;
     self.preloadedItem = nil;
     self.imageView.image = nil;
+    self.displayedImagePixelArea = 0; // v2.83
+    self.displayedImageIsFinal = NO;
+    self.livePhotoIsFinal = NO;
     self.scrollView.transform = CGAffineTransformIdentity;
     self.programmaticZoom = YES;
     [self.scrollView setZoomScale:1.0 animated:NO];
@@ -1291,10 +1367,16 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     self.imageView.image = [[LAStore sharedStore] cachedThumbnailForItem:item];
     if (!self.imageView.image) {
         __weak typeof(self) weakSelf = self;
-        _thumbToken = [[LAStore sharedStore]
+        // v2.83: capture the token; a neighbour's late thumbnail
+        // must not refill a reused film cell.
+        __block NSUUID *token = nil;
+        token = [[LAStore sharedStore]
             loadThumbnailForItem:item completion:^(UIImage *img) {
-                if (img) weakSelf.imageView.image = img;
+                LAFilmCell *cell = weakSelf;
+                if (img && cell && cell->_thumbToken == token)
+                    cell.imageView.image = img;
             }];
+        _thumbToken = token;
     }
     self.imageView.layer.borderWidth = current ? 2 : 0;
     self.imageView.layer.borderColor = [UIColor whiteColor].CGColor;

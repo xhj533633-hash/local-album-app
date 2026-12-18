@@ -859,19 +859,47 @@ static NSDictionary *LAAppGroupDiagnostics(void) {
         opts.deliveryMode = PHImageRequestOptionsDeliveryModeOpportunistic;
         opts.resizeMode = PHImageRequestOptionsResizeModeFast;
         opts.networkAccessAllowed = YES;
+        // v2.83: opportunistic may deliver degraded after the
+        // final (or a cancelled request may still call back);
+        // neither may overwrite the cached/shown thumbnail with
+        // a smaller one. Track the best delivery per request.
+        __block CGFloat bestThumbArea = 0;
+        __block BOOL thumbFinalDelivered = NO;
         PHImageRequestID reqID = [[PHImageManager defaultManager]
             requestImageForAsset:asset
                       targetSize:CGSizeMake(512, 512)
                      contentMode:PHImageContentModeAspectFill
                          options:opts
                    resultHandler:^(UIImage *img, NSDictionary *info) {
-            if (img && key)
+            BOOL degraded =
+                [info[PHImageResultIsDegradedKey] boolValue];
+            CGFloat area = img ? img.size.width * img.scale *
+                                 img.size.height * img.scale : 0;
+            BOOL accept = NO;
+            BOOL cancelled = NO;
+            @synchronized ([LAStore cancelledThumbLoads]) {
+                cancelled = [[LAStore cancelledThumbLoads]
+                    containsObject:token];
+                if (!cancelled && img &&
+                    area >= bestThumbArea * 0.99 &&
+                    !(degraded && thumbFinalDelivered)) {
+                    accept = YES;
+                    bestThumbArea = MAX(bestThumbArea, area);
+                    if (!degraded) thumbFinalDelivered = YES;
+                }
+                if (!degraded) {
+                    [[LAStore thumbRequestIDs] removeObjectForKey:token];
+                    if (cancelled)
+                        [[LAStore cancelledThumbLoads] removeObject:token];
+                }
+            }
+            if (cancelled) return;
+            if (accept && key)
                 [[LAStore thumbCache] setObject:img forKey:key
                                            cost:[LAStore thumbCost:img]];
-            @synchronized ([LAStore cancelledThumbLoads]) {
-                [[LAStore thumbRequestIDs] removeObjectForKey:token];
-            }
-            dispatch_async(dispatch_get_main_queue(), ^{ completion(img); });
+            if (accept || !img)
+                dispatch_async(dispatch_get_main_queue(),
+                               ^{ completion(img); });
         }];
         @synchronized ([LAStore cancelledThumbLoads]) {
             [LAStore thumbRequestIDs][token] = @(reqID);
