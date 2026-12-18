@@ -708,11 +708,37 @@ static NSMutableDictionary *LARefreshWaiters(void) {
                 url = [NSURL fileURLWithPath:rebuilt isDirectory:YES];
         }
         if (!url) return nil;
+        // v3.07: /var vs /private/var mismatch made sidebar treat
+        // "private" as a subfolder and grid scan a nonexistent
+        // root/private. Normalize symlinks; ExternalFiles sources
+        // rebuild from current container, no bookmark required.
+        {
+            NSString *docs = NSSearchPathForDirectoriesInDomains(
+                NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
+            NSString *efRoot = [[docs stringByAppendingPathComponent:@"ExternalFiles"]
+                stringByResolvingSymlinksInPath];
+            NSString *norm = [url.path stringByResolvingSymlinksInPath];
+            NSRange r = [norm rangeOfString:@"/Documents/ExternalFiles/"];
+            if (r.location != NSNotFound) {
+                NSString *suffix = [norm substringFromIndex:r.location + r.length];
+                NSString *rebuilt = suffix.length
+                    ? [efRoot stringByAppendingPathComponent:suffix] : efRoot;
+                if ([[NSFileManager defaultManager] fileExistsAtPath:rebuilt])
+                    url = [NSURL fileURLWithPath:rebuilt isDirectory:YES];
+                else if ([norm hasSuffix:@"/Documents/ExternalFiles"])
+                    url = [NSURL fileURLWithPath:efRoot isDirectory:YES];
+            } else if (norm.length && ![norm isEqualToString:url.path]) {
+                url = [NSURL fileURLWithPath:norm isDirectory:YES];
+            }
+        }
         // Keep the security scope open for the app session so grid
         // thumbnails / viewer can read files by path afterwards.
         static NSMutableDictionary *accessed;
         static dispatch_once_t once;
         dispatch_once(&once, ^{ accessed = [NSMutableDictionary dictionary]; });
+        if (accessed[sourceID] &&
+            ![[(NSURL *)accessed[sourceID] path] isEqualToString:url.path])
+            [accessed removeObjectForKey:sourceID];
         if (!accessed[sourceID]) {
             // v2.25: NO here does not mean inaccessible (plain
             // bookmarks / already-accessed URLs); failing made

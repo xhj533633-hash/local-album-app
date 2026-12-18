@@ -4508,12 +4508,14 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     for (NSDictionary *src in [LALibraries externalSources]) {
         NSArray *items = [LALibraries cachedItemsForScope:
             @{@"type": @"external", @"sourceId": src[@"id"]}];
-        NSString *root = [LALibraries externalRootPathForSourceID:src[@"id"]];
+        NSString *root = [[LALibraries externalRootPathForSourceID:src[@"id"]]
+            stringByResolvingSymlinksInPath];
         NSMutableDictionary<NSString *, NSNumber *> *subCounts =
             [NSMutableDictionary dictionary];
         NSUInteger direct = 0;
         for (NSDictionary *item in items) {
-            NSString *path = item[@"externalPath"] ?: @"";
+            NSString *path = [(item[@"externalPath"] ?: @"")
+                stringByResolvingSymlinksInPath];
             NSString *rel = root.length && [path hasPrefix:root]
                 ? [path substringFromIndex:root.length] : path;
             while ([rel hasPrefix:@"/"]) rel = [rel substringFromIndex:1];
