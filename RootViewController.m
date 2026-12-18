@@ -1139,6 +1139,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 @property (nonatomic, strong) UIButton *sidebarPlusButton;
 @property (nonatomic, strong) UIView *externalEmptyView;
 @property (nonatomic, assign) BOOL pickingExternalFolder;
+@property (nonatomic, strong, nullable) UIWindow *externalPickerWindow;
 @property (nonatomic, assign) BOOL pickingExternalFiles;
 @property (nonatomic, strong) UITableView *sidebarTable;
 @property (nonatomic, strong) NSArray<UITableView *> *sidebarTables;
@@ -4234,30 +4235,44 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         self.sidebarMenusByMode[modeKey] = @[m, dots];
     }
 }
+- (void)dismissExternalPickerWindow {
+    if (!self.externalPickerWindow) return;
+    self.externalPickerWindow.hidden = YES;
+    self.externalPickerWindow.rootViewController = nil;
+    self.externalPickerWindow = nil;
+    [self.view.window makeKeyAndVisible];
+}
 - (void)addExternalFolder {
-    // v2.99: present exactly like the route that worked on
-    // device (close sidebar, wait out its animation, present
-    // from self). v2.97 presented the folder picker from inside
-    // a UIAlertAction handler while the alert was dismissing;
-    // the picker appeared but its Open button never fired a
-    // delegate call. No intermediate alert now.
+    // v3.00: known case -- presenting the document picker from
+    // a complex view hierarchy, didPick never fires while
+    // wasCancelled does (device: blue Open bounces, diagnostic
+    // reads picker已取消, sources 0). Workaround: present from
+    // a blank root VC in a fresh UIWindow, tear the window
+    // down in the delegate callbacks.
     [self closeSidebar];
     __weak typeof(self) weakSelf = self;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
                      (int64_t)(0.45 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
-        if (!weakSelf || weakSelf.presentedViewController) return;
+        if (!weakSelf || weakSelf.externalPickerWindow) return;
+        UIWindowScene *scene = weakSelf.view.window.windowScene;
+        if (!scene) return;
         weakSelf.pickingExternalFolder = YES;
         UIDocumentPickerViewController *picker =
             [[UIDocumentPickerViewController alloc]
                 initForOpeningContentTypes:@[UTTypeFolder] asCopy:NO];
         picker.allowsMultipleSelection = NO;
         picker.delegate = weakSelf;
-        // Default sheet presentation, matching Apple/open-source
-        // folder-picker implementations (no fullScreen override).
+        UIViewController *blank = [[UIViewController alloc] init];
+        blank.view.backgroundColor = [UIColor systemBackgroundColor];
+        UIWindow *win = [[UIWindow alloc] initWithWindowScene:scene];
+        win.rootViewController = blank;
+        win.windowLevel = UIWindowLevelNormal + 1;
+        weakSelf.externalPickerWindow = win;
+        [win makeKeyAndVisible];
         [[NSUserDefaults standardUserDefaults]
             setObject:@"picker已呈现" forKey:@"la_ext_diag"];
-        [weakSelf presentViewController:picker animated:YES completion:nil];
+        [blank presentViewController:picker animated:YES completion:nil];
     });
 }
 - (void)documentPickerWasCancelled:(UIDocumentPickerViewController *)controller {
@@ -4265,6 +4280,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         setObject:@"picker已取消" forKey:@"la_ext_diag"];
     self.pickingExternalFolder = NO;
     self.pickingExternalFiles = NO;
+    [self dismissExternalPickerWindow];
 }
 
 - (void)setSidebarProgress:(CGFloat)progress animated:(BOOL)animated {
@@ -5490,6 +5506,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
             [NSString stringWithFormat:@"回调触发 %lu个",
                 (unsigned long)urls.count] forKey:@"la_ext_diag"];
         self.pickingExternalFolder = NO;
+        [self dismissExternalPickerWindow];
         NSURL *folder = urls.firstObject;
         NSError *err = nil;
         NSString *sid = folder
