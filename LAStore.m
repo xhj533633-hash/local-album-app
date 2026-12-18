@@ -778,6 +778,105 @@ static NSDictionary *LAAppGroupDiagnostics(void) {
     CGFloat scale = image.scale;
     return (NSUInteger)(image.size.width * scale * image.size.height * scale * 4);
 }
+
++ (NSCache *)viewerImageCache {
+    static NSCache *cache; static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        cache = [[NSCache alloc] init];
+        cache.countLimit = 24;
+        cache.totalCostLimit = 384 * 1024 * 1024;
+    });
+    return cache;
+}
++ (NSMutableDictionary<NSString *, NSOperation *> *)viewerPreloadOps {
+    static NSMutableDictionary *d; static dispatch_once_t once;
+    dispatch_once(&once, ^{ d = [NSMutableDictionary dictionary]; });
+    return d;
+}
++ (NSOperationQueue *)viewerPreloadQueue {
+    static NSOperationQueue *q; static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        q = [[NSOperationQueue alloc] init];
+        q.maxConcurrentOperationCount = 3;
+        q.qualityOfService = NSQualityOfServiceUserInitiated;
+    });
+    return q;
+}
+- (UIImage *)cachedViewerImageForItem:(NSDictionary *)item {
+    NSString *key = item[@"id"];
+    return key ? [[LAStore viewerImageCache] objectForKey:key] : nil;
+}
+- (void)preloadViewerImagesForItems:(NSArray<NSDictionary *> *)items {
+    NSMutableSet<NSString *> *want = [NSMutableSet set];
+    NSMutableArray<NSDictionary *> *todo = [NSMutableArray array];
+    for (NSDictionary *item in items) {
+        if ([item[@"kind"] isEqualToString:@"video"] ||
+            [LAStore isGIFItem:item]) continue;
+        NSString *key = item[@"id"];
+        if (!key || [want containsObject:key]) continue;
+        [want addObject:key];
+        if (![self cachedViewerImageForItem:item]) [todo addObject:item];
+    }
+    NSMutableDictionary *ops = [LAStore viewerPreloadOps];
+    @synchronized (ops) {
+        // Single-item call = finger-down priority load; it must
+        // not cancel the visible-window preloads.
+        for (NSString *key in items.count > 1 ? [ops.allKeys copy] : @[])
+            if (![want containsObject:key]) {
+                [ops[key] cancel]; // stale visible window
+                [ops removeObjectForKey:key];
+            }
+    }
+    CGSize screen = [UIScreen mainScreen].bounds.size;
+    CGFloat native = [UIScreen mainScreen].nativeScale;
+    CGSize target = CGSizeMake(screen.width * native,
+                               screen.height * native);
+    for (NSDictionary *item in todo) {
+        NSString *key = item[@"id"];
+        @synchronized (ops) { if (ops[key]) continue; }
+        __weak typeof(self) weakSelf = self;
+        __block UIImage *loaded = nil;
+        NSBlockOperation *op = [NSBlockOperation blockOperationWithBlock:^{
+            if ([item[@"phAssetID"] length]) {
+                PHAsset *asset = [PHAsset
+                    fetchAssetsWithLocalIdentifiers:@[item[@"phAssetID"]]
+                                            options:nil].firstObject;
+                if (asset) {
+                    PHImageRequestOptions *o =
+                        [[PHImageRequestOptions alloc] init];
+                    o.networkAccessAllowed = YES;
+                    o.deliveryMode =
+                        PHImageRequestOptionsDeliveryModeHighQualityFormat;
+                    dispatch_semaphore_t sem =
+                        dispatch_semaphore_create(0);
+                    [[PHImageManager defaultManager]
+                        requestImageForAsset:asset targetSize:target
+                                 contentMode:PHImageContentModeAspectFit
+                                     options:o
+                               resultHandler:^(UIImage *r,
+                                               NSDictionary *info) {
+                        if ([info[PHImageResultIsDegradedKey] boolValue])
+                            return; // never cache degraded
+                        loaded = r;
+                        dispatch_semaphore_signal(sem);
+                    }];
+                    dispatch_semaphore_wait(sem,
+                        dispatch_time(DISPATCH_TIME_NOW,
+                                      60 * NSEC_PER_SEC));
+                }
+            } else {
+                loaded = LADownsampledImage([weakSelf fileURLForItem:item],
+                                         MAX(target.width, target.height));
+            }
+            if (loaded)
+                [[LAStore viewerImageCache] setObject:loaded forKey:key
+                    cost:[LAStore thumbCost:loaded]];
+            @synchronized (ops) { [ops removeObjectForKey:key]; }
+        }];
+        @synchronized (ops) { ops[key] = op; }
+        [[LAStore viewerPreloadQueue] addOperation:op];
+    }
+}
 - (UIImage *)cachedThumbnailForItem:(NSDictionary *)item {
     NSString *key = item[@"id"];
     return key ? [[LAStore thumbCache] objectForKey:key] : nil;

@@ -131,6 +131,11 @@ extern NSString * const LAUncategorizedAlbumID; // legacy v1 pseudo-id, migratio
 - (NSUUID *)loadThumbnailForItem:(NSDictionary *)item
                       completion:(void (^)(UIImage * _Nullable image))completion;
 - (void)cancelThumbnailLoad:(NSUUID *)token;
+// v2.90: viewer-size (native panel pixels) image cache. The grid
+// preloads visible stills so opening flies in already sharp,
+// like the benchmark, instead of 512px thumb -> blur -> final.
+- (nullable UIImage *)cachedViewerImageForItem:(NSDictionary *)item;
+- (void)preloadViewerImagesForItems:(NSArray<NSDictionary *> *)items;
 
 // v1.7 natural-aspect grid: fill width/height for records that
 // lack them (derived from the thumbnail file header, else the

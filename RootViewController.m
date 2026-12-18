@@ -1175,6 +1175,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 @property (nonatomic, assign) BOOL systemLibraryDirty;
 @property (nonatomic, strong, nullable) NSNumber *pendingRestoreOffset;
 @property (nonatomic, strong) NSMutableDictionary<NSString *, NSUUID *> *prefetchTokens;
+@property (nonatomic, assign) NSUInteger viewerPreloadToken;
 @property (nonatomic, assign) NSUInteger countPhotos;
 @property (nonatomic, assign) NSUInteger countVideos;
 @property (nonatomic, copy, nullable) NSString *titleCoverKey;
@@ -2161,6 +2162,15 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
             LAFormatCount(photos), LAFormatCount(videos)];
 }
 - (void)collectionView:(UICollectionView *)collectionView
+    didHighlightItemAtIndexPath:(NSIndexPath *)indexPath {
+    // v2.90: finger-down starts the viewer-size load, ahead of
+    // the tap-up open (benchmark feel).
+    if (indexPath.item >= 0 &&
+        indexPath.item < (NSInteger)self.items.count)
+        [[LAStore sharedStore] preloadViewerImagesForItems:
+            @[self.items[indexPath.item]]];
+}
+- (void)collectionView:(UICollectionView *)collectionView
     didSelectItemAtIndexPath:(NSIndexPath *)indexPath {
     if (indexPath.item < 0 ||
         indexPath.item >= (NSInteger)self.items.count) return;
@@ -2192,6 +2202,9 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         // Same shared-element fly-in/fly-back, all three libraries.
         NSInteger idx = [weakSelf gridIndexForItemID:itemID];
         if (idx >= 0) {
+            UIImage *sharp = [[LAStore sharedStore]
+                cachedViewerImageForItem:weakSelf.items[idx]];
+            if (sharp) return sharp; // v2.90 fly sharp, not thumb
             UICollectionViewCell *cell = [weakSelf.collection
                 cellForItemAtIndexPath:
                     [NSIndexPath indexPathForItem:idx inSection:0]];
@@ -2522,12 +2535,47 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         BOOL showTop = dir < 0 && y > -scrollView.contentInset.top + 200;
         BOOL showBottom = dir > 0 && y < maxY - 200 && !self.selecting;
         [self setScrollArrowTop:YES shown:showTop];
+        [self scheduleViewerPreload];
         [self setScrollArrowTop:NO shown:showBottom];
         [self.scrollArrowTimer invalidate];
         self.scrollArrowTimer = [NSTimer
             scheduledTimerWithTimeInterval:2.5 target:self
             selector:@selector(hideScrollArrows) userInfo:nil repeats:NO];
     }
+}
+// v2.90: preload viewer-size stills for the visible window
+// (debounced until scrolling settles) so tap-to-open is sharp
+// on the first frame like the benchmark.
+- (void)scheduleViewerPreload {
+    NSUInteger token = ++self.viewerPreloadToken;
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                 (int64_t)(0.25 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        if (!weakSelf || token != weakSelf.viewerPreloadToken) return;
+        if (weakSelf.presentedViewController) return;
+        NSMutableArray *visible = [NSMutableArray array];
+        NSArray *paths = [weakSelf.collection
+            indexPathsForVisibleItems];
+        paths = [paths sortedArrayUsingComparator:
+            ^NSComparisonResult(NSIndexPath *a, NSIndexPath *b) {
+                return [@(a.item) compare:@(b.item)];
+            }];
+        for (NSIndexPath *ip in paths)
+            if (ip.item >= 0 &&
+                ip.item < (NSInteger)weakSelf.items.count)
+                [visible addObject:weakSelf.items[ip.item]];
+        // One row of neighbours beyond the visible window.
+        if (paths.count) {
+            NSInteger lo = ((NSIndexPath *)paths.firstObject).item - 4;
+            NSInteger hi = ((NSIndexPath *)paths.lastObject).item + 4;
+            for (NSInteger i = lo; i <= hi; i++)
+                if (i >= 0 && i < (NSInteger)weakSelf.items.count &&
+                    ![visible containsObject:weakSelf.items[i]])
+                    [visible addObject:weakSelf.items[i]];
+        }
+        [[LAStore sharedStore] preloadViewerImagesForItems:visible];
+    });
 }
 - (void)scrollToTopTapped {
     [self hideScrollArrows];
@@ -2752,6 +2800,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     } else if (keepOffset) {
         [self restoreGridOffsetY:keepY];
     }
+    [self scheduleViewerPreload]; // v2.90
 }
 
 - (void)reloadAll {

@@ -1204,9 +1204,19 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     // zoom headroom, so paging never blocks on a huge original.
     // Memory-cache only on the open path: a synchronous file
     // read + decode here (x3 cells) delayed tap-to-open (v2.19).
-    self.imageView.image = keptImage ?:
+    // v2.90: grid-preloaded viewer-size image first -- opening
+    // is sharp on the first frame like the benchmark, no
+    // 512px-thumb blur phase.
+    UIImage *viewerCached = keptImage ? nil :
+        [store cachedViewerImageForItem:item];
+    self.imageView.image = keptImage ?: viewerCached ?:
         [store cachedThumbnailForItem:item];
-    if (self.imageView.image && !keptImage) {
+    if (viewerCached) {
+        self.displayedImagePixelArea =
+            viewerCached.size.width * viewerCached.scale *
+            viewerCached.size.height * viewerCached.scale;
+        self.displayedImageIsFinal = YES;
+    } else if (self.imageView.image && !keptImage) {
         UIImage *thumb = self.imageView.image;
         self.displayedImagePixelArea =
             thumb.size.width * thumb.scale *
@@ -1464,7 +1474,7 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     if (isVideo) {
         [self setPlayIcon:@"play.circle.fill"];
     }
-    if ([item[@"phAssetID"] length] && ![self isGIF]) { // v2.82: video poster too (was 512px thumb = blurry until play); Live sharp still (v2.60)
+    if ([item[@"phAssetID"] length] && ![self isGIF] && !viewerCached) { // v2.82: video poster too (was 512px thumb = blurry until play); Live sharp still (v2.60)
         NSUUID *token = self.loadToken;
         PHAsset *asset = [PHAsset fetchAssetsWithLocalIdentifiers:
                           @[item[@"phAssetID"]] options:nil].firstObject;
@@ -1543,7 +1553,7 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
         }
     } else if ([self isGIF]) {
         // frames decode above; thumbnail shows meanwhile
-    } else if (!isVideo) {
+    } else if (!isVideo && !viewerCached) {
         NSUUID *token = self.loadToken;
         NSURL *url = [store fileURLForItem:item];
         CGSize screen = [UIScreen mainScreen].bounds.size;
