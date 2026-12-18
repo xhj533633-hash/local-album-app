@@ -968,12 +968,25 @@ static NSDictionary *LAAppGroupDiagnostics(void) {
         CGFloat cellPx = [UIScreen mainScreen].bounds.size.width / cols *
                          [UIScreen mainScreen].nativeScale;
         CGFloat thumbPx = MIN(1280, MAX(768, cellPx * 2));
+        // v2.92: thumbnail aspect must match the original. A
+        // square targetSize + AspectFill delivered a square-
+        // cropped thumb; shown in the natural-aspect cell and
+        // flown to/from the full-aspect viewer image, the crop
+        // geometry jumped (the hitch on open/close). Request
+        // the original pixel aspect, long side = thumbPx.
+        CGFloat assetW = asset.pixelWidth, assetH = asset.pixelHeight;
+        CGSize thumbTarget = CGSizeMake(thumbPx, thumbPx);
+        if (assetW > 0 && assetH > 0) {
+            CGFloat s = thumbPx / MAX(assetW, assetH);
+            thumbTarget = CGSizeMake(MAX(1, round(assetW * s)),
+                                     MAX(1, round(assetH * s)));
+        }
         __block CGFloat bestThumbArea = 0;
         __block BOOL thumbFinalDelivered = NO;
         PHImageRequestID reqID = [[PHImageManager defaultManager]
             requestImageForAsset:asset
-                      targetSize:CGSizeMake(thumbPx, thumbPx)
-                     contentMode:PHImageContentModeAspectFill
+                      targetSize:thumbTarget
+                     contentMode:PHImageContentModeAspectFit
                          options:opts
                    resultHandler:^(UIImage *img, NSDictionary *info) {
             BOOL degraded =
