@@ -164,7 +164,7 @@ NSString * const LAAppSettingsDidChangeNotification = @"LAAppSettingsDidChange";
 - (void)setShowFilmstrip:(BOOL)v { [self setBool:v forKey:@"la_show_filmstrip"]; }
 - (BOOL)pinchClose { return [self boolForKey:@"la_pinch_close" default:YES]; }
 - (void)setPinchClose:(BOOL)v { [self setBool:v forKey:@"la_pinch_close"]; }
-- (BOOL)autoPlayVideo { return [self boolForKey:@"la_autoplay_video" default:NO]; }
+- (BOOL)autoPlayVideo { return [self boolForKey:@"la_autoplay_video" default:YES]; }
 - (void)setAutoPlayVideo:(BOOL)v { [self setBool:v forKey:@"la_autoplay_video"]; }
 - (BOOL)hideControlsPlaying { return [self boolForKey:@"la_hide_controls_playing" default:NO]; }
 - (void)setHideControlsPlaying:(BOOL)v { [self setBool:v forKey:@"la_hide_controls_playing"]; }

@@ -81,6 +81,7 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
 @property (nonatomic, assign) BOOL preloadedItemDegraded; // v2.86
 @property (nonatomic, assign) BOOL playerItemDegraded; // v2.86
 @property (nonatomic, assign) NSInteger streamWatchdogRetries; // v2.86
+@property (nonatomic, assign) BOOL pendingPlayIntent; // v2.87 tap before player ready
 @property (nonatomic, strong, nullable) AVPlayerItem *observedItem; // v2.84 KVO
 @property (nonatomic, assign) CGRect chromeAvailRect;
 @property (nonatomic, assign) CGRect mediaRect;
@@ -769,9 +770,7 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
             // Preload in flight; completion re-activates. v2.82:
             // if it was cancelled/failed, re-request instead of
             // returning forever (page could never play).
-            if (self.videoRequestID == PHInvalidImageRequestID ||
-                self.systemVideoRetried)
-                [self requestSystemVideoPreload];
+            [self requestSystemVideoPreload]; // v2.87 guard dedupes
             // v2.85: streaming in -- spin like the benchmark
             // instead of sitting silently on the poster.
             self.playButton.hidden = YES;
@@ -823,7 +822,8 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
         [self.imageView.layer addSublayer:self.playerLayer];
         if (isSystemVideo)
             item.preferredForwardBufferDuration = 2.0; // v2.86 start early
-        if ([LAAppSettings sharedSettings].autoPlayVideo) {
+        if ([LAAppSettings sharedSettings].autoPlayVideo ||
+            self.pendingPlayIntent) {
             self.playButton.hidden = YES;
             [self play];
         } else {
@@ -852,6 +852,7 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
             return;
         }
         if (![LAAppSettings sharedSettings].autoPlayVideo &&
+            !weakSelf.pendingPlayIntent &&
             weakSelf.streamWatchdogRetries == 0) return; // user paused intent
         [weakSelf releasePlayer];
         weakSelf.preloadedItem = nil;
@@ -900,7 +901,8 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
             if (it.playbackLikelyToKeepUp)
                 [self.loadingSpinner stopAnimating];
             if (self.active &&
-                [LAAppSettings sharedSettings].autoPlayVideo &&
+                ([LAAppSettings sharedSettings].autoPlayVideo ||
+                 self.pendingPlayIntent) &&
                 self.player.rate == 0)
                 [self play];
             [self setNeedsLayout];
@@ -948,7 +950,23 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     // behaviour). HighQualityFormat (v2.84) forced the whole
     // iCloud video to download before the callback, so it
     // only played after a full download in Photos.
-    vo.deliveryMode = PHVideoRequestOptionsDeliveryModeAutomatic;
+    // v2.87 ROOT CAUSE: Automatic lets Photos pick quality;
+    // on fast Wi-Fi it picks high-quality and waits for the
+    // whole iCloud file before delivering a playable item
+    // (recording: centre play button, 0:00, never plays;
+    // benchmark spins <1s and streams). MediumQualityFormat
+    // is the documented streaming mode for AVPlayerItem from
+    // iCloud (720p stream; defaults to high quality when the
+    // file is already local).
+    vo.deliveryMode = PHVideoRequestOptionsDeliveryModeMediumQualityFormat;
+    vo.progressHandler = ^(double progress, NSError *error,
+                           BOOL *stop, NSDictionary *info) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if ([weakSelf.loadToken isEqual:token] && weakSelf.active &&
+                !weakSelf.player)
+                [weakSelf.loadingSpinner startAnimating];
+        });
+    };
     self.videoRequestID = [[PHImageManager defaultManager]
         requestPlayerItemForVideo:asset options:vo
         resultHandler:^(AVPlayerItem *pi, NSDictionary *info) {
@@ -969,6 +987,7 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
                         AVPlayer *pl = weakSelf.player;
                         CMTime t = pl.currentTime;
                         BOOL wasPlaying = pl.rate > 0 ||
+                            weakSelf.pendingPlayIntent ||
                             [LAAppSettings sharedSettings].autoPlayVideo;
                         if (weakSelf.observedItem) {
                             [weakSelf.observedItem removeObserver:weakSelf forKeyPath:@"status"];
@@ -1011,7 +1030,7 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
                 weakSelf.systemVideoRetried = YES;
                 PHVideoRequestOptions *vo2 = [[PHVideoRequestOptions alloc] init];
                 vo2.networkAccessAllowed = YES;
-                vo2.deliveryMode = PHVideoRequestOptionsDeliveryModeAutomatic; // v2.85 stream
+                vo2.deliveryMode = PHVideoRequestOptionsDeliveryModeMediumQualityFormat; // v2.87 stream
                 weakSelf.videoRequestInFlight = YES;
                 weakSelf.videoRequestID = [[PHImageManager defaultManager]
                     requestAVAssetForVideo:asset options:vo2
@@ -1058,6 +1077,7 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     self.preloadedItemDegraded = NO;
     self.playerItemDegraded = NO;
     self.streamWatchdogRetries = 0;
+    self.pendingPlayIntent = NO; // v2.87
     [self releasePlayer];
     [self stopGIF];
     self.gifFrames = nil;
@@ -1205,7 +1225,13 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
         NSURL *videoURL = [store fileURLForItem:item];
         __weak typeof(self) weakCell2 = self;
         if ([item[@"phAssetID"] length]) {
-            [self requestSystemVideoPreload]; // v2.82 fallback inside
+            // v2.87: do NOT preload system videos in configure.
+            // Viewer configures current + both neighbours, so
+            // three iCloud streaming requests competed and the
+            // current page starved behind neighbours nobody
+            // was watching. Activation requests only the
+            // current page, like the benchmark.
+            if (self.active) [self requestSystemVideoPreload];
         } else dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
             AVURLAsset *asset = [AVURLAsset URLAssetWithURL:videoURL options:nil];
             AVPlayerItem *preloaded =
@@ -1555,15 +1581,19 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
 }
 - (void)togglePlayback {
     if (!self.player) {
-        // v2.82: tap after a failed load retries the request.
-        if ([self.item[@"phAssetID"] length] && !self.preloadedItem) {
+        // v2.87: tap before the streaming item lands used to
+        // lose the play intent entirely (setActive returned
+        // with no player, play() no-opped, completion then
+        // created a paused player). Remember it.
+        self.pendingPlayIntent = YES;
+        if ([self.item[@"phAssetID"] length] && !self.preloadedItem &&
+            !self.videoRequestInFlight) {
             self.systemVideoRetried = NO;
             self.videoRequestID = PHInvalidImageRequestID;
         }
-        // Activation already autoplays when the setting is on;
-        // toggling again here would instantly pause it.
+        self.active = NO;
         [self setActive:YES];
-        if (![LAAppSettings sharedSettings].autoPlayVideo) [self play];
+        if (self.player) [self play];
         return;
     }
     if (self.player.rate > 0) [self pause]; else [self play];
@@ -1572,7 +1602,8 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     [self togglePlayback];
 }
 - (void)play {
-    if (!self.player) return;
+    if (!self.player) { self.pendingPlayIntent = YES; return; }
+    self.pendingPlayIntent = NO;
     double dur = CMTimeGetSeconds(self.player.currentItem.duration);
     double cur = CMTimeGetSeconds(self.player.currentTime);
     if (isfinite(dur) && dur > 0 && cur >= dur - 0.05)
@@ -1596,6 +1627,7 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     }
 }
 - (void)pause {
+    self.pendingPlayIntent = NO;
     [self.loadingSpinner stopAnimating]; // v2.85
     [self.liveView stopPlayback];
     [self stopGIF];
