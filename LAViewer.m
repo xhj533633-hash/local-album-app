@@ -82,6 +82,7 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
 @property (nonatomic, assign) BOOL playerItemDegraded; // v2.86
 @property (nonatomic, assign) NSInteger streamWatchdogRetries; // v2.86
 @property (nonatomic, assign) BOOL pendingPlayIntent; // v2.87 tap before player ready
+@property (nonatomic, assign) BOOL useMediumStream; // v2.88 occasional-stuck retry only
 @property (nonatomic, strong, nullable) AVPlayerItem *observedItem; // v2.84 KVO
 @property (nonatomic, assign) CGRect chromeAvailRect;
 @property (nonatomic, assign) CGRect mediaRect;
@@ -861,6 +862,7 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
         weakSelf.playerItemDegraded = NO;
         if (weakSelf.streamWatchdogRetries < 1) {
             weakSelf.streamWatchdogRetries++;
+            weakSelf.useMediumStream = YES; // v2.88 occasional stuck
             weakSelf.systemVideoRetried = NO;
             weakSelf.videoRequestID = PHInvalidImageRequestID;
             [weakSelf requestSystemVideoPreload];
@@ -917,6 +919,7 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
         self.playButton.hidden = NO;
         [self setPlayIcon:@"play.circle.fill"];
         if ([self.item[@"phAssetID"] length]) {
+            self.useMediumStream = YES; // v2.88 occasional stuck
             self.systemVideoRetried = NO;
             [self requestSystemVideoPreload];
         }
@@ -950,15 +953,16 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     // behaviour). HighQualityFormat (v2.84) forced the whole
     // iCloud video to download before the callback, so it
     // only played after a full download in Photos.
-    // v2.87 ROOT CAUSE: Automatic lets Photos pick quality;
-    // on fast Wi-Fi it picks high-quality and waits for the
-    // whole iCloud file before delivering a playable item
-    // (recording: centre play button, 0:00, never plays;
-    // benchmark spins <1s and streams). MediumQualityFormat
-    // is the documented streaming mode for AVPlayerItem from
-    // iCloud (720p stream; defaults to high quality when the
-    // file is already local).
-    vo.deliveryMode = PHVideoRequestOptionsDeliveryModeMediumQualityFormat;
+    // v2.88: most videos play on Automatic -- keep that
+    // route untouched. Only the occasional stuck one
+    // (specific encoding / iCloud state: Automatic picks
+    // high-quality and waits for the whole file) retries
+    // with MediumQualityFormat, the documented iCloud
+    // streaming mode for AVPlayerItem (720p stream;
+    // defaults to high quality when already local).
+    vo.deliveryMode = self.useMediumStream
+        ? PHVideoRequestOptionsDeliveryModeMediumQualityFormat
+        : PHVideoRequestOptionsDeliveryModeAutomatic;
     vo.progressHandler = ^(double progress, NSError *error,
                            BOOL *stop, NSDictionary *info) {
         dispatch_async(dispatch_get_main_queue(), ^{
@@ -1078,6 +1082,7 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     self.playerItemDegraded = NO;
     self.streamWatchdogRetries = 0;
     self.pendingPlayIntent = NO; // v2.87
+    self.useMediumStream = NO; // v2.88
     [self releasePlayer];
     [self stopGIF];
     self.gifFrames = nil;
