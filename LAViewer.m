@@ -1063,7 +1063,7 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
                 PHLivePhotoRequestOptions *lo =
                     [[PHLivePhotoRequestOptions alloc] init];
                 lo.networkAccessAllowed = YES;
-                lo.deliveryMode = PHImageRequestOptionsDeliveryModeOpportunistic;
+                lo.deliveryMode = PHImageRequestOptionsDeliveryModeHighQualityFormat; // v2.84 force iCloud download + final refresh
                 // v2.84: CGSizeZero asked for a thumbnail-size
                 // Live photo -- occasionally only that degraded
                 // delivery arrived (iCloud stall) and it stayed
@@ -1263,7 +1263,11 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
             // replaces it; HighQuality-only could leave the
             // 512px thumbnail up (blurry) if the final request
             // stalled on iCloud. Error retries once below.
-            o.deliveryMode = PHImageRequestOptionsDeliveryModeOpportunistic;
+            // v2.84: HighQuality forces iCloud download of
+            // undownloaded originals and delivers the final
+            // image to refresh on screen; opportunistic could
+            // stop at the degraded (blurry) delivery.
+            o.deliveryMode = PHImageRequestOptionsDeliveryModeHighQualityFormat;
             // v2.47 blur fix: PHImageManager targetSize is in
             // PIXELS. screen*2 = 880x1912px on a 1320x2868px
             // panel is 0.67x native -- visibly soft vs Photos.
