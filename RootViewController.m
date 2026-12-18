@@ -4231,7 +4231,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
                    dispatch_get_main_queue(), ^{
         UIDocumentPickerViewController *picker =
             [[UIDocumentPickerViewController alloc]
-                initForOpeningContentTypes:@[UTTypeFolder, UTTypeDirectory]
+                initForOpeningContentTypes:@[UTTypeFolder]
                                     asCopy:NO];
         picker.allowsMultipleSelection = NO;
         picker.delegate = weakSelf;

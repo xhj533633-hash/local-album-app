@@ -318,7 +318,7 @@ static NSMutableDictionary *LARefreshWaiters(void) {
     [url getResourceValue:&isDir forKey:NSURLIsDirectoryKey error:nil];
     NSError *bmErr = nil;
     NSData *bm = [url bookmarkDataWithOptions:
-                      NSURLBookmarkCreationSuitableForBookmarkFile
+                      NSURLBookmarkCreationMinimalBookmark
                   includingResourceValuesForKeys:nil
                                    relativeToURL:nil error:&bmErr];
     if (!bm) {
@@ -370,6 +370,26 @@ static NSMutableDictionary *LARefreshWaiters(void) {
             [NSURL URLByResolvingBookmarkData:s[@"bookmark"]
                 options:0
                 relativeToURL:nil bookmarkDataIsStale:&stale error:&err] : nil;
+        if (url && stale) {
+            [url startAccessingSecurityScopedResource];
+            NSData *fresh = [url bookmarkDataWithOptions:
+                NSURLBookmarkCreationMinimalBookmark
+                includingResourceValuesForKeys:nil
+                relativeToURL:nil error:nil];
+            if (fresh) {
+                NSMutableArray *raw = [[self rawSources] mutableCopy];
+                for (NSUInteger i = 0; i < raw.count; i++) {
+                    if ([raw[i][@"id"] isEqualToString:sourceID]) {
+                        NSMutableDictionary *e = [raw[i] mutableCopy];
+                        e[@"bookmark"] = fresh;
+                        e[@"path"] = url.path ?: e[@"path"];
+                        raw[i] = e;
+                        [self saveRawSources:raw];
+                        break;
+                    }
+                }
+            }
+        }
         if (!url && [s[@"path"] length])
             url = [NSURL fileURLWithPath:s[@"path"] isDirectory:YES];
         if (!url) return nil;
