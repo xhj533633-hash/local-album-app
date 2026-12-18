@@ -72,6 +72,9 @@ extern NSNotificationName const LALibrariesSystemDidChangeNotification;
 // be granted. Returns source id, nil if nothing copied.
 + (nullable NSString *)addExternalFilesSourceWithURLs:(NSArray<NSURL *> *)urls
                                                  name:(NSString *)name;
++ (void)renameExternalSourceID:(NSString *)sourceID name:(NSString *)name;
++ (void)invalidateExternalSourceID:(NSString *)sourceID;
++ (NSString *)externalRootPathForSourceID:(NSString *)sourceID;
 + (void)removeExternalSourceID:(NSString *)sourceID;
 + (NSArray<NSDictionary *> *)externalItemsForSourceID:(NSString *)sourceID;
 + (NSUInteger)externalCountForSourceID:(NSString *)sourceID;

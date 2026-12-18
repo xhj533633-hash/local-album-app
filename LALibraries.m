@@ -45,8 +45,11 @@ static dispatch_queue_t LAWorkQueue(void) {
     return q;
 }
 static NSString *LAScopeKey(NSDictionary *scope) {
-    if ([scope[@"type"] isEqualToString:@"external"])
-        return [@"ext:" stringByAppendingString:scope[@"sourceId"] ?: @""];
+    if ([scope[@"type"] isEqualToString:@"external"]) {
+        NSString *base = [@"ext:" stringByAppendingString:scope[@"sourceId"] ?: @""];
+        NSString *sub = scope[@"subpath"];
+        return sub.length ? [base stringByAppendingFormat:@"/%@", sub] : base;
+    }
     if (scope[@"collectionID"])
         return [@"col:" stringByAppendingString:scope[@"collectionID"]];
     return [@"smart:" stringByAppendingString:scope[@"smart"] ?: @"all"];
@@ -296,7 +299,8 @@ static NSMutableDictionary *LARefreshWaiters(void) {
 + (NSArray<NSDictionary *> *)externalSources {
     NSMutableArray *out = [NSMutableArray array];
     for (NSDictionary *s in [self rawSources])
-        [out addObject:@{@"id": s[@"id"], @"name": s[@"name"] ?: @"文件夹"}];
+        [out addObject:@{@"id": s[@"id"], @"name": s[@"name"] ?: @"文件夹",
+                         @"path": s[@"path"] ?: @""}];
     return out;
 }
 + (NSString *)addExternalSourceAtURL:(NSURL *)url {
@@ -398,7 +402,32 @@ static NSMutableDictionary *LARefreshWaiters(void) {
     }
     return sid;
 }
++ (void)renameExternalSourceID:(NSString *)sourceID name:(NSString *)name {
+    if (!name.length) return;
+    NSMutableArray *raw = [NSMutableArray array];
+    for (NSDictionary *s in [self rawSources]) {
+        if ([s[@"id"] isEqualToString:sourceID]) {
+            NSMutableDictionary *e = [s mutableCopy];
+            e[@"name"] = name;
+            [raw addObject:e];
+        } else [raw addObject:s];
+    }
+    [self saveRawSources:raw];
+}
++ (void)invalidateExternalSourceID:(NSString *)sourceID {
+    NSString *prefix = [@"ext:" stringByAppendingString:sourceID ?: @""];
+    @synchronized (LACache()) {
+        for (NSString *k in [LACache().allKeys copy])
+            if ([k hasPrefix:prefix]) [LACache() removeObjectForKey:k];
+        [LACache() removeObjectForKey:
+            [@"extcount:" stringByAppendingString:sourceID ?: @""]];
+    }
+}
++ (NSString *)externalRootPathForSourceID:(NSString *)sourceID {
+    return [self resolveSourceID:sourceID].path ?: @"";
+}
 + (void)removeExternalSourceID:(NSString *)sourceID {
+    [self invalidateExternalSourceID:sourceID];
     NSMutableArray *raw = [NSMutableArray array];
     for (NSDictionary *s in [self rawSources])
         if (![s[@"id"] isEqualToString:sourceID]) [raw addObject:s];
@@ -555,8 +584,14 @@ static NSMutableDictionary *LARefreshWaiters(void) {
 }
 
 + (NSArray<NSDictionary *> *)externalItemsForSourceID:(NSString *)sourceID {
+    return [self externalItemsForSourceID:sourceID subpath:nil];
+}
++ (NSArray<NSDictionary *> *)externalItemsForSourceID:(NSString *)sourceID
+                                              subpath:(NSString *)subpath {
     NSURL *root = [self resolveSourceID:sourceID];
     if (!root) return @[];
+    if (subpath.length)
+        root = [root URLByAppendingPathComponent:subpath isDirectory:YES];
     NSMutableArray *items = [NSMutableArray array];
     NSDirectoryEnumerator<NSURL *> *en =
         [[NSFileManager defaultManager]
@@ -688,11 +723,12 @@ static NSMutableDictionary *LARefreshWaiters(void) {
     }
     dispatch_async(LAWorkQueue(), ^{
         NSArray *items = [scopeCopy[@"type"] isEqualToString:@"external"]
-            ? [self externalItemsForSourceID:scopeCopy[@"sourceId"]]
+            ? [self externalItemsForSourceID:scopeCopy[@"sourceId"] subpath:scopeCopy[@"subpath"]]
             : [self systemItemsForScope:scopeCopy];
         @synchronized (LACache()) {
             LACache()[key] = items;
-            if ([scopeCopy[@"type"] isEqualToString:@"external"])
+            if ([scopeCopy[@"type"] isEqualToString:@"external"] &&
+                ![scopeCopy[@"subpath"] length])
                 LACache()[[@"extcount:" stringByAppendingString:
                     scopeCopy[@"sourceId"] ?: @""]] = @(items.count);
         }

@@ -4443,19 +4443,131 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 }
 
 - (void)applyExternalSections {
-    NSMutableArray *rows = [NSMutableArray array];
+    // v2.98 benchmark flow: each source is a sidebar section
+    // (e.g. Documents); its immediate subfolders are album rows
+    // with media-only counts, tap enters that subfolder grid.
+    NSMutableArray *sections = [NSMutableArray array];
     for (NSDictionary *src in [LALibraries externalSources]) {
-        [rows addObject:@{
-            @"kind": @"externalSource", @"id": src[@"id"],
-            @"name": src[@"name"], @"symbol": @"folder",
-            @"count": @([LALibraries cachedItemsForScope:
-                @{@"type": @"external", @"sourceId": src[@"id"]}].count)}];
+        NSArray *items = [LALibraries cachedItemsForScope:
+            @{@"type": @"external", @"sourceId": src[@"id"]}];
+        NSString *root = [LALibraries externalRootPathForSourceID:src[@"id"]];
+        NSMutableDictionary<NSString *, NSNumber *> *subCounts =
+            [NSMutableDictionary dictionary];
+        NSUInteger direct = 0;
+        for (NSDictionary *item in items) {
+            NSString *path = item[@"externalPath"] ?: @"";
+            NSString *rel = root.length && [path hasPrefix:root]
+                ? [path substringFromIndex:root.length] : path;
+            while ([rel hasPrefix:@"/"]) rel = [rel substringFromIndex:1];
+            NSArray *comps = rel.pathComponents;
+            if (comps.count >= 2) {
+                NSString *sub = comps.firstObject;
+                subCounts[sub] = @(subCounts[sub].unsignedIntegerValue + 1);
+            } else direct++;
+        }
+        NSMutableArray *rows = [NSMutableArray array];
+        if (direct > 0 || subCounts.count == 0) {
+            [rows addObject:@{@"kind": @"externalSource", @"id": src[@"id"],
+                @"name": src[@"name"], @"symbol": @"folder",
+                @"subpath": @"", @"sourceName": src[@"name"],
+                @"count": @(items.count)}];
+        }
+        for (NSString *sub in [subCounts.allKeys
+                 sortedArrayUsingSelector:@selector(localizedStandardCompare:)]) {
+            [rows addObject:@{@"kind": @"externalSource", @"id": src[@"id"],
+                @"name": sub, @"symbol": @"folder", @"subpath": sub,
+                @"sourceName": src[@"name"], @"count": subCounts[sub]}];
+        }
+        [sections addObject:@{@"title": src[@"name"],
+            @"key": [@"ext-" stringByAppendingString:src[@"id"]],
+            @"sourceId": src[@"id"], @"sourceName": src[@"name"],
+            @"rows": rows}];
     }
-    self.externalEmptyCached = rows.count == 0;
-    [self applySidebarSections:rows.count
-        ? @[@{@"title": @"外部来源", @"key": @"external", @"rows": rows}]
-        : @[]];
+    self.externalEmptyCached = sections.count == 0;
+    [self applySidebarSections:sections];
     [self.view setNeedsLayout];
+}
+
+// v2.98 benchmark external-source menu: 信息/重命名/刷新/移除文件夹.
+// (No 连接服务器/Dropbox -- user explicitly excluded those.)
+- (NSArray<UIMenuElement *> *)externalSourceMenuItems:(NSString *)sourceID
+                                                 name:(NSString *)name {
+    __weak typeof(self) weakSelf = self;
+    UIAction *info = [UIAction actionWithTitle:@"信息"
+        image:[UIImage systemImageNamed:@"info.circle"] identifier:nil
+        handler:^(UIAction *a) {
+            NSUInteger n = [LALibraries cachedItemsForScope:
+                @{@"type": @"external", @"sourceId": sourceID}].count;
+            UIAlertController *alert = [UIAlertController
+                alertControllerWithTitle:name
+                message:[NSString stringWithFormat:@"%lu 项图片/视频",
+                         (unsigned long)n]
+                preferredStyle:UIAlertControllerStyleAlert];
+            [alert addAction:[UIAlertAction actionWithTitle:@"好"
+                style:UIAlertActionStyleDefault handler:nil]];
+            [[weakSelf topPresenter] presentViewController:alert
+                animated:YES completion:nil];
+        }];
+    UIAction *rename = [UIAction actionWithTitle:@"重命名"
+        image:[UIImage systemImageNamed:@"pencil"] identifier:nil
+        handler:^(UIAction *a) {
+            UIAlertController *alert = [UIAlertController
+                alertControllerWithTitle:@"重命名" message:nil
+                preferredStyle:UIAlertControllerStyleAlert];
+            [alert addTextFieldWithConfigurationHandler:^(UITextField *tf) {
+                tf.text = name;
+            }];
+            [alert addAction:[UIAlertAction actionWithTitle:@"取消"
+                style:UIAlertActionStyleCancel handler:nil]];
+            [alert addAction:[UIAlertAction actionWithTitle:@"保存"
+                style:UIAlertActionStyleDefault
+                handler:^(UIAlertAction *act) {
+                    NSString *newName = alert.textFields.firstObject.text;
+                    if (newName.length) {
+                        [LALibraries renameExternalSourceID:sourceID
+                                                      name:newName];
+                        [weakSelf rebuildSidebar];
+                    }
+                }]];
+            [[weakSelf topPresenter] presentViewController:alert
+                animated:YES completion:nil];
+        }];
+    UIAction *refresh = [UIAction actionWithTitle:@"刷新"
+        image:[UIImage systemImageNamed:@"arrow.clockwise"] identifier:nil
+        handler:^(UIAction *a) {
+            [LALibraries invalidateExternalSourceID:sourceID];
+            [LALibraries refreshItemsForScope:
+                @{@"type": @"external", @"sourceId": sourceID}
+                completion:^(NSArray *items) {
+                    (void)items;
+                    [weakSelf rebuildSidebar];
+                    LAShowToast(weakSelf.view, @"已刷新");
+                }];
+            [weakSelf rebuildSidebar];
+        }];
+    UIAction *remove = [UIAction actionWithTitle:@"移除文件夹"
+        image:[UIImage systemImageNamed:@"trash"] identifier:nil
+        handler:^(UIAction *a) {
+            UIAlertController *alert = [UIAlertController
+                alertControllerWithTitle:[NSString stringWithFormat:
+                    @"要将 %@ 从侧边栏中移除吗？", name]
+                message:nil preferredStyle:UIAlertControllerStyleAlert];
+            [alert addAction:[UIAlertAction actionWithTitle:@"取消"
+                style:UIAlertActionStyleCancel handler:nil]];
+            [alert addAction:[UIAlertAction actionWithTitle:@"移除"
+                style:UIAlertActionStyleDestructive
+                handler:^(UIAlertAction *act) {
+                    [LALibraries removeExternalSourceID:sourceID];
+                    if ([weakSelf.scope[@"sourceId"] isEqualToString:sourceID])
+                        [weakSelf switchToScope:@{@"type": @"all"}];
+                    [weakSelf rebuildSidebar];
+                    [weakSelf.view setNeedsLayout];
+                }]];
+            [[weakSelf topPresenter] presentViewController:alert
+                animated:YES completion:nil];
+        }];
+    remove.attributes = UIMenuElementAttributesDestructive;
+    return @[info, rename, refresh, remove];
 }
 - (void)rebuildSidebar {
     if (self.libraryMode == 1) {
@@ -4687,6 +4799,14 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 - (void)attachSectionMenu:(UIButton *)dots section:(NSInteger)section {
     if (section < 0 || section >= (NSInteger)self.sidebarSections.count) return;
     NSString *key = self.sidebarSections[section][@"key"];
+    if (self.libraryMode == 2) {
+        NSDictionary *sec = self.sidebarSections[section];
+        if (!sec[@"sourceId"]) { dots.hidden = YES; return; }
+        LAAttachSystemMenu(dots, [UIMenu menuWithTitle:@""
+            children:[self externalSourceMenuItems:sec[@"sourceId"]
+                                              name:sec[@"sourceName"]]]);
+        return;
+    }
     if (self.libraryMode != 0) { dots.hidden = YES; return; }
     __weak typeof(self) weakSelf = self;
     NSMutableArray<UIMenuElement *> *items = [NSMutableArray array];
@@ -4749,7 +4869,8 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         } else if ([kind isEqualToString:@"externalSource"]) {
             cell.rowSelected =
                 [self.scope[@"type"] isEqualToString:@"external"] &&
-                [self.scope[@"sourceId"] isEqualToString:row[@"id"]];
+                [self.scope[@"sourceId"] isEqualToString:row[@"id"]] &&
+                [(self.scope[@"subpath"] ?: @"") isEqualToString:(row[@"subpath"] ?: @"")];
         }
     } else if ([kind isEqualToString:@"scope"]) {
         cell.iconView.image = LASymbolImage(row[@"symbol"], 15);
@@ -4827,6 +4948,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     } else if ([kind isEqualToString:@"externalSource"]) {
         [self switchToScope:@{@"type": @"external",
                                @"sourceId": row[@"id"],
+                               @"subpath": row[@"subpath"] ?: @"",
                                @"title": row[@"name"],
                                @"symbol": @"folder"}];
         [self closeSidebar];
@@ -4882,23 +5004,14 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     NSString *kind = row[@"kind"];
     if ([kind isEqualToString:@"externalSource"]) {
         __weak typeof(self) weakSelf = self;
+        NSString *srcName = row[@"sourceName"] ?: row[@"name"];
         return [UIContextMenuConfiguration configurationWithIdentifier:nil
             previewProvider:nil
             actionProvider:^UIMenu *(NSArray<UIMenuElement *> *suggested) {
                 (void)suggested;
-                UIAction *del = [UIAction actionWithTitle:@"移除来源"
-                    image:[UIImage systemImageNamed:@"trash"] identifier:nil
-                    handler:^(UIAction *a) {
-                        (void)a;
-                        [LALibraries removeExternalSourceID:row[@"id"]];
-                        if ([weakSelf.scope[@"sourceId"]
-                                isEqualToString:row[@"id"]])
-                            [weakSelf switchToScope:@{@"type": @"all"}];
-                        [weakSelf rebuildSidebar];
-                        [weakSelf.view setNeedsLayout];
-                    }];
-                del.attributes = UIMenuElementAttributesDestructive;
-                return [UIMenu menuWithTitle:row[@"name"] children:@[del]];
+                return [UIMenu menuWithTitle:srcName children:
+                    [weakSelf externalSourceMenuItems:row[@"id"]
+                                                 name:srcName]];
             }];
     }
     if (![kind isEqualToString:@"album"] && ![kind isEqualToString:@"folder"]) return nil;
