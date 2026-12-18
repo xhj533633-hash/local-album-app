@@ -4262,15 +4262,19 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         UIWindowScene *scene = weakSelf.view.window.windowScene;
         if (!scene) return;
         weakSelf.pickingExternalFolder = YES;
+        // v3.02: v3.01 device test -- allowsMultipleSelection=YES
+        // made Open spin then cancel, and files showed checkbox
+        // circles (benchmark has none). Back to single-select,
+        // keep fresh-window presentation + strong picker ref +
+        // diagnostics. Type trial: UTTypeDirectory
+        // (public.directory) instead of UTTypeFolder
+        // (public.folder); folder+directory together was the
+        // pre-v2.95 config and also failed, so single directory
+        // is the untested combination.
         UIDocumentPickerViewController *picker =
             [[UIDocumentPickerViewController alloc]
-                initForOpeningContentTypes:@[UTTypeFolder] asCopy:NO];
-        // v3.01: benchmark picker form is identical (blue Open,
-        // no checkboxes, sheet) so the difference is invisible
-        // config. Try allowsMultipleSelection=YES (some iOS
-        // builds only arm the Open button in multi mode for
-        // folder type) + presentationController delegate.
-        picker.allowsMultipleSelection = YES;
+                initForOpeningContentTypes:@[UTTypeDirectory] asCopy:NO];
+        picker.allowsMultipleSelection = NO;
         picker.delegate = weakSelf;
         picker.presentationController.delegate = weakSelf;
         UIViewController *blank = [[UIViewController alloc] init];
@@ -4283,7 +4287,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         [win makeKeyAndVisible];
         [[NSUserDefaults standardUserDefaults]
             setObject:[NSString stringWithFormat:
-                @"picking multi=%d types=folder asCopy=NO",
+                @"picking multi=%d types=directory asCopy=NO",
                 picker.allowsMultipleSelection]
             forKey:@"la_ext_diag"];
         [blank presentViewController:picker animated:YES completion:nil];
