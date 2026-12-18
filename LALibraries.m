@@ -708,7 +708,7 @@ static NSMutableDictionary *LARefreshWaiters(void) {
                 url = [NSURL fileURLWithPath:rebuilt isDirectory:YES];
         }
         if (!url) return nil;
-        // v3.07: /var vs /private/var mismatch made sidebar treat
+        // v3.07 (retrigger after runner queue cancel): /var vs /private/var mismatch made sidebar treat
         // "private" as a subfolder and grid scan a nonexistent
         // root/private. Normalize symlinks; ExternalFiles sources
         // rebuild from current container, no bookmark required.
