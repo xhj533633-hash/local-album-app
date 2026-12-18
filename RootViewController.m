@@ -4224,6 +4224,17 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     __weak typeof(self) weakSelf = self;
     if (self.libraryMode == 2) {
         UIMenu *m = [UIMenu menuWithTitle:@"" children:@[
+            LAMenuAction(@"分享原文件夹与检查访问", @"square.and.arrow.down", nil,
+                         NO, NO, ^{
+                if ([LALibraries consumePendingExternalFolders] > 0) [weakSelf reloadAll];
+                NSString *message = [NSString stringWithFormat:
+                    @"在系统「文件」中长按文件夹 → 分享 → LocalAlbum。返回后打开外部库。重启 App 后可在此复查。\n\n%@",
+                    [LALibraries sharedFolderReport]];
+                UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"原文件夹访问"
+                    message:message preferredStyle:UIAlertControllerStyleAlert];
+                [alert addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
+                [weakSelf presentViewController:alert animated:YES completion:nil];
+            }),
             LAMenuAction(@"从「文件」添加文件夹", @"folder", nil,
                          NO, NO, ^{ [weakSelf addExternalFolder]; }),
 ]];
