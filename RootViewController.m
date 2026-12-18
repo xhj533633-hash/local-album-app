@@ -1680,11 +1680,11 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 
     UILongPressGestureRecognizer *longPress =
         [[UILongPressGestureRecognizer alloc] initWithTarget:self action:@selector(longPressed:)];
-    longPress.minimumPressDuration = 0.45;
+    longPress.minimumPressDuration = 0.225; // v2.94: halved
     [self.collection addGestureRecognizer:longPress];
     // Press-progress preview (Emil long-press asymmetry): a
     // near-instant recognizer drives a LINEAR shrink over the
-    // 0.45s wait; early release snaps back fast ease-out.
+    // 0.225s wait; early release snaps back fast ease-out.
     UILongPressGestureRecognizer *pressPreview =
         [[UILongPressGestureRecognizer alloc] initWithTarget:self
             action:@selector(pressPreviewChanged:)];
@@ -1974,7 +1974,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         self.pressStartPoint = point;
         self.pressProgressActive = YES;
         UICollectionViewCell *cell = self.pressCell;
-        [UIView animateWithDuration:0.45 delay:0
+        [UIView animateWithDuration:0.225 delay:0
             options:UIViewAnimationOptionCurveLinear |
                     UIViewAnimationOptionAllowUserInteraction
             animations:^{
@@ -2011,6 +2011,12 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         NSIndexPath *path = [self.collection indexPathForItemAtPoint:point];
         if (!path) return;
         if (!self.selecting) [self setSelecting:YES];
+        { // v2.94: stronger haptic on long-press select
+            UIImpactFeedbackGenerator *heavy = [[UIImpactFeedbackGenerator alloc]
+                initWithStyle:UIImpactFeedbackStyleHeavy];
+            [heavy prepare];
+            [heavy impactOccurredWithIntensity:1.0];
+        }
         [self beginDragSelectAtIndex:path.item];
     } else if (press.state == UIGestureRecognizerStateChanged) {
         [self updateDragSelectAtPoint:point];
