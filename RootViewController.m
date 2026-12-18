@@ -1143,6 +1143,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 @property (nonatomic, strong, nullable) UIWindow *externalPickerWindow;
 @property (nonatomic, strong, nullable) UIDocumentPickerViewController *externalFolderPicker;
 @property (nonatomic, assign) BOOL pickingExternalFiles;
+@property (nonatomic, copy, nullable) NSString *reauthorizingSourceID;
 @property (nonatomic, strong) UITableView *sidebarTable;
 @property (nonatomic, strong) NSArray<UITableView *> *sidebarTables;
 @property (nonatomic, strong) NSMutableArray *sidebarLoadedByMode;
@@ -4293,6 +4294,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         setObject:@"picker已取消" forKey:@"la_ext_diag"];
     self.pickingExternalFolder = NO;
     self.pickingExternalFiles = NO;
+    self.reauthorizingSourceID = nil;
     [self dismissExternalPickerWindow];
 }
 // v3.01: singular (deprecated) callback too -- if the system
@@ -4606,7 +4608,13 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
                 animated:YES completion:nil];
         }];
     remove.attributes = UIMenuElementAttributesDestructive;
-    return @[info, rename, refresh, remove];
+    UIAction *reauth = [UIAction actionWithTitle:@"重新授权文件夹"
+        image:[UIImage systemImageNamed:@"key"] identifier:nil
+        handler:^(UIAction *a) {
+            weakSelf.reauthorizingSourceID = sourceID;
+            [weakSelf addExternalFolder];
+        }];
+    return @[info, rename, refresh, reauth, remove];
 }
 - (void)rebuildSidebar {
     if (self.libraryMode == 1) {
@@ -5530,6 +5538,19 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
                 [weakSelf.view setNeedsLayout];
             });
         });
+        return;
+    }
+    if (self.pickingExternalFolder && self.reauthorizingSourceID) {
+        NSString *sid = self.reauthorizingSourceID;
+        self.reauthorizingSourceID = nil;
+        self.pickingExternalFolder = NO;
+        [self dismissExternalPickerWindow];
+        BOOL ok = urls.firstObject &&
+            [LALibraries reauthorizeExternalSourceID:sid
+                                               atURL:urls.firstObject];
+        LAShowToast(self.view, ok ? @"已重新授权" : @"重新授权失败");
+        [self rebuildSidebar];
+        [self.view setNeedsLayout];
         return;
     }
     if (self.pickingExternalFolder) {

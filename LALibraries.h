@@ -72,6 +72,8 @@ extern NSNotificationName const LALibrariesSystemDidChangeNotification;
 // be granted. Returns source id, nil if nothing copied.
 + (nullable NSString *)addExternalFilesSourceWithURLs:(NSArray<NSURL *> *)urls
                                                  name:(NSString *)name;
++ (BOOL)reauthorizeExternalSourceID:(NSString *)sourceID
+                              atURL:(NSURL *)url;
 + (void)renameExternalSourceID:(NSString *)sourceID name:(NSString *)name;
 + (void)invalidateExternalSourceID:(NSString *)sourceID;
 + (NSString *)externalRootPathForSourceID:(NSString *)sourceID;

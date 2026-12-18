@@ -402,6 +402,31 @@ static NSMutableDictionary *LARefreshWaiters(void) {
     }
     return sid;
 }
++ (BOOL)reauthorizeExternalSourceID:(NSString *)sourceID
+                              atURL:(NSURL *)url {
+    if (!url) return NO;
+    BOOL scoped = [url startAccessingSecurityScopedResource];
+    NSData *bm = [url bookmarkDataWithOptions:
+                      NSURLBookmarkCreationMinimalBookmark
+                  includingResourceValuesForKeys:nil
+                                   relativeToURL:nil error:nil];
+    NSMutableArray *raw = [[self rawSources] mutableCopy];
+    BOOL found = NO;
+    for (NSUInteger i = 0; i < raw.count; i++) {
+        if ([raw[i][@"id"] isEqualToString:sourceID]) {
+            NSMutableDictionary *e = [raw[i] mutableCopy];
+            if (bm) e[@"bookmark"] = bm;
+            e[@"path"] = url.path ?: e[@"path"];
+            raw[i] = e; found = YES; break;
+        }
+    }
+    if (found) {
+        [self saveRawSources:raw];
+        [self invalidateExternalSourceID:sourceID];
+        [self resolveSourceID:sourceID]; // keep scope open
+    } else if (scoped) [url stopAccessingSecurityScopedResource];
+    return found;
+}
 + (void)renameExternalSourceID:(NSString *)sourceID name:(NSString *)name {
     if (!name.length) return;
     NSMutableArray *raw = [NSMutableArray array];
@@ -598,7 +623,8 @@ static NSMutableDictionary *LARefreshWaiters(void) {
             enumeratorAtURL:root
             includingPropertiesForKeys:@[NSURLFileSizeKey,
                                          NSURLContentModificationDateKey,
-                                         NSURLIsDirectoryKey]
+                                         NSURLIsDirectoryKey,
+                                         NSURLUbiquitousItemDownloadingStatusKey]
             options:NSDirectoryEnumerationSkipsHiddenFiles
             errorHandler:nil];
     for (NSURL *url in en) {
@@ -606,6 +632,15 @@ static NSMutableDictionary *LARefreshWaiters(void) {
         [url getResourceValue:&isDir forKey:NSURLIsDirectoryKey error:nil];
         if (isDir.boolValue) continue;
         if (![self isMediaPath:url.path]) continue;
+        // iCloud placeholder: not downloaded yet -> kick download,
+        // item still listed so grid shows it and refresh fills in.
+        NSString *dlStatus = nil;
+        [url getResourceValue:&dlStatus
+            forKey:NSURLUbiquitousItemDownloadingStatusKey error:nil];
+        if (dlStatus && ![dlStatus isEqualToString:
+                NSURLUbiquitousItemDownloadingStatusCurrent])
+            [[NSFileManager defaultManager]
+                startDownloadingUbiquitousItemAtURL:url error:nil];
         NSNumber *size = nil;
         NSDate *date = nil;
         [url getResourceValue:&size forKey:NSURLFileSizeKey error:nil];
