@@ -4235,6 +4235,11 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
                                     asCopy:NO];
         picker.allowsMultipleSelection = NO;
         picker.delegate = weakSelf;
+        // v2.96: full-screen presentation; the sheet form left
+        // the Open button inert on iOS 27 (tap did nothing, no
+        // delegate call). Requires LSSupportsOpeningDocumentsInPlace
+        // + folder document type in Info.plist for the grant.
+        picker.modalPresentationStyle = UIModalPresentationFullScreen;
         [weakSelf presentViewController:picker animated:YES completion:nil];
     });
 }

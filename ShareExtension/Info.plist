@@ -8,18 +8,6 @@
 	<string>本地相册</string>
 	<key>CFBundleExecutable</key>
 	<string>LocalAlbumShare</string>
-	<key>CFBundleIdentifier</key>
-	<string>com.jack.localalbum.share</string>
-	<key>CFBundleInfoDictionaryVersion</key>
-	<string>6.0</string>
-	<key>CFBundleName</key>
-	<string>LocalAlbumShare</string>
-	<key>CFBundlePackageType</key>
-	<string>XPC!</string>
-	<key>CFBundleShortVersionString</key>
-	<string>2.95</string>
-	<key>CFBundleVersion</key>
-	<string>106</string>
 	<key>CFBundleIcons</key>
 	<dict>
 		<key>CFBundlePrimaryIcon</key>
@@ -30,6 +18,18 @@
 			</array>
 		</dict>
 	</dict>
+	<key>CFBundleIdentifier</key>
+	<string>com.jack.localalbum.share</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleName</key>
+	<string>LocalAlbumShare</string>
+	<key>CFBundlePackageType</key>
+	<string>XPC!</string>
+	<key>CFBundleShortVersionString</key>
+	<string>2.96</string>
+	<key>CFBundleVersion</key>
+	<string>107</string>
 	<key>NSExtension</key>
 	<dict>
 		<key>NSExtensionAttributes</key>
