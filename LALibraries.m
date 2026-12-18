@@ -1,3 +1,4 @@
+#import "LASharedFolder.h"
 #import "LALibraries.h"
 #import "LAStore.h"
 #import <Photos/Photos.h>
@@ -304,38 +305,138 @@ static NSMutableDictionary *LARefreshWaiters(void) {
                          @"path": s[@"path"] ?: @""}];
     return out;
 }
-+ (NSInteger)consumePendingExternalFolders {
-    NSURL *queueURL = [[LAStore sharedStore].baseURL
-        URLByAppendingPathComponent:@"pending-external-folders.json"];
-    NSData *data = [NSData dataWithContentsOfURL:queueURL];
-    if (!data) return 0;
-    id parsed = [NSJSONSerialization JSONObjectWithData:data
-        options:0 error:nil];
-    [[NSFileManager defaultManager] removeItemAtURL:queueURL error:nil];
-    if (![parsed isKindOfClass:[NSArray class]]) return 0;
-    NSInteger added = 0;
-    for (NSDictionary *entry in parsed) {
-        if (![entry isKindOfClass:[NSDictionary class]]) continue;
-        NSURL *url = nil;
-        NSString *b64 = entry[@"bookmark"];
-        if ([b64 isKindOfClass:[NSString class]] && b64.length) {
-            NSData *bm = [[NSData alloc]
-                initWithBase64EncodedString:b64 options:0];
-            BOOL stale = NO;
-            if (bm) url = [NSURL URLByResolvingBookmarkData:bm
-                options:NSURLBookmarkResolutionWithoutUI
-                relativeToURL:nil bookmarkDataIsStale:&stale error:nil];
-        }
-        if (!url && [entry[@"path"] isKindOfClass:[NSString class]] &&
-            [entry[@"path"] length])
-            url = [NSURL fileURLWithPath:entry[@"path"]];
-        if (url && [self addExternalSourceAtURL:url]) added++;
++ (NSMutableDictionary *)sharedFolderSessions {
+    static NSMutableDictionary *sessions;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ sessions = [NSMutableDictionary dictionary]; });
+    return sessions;
+}
+
++ (NSURL *)openSharedBookmark:(NSData *)bookmark problem:(NSString **)problem {
+    NSError *error = nil;
+    BOOL stale = NO;
+    NSURL *url = bookmark.length ? [NSURL URLByResolvingBookmarkData:bookmark
+        options:NSURLBookmarkResolutionWithoutUI relativeToURL:nil
+        bookmarkDataIsStale:&stale error:&error] : nil;
+    if (!url || stale) {
+        if (problem) *problem = LAFolderError(stale ? @"书签过期，请重新分享" : @"书签解析失败", error);
+        return nil;
     }
-    [[NSUserDefaults standardUserDefaults] setObject:
-        added > 0 ? @"share登记 OK" : @"share登记 失败(书签/路径不可用)"
-        forKey:@"la_ext_diag"];
+    BOOL scoped = [url startAccessingSecurityScopedResource];
+    if (!LAListSharedFolder(url, &error)) {
+        if (scoped) [url stopAccessingSecurityScopedResource];
+        if (problem) *problem = LAFolderError(@"主 App 无法列出目录", error);
+        return nil;
+    }
+    NSMutableDictionary *sessions = [self sharedFolderSessions];
+    @synchronized (sessions) {
+        NSDictionary *existing = sessions[bookmark];
+        if (existing) {
+            if (scoped) [url stopAccessingSecurityScopedResource];
+            return existing[@"url"];
+        }
+        sessions[bookmark] = @{@"url": url, @"scoped": @(scoped)};
+    }
+    return url;
+}
+
++ (void)closeSharedBookmark:(NSData *)bookmark {
+    if (!bookmark) return;
+    NSMutableDictionary *sessions = [self sharedFolderSessions];
+    @synchronized (sessions) {
+        NSDictionary *entry = sessions[bookmark];
+        if ([entry[@"scoped"] boolValue]) [entry[@"url"] stopAccessingSecurityScopedResource];
+        [sessions removeObjectForKey:bookmark];
+    }
+}
+
++ (NSString *)acceptSharedFolder:(NSDictionary *)entry {
+    if (![entry isKindOfClass:NSDictionary.class] || ![@YES isEqual:entry[@"inPlace"]])
+        return @"未确认原位目录，请重新分享";
+    NSString *encoded = entry[@"bookmark"];
+    if (![encoded isKindOfClass:NSString.class]) return @"缺少书签";
+    NSData *bookmark = [[NSData alloc] initWithBase64EncodedString:encoded options:0];
+    NSString *problem = nil;
+    NSURL *url = [self openSharedBookmark:bookmark problem:&problem];
+    if (!url) return problem;
+    NSMutableArray *raw = [[self rawSources] mutableCopy];
+    NSUInteger index = [raw indexOfObjectPassingTest:^BOOL(id source, NSUInteger i, BOOL *stop) {
+        return [source[@"path"] isEqual:url.path] || [source[@"bookmark"] isEqual:bookmark];
+    }];
+    NSDictionary *old = index == NSNotFound ? nil : raw[index];
+    NSString *sid = old[@"id"] ?: NSUUID.UUID.UUIDString;
+    NSDictionary *source = @{@"id": sid, @"name": old[@"name"] ?: url.lastPathComponent,
+        @"path": url.path, @"bookmark": bookmark, @"sharedFolder": @YES};
+    if (old) raw[index] = source;
+    else [raw addObject:source];
+    [self saveRawSources:raw];
+    if (![old[@"bookmark"] isEqual:bookmark]) [self closeSharedBookmark:old[@"bookmark"]];
+    [self invalidateExternalSourceID:sid];
+    return nil;
+}
+
++ (NSInteger)consumePendingExternalFolders {
+    LAStore *store = [LAStore sharedStore];
+    if (!store.groupAvailable) return 0;
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSInteger added = 0;
+    NSMutableArray *failures = [NSMutableArray array];
+    NSError *listingError = nil;
+    NSArray *files = [fm contentsOfDirectoryAtURL:store.baseURL
+        includingPropertiesForKeys:@[] options:0 error:&listingError];
+    if (!files) [failures addObject:LAFolderError(@"共享队列不可读", listingError)];
+    for (NSURL *file in files) {
+        NSString *name = file.lastPathComponent;
+        if (![name isEqual:@"pending-external-folders.json"] &&
+            !([name hasPrefix:@"pending-folder-"] && [name hasSuffix:@".json"])) continue;
+        NSError *error = nil;
+        NSData *data = [NSData dataWithContentsOfURL:file options:0 error:&error];
+        id batch = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:&error] : nil;
+        if (![batch isKindOfClass:NSArray.class] || ![batch count]) {
+            [failures addObject:LAFolderError(@"队列格式错误", error)];
+            continue;
+        }
+        NSMutableArray *remaining = [NSMutableArray array];
+        for (id item in batch) {
+            NSString *failure = [self acceptSharedFolder:item];
+            if (failure) {
+                [failures addObject:failure];
+                [remaining addObject:item];
+            } else added++;
+        }
+        if (!remaining.count) {
+            if (![fm removeItemAtURL:file error:&error])
+                [failures addObject:LAFolderError(@"队列清理失败", error)];
+        } else if (remaining.count < [batch count]) {
+            NSData *rest = [NSJSONSerialization dataWithJSONObject:remaining options:0 error:&error];
+            if (![rest writeToURL:file options:NSDataWritingAtomic error:&error])
+                [failures addObject:LAFolderError(@"队列更新失败", error)];
+        }
+    }
+    if (added || failures.count) {
+        NSString *message = [NSString stringWithFormat:@"已验证 %ld，异常 %lu %@",
+            (long)added, (unsigned long)failures.count, failures.firstObject ?: @""];
+        [NSUserDefaults.standardUserDefaults setObject:message forKey:@"la_ext_diag"];
+        [NSUserDefaults.standardUserDefaults setObject:message forKey:@"la_share_result"];
+    }
     return added;
 }
+
++ (NSString *)sharedFolderReport {
+    if (![LAStore sharedStore].groupAvailable) return @"共享容器不可用，请检查主 App 和扩展的 App Group 签名。";
+    NSMutableArray *lines = [NSMutableArray array];
+    NSString *result = [NSUserDefaults.standardUserDefaults stringForKey:@"la_share_result"];
+    if (result) [lines addObject:[@"上次接收：" stringByAppendingString:result]];
+    for (NSDictionary *source in [self rawSources]) {
+        if (![source[@"sharedFolder"] boolValue]) continue;
+        NSString *problem = nil;
+        NSURL *url = [self openSharedBookmark:source[@"bookmark"] problem:&problem];
+        [lines addObject:[NSString stringWithFormat:@"%@ · %@", source[@"name"],
+            url ? @"书签可解析，目录可读" : problem]];
+    }
+    return [lines componentsJoinedByString:@"\n"];
+}
+
 + (NSString *)addExternalSourceAtURL:(NSURL *)url {
     return [self addExternalSourceAtURL:url error:nil];
 }
@@ -489,6 +590,7 @@ static NSMutableDictionary *LARefreshWaiters(void) {
     NSMutableArray *raw = [NSMutableArray array];
     for (NSDictionary *s in [self rawSources])
         if (![s[@"id"] isEqualToString:sourceID]) [raw addObject:s];
+        else if ([s[@"sharedFolder"] boolValue]) [self closeSharedBookmark:s[@"bookmark"]];
     [self saveRawSources:raw];
 }
 // Resolves the bookmark; caller must stopAccessing when done.
@@ -496,6 +598,16 @@ static NSMutableDictionary *LARefreshWaiters(void) {
 + (NSURL *)resolveSourceID:(NSString *)sourceID {
     for (NSDictionary *s in [self rawSources]) {
         if (![s[@"id"] isEqualToString:sourceID]) continue;
+        if ([s[@"sharedFolder"] boolValue]) {
+            NSData *bookmark = s[@"bookmark"];
+            if (!bookmark.length) return nil;
+            NSMutableDictionary *sessions = [self sharedFolderSessions];
+            @synchronized (sessions) {
+                NSURL *cached = sessions[bookmark][@"url"];
+                if (cached) return cached;
+            }
+            return [self openSharedBookmark:bookmark problem:nil];
+        }
         BOOL stale = NO;
         NSError *err = nil;
         NSURL *url = s[@"bookmark"] ?

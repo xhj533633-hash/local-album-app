@@ -65,6 +65,7 @@ extern NSNotificationName const LALibrariesSystemDidChangeNotification;
 + (NSArray<NSDictionary *> *)externalSources; // @{id,name}
 // v3.04: register folders queued by the share extension
 // (Files app share -> App Group queue). Returns count added.
++ (NSString *)sharedFolderReport;
 + (NSInteger)consumePendingExternalFolders;
 + (nullable NSString *)addExternalSourceAtURL:(NSURL *)url;
 + (nullable NSString *)addExternalSourceAtURL:(NSURL *)url

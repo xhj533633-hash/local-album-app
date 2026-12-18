@@ -1,3 +1,4 @@
+#import "../LASharedFolder.h"
 #import <UIKit/UIKit.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import <Photos/Photos.h>
@@ -58,7 +59,12 @@
         return;
     }
     if (!providers.count) {
-        [self showFatalMessage:@"没有可存入的图片或视频"];
+        NSMutableArray *types = [NSMutableArray array];
+        for (NSExtensionItem *item in self.extensionContext.inputItems)
+            for (NSItemProvider *provider in item.attachments)
+                [types addObjectsFromArray:provider.registeredTypeIdentifiers];
+        [self showFatalMessage:[NSString stringWithFormat:@"未收到可用的文件夹或媒体。提供类型：%@",
+            [types componentsJoinedByString:@", "]]];
         return;
     }
 
@@ -256,89 +262,74 @@
     });
 }
 
-// v3.04: queue shared folders for the main app. In-place
-// representation gives the original folder URL (not a copy);
-// startAccessing + minimalBookmark persist the grant, the
-// bookmark + path go into the App Group queue file and the
-// main app registers the external source on launch/foreground.
-- (void)registerFolderProviders:(NSArray<NSItemProvider *> *)folderProviders {
-    UILabel *label = [[UILabel alloc] initWithFrame:CGRectInset(self.view.bounds, 32, 120)];
-    label.numberOfLines = 0;
-    label.textAlignment = NSTextAlignmentCenter;
-    label.text = @"正在添加外部文件夹…";
-    LALabelDynamic(label, UIFontTextStyleBody);
-    label.textColor = [UIColor labelColor];
-    label.autoresizingMask = UIViewAutoresizingFlexibleWidth |
-                             UIViewAutoresizingFlexibleHeight;
-    [self.view addSubview:label];
-
-    NSURL *queueURL = [[LAStore sharedStore].baseURL
-        URLByAppendingPathComponent:@"pending-external-folders.json"];
-    dispatch_group_t group = dispatch_group_create();
-    __block NSInteger queued = 0;
-    __block NSString *failReason = nil;
-    for (NSItemProvider *provider in folderProviders) {
-        dispatch_group_enter(group);
-        [provider loadInPlaceFileRepresentationForTypeIdentifier:UTTypeFolder.identifier
-            completionHandler:^(NSURL *url, BOOL isInPlace, NSError *error) {
-            if (url) {
-                BOOL scoped = [url startAccessingSecurityScopedResource];
-                NSData *bm = [url bookmarkDataWithOptions:
-                                  NSURLBookmarkCreationMinimalBookmark
-                              includingResourceValuesForKeys:nil
-                                               relativeToURL:nil error:nil];
-                if (!bm)
-                    bm = [url bookmarkDataWithOptions:0
-                          includingResourceValuesForKeys:nil
-                                           relativeToURL:nil error:nil];
-                NSMutableDictionary *entry = [@{
-                    @"name": url.lastPathComponent.length
-                        ? url.lastPathComponent : @"文件夹",
-                    @"path": url.path ?: @"",
-                    @"inPlace": @(isInPlace),
-                } mutableCopy];
-                if (bm) entry[@"bookmark"] =
-                    [bm base64EncodedStringWithOptions:0];
-                @synchronized (queueURL) {
-                    NSMutableArray *queue = [NSMutableArray array];
-                    NSData *old = [NSData dataWithContentsOfURL:queueURL];
-                    if (old) {
-                        id parsed = [NSJSONSerialization JSONObjectWithData:old
-                            options:0 error:nil];
-                        if ([parsed isKindOfClass:[NSArray class]])
-                            [queue addObjectsFromArray:parsed];
-                    }
-                    [queue addObject:entry];
-                    NSData *data = [NSJSONSerialization
-                        dataWithJSONObject:queue options:0 error:nil];
-                    if ([data writeToURL:queueURL atomically:YES]) queued++;
-                    else failReason = @"队列写入失败";
-                }
-                if (scoped) [url stopAccessingSecurityScopedResource];
-            } else {
-                failReason = error.localizedDescription ?: @"没有拿到文件夹";
-            }
-            dispatch_group_leave(group);
-        }];
+// One atomic file per grant. No shared read-modify-write across processes.
+- (NSString *)queueFolder:(NSURL *)url inPlace:(BOOL)inPlace error:(NSError *)error {
+    if (!url) return LAFolderError(@"未收到目录 URL", error);
+    if (!inPlace) return @"提供方只返回副本，无法关联原文件夹";
+    BOOL scoped = [url startAccessingSecurityScopedResource];
+    @try {
+        NSError *failure = nil;
+        if (!LAListSharedFolder(url, &failure))
+            return LAFolderError(@"无法读取原目录", failure);
+        NSData *bookmark = [url bookmarkDataWithOptions:NSURLBookmarkCreationMinimalBookmark
+            includingResourceValuesForKeys:nil relativeToURL:nil error:&failure];
+        if (!bookmark.length) return LAFolderError(@"创建书签失败", failure);
+        NSDictionary *item = @{@"inPlace": @YES, @"scope": @(scoped),
+            @"bookmark": [bookmark base64EncodedStringWithOptions:0]};
+        NSData *data = [NSJSONSerialization dataWithJSONObject:@[item] options:0 error:&failure];
+        NSString *file = [NSString stringWithFormat:@"pending-folder-%@.json", NSUUID.UUID.UUIDString];
+        NSURL *target = [[LAStore sharedStore].baseURL URLByAppendingPathComponent:file];
+        if (![data writeToURL:target options:NSDataWritingAtomic error:&failure])
+            return LAFolderError(@"共享队列写入失败", failure);
+        return nil;
+    } @finally {
+        if (scoped) [url stopAccessingSecurityScopedResource];
     }
-    __weak typeof(self) weakSelf = self;
-    dispatch_group_notify(group, dispatch_get_main_queue(), ^{
-        if (queued > 0) {
-            label.text = [NSString stringWithFormat:
-                @"已添加外部文件夹（%ld 个）\n打开本地相册，在外部库查看",
-                (long)queued];
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
-                (int64_t)(1.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                [weakSelf.extensionContext
-                    completeRequestReturningItems:weakSelf.extensionContext.inputItems
-                                completionHandler:nil];
-            });
-        } else {
-            [label removeFromSuperview];
-            [weakSelf showFatalMessage:[NSString stringWithFormat:
-                @"添加外部文件夹失败\n\n%@", failReason ?: @"未知原因"]];
-        }
-    });
 }
 
+- (void)registerFolderProviders:(NSArray<NSItemProvider *> *)providers {
+    UILabel *label = [[UILabel alloc] initWithFrame:self.view.bounds];
+    label.textAlignment = NSTextAlignmentCenter;
+    label.numberOfLines = 0;
+    label.text = @"正在验证原文件夹…";
+    [self.view addSubview:label];
+    dispatch_group_t group = dispatch_group_create();
+    NSMutableArray *errors = [NSMutableArray array];
+    for (NSItemProvider *provider in providers) {
+        dispatch_group_enter(group);
+        NSString *type = UTTypeFolder.identifier;
+        for (NSString *identifier in provider.registeredTypeIdentifiers) {
+            if ([[UTType typeWithIdentifier:identifier] conformsToType:UTTypeFolder]) {
+                type = identifier;
+                break;
+            }
+        }
+        [provider loadInPlaceFileRepresentationForTypeIdentifier:type
+            completionHandler:^(NSURL *url, BOOL inPlace, NSError *error) {
+                // The provider URL is only guaranteed during this callback.
+                NSString *problem = [self queueFolder:url inPlace:inPlace error:error];
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    if (problem) [errors addObject:[NSString stringWithFormat:@"%@ · %@", type, problem]];
+                    dispatch_group_leave(group);
+                });
+            }];
+    }
+    dispatch_group_notify(group, dispatch_get_main_queue(), ^{
+        [label removeFromSuperview];
+        NSUInteger queued = providers.count - errors.count;
+        NSString *summary = [NSString stringWithFormat:
+            @"%lu 个原目录已生成书签，等待主 App 验证", (unsigned long)queued];
+        if (errors.count) {
+            [self showFatalMessage:[NSString stringWithFormat:@"%@\n%lu 个失败\n%@",
+                summary, (unsigned long)errors.count, errors.firstObject]];
+            return;
+        }
+        label.text = summary;
+        [self.view addSubview:label];
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 1500 * NSEC_PER_MSEC),
+            dispatch_get_main_queue(), ^{
+                [self.extensionContext completeRequestReturningItems:@[] completionHandler:nil];
+            });
+    });
+}
 @end

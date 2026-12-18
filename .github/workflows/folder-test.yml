@@ -1,0 +1,29 @@
+name: LocalAlbum folder access test
+on:
+  push:
+    branches: [feature/v3.05-share-folder]
+permissions:
+  contents: read
+concurrency:
+  group: folder-test-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  build:
+    runs-on: macos-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build unsigned IPA
+        run: bash build.sh
+      - name: Verify archive and extension
+        run: |
+          unzip -tq LocalAlbum-unsigned.ipa
+          unzip -p LocalAlbum-unsigned.ipa Payload/LocalAlbum.app/PlugIns/LocalAlbumShare.appex/Info.plist | plutil -p - | grep public.folder
+          shasum -a 256 LocalAlbum-unsigned.ipa > SHA256.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: LocalAlbum-3.05.1-117-${{ github.sha }}
+          path: |
+            LocalAlbum-unsigned.ipa
+            SHA256.txt
+          if-no-files-found: error
