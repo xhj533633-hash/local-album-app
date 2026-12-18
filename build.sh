@@ -103,7 +103,12 @@ done
 "$SWIFTC" -target arm64-apple-ios15.0 -sdk "$SDK" -O \
   -parse-as-library -c LAFolderPicker.swift \
   -o build-obj/LAFolderPicker.o
+# swiftc records the deployment target as the SDK version in
+# LC_BUILD_VERSION; force the real SDK version or Liquid Glass
+# falls back to opaque material (SDK < 26 marker).
 "$SWIFTC" -target arm64-apple-ios15.0 -sdk "$SDK" \
+  -Xlinker -platform_version -Xlinker ios \
+  -Xlinker 15.0 -Xlinker "$SDK_VER" \
   "${FRAMEWORKS[@]}" "${LDFLAGS[@]}" \
   "${MAIN_OBJECTS[@]}" build-obj/LAFolderPicker.o \
   -o "$APP/LocalAlbum"
