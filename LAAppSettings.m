@@ -124,6 +124,11 @@ NSString * const LAAppSettingsDidChangeNotification = @"LAAppSettingsDidChange";
 }
 - (BOOL)squareView { return [self boolForKey:@"la_square_view" default:NO]; }
 - (void)setSquareView:(BOOL)v { [self setBool:v forKey:@"la_square_view"]; }
+// v3.08 横屏图占两列: whole feature hangs off this one switch;
+// deleting the switch row + this property + the span branches in
+// LANaturalGridLayout removes it cleanly.
+- (BOOL)landscapeSpan2 { return [self boolForKey:@"la_landscape_span2" default:YES]; }
+- (void)setLandscapeSpan2:(BOOL)v { [self setBool:v forKey:@"la_landscape_span2"]; }
 - (NSInteger)thumbInfo { return [self intForKey:@"la_thumb_info" default:0]; }
 - (void)setThumbInfo:(NSInteger)v { [self setInt:MAX(0, MIN(3, v)) forKey:@"la_thumb_info"]; }
 - (NSString *)sortKey {

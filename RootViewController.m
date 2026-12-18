@@ -384,6 +384,7 @@ static os_log_t LASwitchLog(void){static os_log_t l;static dispatch_once_t o;dis
 @property (nonatomic, assign) NSInteger columns;
 @property (nonatomic, assign) NSInteger style;
 @property (nonatomic, assign) BOOL square;
+@property (nonatomic, assign) BOOL landscapeSpan2; // v3.08 横屏图占两列
 @property (nonatomic, assign) CGFloat spacing;
 @property (nonatomic, assign) CGFloat inset;
 @property (nonatomic, assign) CGFloat columnWidthOverride; // pinch preview, 0=auto
@@ -432,6 +433,21 @@ static os_log_t LASwitchLog(void){static os_log_t l;static dispatch_once_t o;dis
     if (item < 0 || item >= self.framesCount) return CGRectZero;
     return ((const CGRect *)self.framesData.bytes)[item];
 }
+// v3.08 横屏图占两列 (switch: LAAppSettings.landscapeSpan2).
+// All span logic lives in this helper + the two branches marked
+// v3.08 in computeFramesForColumns: -- delete those and the
+// feature is gone. Applies to 网格 (0) and 瀑布流 (3) only;
+// 马赛克 already spans, 自然 keeps its fixed box, square view
+// never spans. Aspect is h/w, so w/h > 4:3 means aspect < 0.75.
+// Kind-agnostic: photo / video / Live all feed the same aspect
+// array, so landscape media of every kind spans alike.
+- (BOOL)span2ActiveForColumns:(NSInteger)cols {
+    return self.landscapeSpan2 && !self.square && cols >= 4 &&
+           (self.style == 0 || self.style == 3);
+}
+- (NSInteger)spanForItem:(NSInteger)i active:(BOOL)active {
+    return (active && [self aspectAt:i] < 0.75) ? 2 : 1;
+}
 - (CGFloat)computeFramesForColumns:(NSInteger)cols colW:(CGFloat)colW
                               base:(NSInteger)base
                               into:(CGRect *)frames count:(NSInteger)count {
@@ -440,7 +456,25 @@ static os_log_t LASwitchLog(void){static os_log_t l;static dispatch_once_t o;dis
     if (self.style == 3) { // 瀑布流
         CGFloat *colY = malloc(sizeof(CGFloat) * MAX(1, cols));
         for (NSInteger c = 0; c < cols; c++) colY[c] = y;
+        BOOL spanActive = [self span2ActiveForColumns:cols]; // v3.08
         for (NSInteger i = 0; i < count; i++) {
+            if ([self spanForItem:base + i active:spanActive] == 2) {
+                // v3.08: widest tile takes the adjacent column
+                // pair whose taller side is lowest; the shorter
+                // side's gap is filled by later 1-column tiles
+                // via the shortest-column rule below.
+                NSInteger col = 0;
+                for (NSInteger c = 1; c + 1 < cols; c++)
+                    if (MAX(colY[c], colY[c + 1]) <
+                        MAX(colY[col], colY[col + 1])) col = c;
+                CGFloat w = colW * 2 + self.spacing;
+                CGFloat h = w * [self aspectAt:base + i];
+                CGFloat top = MAX(colY[col], colY[col + 1]);
+                frames[i] = CGRectMake(
+                    self.inset + col * (colW + self.spacing), top, w, h);
+                colY[col] = colY[col + 1] = top + h + self.spacing;
+                continue;
+            }
             NSInteger col = 0;
             for (NSInteger c = 1; c < cols; c++)
                 if (colY[c] < colY[col]) col = c;
@@ -498,6 +532,54 @@ static os_log_t LASwitchLog(void){static os_log_t l;static dispatch_once_t o;dis
         }
         free(grid);
         y = 4 + rows * (unit + self.spacing);
+    } else if (self.style == 0 &&
+               [self span2ActiveForColumns:cols]) { // v3.08 网格跨列
+        // Row-wise packing: a span-2 tile that would land on the
+        // last column wraps to the next row, leaving a 1-column
+        // hole; the next 1-column tile backfills the earliest
+        // hole （补位填洞）, so no gap survives unless the library
+        // ends on span-2 tiles. Row heights are finalised after
+        // assignment (a backfilled tile can grow its row), then
+        // y is accumulated in a second pass. Pure C arrays, same
+        // pinch-frame budget as the plain grid.
+        NSInteger *itemRow = malloc(sizeof(NSInteger) * count);
+        NSInteger *itemCol = malloc(sizeof(NSInteger) * count);
+        CGFloat *rowH = calloc(MAX(1, count), sizeof(CGFloat));
+        NSInteger *holeRow = malloc(sizeof(NSInteger) * count);
+        NSInteger *holeCol = malloc(sizeof(NSInteger) * count);
+        NSInteger holeHead = 0, holeTail = 0;
+        NSInteger row = 0, col = 0, rows = 0;
+        for (NSInteger i = 0; i < count; i++) {
+            NSInteger span = [self spanForItem:base + i active:YES];
+            NSInteger r, c;
+            if (span == 1 && holeHead < holeTail) {
+                r = holeRow[holeHead]; c = holeCol[holeHead++];
+            } else if (col + span <= cols) {
+                r = row; c = col; col += span;
+                if (col == cols) { row++; col = 0; }
+            } else { // span 2 at last column: wrap, leave hole
+                holeRow[holeTail] = row; holeCol[holeTail++] = col;
+                row++; r = row; c = 0; col = span;
+            }
+            CGFloat w = span * colW + (span - 1) * self.spacing;
+            CGFloat h = w * [self aspectAt:base + i];
+            itemRow[i] = r; itemCol[i] = c;
+            frames[i] = CGRectMake(self.inset + c * (colW + self.spacing),
+                                   0, w, h); // y filled below
+            if (h > rowH[r]) rowH[r] = h;
+            if (r + 1 > rows) rows = r + 1;
+        }
+        CGFloat *rowY = malloc(sizeof(CGFloat) * MAX(1, rows));
+        CGFloat acc = y;
+        for (NSInteger r = 0; r < rows; r++) {
+            rowY[r] = acc;
+            acc += rowH[r] + MAX(self.spacing, 14);
+        }
+        for (NSInteger i = 0; i < count; i++)
+            frames[i].origin.y = rowY[itemRow[i]];
+        free(itemRow); free(itemCol); free(rowH);
+        free(holeRow); free(holeCol); free(rowY);
+        y = acc;
     } else { // 网格 (0) / 自然 (2)
         CGFloat rowY = y;
         for (NSInteger rowStart = 0; rowStart < count; rowStart += cols) {
@@ -523,9 +605,10 @@ static os_log_t LASwitchLog(void){static os_log_t l;static dispatch_once_t o;dis
 - (void)prepareLayout {
     [super prepareLayout];
     NSString *sig = [NSString stringWithFormat:
-        @"%.2f|%ld|%ld|%d|%.1f|%.1f|%.2f|%ld|%p",
+        @"%.2f|%ld|%ld|%d|%d|%.1f|%.1f|%.2f|%ld|%p",
         self.collectionView.bounds.size.width, (long)self.columns,
-        (long)self.style, self.square, self.spacing, self.inset,
+        (long)self.style, self.square, self.landscapeSpan2,
+        self.spacing, self.inset,
         self.columnWidthOverride,
         (long)[self.collectionView numberOfItemsInSection:0],
         (void *)self.aspects];
@@ -1302,6 +1385,28 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     [self refreshMoreMenu];
     if (self.applyingLocalChange) return;
     LAAppSettings *settings = [LAAppSettings sharedSettings];
+    // v3.08: toggling 横屏图占两列 reflows every row height, so
+    // reloadGrid's keep-same-offsetY would land on different
+    // photos. Anchor on the first visible item instead: capture
+    // its index + intra-tile fraction before, restore after.
+    // Only runs when the span switch itself flipped.
+    BOOL spanFlipped =
+        self.gridLayout.landscapeSpan2 != settings.landscapeSpan2;
+    NSInteger anchorItem = -1;
+    CGFloat anchorFrac = 0;
+    if (spanFlipped && self.items.count > 0) {
+        for (NSIndexPath *ip in self.collection.indexPathsForVisibleItems)
+            if (anchorItem < 0 || ip.item < anchorItem)
+                anchorItem = ip.item;
+        if (anchorItem >= 0) {
+            CGRect f = [self.gridLayout frameForItem:anchorItem];
+            if (f.size.height > 0)
+                anchorFrac = MAX(0, MIN(1,
+                    (self.collection.contentOffset.y - f.origin.y) /
+                    f.size.height));
+            else anchorItem = -1;
+        }
+    }
     self.columns = settings.columns;
     self.sortKey = settings.sortKey;
     [settings applyAppearanceToWindow:self.view.window];
@@ -1309,6 +1414,17 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     [self applyGridSpacing];
     [self.collection.collectionViewLayout invalidateLayout];
     [self reloadAll];
+    if (anchorItem >= 0 && anchorItem < (NSInteger)self.items.count) {
+        [self.gridLayout prepareLayout];
+        CGRect f = [self.gridLayout frameForItem:anchorItem];
+        if (f.size.height > 0) {
+            CGFloat maxY = MAX(0, self.gridLayout.contentSize.height -
+                               self.collection.bounds.size.height);
+            CGFloat oy = MAX(0, MIN(maxY,
+                f.origin.y + anchorFrac * f.size.height));
+            self.collection.contentOffset = CGPointMake(0, oy);
+        }
+    }
 }
 
 - (void)applySidebarProgress {
@@ -1730,6 +1846,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     self.gridLayout.columns = self.columns;
     self.gridLayout.style = settings.layoutStyle;
     self.gridLayout.square = settings.squareView;
+    self.gridLayout.landscapeSpan2 = settings.landscapeSpan2; // v3.08
     self.gridLayout.spacing = settings.gridSpacingPoints;
     self.gridLayout.inset = settings.gridInsetPoints;
 }
