@@ -5554,9 +5554,37 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         return;
     }
     if (self.pickingExternalFolder) {
-        [[NSUserDefaults standardUserDefaults] setObject:
-            [NSString stringWithFormat:@"回调触发 %lu个",
-                (unsigned long)urls.count] forKey:@"la_ext_diag"];
+        // v3.01 diag codes: distinguish the four failure points.
+        NSURL *picked = urls.firstObject;
+        NSNumber *isDir = nil;
+        [picked getResourceValue:&isDir forKey:NSURLIsDirectoryKey
+                           error:nil];
+        NSString *diag;
+        if (!urls.count) diag = @"E1 picker返回0条";
+        else if (!isDir.boolValue)
+            diag = [NSString stringWithFormat:@"E2 非文件夹 %@",
+                    picked.lastPathComponent ?: @""];
+        else {
+            BOOL scoped = [picked startAccessingSecurityScopedResource];
+            NSError *bmErr = nil;
+            NSData *bm = [picked bookmarkDataWithOptions:
+                NSURLBookmarkCreationMinimalBookmark
+                includingResourceValuesForKeys:nil
+                relativeToURL:nil error:&bmErr];
+            if (!scoped && !bm)
+                diag = @"E3 startAccessing失败";
+            else if (!bm)
+                diag = [NSString stringWithFormat:@"E4 bookmark失败 %@",
+                        bmErr.localizedDescription ?: @""];
+            else
+                diag = [NSString stringWithFormat:
+                    @"OK 回调%lu条 %@ isDir=1",
+                    (unsigned long)urls.count,
+                    picked.lastPathComponent ?: @""];
+            if (scoped) [picked stopAccessingSecurityScopedResource];
+        }
+        [[NSUserDefaults standardUserDefaults] setObject:diag
+            forKey:@"la_ext_diag"];
         self.pickingExternalFolder = NO;
         [self dismissExternalPickerWindow];
         NSURL *folder = urls.firstObject;
