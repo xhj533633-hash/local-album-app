@@ -60,6 +60,9 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
 @property (nonatomic, strong, nullable) AVPlayerItem *preloadedItem;
 @property (nonatomic, assign) PHImageRequestID liveRequestID;
 @property (nonatomic, assign) PHImageRequestID videoRequestID;
+@property (nonatomic, assign) PHImageRequestID imageRequestID; // v2.82
+@property (nonatomic, assign) BOOL systemImageRetried; // v2.82
+@property (nonatomic, assign) BOOL systemVideoRetried; // v2.82
 @property (nonatomic, assign) CGRect chromeAvailRect;
 @property (nonatomic, assign) CGRect mediaRect;
 @property (nonatomic, assign) CGFloat mediaBottomY;
@@ -77,6 +80,7 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
 @property (nonatomic, assign) CGFloat tapAnchorScreenX;
 @property (nonatomic, weak, nullable) UIPanGestureRecognizer *dismissPanDependency;
 - (void)configureWithItem:(NSDictionary *)item;
+- (void)requestSystemVideoPreload; // v2.82
 - (void)setActive:(BOOL)active; // video: create/release AVPlayer (4.5.5)
 - (void)play;
 - (void)pause;
@@ -621,12 +625,25 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     self.liveView = nil;
     self.imageView.hidden = NO;
 }
-- (void)releasePlayer {
+// v2.82: cancelling the preload request here was the
+// "some videos cannot play" root cause: activateCurrentCell
+// setActive:NOs every neighbour, which cancelled their
+// in-flight requestPlayerItemForVideo; paging to that page
+// then hit setActive:YES with no preloaded item and a
+// phAssetID, and returned forever with no re-request.
+// Only configure/prepareForReuse cancel requests now.
+- (void)cancelMediaRequests {
+    PHImageManager *mgr = [PHImageManager defaultManager];
     if (self.videoRequestID != PHInvalidImageRequestID) {
-        [[PHImageManager defaultManager]
-            cancelImageRequest:self.videoRequestID];
+        [mgr cancelImageRequest:self.videoRequestID];
         self.videoRequestID = PHInvalidImageRequestID;
     }
+    if (self.imageRequestID != PHInvalidImageRequestID) {
+        [mgr cancelImageRequest:self.imageRequestID];
+        self.imageRequestID = PHInvalidImageRequestID;
+    }
+}
+- (void)releasePlayer {
     [self.player pause];
     [self.player replaceCurrentItemWithPlayerItem:nil];
     [self.playerLayer removeFromSuperlayer];
@@ -668,8 +685,12 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
             ? [AVPlayerItem playerItemWithAsset:self.preloadedItem.asset]
             : nil;
         if (!item && [self.item[@"phAssetID"] length]) {
-            // Preload request still in flight; its completion
-            // re-activates the cell when the item lands.
+            // Preload in flight; completion re-activates. v2.82:
+            // if it was cancelled/failed, re-request instead of
+            // returning forever (page could never play).
+            if (self.videoRequestID == PHInvalidImageRequestID ||
+                self.systemVideoRetried)
+                [self requestSystemVideoPreload];
             return;
         }
         if (!item || item.status == AVPlayerItemStatusFailed) {
@@ -705,7 +726,67 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     }
 }
 
+// v2.82: system-video preload with a real fallback. Before,
+// a nil player item (iCloud download hiccup) was dropped and
+// the page could never play; now fall back to requestAVAsset
+// once, then surface the play button so a tap retries.
+- (void)requestSystemVideoPreload {
+    NSDictionary *item = self.item;
+    if (![item[@"phAssetID"] length] || self.preloadedItem) return;
+    PHAsset *asset = [PHAsset fetchAssetsWithLocalIdentifiers:
+                      @[item[@"phAssetID"]] options:nil].firstObject;
+    if (!asset) { self.playButton.hidden = NO; return; }
+    NSUUID *token = self.loadToken;
+    __weak typeof(self) weakSelf = self;
+    PHVideoRequestOptions *vo = [[PHVideoRequestOptions alloc] init];
+    vo.networkAccessAllowed = YES;
+    self.videoRequestID = [[PHImageManager defaultManager]
+        requestPlayerItemForVideo:asset options:vo
+        resultHandler:^(AVPlayerItem *pi, NSDictionary *info) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (![weakSelf.loadToken isEqual:token]) return;
+                if (pi) {
+                    weakSelf.preloadedItem = pi;
+                    if (weakSelf.active && !weakSelf.player) {
+                        weakSelf.active = NO;
+                        [weakSelf setActive:YES];
+                    }
+                    return;
+                }
+                if (weakSelf.systemVideoRetried) {
+                    weakSelf.playButton.hidden = NO;
+                    [weakSelf setPlayIcon:@"play.circle.fill"];
+                    return;
+                }
+                weakSelf.systemVideoRetried = YES;
+                PHVideoRequestOptions *vo2 = [[PHVideoRequestOptions alloc] init];
+                vo2.networkAccessAllowed = YES;
+                weakSelf.videoRequestID = [[PHImageManager defaultManager]
+                    requestAVAssetForVideo:asset options:vo2
+                    resultHandler:^(AVAsset *av, AVAudioMix *mix,
+                                    NSDictionary *info2) {
+                        dispatch_async(dispatch_get_main_queue(), ^{
+                            if (![weakSelf.loadToken isEqual:token]) return;
+                            if (!av) {
+                                weakSelf.playButton.hidden = NO;
+                                [weakSelf setPlayIcon:@"play.circle.fill"];
+                                return;
+                            }
+                            weakSelf.preloadedItem =
+                                [AVPlayerItem playerItemWithAsset:av];
+                            if (weakSelf.active && !weakSelf.player) {
+                                weakSelf.active = NO;
+                                [weakSelf setActive:YES];
+                            }
+                        });
+                    }];
+            });
+        }];
+}
 - (void)configureWithItem:(NSDictionary *)item {
+    [self cancelMediaRequests]; // v2.82: stale requests starve current page
+    self.systemImageRetried = NO;
+    self.systemVideoRetried = NO;
     [self releasePlayer];
     [self stopGIF];
     self.gifFrames = nil;
@@ -846,25 +927,7 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
         NSURL *videoURL = [store fileURLForItem:item];
         __weak typeof(self) weakCell2 = self;
         if ([item[@"phAssetID"] length]) {
-            PHAsset *asset = [PHAsset fetchAssetsWithLocalIdentifiers:
-                              @[item[@"phAssetID"]] options:nil].firstObject;
-            if (asset) {
-                PHVideoRequestOptions *vo = [[PHVideoRequestOptions alloc] init];
-                vo.networkAccessAllowed = YES;
-                self.videoRequestID = [[PHImageManager defaultManager]
-                    requestPlayerItemForVideo:asset options:vo
-                    resultHandler:^(AVPlayerItem *pi, NSDictionary *info) {
-                        dispatch_async(dispatch_get_main_queue(), ^{
-                            if (!pi) return;
-                            if (![weakCell2.loadToken isEqual:preloadToken]) return;
-                            weakCell2.preloadedItem = pi;
-                            if (weakCell2.active && !weakCell2.player) {
-                                weakCell2.active = NO;
-                                [weakCell2 setActive:YES];
-                            }
-                        });
-                    }];
-            }
+            [self requestSystemVideoPreload]; // v2.82 fallback inside
         } else dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
             AVURLAsset *asset = [AVURLAsset URLAssetWithURL:videoURL options:nil];
             AVPlayerItem *preloaded =
@@ -1027,7 +1090,8 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     }
     if (isVideo) {
         [self setPlayIcon:@"play.circle.fill"];
-    } else if ([item[@"phAssetID"] length]) { // Live too: sharp still poster/fallback under liveView (v2.60)
+    }
+    if ([item[@"phAssetID"] length] && ![self isGIF]) { // v2.82: video poster too (was 512px thumb = blurry until play); Live sharp still (v2.60)
         NSUUID *token = self.loadToken;
         PHAsset *asset = [PHAsset fetchAssetsWithLocalIdentifiers:
                           @[item[@"phAssetID"]] options:nil].firstObject;
@@ -1035,14 +1099,18 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
         if (asset) {
             PHImageRequestOptions *o = [[PHImageRequestOptions alloc] init];
             o.networkAccessAllowed = YES;
-            o.deliveryMode = PHImageRequestOptionsDeliveryModeHighQualityFormat;
+            // v2.82: opportunistic = degraded first, final
+            // replaces it; HighQuality-only could leave the
+            // 512px thumbnail up (blurry) if the final request
+            // stalled on iCloud. Error retries once below.
+            o.deliveryMode = PHImageRequestOptionsDeliveryModeOpportunistic;
             // v2.47 blur fix: PHImageManager targetSize is in
             // PIXELS. screen*2 = 880x1912px on a 1320x2868px
             // panel is 0.67x native -- visibly soft vs Photos.
             // Request native-resolution pixels.
             CGSize screen = [UIScreen mainScreen].bounds.size;
             CGFloat native = [UIScreen mainScreen].nativeScale;
-            [[PHImageManager defaultManager]
+            self.imageRequestID = [[PHImageManager defaultManager]
                 requestImageForAsset:asset
                           targetSize:CGSizeMake(screen.width * native,
                                                 screen.height * native)
@@ -1050,35 +1118,74 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
                              options:o
                        resultHandler:^(UIImage *img, NSDictionary *info) {
                     dispatch_async(dispatch_get_main_queue(), ^{
-                        if (!img) return;
                         if (![weakSelf.loadToken isEqual:token]) return;
-                        weakSelf.imageView.image = img;
+                        if (img) { weakSelf.imageView.image = img; return; }
+                        // v2.82: failed final image -> one retry
+                        // at high quality instead of staying blurry.
+                        if (info[PHImageErrorKey] &&
+                            !weakSelf.systemImageRetried) {
+                            weakSelf.systemImageRetried = YES;
+                            PHImageRequestOptions *o2 =
+                                [[PHImageRequestOptions alloc] init];
+                            o2.networkAccessAllowed = YES;
+                            o2.deliveryMode =
+                                PHImageRequestOptionsDeliveryModeHighQualityFormat;
+                            weakSelf.imageRequestID =
+                                [[PHImageManager defaultManager]
+                                    requestImageForAsset:asset
+                                              targetSize:CGSizeMake(
+                                                  screen.width * native,
+                                                  screen.height * native)
+                                             contentMode:PHImageContentModeAspectFit
+                                                 options:o2
+                                           resultHandler:^(UIImage *img2,
+                                                           NSDictionary *info2) {
+                                dispatch_async(dispatch_get_main_queue(), ^{
+                                    if (img2 &&
+                                        [weakSelf.loadToken isEqual:token])
+                                        weakSelf.imageView.image = img2;
+                                });
+                            }];
+                        }
                     });
                 }];
         }
     } else if ([self isGIF]) {
         // frames decode above; thumbnail shows meanwhile
-    } else {
+    } else if (!isVideo) {
         NSUUID *token = self.loadToken;
-        NSString *path = [store fileURLForItem:item].path;
+        NSURL *url = [store fileURLForItem:item];
         CGSize screen = [UIScreen mainScreen].bounds.size;
-        CGSize target = CGSizeMake(MIN(screen.width * 2, 2048),
-                                   MIN(screen.height * 2, 2048));
+        CGFloat native = [UIScreen mainScreen].nativeScale;
+        // v2.82: decode at native panel pixels via ImageIO.
+        // prepareThumbnailOfSize(screen*2 points) landed below
+        // the 1320x2868 panel on this device = soft vs Photos.
+        CGFloat maxPixel = MAX(screen.width, screen.height) * native;
         __weak typeof(self) weakSelf = self;
-        // v2.18: never read/decode the original on the main thread
-        // during configure -- three neighbour cells doing that
-        // synchronously was the tap-to-open delay. Thumbnail shows
-        // on frame one, full image swaps in when decoded.
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-            UIImage *full = [UIImage imageWithContentsOfFile:path];
-            [full prepareThumbnailOfSize:target
-                       completionHandler:^(UIImage *decoded) {
-                dispatch_async(dispatch_get_main_queue(), ^{
-                    if (!decoded) return;
-                    if (![weakSelf.loadToken isEqual:token]) return;
-                    weakSelf.imageView.image = decoded;
-                });
-            }];
+            CGImageSourceRef src = CGImageSourceCreateWithURL(
+                (__bridge CFURLRef)url, NULL);
+            UIImage *decoded = nil;
+            if (src) {
+                NSDictionary *opts = @{
+                    (id)kCGImageSourceCreateThumbnailFromImageAlways: @YES,
+                    (id)kCGImageSourceCreateThumbnailWithTransform: @YES,
+                    (id)kCGImageSourceThumbnailMaxPixelSize: @(maxPixel),
+                    (id)kCGImageSourceShouldCacheImmediately: @YES,
+                };
+                CGImageRef cg = CGImageSourceCreateThumbnailAtIndex(
+                    src, 0, (__bridge CFDictionaryRef)opts);
+                if (cg) {
+                    decoded = [UIImage imageWithCGImage:cg];
+                    CGImageRelease(cg);
+                }
+                CFRelease(src);
+            }
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (!decoded) return;
+                if (![weakSelf.loadToken isEqual:token]) return;
+                weakSelf.imageView.image = decoded;
+            });
         });
     }
     [self setNeedsLayout];
@@ -1093,6 +1200,11 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
 }
 - (void)togglePlayback {
     if (!self.player) {
+        // v2.82: tap after a failed load retries the request.
+        if ([self.item[@"phAssetID"] length] && !self.preloadedItem) {
+            self.systemVideoRetried = NO;
+            self.videoRequestID = PHInvalidImageRequestID;
+        }
         // Activation already autoplays when the setting is on;
         // toggling again here would instantly pause it.
         [self setActive:YES];
@@ -1129,6 +1241,7 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
 }
 - (void)prepareForReuse {
     [super prepareForReuse];
+    [self cancelMediaRequests]; // v2.82
     self.loadToken = nil; // cancels the pending async decode
     [self stopGIF];
     self.gifFrames = nil;
