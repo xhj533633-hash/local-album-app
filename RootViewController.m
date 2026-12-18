@@ -1140,6 +1140,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 @property (nonatomic, strong) UIView *externalEmptyView;
 @property (nonatomic, assign) BOOL pickingExternalFolder;
 @property (nonatomic, strong, nullable) UIWindow *externalPickerWindow;
+@property (nonatomic, strong, nullable) UIDocumentPickerViewController *externalFolderPicker;
 @property (nonatomic, assign) BOOL pickingExternalFiles;
 @property (nonatomic, strong) UITableView *sidebarTable;
 @property (nonatomic, strong) NSArray<UITableView *> *sidebarTables;
@@ -4237,6 +4238,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 }
 - (void)dismissExternalPickerWindow {
     if (!self.externalPickerWindow) return;
+    self.externalFolderPicker = nil;
     self.externalPickerWindow.hidden = YES;
     self.externalPickerWindow.rootViewController = nil;
     self.externalPickerWindow = nil;
@@ -4268,6 +4270,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         UIWindow *win = [[UIWindow alloc] initWithWindowScene:scene];
         win.rootViewController = blank;
         win.windowLevel = UIWindowLevelNormal + 1;
+        weakSelf.externalFolderPicker = picker;
         weakSelf.externalPickerWindow = win;
         [win makeKeyAndVisible];
         [[NSUserDefaults standardUserDefaults]
