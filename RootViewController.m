@@ -6,6 +6,7 @@
 #import "LASettings.h"
 #import "LAAppSettings.h"
 #import "LALibraries.h"
+#import "LAFolderPicker.h"
 #import <PhotosUI/PhotosUI.h>
 #import <Photos/Photos.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
@@ -1141,7 +1142,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 @property (nonatomic, strong) UIView *externalEmptyView;
 @property (nonatomic, assign) BOOL pickingExternalFolder;
 @property (nonatomic, strong, nullable) UIWindow *externalPickerWindow;
-@property (nonatomic, strong, nullable) UIDocumentPickerViewController *externalFolderPicker;
+@property (nonatomic, strong, nullable) UIViewController *externalFolderPicker;
 @property (nonatomic, assign) BOOL pickingExternalFiles;
 @property (nonatomic, copy, nullable) NSString *reauthorizingSourceID;
 @property (nonatomic, strong) UITableView *sidebarTable;
@@ -4247,12 +4248,17 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     [self.view.window makeKeyAndVisible];
 }
 - (void)addExternalFolder {
-    // v3.00: known case -- presenting the document picker from
-    // a complex view hierarchy, didPick never fires while
-    // wasCancelled does (device: blue Open bounces, diagnostic
-    // reads picker已取消, sources 0). Workaround: present from
-    // a blank root VC in a fresh UIWindow, tear the window
-    // down in the delegate callbacks.
+    // v3.03: SwiftUI .fileImporter([.folder]) route. The UIKit
+    // UIDocumentPickerViewController never delivered didPick on
+    // device across v2.95-v3.02 (blue Open bounces/spins, system
+    // routes to wasCancelled, sources stay 0; UTTypeDirectory
+    // has no Open button at all), while the benchmark app picks
+    // the same folder fine -- the remaining difference is the
+    // presentation route. Keep the fresh-window presentation +
+    // strong ref + diagnostics; route the SwiftUI completion
+    // into the existing didPick / wasCancelled handlers so
+    // addExternalSourceAtURL, reauthorize and diag codes are
+    // unchanged.
     [self closeSidebar];
     __weak typeof(self) weakSelf = self;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
@@ -4262,35 +4268,26 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         UIWindowScene *scene = weakSelf.view.window.windowScene;
         if (!scene) return;
         weakSelf.pickingExternalFolder = YES;
-        // v3.02: v3.01 device test -- allowsMultipleSelection=YES
-        // made Open spin then cancel, and files showed checkbox
-        // circles (benchmark has none). Back to single-select,
-        // keep fresh-window presentation + strong picker ref +
-        // diagnostics. Type trial: UTTypeDirectory
-        // (public.directory) instead of UTTypeFolder
-        // (public.folder); folder+directory together was the
-        // pre-v2.95 config and also failed, so single directory
-        // is the untested combination.
-        UIDocumentPickerViewController *picker =
-            [[UIDocumentPickerViewController alloc]
-                initForOpeningContentTypes:@[UTTypeDirectory] asCopy:NO];
-        picker.allowsMultipleSelection = NO;
-        picker.delegate = weakSelf;
-        picker.presentationController.delegate = weakSelf;
-        UIViewController *blank = [[UIViewController alloc] init];
-        blank.view.backgroundColor = [UIColor systemBackgroundColor];
+        UIViewController *host = [LAFolderPickerFactory
+            makeViewControllerWithCompletion:
+                ^(NSArray<NSURL *> * _Nullable urls) {
+            if (!weakSelf) return;
+            if (urls.count) {
+                [weakSelf documentPicker:(UIDocumentPickerViewController *)weakSelf.externalFolderPicker
+                    didPickDocumentsAtURLs:urls];
+            } else {
+                [weakSelf documentPickerWasCancelled:(UIDocumentPickerViewController *)weakSelf.externalFolderPicker];
+            }
+        }];
         UIWindow *win = [[UIWindow alloc] initWithWindowScene:scene];
-        win.rootViewController = blank;
+        win.rootViewController = host;
         win.windowLevel = UIWindowLevelNormal + 1;
-        weakSelf.externalFolderPicker = picker;
+        weakSelf.externalFolderPicker = host;
         weakSelf.externalPickerWindow = win;
         [win makeKeyAndVisible];
         [[NSUserDefaults standardUserDefaults]
-            setObject:[NSString stringWithFormat:
-                @"picking multi=%d types=directory asCopy=NO",
-                picker.allowsMultipleSelection]
+            setObject:@"picking swiftui fileImporter types=folder"
             forKey:@"la_ext_diag"];
-        [blank presentViewController:picker animated:YES completion:nil];
     });
 }
 - (void)documentPickerWasCancelled:(UIDocumentPickerViewController *)controller {

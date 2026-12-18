@@ -70,6 +70,7 @@ FRAMEWORKS=(
   -framework LocalAuthentication
   -framework ImageIO
   -framework CoreLocation
+  -framework SwiftUI
 )
 CFLAGS=(
   -target arm64-apple-ios15.0
@@ -84,9 +85,27 @@ LDFLAGS=(-lz)
 SHARED_SOURCES=(LAStore.m LAUI.m LAPicker.m LAAppSettings.m)
 
 echo "=== Building main app ==="
-"$CLANG" "${CFLAGS[@]}" "${FRAMEWORKS[@]}" "${LDFLAGS[@]}" \
-  main.m AppDelegate.m RootViewController.m LAViewer.m LASettings.m LALibraries.m \
-  "${SHARED_SOURCES[@]}" \
+# v3.03: LAFolderPicker.swift (SwiftUI .fileImporter folder
+# route) joins the main app only. Compile ObjC to objects,
+# compile the Swift file, then link with the swiftc driver so
+# the Swift runtime libraries and rpaths are wired correctly.
+SWIFTC="$(xcrun --find swiftc)"
+echo "swiftc: $SWIFTC"
+mkdir -p build-obj
+MAIN_SOURCES=(main.m AppDelegate.m RootViewController.m LAViewer.m
+              LASettings.m LALibraries.m "${SHARED_SOURCES[@]}")
+MAIN_OBJECTS=()
+for src in "${MAIN_SOURCES[@]}"; do
+  obj="build-obj/$(basename "${src%.m}").o"
+  "$CLANG" "${CFLAGS[@]}" -c "$src" -o "$obj"
+  MAIN_OBJECTS+=("$obj")
+done
+"$SWIFTC" -target arm64-apple-ios15.0 -sdk "$SDK" -O \
+  -parse-as-library -c LAFolderPicker.swift \
+  -o build-obj/LAFolderPicker.o
+"$SWIFTC" -target arm64-apple-ios15.0 -sdk "$SDK" \
+  "${FRAMEWORKS[@]}" "${LDFLAGS[@]}" \
+  "${MAIN_OBJECTS[@]}" build-obj/LAFolderPicker.o \
   -o "$APP/LocalAlbum"
 
 echo "=== Building share extension ==="
