@@ -77,6 +77,10 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
 @property (nonatomic, assign) BOOL livePhotoIsFinal;
 @property (nonatomic, assign) BOOL liveRetried; // v2.84
 @property (nonatomic, assign) BOOL videoRequestInFlight; // v2.84
+@property (nonatomic, assign) BOOL preloadedItemConsumed; // v2.86
+@property (nonatomic, assign) BOOL preloadedItemDegraded; // v2.86
+@property (nonatomic, assign) BOOL playerItemDegraded; // v2.86
+@property (nonatomic, assign) NSInteger streamWatchdogRetries; // v2.86
 @property (nonatomic, strong, nullable) AVPlayerItem *observedItem; // v2.84 KVO
 @property (nonatomic, assign) CGRect chromeAvailRect;
 @property (nonatomic, assign) CGRect mediaRect;
@@ -732,9 +736,35 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
         // a strong reference until the next attach). An item may
         // only belong to one player at a time; reusing it throws.
         // Always build a fresh item from the preloaded asset.
-        AVPlayerItem *item = self.preloadedItem
-            ? [AVPlayerItem playerItemWithAsset:self.preloadedItem.asset]
-            : nil;
+        // v2.86 ROOT CAUSE (recording: spinner 9s+, 0:00, never
+        // plays; benchmark <1s): requestPlayerItemForVideo with
+        // Automatic delivery hands back a STREAMING item wired
+        // to PhotoKit's iCloud download session. Rebuilding a
+        // fresh item from pi.asset (v2.53 reuse-crash workaround)
+        // throws that session away -- the asset points at a
+        // not-yet-downloaded file, so the new item stalls in
+        // status=Unknown / playbackLikelyToKeepUp=NO forever,
+        // spinner spinning, progress 0:00. It only played after
+        // Photos downloaded the whole file. Use the delivered
+        // item DIRECTLY, exactly once; on re-activation request
+        // a fresh delivered item instead of rebuilding (keeps
+        // the v2.53 one-item-one-player rule).
+        BOOL isSystemVideo = [self.item[@"phAssetID"] length] > 0;
+        AVPlayerItem *item = nil;
+        if (self.preloadedItem && isSystemVideo &&
+            !self.preloadedItemConsumed) {
+            item = self.preloadedItem;
+            self.preloadedItemConsumed = YES;
+            self.playerItemDegraded = self.preloadedItemDegraded;
+        } else if (self.preloadedItem && !isSystemVideo) {
+            item = [AVPlayerItem playerItemWithAsset:self.preloadedItem.asset];
+        } else if (self.preloadedItem && isSystemVideo) {
+            // Already consumed by a previous player: drop and
+            // re-request a fresh streaming item below.
+            self.preloadedItem = nil;
+            self.preloadedItemConsumed = NO;
+            self.preloadedItemDegraded = NO;
+        }
         if (!item && [self.item[@"phAssetID"] length]) {
             // Preload in flight; completion re-activates. v2.82:
             // if it was cancelled/failed, re-request instead of
@@ -791,6 +821,8 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
         // double-tap zoom scale the video with the poster.
         self.playerLayer.frame = self.imageView.bounds;
         [self.imageView.layer addSublayer:self.playerLayer];
+        if (isSystemVideo)
+            item.preferredForwardBufferDuration = 2.0; // v2.86 start early
         if ([LAAppSettings sharedSettings].autoPlayVideo) {
             self.playButton.hidden = YES;
             [self play];
@@ -798,11 +830,46 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
             self.playButton.hidden = NO;
             [self setPlayIcon:@"play.circle.fill"];
         }
+        if (isSystemVideo) [self armStreamWatchdogForItem:item];
     } else if (!active && self.player) {
         [self releasePlayer];
     }
 }
 
+// v2.86: never spin forever. If a system stream has not
+// advanced after 7s, drop it and re-request once (fresh
+// delivered item); second stall surfaces the play button.
+- (void)armStreamWatchdogForItem:(AVPlayerItem *)item {
+    NSUUID *token = self.loadToken;
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(7 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        if (![weakSelf.loadToken isEqual:token] || !weakSelf.active ||
+            weakSelf.player.currentItem != item) return;
+        double cur = CMTimeGetSeconds(item.currentTime);
+        if (weakSelf.player.rate > 0 || (isfinite(cur) && cur > 0.1)) {
+            [weakSelf.loadingSpinner stopAnimating];
+            return;
+        }
+        if (![LAAppSettings sharedSettings].autoPlayVideo &&
+            weakSelf.streamWatchdogRetries == 0) return; // user paused intent
+        [weakSelf releasePlayer];
+        weakSelf.preloadedItem = nil;
+        weakSelf.preloadedItemConsumed = NO;
+        weakSelf.preloadedItemDegraded = NO;
+        weakSelf.playerItemDegraded = NO;
+        if (weakSelf.streamWatchdogRetries < 1) {
+            weakSelf.streamWatchdogRetries++;
+            weakSelf.systemVideoRetried = NO;
+            weakSelf.videoRequestID = PHInvalidImageRequestID;
+            [weakSelf requestSystemVideoPreload];
+        } else {
+            [weakSelf.loadingSpinner stopAnimating];
+            weakSelf.playButton.hidden = NO;
+            [weakSelf setPlayIcon:@"play.circle.fill"];
+        }
+    });
+}
 - (void)observeValueForKeyPath:(NSString *)keyPath ofObject:(id)object
                         change:(NSDictionary *)change context:(void *)context {
     if ((![keyPath isEqualToString:@"status"] &&
@@ -826,9 +893,17 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     }
     if (it.status == AVPlayerItemStatusReadyToPlay) {
         dispatch_async(dispatch_get_main_queue(), ^{
-            if (self.player.currentItem == it &&
-                it.playbackLikelyToKeepUp)
+            if (self.player.currentItem != it) return;
+            // v2.86 refresh audit: ready callback must refresh
+            // UI and honour autoplay intent even if the first
+            // play() landed before the item was ready.
+            if (it.playbackLikelyToKeepUp)
                 [self.loadingSpinner stopAnimating];
+            if (self.active &&
+                [LAAppSettings sharedSettings].autoPlayVideo &&
+                self.player.rate == 0)
+                [self play];
+            [self setNeedsLayout];
         });
         return;
     }
@@ -879,15 +954,54 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
         resultHandler:^(AVPlayerItem *pi, NSDictionary *info) {
             dispatch_async(dispatch_get_main_queue(), ^{
                 if (![weakSelf.loadToken isEqual:token]) return;
-                weakSelf.videoRequestInFlight = NO;
+                BOOL degraded =
+                    [info[PHImageResultIsDegradedKey] boolValue];
+                // Automatic may call back degraded (streaming)
+                // then final; keep request marked in flight
+                // until final so nothing cancels/duplicates it.
+                weakSelf.videoRequestInFlight = degraded;
                 if (pi && pi.status != AVPlayerItemStatusFailed) {
+                    if (weakSelf.player && !degraded &&
+                        weakSelf.playerItemDegraded &&
+                        weakSelf.active) {
+                        // Final landed while degraded streams:
+                        // swap in place, keep time + intent.
+                        AVPlayer *pl = weakSelf.player;
+                        CMTime t = pl.currentTime;
+                        BOOL wasPlaying = pl.rate > 0 ||
+                            [LAAppSettings sharedSettings].autoPlayVideo;
+                        if (weakSelf.observedItem) {
+                            [weakSelf.observedItem removeObserver:weakSelf forKeyPath:@"status"];
+                            [weakSelf.observedItem removeObserver:weakSelf forKeyPath:@"playbackLikelyToKeepUp"];
+                        }
+                        pi.preferredForwardBufferDuration = 2.0;
+                        weakSelf.observedItem = pi;
+                        [pi addObserver:weakSelf forKeyPath:@"status"
+                                options:NSKeyValueObservingOptionNew context:NULL];
+                        [pi addObserver:weakSelf forKeyPath:@"playbackLikelyToKeepUp"
+                                options:NSKeyValueObservingOptionNew context:NULL];
+                        weakSelf.playerItemDegraded = NO;
+                        weakSelf.preloadedItem = pi;
+                        weakSelf.preloadedItemConsumed = YES;
+                        weakSelf.preloadedItemDegraded = NO;
+                        [pl replaceCurrentItemWithPlayerItem:pi];
+                        if (CMTIME_IS_VALID(t) && CMTimeGetSeconds(t) > 0.1)
+                            [pi seekToTime:t toleranceBefore:kCMTimeZero
+                                toleranceAfter:kCMTimeZero completionHandler:nil];
+                        if (wasPlaying) [weakSelf play];
+                        return;
+                    }
+                    if (weakSelf.player) return; // already streaming
                     weakSelf.preloadedItem = pi;
+                    weakSelf.preloadedItemConsumed = NO;
+                    weakSelf.preloadedItemDegraded = degraded;
                     if (weakSelf.active && !weakSelf.player) {
                         weakSelf.active = NO;
                         [weakSelf setActive:YES];
                     }
                     return;
                 }
+                weakSelf.videoRequestInFlight = NO;
                 if (weakSelf.systemVideoRetried) {
                     [weakSelf.loadingSpinner stopAnimating];
                     weakSelf.playButton.hidden = NO;
@@ -914,6 +1028,8 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
                             }
                             weakSelf.preloadedItem =
                                 [AVPlayerItem playerItemWithAsset:av];
+                            weakSelf.preloadedItemConsumed = NO;
+                            weakSelf.preloadedItemDegraded = NO;
                             if (weakSelf.active && !weakSelf.player) {
                                 weakSelf.active = NO;
                                 [weakSelf setActive:YES];
@@ -938,6 +1054,10 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     self.liveRetried = NO; // v2.84
     self.systemImageRetried = NO;
     self.systemVideoRetried = NO;
+    self.preloadedItemConsumed = NO; // v2.86
+    self.preloadedItemDegraded = NO;
+    self.playerItemDegraded = NO;
+    self.streamWatchdogRetries = 0;
     [self releasePlayer];
     [self stopGIF];
     self.gifFrames = nil;
