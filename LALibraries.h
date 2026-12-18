@@ -67,6 +67,9 @@ extern NSNotificationName const LALibrariesSystemDidChangeNotification;
 // (Files app share -> App Group queue). Returns count added.
 + (NSString *)sharedFolderReport;
 + (NSInteger)consumePendingExternalFolders;
+// v3.06: re-register Documents/ExternalFiles subfolders whose
+// source record was lost, so previously imported files show again.
++ (NSInteger)recoverImportedExternalFiles;
 + (nullable NSString *)addExternalSourceAtURL:(NSURL *)url;
 + (nullable NSString *)addExternalSourceAtURL:(NSURL *)url
                                         error:(NSError * _Nullable * _Nullable)error;

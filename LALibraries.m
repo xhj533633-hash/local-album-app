@@ -422,6 +422,65 @@ static NSMutableDictionary *LARefreshWaiters(void) {
     return added;
 }
 
++ (NSInteger)recoverImportedExternalFiles {
+    NSString *docs = NSSearchPathForDirectoriesInDomains(
+        NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
+    NSString *root = [docs stringByAppendingPathComponent:@"ExternalFiles"];
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSArray<NSString *> *entries = [fm contentsOfDirectoryAtPath:root error:nil];
+    if (!entries.count) return 0;
+    NSMutableArray *raw = [[self rawSources] mutableCopy];
+    NSMutableSet *knownIDs = [NSMutableSet set];
+    NSMutableSet *knownPaths = [NSMutableSet set];
+    for (NSDictionary *s in raw) {
+        if ([s[@"id"] isKindOfClass:NSString.class]) [knownIDs addObject:s[@"id"]];
+        if ([s[@"path"] isKindOfClass:NSString.class])
+            [knownPaths addObject:[s[@"path"] stringByStandardizingPath]];
+    }
+    NSInteger added = 0;
+    BOOL looseMedia = NO;
+    for (NSString *name in entries) {
+        if ([name hasPrefix:@"."]) continue;
+        NSString *path = [root stringByAppendingPathComponent:name];
+        BOOL isDir = NO;
+        if (![fm fileExistsAtPath:path isDirectory:&isDir]) continue;
+        if (!isDir) {
+            if ([self isMediaPath:path]) looseMedia = YES;
+            continue;
+        }
+        if ([knownIDs containsObject:name] ||
+            [knownPaths containsObject:[path stringByStandardizingPath]]) continue;
+        // Skip empty shells; only recover folders holding media.
+        NSArray *inner = [fm contentsOfDirectoryAtPath:path error:nil];
+        BOOL hasMedia = NO;
+        for (NSString *f in inner)
+            if ([self isMediaPath:f]) { hasMedia = YES; break; }
+        if (!hasMedia && !inner.count) continue;
+        BOOL uuidLike = name.length == 36 &&
+            [name characterAtIndex:8] == '-';
+        [raw addObject:@{@"id": name,
+                         @"name": uuidLike ? @"已导入文件" : name,
+                         @"path": path}];
+        [knownIDs addObject:name];
+        added++;
+    }
+    // Media copied loose into ExternalFiles root (no subfolder).
+    if (looseMedia &&
+        ![knownPaths containsObject:[root stringByStandardizingPath]]) {
+        [raw addObject:@{@"id": @"externalfiles-root",
+                         @"name": @"已导入文件",
+                         @"path": root}];
+        added++;
+    }
+    if (added) {
+        [self saveRawSources:raw];
+        [[NSUserDefaults standardUserDefaults]
+            setObject:[NSString stringWithFormat:@"已恢复 %ld 个导入文件夹",
+                       (long)added] forKey:@"la_ext_diag"];
+    }
+    return added;
+}
+
 + (NSString *)sharedFolderReport {
     if (![LAStore sharedStore].groupAvailable) return @"共享容器不可用，请检查主 App 和扩展的 App Group 签名。";
     NSMutableArray *lines = [NSMutableArray array];

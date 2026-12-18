@@ -1254,6 +1254,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
                                                object:nil];
     [LALibraries startSystemChangeMonitoring];
     [LALibraries consumePendingExternalFolders]; // v3.04 share queue
+    [LALibraries recoverImportedExternalFiles]; // v3.06 restore imports
     [self reloadAll];
     self.pendingScrollBottom = YES;
     // Prefetch system sections in background so the first
