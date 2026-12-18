@@ -995,7 +995,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         self.iconView.clipsToBounds = YES;
         [self.contentView addSubview:self.iconView];
         self.nameLabel = [[UILabel alloc] init];
-        self.nameLabel.font = [UIFont systemFontOfSize:14.5];
+        self.nameLabel.font = [UIFont systemFontOfSize:15]; // v2.89 benchmark-measured
         self.nameLabel.adjustsFontForContentSizeCategory = YES;
         self.nameLabel.textColor = [UIColor labelColor];
         self.nameLabel.lineBreakMode = NSLineBreakByTruncatingTail;
@@ -1006,7 +1006,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         // Tabular digits in a fixed-width right-aligned frame:
         // count changes update in place, never reflow the row.
         self.countLabel.font =
-            [UIFont monospacedDigitSystemFontOfSize:13
+            [UIFont monospacedDigitSystemFontOfSize:12
                                              weight:UIFontWeightRegular];
         self.countLabel.adjustsFontForContentSizeCategory = YES;
         self.countLabel.textColor = [UIColor secondaryLabelColor];
@@ -3706,10 +3706,12 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         t.tag = 700 + i;
         t.dataSource = self;
         t.delegate = self;
-        t.rowHeight = 44;
-        t.estimatedRowHeight = 44;
-        t.estimatedSectionHeaderHeight = 44;
-        t.sectionHeaderHeight = 44;
+        t.rowHeight = 42; // v2.89 benchmark row pitch
+        t.estimatedRowHeight = 42;
+        t.estimatedSectionHeaderHeight = 50;
+        t.sectionHeaderHeight = 50; // v2.89 benchmark group pitch
+        t.estimatedSectionFooterHeight = 0;
+        t.sectionFooterHeight = 0;
         t.backgroundColor = [UIColor clearColor];
         t.backgroundView = nil;
         t.separatorStyle = UITableViewCellSeparatorStyleNone;
@@ -4477,15 +4479,18 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     return [sec[@"rows"] count];
 }
 - (CGFloat)tableView:(UITableView *)tableView heightForHeaderInSection:(NSInteger)section {
-    return 44;
+    return 50; // v2.89
+}
+- (CGFloat)tableView:(UITableView *)tableView heightForFooterInSection:(NSInteger)section {
+    return 0; // v2.89 no extra group gap
 }
 - (UIView *)tableView:(UITableView *)tableView viewForHeaderInSection:(NSInteger)section {
     NSDictionary *sec = [self sectionsForTable:tableView][section];
     UIView *header = [[UIView alloc] init];
     header.backgroundColor = [UIColor clearColor];
-    UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(16, 6, 160, 32)];
+    UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(16, 9, 160, 32)];
     title.text = sec[@"title"];
-    title.font = [UIFont systemFontOfSize:13.5 weight:UIFontWeightSemibold];
+    title.font = [UIFont systemFontOfSize:15 weight:UIFontWeightSemibold]; // v2.89
     title.adjustsFontForContentSizeCategory = YES;
     title.textColor = [UIColor secondaryLabelColor];
     [header addSubview:title];
@@ -4497,7 +4502,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     // so …/lock/chevron stay on top and independent.
     BOOL isPrivate = [sec[@"key"] isEqualToString:@"private"];
     UIButton *rowTap = [[UIButton alloc] initWithFrame:
-        CGRectMake(0, 0, w - (isPrivate ? 132 : 95), 44)];
+        CGRectMake(0, 0, w - (isPrivate ? 132 : 95), 50)];
     rowTap.tag = section;
     rowTap.accessibilityLabel = collapsed ? @"展开分区" : @"折叠分区";
     [rowTap addTarget:self action:@selector(sectionCollapseTapped:)
@@ -4509,7 +4514,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     chev.transform = collapsed ? CGAffineTransformIdentity
         : CGAffineTransformMakeRotation(M_PI_2);
     chev.tag = 1000 + section;
-    chev.frame = CGRectMake(w - 48, 2, 44, 44);
+    chev.frame = CGRectMake(w - 48, 3, 44, 44);
     [chev addTarget:self action:@selector(sectionCollapseTapped:)
    forControlEvents:UIControlEventTouchUpInside];
     [header addSubview:chev];
@@ -4520,7 +4525,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     // system/external modes (three-library switch cost).
     if (self.libraryMode == 0) {
         UIVisualEffectView *dotFill = LAGlassView(11, YES);
-        dotFill.frame = CGRectMake(w - 84, 11, 22, 22);
+        dotFill.frame = CGRectMake(w - 84, 14, 22, 22);
         dotFill.userInteractionEnabled = NO;
         [header addSubview:dotFill];
     }
@@ -4533,7 +4538,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     // Frame == the 22pt glass circle (hit area via hitSlop):
     // a 44pt transparent frame made the system menu morph from
     // an oversized square and left a square ring (v2.2).
-    dots.frame = CGRectMake(w - 84, 11, 22, 22);
+    dots.frame = CGRectMake(w - 84, 14, 22, 22);
     ((LAFeedbackButton *)dots).hitSlop = 11;
     dots.tag = 2000 + section;
     [header addSubview:dots];
@@ -4544,7 +4549,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         UIButton *lock = LAIconButtonSized(locked ? @"lock.fill" : @"lock.open.fill",
                                       [UIColor systemRedColor], 15);
         LAIconButtonSetLabel(lock, locked ? @"解锁私密相册" : @"锁定私密相册");
-        lock.frame = CGRectMake(w - 140, 2, 44, 44);
+        lock.frame = CGRectMake(w - 140, 3, 44, 44);
         [lock addTarget:self action:@selector(lockButtonTapped)
        forControlEvents:UIControlEventTouchUpInside];
         [header addSubview:lock];

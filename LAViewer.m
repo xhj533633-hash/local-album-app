@@ -48,11 +48,6 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
 @property (nonatomic, strong) AVPlayerLayer *playerLayer;
 @property (nonatomic, strong) UIButton *playButton;
 @property (nonatomic, strong) UIActivityIndicatorView *loadingSpinner; // v2.85 streaming
-@property (nonatomic, strong) UILabel *diagLabel; // v2.89 diagnostic
-@property (nonatomic, strong, nullable) NSTimer *diagTimer; // v2.89
-@property (nonatomic, copy) NSString *diagState; // v2.89
-@property (nonatomic, assign) double diagProgress; // v2.89 -1 unknown
-@property (nonatomic, copy) NSString *diagDelivery; // v2.89
 @property (nonatomic, copy) void (^onTap)(void);
 @property (nonatomic, copy, nullable) void (^onFillModeChanged)(NSInteger fillMode); // v2.79 video fullscreen chrome
 @property (nonatomic, strong, nullable) NSDictionary *item;
@@ -177,23 +172,6 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
         self.loadingSpinner.color = [UIColor labelColor];
         self.loadingSpinner.hidesWhenStopped = YES;
         [self.contentView addSubview:self.loadingSpinner];
-        // v2.89 diagnostic build: corner readout so a stuck
-        // stream can be screenshotted (request state/progress,
-        // item status/error, keepUp, rate, delivery, retries).
-        self.diagLabel = [[UILabel alloc] init];
-        self.diagLabel.numberOfLines = 0;
-        self.diagLabel.font = [UIFont monospacedSystemFontOfSize:10
-            weight:UIFontWeightRegular];
-        self.diagLabel.textColor = [UIColor whiteColor];
-        self.diagLabel.backgroundColor =
-            [UIColor colorWithWhite:0 alpha:0.55];
-        self.diagLabel.layer.cornerRadius = 6;
-        self.diagLabel.clipsToBounds = YES;
-        self.diagLabel.hidden = YES;
-        self.diagState = @"idle";
-        self.diagProgress = -1;
-        self.diagDelivery = @"-";
-        [self.contentView addSubview:self.diagLabel];
 
         // Taps live on contentView (full cell), not the scroll
         // view: when long media shrinks to avoid the chrome, or
@@ -252,8 +230,6 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
                                        (self.bounds.size.height - 72) / 2, 72, 72);
     self.loadingSpinner.center = CGPointMake(CGRectGetMidX(self.bounds),
                                              CGRectGetMidY(self.bounds));
-    self.diagLabel.frame = CGRectMake(8, self.safeAreaInsets.top + 8,
-                                      230, 92); // v2.89
     // First real layout may arrive after configure (cell created
     // at a placeholder size, viewer not yet in the window): the
     // chrome-avoid shrink must land in this same layout pass,
@@ -686,27 +662,6 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
         target:self selector:@selector(stepGIF) userInfo:nil repeats:NO];
 }
 
-// v2.89 diagnostic readout refresh (0.5s timer while video).
-- (void)refreshDiag {
-    if (![self isVideo]) { self.diagLabel.hidden = YES; return; }
-    self.diagLabel.hidden = NO;
-    AVPlayerItem *it = self.player.currentItem ?: self.preloadedItem;
-    NSString *st = !it ? @"no-item" :
-        it.status == AVPlayerItemStatusReadyToPlay ? @"ready" :
-        it.status == AVPlayerItemStatusFailed ? @"FAILED" : @"unknown";
-    NSError *err = it.error;
-    self.diagLabel.text = [NSString stringWithFormat:
-        @" v2.89 diag\n req:%@ prog:%@\n item:%@ keepUp:%d rate:%.2f\n mode:%@ retry:wd%ld/av%d med:%d\n err:%@",
-        self.diagState,
-        self.diagProgress < 0 ? @"-"
-            : [NSString stringWithFormat:@"%.0f%%", self.diagProgress * 100],
-        st, it ? (int)it.playbackLikelyToKeepUp : -1,
-        self.player ? self.player.rate : -1,
-        self.diagDelivery, (long)self.streamWatchdogRetries,
-        (int)self.systemVideoRetried, (int)self.useMediumStream,
-        err ? [NSString stringWithFormat:@"%@ %ld",
-               err.domain, (long)err.code] : @"-"];
-}
 - (void)teardownLiveView {
     if (self.liveRequestID != PHInvalidImageRequestID) {
         [[PHImageManager defaultManager]
@@ -979,8 +934,6 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     if (![item[@"phAssetID"] length] || self.preloadedItem ||
         self.videoRequestInFlight) return; // v2.84 no duplicates
     self.videoRequestInFlight = YES;
-    self.diagState = @"requesting"; // v2.89
-    self.diagDelivery = self.useMediumStream ? @"medium" : @"automatic";
     PHAsset *asset = [PHAsset fetchAssetsWithLocalIdentifiers:
                       @[item[@"phAssetID"]] options:nil].firstObject;
     if (!asset) {
@@ -1012,12 +965,8 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
         : PHVideoRequestOptionsDeliveryModeAutomatic;
     vo.progressHandler = ^(double progress, NSError *error,
                            BOOL *stop, NSDictionary *info) {
+        (void)progress; (void)error; (void)stop; (void)info;
         dispatch_async(dispatch_get_main_queue(), ^{
-            weakSelf.diagProgress = progress; // v2.89
-            weakSelf.diagState = error
-                ? [NSString stringWithFormat:@"prog-err %@ %ld",
-                   error.domain, (long)error.code]
-                : @"downloading";
             if ([weakSelf.loadToken isEqual:token] && weakSelf.active &&
                 !weakSelf.player)
                 [weakSelf.loadingSpinner startAnimating];
@@ -1030,10 +979,6 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
                 if (![weakSelf.loadToken isEqual:token]) return;
                 BOOL degraded =
                     [info[PHImageResultIsDegradedKey] boolValue];
-                weakSelf.diagState = pi // v2.89
-                    ? (degraded ? @"delivered-degraded" : @"delivered-final")
-                    : [NSString stringWithFormat:@"delivered-nil err:%@",
-                       info[PHImageErrorKey] ?: @"-"];
                 // Automatic may call back degraded (streaming)
                 // then final; keep request marked in flight
                 // until final so nothing cancels/duplicates it.
@@ -1088,18 +1033,12 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
                     return;
                 }
                 weakSelf.systemVideoRetried = YES;
-                weakSelf.diagState = @"fallback-AVAsset"; // v2.89
-                weakSelf.diagDelivery = @"medium-AVAsset";
                 PHVideoRequestOptions *vo2 = [[PHVideoRequestOptions alloc] init];
                 vo2.networkAccessAllowed = YES;
                 vo2.deliveryMode = PHVideoRequestOptionsDeliveryModeMediumQualityFormat; // v2.87 stream
                 vo2.progressHandler = ^(double progress, NSError *error,
                                         BOOL *stop, NSDictionary *info) {
-                    dispatch_async(dispatch_get_main_queue(), ^{
-                        weakSelf.diagProgress = progress; // v2.89
-                        weakSelf.diagState = error ? @"avasset-prog-err"
-                                                   : @"avasset-downloading";
-                    });
+                    (void)progress; (void)error; (void)stop; (void)info;
                 };
                 weakSelf.videoRequestInFlight = YES;
                 weakSelf.videoRequestID = [[PHImageManager defaultManager]
@@ -1149,9 +1088,6 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     self.streamWatchdogRetries = 0;
     self.pendingPlayIntent = NO; // v2.87
     self.useMediumStream = NO; // v2.88
-    self.diagState = @"idle"; self.diagProgress = -1; // v2.89
-    self.diagDelivery = @"-";
-    [self.diagTimer invalidate]; self.diagTimer = nil;
     [self releasePlayer];
     [self stopGIF];
     self.gifFrames = nil;
@@ -1171,12 +1107,6 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     self.preloadedItem = nil;
     self.fillMode = [self isVideo]
         ? [LAAppSettings sharedSettings].videoFillDefault : 0;
-    if ([self isVideo]) { // v2.89
-        __weak typeof(self) weakDiag = self;
-        self.diagTimer = [NSTimer scheduledTimerWithTimeInterval:0.5
-            repeats:YES block:^(NSTimer *t) { [weakDiag refreshDiag]; }];
-        [self refreshDiag];
-    } else self.diagLabel.hidden = YES;
     self.appliedFillMode = -1;
     self.manualZoom = NO;
     self.chromeAvailRect = CGRectZero;
@@ -1719,8 +1649,6 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
 }
 - (void)prepareForReuse {
     [super prepareForReuse];
-    [self.diagTimer invalidate]; self.diagTimer = nil; // v2.89
-    self.diagLabel.hidden = YES;
     [self cancelMediaRequests]; // v2.82
     self.loadToken = nil; // cancels the pending async decode
     [self stopGIF];
@@ -2426,7 +2354,6 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
         // pan must not also drag the media (fill/shrunk video
         // has pan enabled at off-1x scales, v2.61).
         [[self currentCell] setScrollPanEnabled:NO];
-        // v2.71: diagonal swipe-up must not page sideways.
         self.collection.scrollEnabled = NO;
         // Re-grab mid-rebound: capture presentation transform and
         // continue from the visible offset/scale, no jump.
