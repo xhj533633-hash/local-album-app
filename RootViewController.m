@@ -1060,7 +1060,8 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
                                   UISearchBarDelegate, PHPickerViewControllerDelegate,
                                   UIDocumentPickerDelegate, UIGestureRecognizerDelegate,
                                   UIImagePickerControllerDelegate,
-                                  UINavigationControllerDelegate>
+                                  UINavigationControllerDelegate,
+                                  UIAdaptivePresentationControllerDelegate>
 @property (nonatomic, strong) NSDictionary *scope;
 @property (nonatomic, strong) NSArray<NSDictionary *> *items;
 @property (nonatomic, strong) NSMutableSet<NSString *> *selectedIDs;
@@ -4263,8 +4264,14 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         UIDocumentPickerViewController *picker =
             [[UIDocumentPickerViewController alloc]
                 initForOpeningContentTypes:@[UTTypeFolder] asCopy:NO];
-        picker.allowsMultipleSelection = NO;
+        // v3.01: benchmark picker form is identical (blue Open,
+        // no checkboxes, sheet) so the difference is invisible
+        // config. Try allowsMultipleSelection=YES (some iOS
+        // builds only arm the Open button in multi mode for
+        // folder type) + presentationController delegate.
+        picker.allowsMultipleSelection = YES;
         picker.delegate = weakSelf;
+        picker.presentationController.delegate = weakSelf;
         UIViewController *blank = [[UIViewController alloc] init];
         blank.view.backgroundColor = [UIColor systemBackgroundColor];
         UIWindow *win = [[UIWindow alloc] initWithWindowScene:scene];
@@ -4274,7 +4281,10 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         weakSelf.externalPickerWindow = win;
         [win makeKeyAndVisible];
         [[NSUserDefaults standardUserDefaults]
-            setObject:@"picker已呈现" forKey:@"la_ext_diag"];
+            setObject:[NSString stringWithFormat:
+                @"picker已呈现 multi=%d types=folder asCopy=NO",
+                picker.allowsMultipleSelection]
+            forKey:@"la_ext_diag"];
         [blank presentViewController:picker animated:YES completion:nil];
     });
 }
@@ -4284,6 +4294,24 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     self.pickingExternalFolder = NO;
     self.pickingExternalFiles = NO;
     [self dismissExternalPickerWindow];
+}
+// v3.01: singular (deprecated) callback too -- if the system
+// routes folder picks here instead of the plural one, forward.
+- (void)documentPicker:(UIDocumentPickerViewController *)controller
+    didPickDocumentAtURL:(NSURL *)url {
+    [[NSUserDefaults standardUserDefaults]
+        setObject:@"单数回调触发" forKey:@"la_ext_diag"];
+    [self documentPicker:controller
+        didPickDocumentsAtURLs:url ? @[url] : @[]];
+}
+- (void)presentationControllerDidDismiss:
+    (UIPresentationController *)presentationController {
+    if (self.pickingExternalFolder) {
+        [[NSUserDefaults standardUserDefaults]
+            setObject:@"sheet被下拉关闭(无回调)" forKey:@"la_ext_diag"];
+        self.pickingExternalFolder = NO;
+        [self dismissExternalPickerWindow];
+    }
 }
 
 - (void)setSidebarProgress:(CGFloat)progress animated:(BOOL)animated {
