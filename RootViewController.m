@@ -4283,7 +4283,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         [win makeKeyAndVisible];
         [[NSUserDefaults standardUserDefaults]
             setObject:[NSString stringWithFormat:
-                @"picker已呈现 multi=%d types=folder asCopy=NO",
+                @"picking multi=%d types=folder asCopy=NO",
                 picker.allowsMultipleSelection]
             forKey:@"la_ext_diag"];
         [blank presentViewController:picker animated:YES completion:nil];
@@ -4291,7 +4291,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 }
 - (void)documentPickerWasCancelled:(UIDocumentPickerViewController *)controller {
     [[NSUserDefaults standardUserDefaults]
-        setObject:@"picker已取消" forKey:@"la_ext_diag"];
+        setObject:@"idle picker已取消(无回调)" forKey:@"la_ext_diag"];
     self.pickingExternalFolder = NO;
     self.pickingExternalFiles = NO;
     self.reauthorizingSourceID = nil;
@@ -5560,9 +5560,9 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         [picked getResourceValue:&isDir forKey:NSURLIsDirectoryKey
                            error:nil];
         NSString *diag;
-        if (!urls.count) diag = @"E1 picker返回0条";
+        if (!urls.count) diag = @"error urls=[] E1 picker返回0条";
         else if (!isDir.boolValue)
-            diag = [NSString stringWithFormat:@"E2 非文件夹 %@",
+            diag = [NSString stringWithFormat:@"error notDir E2 非文件夹 %@",
                     picked.lastPathComponent ?: @""];
         else {
             BOOL scoped = [picked startAccessingSecurityScopedResource];
@@ -5572,13 +5572,13 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
                 includingResourceValuesForKeys:nil
                 relativeToURL:nil error:&bmErr];
             if (!scoped && !bm)
-                diag = @"E3 startAccessing失败";
+                diag = @"permissionLost accessDenied E3 startAccessing失败";
             else if (!bm)
-                diag = [NSString stringWithFormat:@"E4 bookmark失败 %@",
+                diag = [NSString stringWithFormat:@"error bookmarkErr E4 bookmark失败 %@",
                         bmErr.localizedDescription ?: @""];
             else
                 diag = [NSString stringWithFormat:
-                    @"OK 回调%lu条 %@ isDir=1",
+                    @"scanning OK 回调%lu条 %@ isDir=1",
                     (unsigned long)urls.count,
                     picked.lastPathComponent ?: @""];
             if (scoped) [picked stopAccessingSecurityScopedResource];
