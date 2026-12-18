@@ -63,6 +63,9 @@ extern NSNotificationName const LALibrariesSystemDidChangeNotification;
 
 // External sources persisted as security-scoped bookmarks.
 + (NSArray<NSDictionary *> *)externalSources; // @{id,name}
+// v3.04: register folders queued by the share extension
+// (Files app share -> App Group queue). Returns count added.
++ (NSInteger)consumePendingExternalFolders;
 + (nullable NSString *)addExternalSourceAtURL:(NSURL *)url;
 + (nullable NSString *)addExternalSourceAtURL:(NSURL *)url
                                         error:(NSError * _Nullable * _Nullable)error;

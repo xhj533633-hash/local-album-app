@@ -12,6 +12,7 @@
 // support App Groups), we say so plainly instead of pretending success.
 @interface ShareViewController : UIViewController
 @property (nonatomic, strong) NSArray<NSItemProvider *> *providers;
+@property (nonatomic, strong) NSArray<NSItemProvider *> *folderProviders;
 @property (nonatomic, strong) UILabel *statusLabel;
 @property (nonatomic, assign) BOOL saving;
 @end
@@ -33,11 +34,27 @@
         }
     }
     self.providers = providers;
+    // v3.04: folder share (Files app -> share folder) registers an
+    // external source instead of importing media. The system
+    // folder picker never calls back in this self-signed build,
+    // so sharing is the route that hands us the folder URL.
+    NSMutableArray *folderProviders = [NSMutableArray array];
+    for (NSExtensionItem *item in self.extensionContext.inputItems) {
+        for (NSItemProvider *provider in item.attachments) {
+            if ([provider hasItemConformingToTypeIdentifier:UTTypeFolder.identifier])
+                [folderProviders addObject:provider];
+        }
+    }
+    self.folderProviders = folderProviders;
 
     LAStore *store = [LAStore sharedStore];
     if (!store.groupAvailable) {
         [self showFatalMessage:
             @"无法存入本地相册\n\n共享容器（App Group）不可用，扩展和主 App 无法共用本地图库。\n请换支持 App Group 的签名方式（如 SideStore/AltStore 并保留扩展）重新签名安装。"];
+        return;
+    }
+    if (folderProviders.count) {
+        [self registerFolderProviders:folderProviders];
         return;
     }
     if (!providers.count) {
@@ -236,6 +253,91 @@
                 });
             }
         });
+    });
+}
+
+// v3.04: queue shared folders for the main app. In-place
+// representation gives the original folder URL (not a copy);
+// startAccessing + minimalBookmark persist the grant, the
+// bookmark + path go into the App Group queue file and the
+// main app registers the external source on launch/foreground.
+- (void)registerFolderProviders:(NSArray<NSItemProvider *> *)folderProviders {
+    UILabel *label = [[UILabel alloc] initWithFrame:CGRectInset(self.view.bounds, 32, 120)];
+    label.numberOfLines = 0;
+    label.textAlignment = NSTextAlignmentCenter;
+    label.text = @"正在添加外部文件夹…";
+    LALabelDynamic(label, UIFontTextStyleBody);
+    label.textColor = [UIColor labelColor];
+    label.autoresizingMask = UIViewAutoresizingFlexibleWidth |
+                             UIViewAutoresizingFlexibleHeight;
+    [self.view addSubview:label];
+
+    NSURL *queueURL = [[LAStore sharedStore].baseURL
+        URLByAppendingPathComponent:@"pending-external-folders.json"];
+    dispatch_group_t group = dispatch_group_create();
+    __block NSInteger queued = 0;
+    __block NSString *failReason = nil;
+    for (NSItemProvider *provider in folderProviders) {
+        dispatch_group_enter(group);
+        [provider loadInPlaceFileRepresentationForTypeIdentifier:UTTypeFolder.identifier
+            completionHandler:^(NSURL *url, BOOL isInPlace, NSError *error) {
+            if (url) {
+                BOOL scoped = [url startAccessingSecurityScopedResource];
+                NSData *bm = [url bookmarkDataWithOptions:
+                                  NSURLBookmarkCreationMinimalBookmark
+                              includingResourceValuesForKeys:nil
+                                               relativeToURL:nil error:nil];
+                if (!bm)
+                    bm = [url bookmarkDataWithOptions:0
+                          includingResourceValuesForKeys:nil
+                                           relativeToURL:nil error:nil];
+                NSMutableDictionary *entry = [@{
+                    @"name": url.lastPathComponent.length
+                        ? url.lastPathComponent : @"文件夹",
+                    @"path": url.path ?: @"",
+                    @"inPlace": @(isInPlace),
+                } mutableCopy];
+                if (bm) entry[@"bookmark"] =
+                    [bm base64EncodedStringWithOptions:0];
+                @synchronized (queueURL) {
+                    NSMutableArray *queue = [NSMutableArray array];
+                    NSData *old = [NSData dataWithContentsOfURL:queueURL];
+                    if (old) {
+                        id parsed = [NSJSONSerialization JSONObjectWithData:old
+                            options:0 error:nil];
+                        if ([parsed isKindOfClass:[NSArray class]])
+                            [queue addObjectsFromArray:parsed];
+                    }
+                    [queue addObject:entry];
+                    NSData *data = [NSJSONSerialization
+                        dataWithJSONObject:queue options:0 error:nil];
+                    if ([data writeToURL:queueURL atomically:YES]) queued++;
+                    else failReason = @"队列写入失败";
+                }
+                if (scoped) [url stopAccessingSecurityScopedResource];
+            } else {
+                failReason = error.localizedDescription ?: @"没有拿到文件夹";
+            }
+            dispatch_group_leave(group);
+        }];
+    }
+    __weak typeof(self) weakSelf = self;
+    dispatch_group_notify(group, dispatch_get_main_queue(), ^{
+        if (queued > 0) {
+            label.text = [NSString stringWithFormat:
+                @"已添加外部文件夹（%ld 个）\n打开本地相册，在外部库查看",
+                (long)queued];
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                (int64_t)(1.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                [weakSelf.extensionContext
+                    completeRequestReturningItems:weakSelf.extensionContext.inputItems
+                                completionHandler:nil];
+            });
+        } else {
+            [label removeFromSuperview];
+            [weakSelf showFatalMessage:[NSString stringWithFormat:
+                @"添加外部文件夹失败\n\n%@", failReason ?: @"未知原因"]];
+        }
     });
 }
 

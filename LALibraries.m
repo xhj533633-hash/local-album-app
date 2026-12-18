@@ -1,4 +1,5 @@
 #import "LALibraries.h"
+#import "LAStore.h"
 #import <Photos/Photos.h>
 #import <AVFoundation/AVFoundation.h>
 #import <ImageIO/ImageIO.h>
@@ -302,6 +303,38 @@ static NSMutableDictionary *LARefreshWaiters(void) {
         [out addObject:@{@"id": s[@"id"], @"name": s[@"name"] ?: @"文件夹",
                          @"path": s[@"path"] ?: @""}];
     return out;
+}
++ (NSInteger)consumePendingExternalFolders {
+    NSURL *queueURL = [[LAStore sharedStore].baseURL
+        URLByAppendingPathComponent:@"pending-external-folders.json"];
+    NSData *data = [NSData dataWithContentsOfURL:queueURL];
+    if (!data) return 0;
+    id parsed = [NSJSONSerialization JSONObjectWithData:data
+        options:0 error:nil];
+    [[NSFileManager defaultManager] removeItemAtURL:queueURL error:nil];
+    if (![parsed isKindOfClass:[NSArray class]]) return 0;
+    NSInteger added = 0;
+    for (NSDictionary *entry in parsed) {
+        if (![entry isKindOfClass:[NSDictionary class]]) continue;
+        NSURL *url = nil;
+        NSString *b64 = entry[@"bookmark"];
+        if ([b64 isKindOfClass:[NSString class]] && b64.length) {
+            NSData *bm = [[NSData alloc]
+                initWithBase64EncodedString:b64 options:0];
+            BOOL stale = NO;
+            if (bm) url = [NSURL URLByResolvingBookmarkData:bm
+                options:NSURLBookmarkResolutionWithoutUI
+                relativeToURL:nil bookmarkDataIsStale:&stale error:nil];
+        }
+        if (!url && [entry[@"path"] isKindOfClass:[NSString class]] &&
+            [entry[@"path"] length])
+            url = [NSURL fileURLWithPath:entry[@"path"]];
+        if (url && [self addExternalSourceAtURL:url]) added++;
+    }
+    [[NSUserDefaults standardUserDefaults] setObject:
+        added > 0 ? @"share登记 OK" : @"share登记 失败(书签/路径不可用)"
+        forKey:@"la_ext_diag"];
+    return added;
 }
 + (NSString *)addExternalSourceAtURL:(NSURL *)url {
     return [self addExternalSourceAtURL:url error:nil];

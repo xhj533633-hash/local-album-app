@@ -1253,6 +1253,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
                                                  name:LALibrariesSystemDidChangeNotification
                                                object:nil];
     [LALibraries startSystemChangeMonitoring];
+    [LALibraries consumePendingExternalFolders]; // v3.04 share queue
     [self reloadAll];
     self.pendingScrollBottom = YES;
     // Prefetch system sections in background so the first
@@ -1292,6 +1293,9 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         [self lockNow];
     }
     self.backgroundedAt = 0;
+    // v3.04: folders shared from Files while backgrounded.
+    if ([LALibraries consumePendingExternalFolders] > 0)
+        [self reloadAll];
 }
 - (void)settingsChanged {
     [self refreshMoreMenu];
