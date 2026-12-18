@@ -1139,6 +1139,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 @property (nonatomic, strong) UIButton *sidebarPlusButton;
 @property (nonatomic, strong) UIView *externalEmptyView;
 @property (nonatomic, assign) BOOL pickingExternalFolder;
+@property (nonatomic, assign) BOOL pickingExternalFiles;
 @property (nonatomic, strong) UITableView *sidebarTable;
 @property (nonatomic, strong) NSArray<UITableView *> *sidebarTables;
 @property (nonatomic, strong) NSMutableArray *sidebarLoadedByMode;
@@ -4202,7 +4203,9 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     if (self.libraryMode == 2) {
         UIMenu *m = [UIMenu menuWithTitle:@"" children:@[
             LAMenuAction(@"从「文件」添加文件夹", @"folder", nil,
-                         NO, NO, ^{ [weakSelf addExternalFolder]; })]];
+                         NO, NO, ^{ [weakSelf addExternalFolder]; }),
+            LAMenuAction(@"从「文件」添加图片/视频", @"photo.on.rectangle", nil,
+                         NO, NO, ^{ [weakSelf addExternalFiles]; })]];
         UIMenu *dots = m;
         LAAttachSystemMenu(self.sidebarPlusButton, m);
         LAAttachSystemMenu(self.sidebarDotsButton, dots);
@@ -4220,31 +4223,56 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     }
 }
 - (void)addExternalFolder {
-    self.pickingExternalFolder = YES;
-    // Close the sidebar first: presenting over the open glass
-    // panel left the picker (and any toast) behind it, which
-    // read as "tap Open, nothing happens" (v2.26).
+    // v2.97: a provider root (SenPlayer / On My iPhone root) is
+    // not a grantable folder -- tapping Open there does nothing
+    // and no delegate call fires (v2.95/v2.96 user recordings).
+    // Guide the user into a subfolder first, then Open confirms.
     [self closeSidebar];
     __weak typeof(self) weakSelf = self;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
                      (int64_t)(0.38 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
+        UIAlertController *alert = [UIAlertController
+            alertControllerWithTitle:@"添加外部文件夹"
+            message:@"进入要添加的文件夹里面，再点右上角「打开」。\n停在来源根目录点「打开」无效。"
+            preferredStyle:UIAlertControllerStyleAlert];
+        [alert addAction:[UIAlertAction actionWithTitle:@"取消"
+            style:UIAlertActionStyleCancel handler:nil]];
+        [alert addAction:[UIAlertAction actionWithTitle:@"继续"
+            style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *a) {
+            weakSelf.pickingExternalFolder = YES;
+            UIDocumentPickerViewController *picker =
+                [[UIDocumentPickerViewController alloc]
+                    initForOpeningContentTypes:@[UTTypeFolder]
+                                        asCopy:NO];
+            picker.allowsMultipleSelection = NO;
+            picker.delegate = weakSelf;
+            [weakSelf presentViewController:picker animated:YES completion:nil];
+        }]];
+        [weakSelf presentViewController:alert animated:YES completion:nil];
+    });
+}
+- (void)addExternalFiles {
+    // v2.97 fallback: multi-select media files; they are copied
+    // into an external source folder so viewing always works.
+    [self closeSidebar];
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                     (int64_t)(0.38 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        weakSelf.pickingExternalFiles = YES;
         UIDocumentPickerViewController *picker =
             [[UIDocumentPickerViewController alloc]
-                initForOpeningContentTypes:@[UTTypeFolder]
-                                    asCopy:NO];
-        picker.allowsMultipleSelection = NO;
+                initForOpeningContentTypes:@[UTTypeImage, UTTypeMovie]
+                                    asCopy:YES];
+        picker.allowsMultipleSelection = YES;
         picker.delegate = weakSelf;
-        // v2.96: full-screen presentation; the sheet form left
-        // the Open button inert on iOS 27 (tap did nothing, no
-        // delegate call). Requires LSSupportsOpeningDocumentsInPlace
-        // + folder document type in Info.plist for the grant.
-        picker.modalPresentationStyle = UIModalPresentationFullScreen;
         [weakSelf presentViewController:picker animated:YES completion:nil];
     });
 }
 - (void)documentPickerWasCancelled:(UIDocumentPickerViewController *)controller {
     self.pickingExternalFolder = NO;
+    self.pickingExternalFiles = NO;
 }
 
 - (void)setSidebarProgress:(CGFloat)progress animated:(BOOL)animated {
@@ -5329,6 +5357,29 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 }
 - (void)documentPicker:(UIDocumentPickerViewController *)controller
     didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
+    if (self.pickingExternalFiles) {
+        self.pickingExternalFiles = NO;
+        NSArray<NSURL *> *picked = [urls copy];
+        __weak typeof(self) weakSelf = self;
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            NSString *sid = [LALibraries
+                addExternalFilesSourceWithURLs:picked name:@"外部文件"];
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (sid) {
+                    weakSelf.libraryMode = 2;
+                    LAShowToast(weakSelf.view, @"已添加外部来源");
+                    [weakSelf switchToScope:@{@"type": @"external",
+                        @"sourceId": sid, @"title": @"外部文件",
+                        @"symbol": @"folder"}];
+                } else {
+                    LAShowToast(weakSelf.view, @"添加失败：没有选中文件");
+                }
+                [weakSelf rebuildSidebar];
+                [weakSelf.view setNeedsLayout];
+            });
+        });
+        return;
+    }
     if (self.pickingExternalFolder) {
         self.pickingExternalFolder = NO;
         NSURL *folder = urls.firstObject;

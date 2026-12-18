@@ -66,6 +66,12 @@ extern NSNotificationName const LALibrariesSystemDidChangeNotification;
 + (nullable NSString *)addExternalSourceAtURL:(NSURL *)url;
 + (nullable NSString *)addExternalSourceAtURL:(NSURL *)url
                                         error:(NSError * _Nullable * _Nullable)error;
+// v2.97 fallback route: copy picked media files into the app
+// container and register that folder as an external source, so
+// external viewing works even when a provider root folder cannot
+// be granted. Returns source id, nil if nothing copied.
++ (nullable NSString *)addExternalFilesSourceWithURLs:(NSArray<NSURL *> *)urls
+                                                 name:(NSString *)name;
 + (void)removeExternalSourceID:(NSString *)sourceID;
 + (NSArray<NSDictionary *> *)externalItemsForSourceID:(NSString *)sourceID;
 + (NSUInteger)externalCountForSourceID:(NSString *)sourceID;

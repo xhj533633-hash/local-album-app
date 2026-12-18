@@ -353,6 +353,51 @@ static NSMutableDictionary *LARefreshWaiters(void) {
     }
     return sid;
 }
++ (NSString *)addExternalFilesSourceWithURLs:(NSArray<NSURL *> *)urls
+                                        name:(NSString *)name {
+    if (!urls.count) return nil;
+    NSString *sid = [NSUUID UUID].UUIDString;
+    NSString *docs = NSSearchPathForDirectoriesInDomains(
+        NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
+    NSString *dir = [[docs stringByAppendingPathComponent:@"ExternalFiles"]
+        stringByAppendingPathComponent:sid];
+    NSFileManager *fm = [NSFileManager defaultManager];
+    if (![fm createDirectoryAtPath:dir withIntermediateDirectories:YES
+                        attributes:nil error:nil]) return nil;
+    NSInteger copied = 0;
+    for (NSURL *url in urls) {
+        BOOL scoped = [url startAccessingSecurityScopedResource];
+        NSString *base = url.lastPathComponent.length
+            ? url.lastPathComponent : @"文件";
+        NSString *dest = [dir stringByAppendingPathComponent:base];
+        NSInteger n = 2;
+        while ([fm fileExistsAtPath:dest]) {
+            NSString *stem = base.stringByDeletingPathExtension;
+            NSString *ext = base.pathExtension;
+            NSString *renamed = ext.length
+                ? [NSString stringWithFormat:@"%@ %ld.%@", stem, (long)n, ext]
+                : [NSString stringWithFormat:@"%@ %ld", stem, (long)n];
+            dest = [dir stringByAppendingPathComponent:renamed];
+            n++;
+        }
+        if ([fm copyItemAtPath:url.path toPath:dest error:nil]) copied++;
+        if (scoped) [url stopAccessingSecurityScopedResource];
+    }
+    if (!copied) {
+        [fm removeItemAtPath:dir error:nil];
+        return nil;
+    }
+    NSMutableArray *raw = [[self rawSources] mutableCopy];
+    [raw addObject:@{@"id": sid,
+                     @"name": name.length ? name : @"外部文件",
+                     @"path": dir}];
+    [self saveRawSources:raw];
+    @synchronized (LACache()) {
+        [LACache() removeObjectForKey:[@"ext:" stringByAppendingString:sid]];
+        [LACache() removeObjectForKey:[@"extcount:" stringByAppendingString:sid]];
+    }
+    return sid;
+}
 + (void)removeExternalSourceID:(NSString *)sourceID {
     NSMutableArray *raw = [NSMutableArray array];
     for (NSDictionary *s in [self rawSources])
@@ -392,6 +437,18 @@ static NSMutableDictionary *LARefreshWaiters(void) {
         }
         if (!url && [s[@"path"] length])
             url = [NSURL fileURLWithPath:s[@"path"] isDirectory:YES];
+        // v2.97: copied-files sources live in the container; if the
+        // stored absolute path went stale, rebuild from source id.
+        if (url && ![[NSFileManager defaultManager]
+                        fileExistsAtPath:url.path]) {
+            NSString *docs = NSSearchPathForDirectoriesInDomains(
+                NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
+            NSString *rebuilt = [[docs
+                stringByAppendingPathComponent:@"ExternalFiles"]
+                stringByAppendingPathComponent:sourceID];
+            if ([[NSFileManager defaultManager] fileExistsAtPath:rebuilt])
+                url = [NSURL fileURLWithPath:rebuilt isDirectory:YES];
+        }
         if (!url) return nil;
         // Keep the security scope open for the app session so grid
         // thumbnails / viewer can read files by path afterwards.
