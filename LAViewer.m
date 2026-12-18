@@ -74,6 +74,9 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
 @property (nonatomic, assign) CGFloat displayedImagePixelArea;
 @property (nonatomic, assign) BOOL displayedImageIsFinal;
 @property (nonatomic, assign) BOOL livePhotoIsFinal;
+@property (nonatomic, assign) BOOL liveRetried; // v2.84
+@property (nonatomic, assign) BOOL videoRequestInFlight; // v2.84
+@property (nonatomic, strong, nullable) AVPlayerItem *observedItem; // v2.84 KVO
 @property (nonatomic, assign) CGRect chromeAvailRect;
 @property (nonatomic, assign) CGRect mediaRect;
 @property (nonatomic, assign) CGFloat mediaBottomY;
@@ -668,12 +671,17 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
         [mgr cancelImageRequest:self.videoRequestID];
         self.videoRequestID = PHInvalidImageRequestID;
     }
+    self.videoRequestInFlight = NO; // v2.84
     if (self.imageRequestID != PHInvalidImageRequestID) {
         [mgr cancelImageRequest:self.imageRequestID];
         self.imageRequestID = PHInvalidImageRequestID;
     }
 }
 - (void)releasePlayer {
+    if (self.observedItem) {
+        [self.observedItem removeObserver:self forKeyPath:@"status"];
+        self.observedItem = nil;
+    }
     [self.player pause];
     [self.player replaceCurrentItemWithPlayerItem:nil];
     [self.playerLayer removeFromSuperlayer];
@@ -724,6 +732,16 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
             return;
         }
         if (!item || item.status == AVPlayerItemStatusFailed) {
+            if ([self.item[@"phAssetID"] length]) {
+                // v2.84: system item has no local file URL; the
+                // old fallback built an item on a nonexistent
+                // path that failed silently = occasional
+                // "cannot play". Re-request instead.
+                self.preloadedItem = nil;
+                self.systemVideoRetried = NO;
+                [self requestSystemVideoPreload];
+                return;
+            }
             item = [AVPlayerItem playerItemWithURL:
                     [store fileURLForItem:self.item]];
         }
@@ -735,6 +753,12 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
             [item seekToTime:kCMTimeZero toleranceBefore:kCMTimeZero
                 toleranceAfter:kCMTimeZero completionHandler:nil];
         self.player = [AVPlayer playerWithPlayerItem:item];
+        // v2.84: occasional items fail AFTER creation (iCloud
+        // stream drop, unplayable track). Nothing observed
+        // status, so the page sat on the poster forever.
+        self.observedItem = item;
+        [item addObserver:self forKeyPath:@"status"
+                  options:NSKeyValueObservingOptionNew context:NULL];
         // Local file: start on the first frame instead of waiting
         // to build a buffer (that wait was the opening hitch).
         self.player.automaticallyWaitsToMinimizeStalling = NO;
@@ -756,13 +780,37 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     }
 }
 
+- (void)observeValueForKeyPath:(NSString *)keyPath ofObject:(id)object
+                        change:(NSDictionary *)change context:(void *)context {
+    if (![keyPath isEqualToString:@"status"] ||
+        object != self.observedItem) {
+        [super observeValueForKeyPath:keyPath ofObject:object
+                               change:change context:context];
+        return;
+    }
+    AVPlayerItem *it = object;
+    if (it.status != AVPlayerItemStatusFailed) return;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (self.player.currentItem != it) return;
+        [self releasePlayer];
+        self.preloadedItem = nil;
+        self.playButton.hidden = NO;
+        [self setPlayIcon:@"play.circle.fill"];
+        if ([self.item[@"phAssetID"] length]) {
+            self.systemVideoRetried = NO;
+            [self requestSystemVideoPreload];
+        }
+    });
+}
 // v2.82: system-video preload with a real fallback. Before,
 // a nil player item (iCloud download hiccup) was dropped and
 // the page could never play; now fall back to requestAVAsset
 // once, then surface the play button so a tap retries.
 - (void)requestSystemVideoPreload {
     NSDictionary *item = self.item;
-    if (![item[@"phAssetID"] length] || self.preloadedItem) return;
+    if (![item[@"phAssetID"] length] || self.preloadedItem ||
+        self.videoRequestInFlight) return; // v2.84 no duplicates
+    self.videoRequestInFlight = YES;
     PHAsset *asset = [PHAsset fetchAssetsWithLocalIdentifiers:
                       @[item[@"phAssetID"]] options:nil].firstObject;
     if (!asset) { self.playButton.hidden = NO; return; }
@@ -770,12 +818,14 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     __weak typeof(self) weakSelf = self;
     PHVideoRequestOptions *vo = [[PHVideoRequestOptions alloc] init];
     vo.networkAccessAllowed = YES;
+    vo.deliveryMode = PHVideoRequestOptionsDeliveryModeHighQualityFormat;
     self.videoRequestID = [[PHImageManager defaultManager]
         requestPlayerItemForVideo:asset options:vo
         resultHandler:^(AVPlayerItem *pi, NSDictionary *info) {
             dispatch_async(dispatch_get_main_queue(), ^{
                 if (![weakSelf.loadToken isEqual:token]) return;
-                if (pi) {
+                weakSelf.videoRequestInFlight = NO;
+                if (pi && pi.status != AVPlayerItemStatusFailed) {
                     weakSelf.preloadedItem = pi;
                     if (weakSelf.active && !weakSelf.player) {
                         weakSelf.active = NO;
@@ -791,13 +841,16 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
                 weakSelf.systemVideoRetried = YES;
                 PHVideoRequestOptions *vo2 = [[PHVideoRequestOptions alloc] init];
                 vo2.networkAccessAllowed = YES;
+                vo2.deliveryMode = PHVideoRequestOptionsDeliveryModeHighQualityFormat;
+                weakSelf.videoRequestInFlight = YES;
                 weakSelf.videoRequestID = [[PHImageManager defaultManager]
                     requestAVAssetForVideo:asset options:vo2
                     resultHandler:^(AVAsset *av, AVAudioMix *mix,
                                     NSDictionary *info2) {
                         dispatch_async(dispatch_get_main_queue(), ^{
                             if (![weakSelf.loadToken isEqual:token]) return;
-                            if (!av) {
+                            weakSelf.videoRequestInFlight = NO;
+                            if (!av || !av.playable) {
                                 weakSelf.playButton.hidden = NO;
                                 [weakSelf setPlayIcon:@"play.circle.fill"];
                                 return;
@@ -825,6 +878,7 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     self.displayedImagePixelArea = keptArea;
     self.displayedImageIsFinal = keptFinal;
     self.livePhotoIsFinal = NO;
+    self.liveRetried = NO; // v2.84
     self.systemImageRetried = NO;
     self.systemVideoRetried = NO;
     [self releasePlayer];
@@ -1009,19 +1063,63 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
                 PHLivePhotoRequestOptions *lo =
                     [[PHLivePhotoRequestOptions alloc] init];
                 lo.networkAccessAllowed = YES;
+                lo.deliveryMode = PHImageRequestOptionsDeliveryModeOpportunistic;
+                // v2.84: CGSizeZero asked for a thumbnail-size
+                // Live photo -- occasionally only that degraded
+                // delivery arrived (iCloud stall) and it stayed
+                // blurry. Request native panel pixels.
+                CGSize scr = [UIScreen mainScreen].bounds.size;
+                CGFloat nat = [UIScreen mainScreen].nativeScale;
                 self.liveRequestID = [[PHImageManager defaultManager]
                     requestLivePhotoForAsset:asset
-                                  targetSize:CGSizeZero
+                                  targetSize:CGSizeMake(scr.width * nat,
+                                                        scr.height * nat)
                                  contentMode:PHImageContentModeAspectFit
                                      options:lo
                                resultHandler:^(PHLivePhoto *live, NSDictionary *info) {
                     dispatch_async(dispatch_get_main_queue(), ^{
-                        if (![weakSelf.loadToken isEqual:token] || !live) return;
-                        // v2.83: degraded Live delivery must not
-                        // replace the final one.
+                        if (![weakSelf.loadToken isEqual:token]) return;
+                        if (!live) {
+                            // v2.84: iCloud failure -> one high-
+                            // quality retry instead of blurry poster.
+                            if (info[PHImageErrorKey] &&
+                                !weakSelf.liveRetried) {
+                                weakSelf.liveRetried = YES;
+                                PHLivePhotoRequestOptions *lo2 =
+                                    [[PHLivePhotoRequestOptions alloc] init];
+                                lo2.networkAccessAllowed = YES;
+                                lo2.deliveryMode = PHImageRequestOptionsDeliveryModeHighQualityFormat;
+                                CGSize scr2 = [UIScreen mainScreen].bounds.size;
+                                CGFloat nat2 = [UIScreen mainScreen].nativeScale;
+                                weakSelf.liveRequestID =
+                                [[PHImageManager defaultManager]
+                                    requestLivePhotoForAsset:asset
+                                    targetSize:CGSizeMake(scr2.width * nat2,
+                                                          scr2.height * nat2)
+                                    contentMode:PHImageContentModeAspectFit
+                                    options:lo2
+                                    resultHandler:^(PHLivePhoto *live2,
+                                                    NSDictionary *info2) {
+                                    dispatch_async(dispatch_get_main_queue(), ^{
+                                        if (![weakSelf.loadToken isEqual:token] ||
+                                            !live2) return;
+                                        weakSelf.liveView.livePhoto = live2;
+                                        weakSelf.livePhotoIsFinal = YES;
+                                        if (weakSelf.active)
+                                            [weakSelf playLive];
+                                    });
+                                }];
+                            }
+                            return;
+                        }
                         BOOL degraded =
                             [info[PHImageResultIsDegradedKey] boolValue];
                         if (degraded && weakSelf.livePhotoIsFinal) return;
+                        // v2.84: a degraded Live still covering an
+                        // already-sharp poster is the occasional
+                        // blur; wait for the final delivery.
+                        if (degraded && weakSelf.displayedImageIsFinal)
+                            return;
                         weakSelf.liveView.livePhoto = live;
                         if (!degraded) weakSelf.livePhotoIsFinal = YES;
                         // v2.60: never hide imageView here -- liveView
@@ -1034,17 +1132,20 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
                 }];
             }
         } else if (paired) {
+            CGSize scr = [UIScreen mainScreen].bounds.size;
+            CGFloat nat = [UIScreen mainScreen].nativeScale;
             [PHLivePhoto requestLivePhotoWithResourceFileURLs:@[still, paired]
-                placeholderImage:self.imageView.image targetSize:CGSizeZero
+                placeholderImage:self.imageView.image
+                targetSize:CGSizeMake(scr.width * nat, scr.height * nat)
                 contentMode:PHImageContentModeAspectFit
                 resultHandler:^(PHLivePhoto *live, NSDictionary *info) {
                     dispatch_async(dispatch_get_main_queue(), ^{
                         if (![weakSelf.loadToken isEqual:token] || !live) return;
-                        // v2.83: degraded Live delivery must not
-                        // replace the final one.
                         BOOL degraded =
                             [info[PHImageResultIsDegradedKey] boolValue];
                         if (degraded && weakSelf.livePhotoIsFinal) return;
+                        if (degraded && weakSelf.displayedImageIsFinal)
+                            return; // v2.84 keep sharp poster
                         weakSelf.liveView.livePhoto = live;
                         if (!degraded) weakSelf.livePhotoIsFinal = YES;
                         // v2.60: never hide imageView here -- liveView
