@@ -47,6 +47,7 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
 @property (nonatomic, strong) AVPlayer *player;
 @property (nonatomic, strong) AVPlayerLayer *playerLayer;
 @property (nonatomic, strong) UIButton *playButton;
+@property (nonatomic, strong) UIActivityIndicatorView *loadingSpinner; // v2.85 streaming
 @property (nonatomic, copy) void (^onTap)(void);
 @property (nonatomic, copy, nullable) void (^onFillModeChanged)(NSInteger fillMode); // v2.79 video fullscreen chrome
 @property (nonatomic, strong, nullable) NSDictionary *item;
@@ -158,6 +159,13 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
                   forControlEvents:UIControlEventTouchUpInside];
         self.playButton.hidden = YES;
         [self.contentView addSubview:self.playButton];
+        // v2.85: benchmark-style spinner while an iCloud system
+        // video streams in (poster stays visible underneath).
+        self.loadingSpinner = [[UIActivityIndicatorView alloc]
+            initWithActivityIndicatorStyle:UIActivityIndicatorViewStyleLarge];
+        self.loadingSpinner.color = [UIColor labelColor];
+        self.loadingSpinner.hidesWhenStopped = YES;
+        [self.contentView addSubview:self.loadingSpinner];
 
         // Taps live on contentView (full cell), not the scroll
         // view: when long media shrinks to avoid the chrome, or
@@ -214,6 +222,8 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     if (self.liveView) self.liveView.frame = self.imageView.bounds;
     self.playButton.frame = CGRectMake((self.bounds.size.width - 72) / 2,
                                        (self.bounds.size.height - 72) / 2, 72, 72);
+    self.loadingSpinner.center = CGPointMake(CGRectGetMidX(self.bounds),
+                                             CGRectGetMidY(self.bounds));
     // First real layout may arrive after configure (cell created
     // at a placeholder size, viewer not yet in the window): the
     // chrome-avoid shrink must land in this same layout pass,
@@ -680,8 +690,11 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
 - (void)releasePlayer {
     if (self.observedItem) {
         [self.observedItem removeObserver:self forKeyPath:@"status"];
+        [self.observedItem removeObserver:self
+                               forKeyPath:@"playbackLikelyToKeepUp"];
         self.observedItem = nil;
     }
+    [self.loadingSpinner stopAnimating]; // v2.85
     [self.player pause];
     [self.player replaceCurrentItemWithPlayerItem:nil];
     [self.playerLayer removeFromSuperlayer];
@@ -729,6 +742,10 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
             if (self.videoRequestID == PHInvalidImageRequestID ||
                 self.systemVideoRetried)
                 [self requestSystemVideoPreload];
+            // v2.85: streaming in -- spin like the benchmark
+            // instead of sitting silently on the poster.
+            self.playButton.hidden = YES;
+            [self.loadingSpinner startAnimating];
             return;
         }
         if (!item || item.status == AVPlayerItemStatusFailed) {
@@ -759,9 +776,15 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
         self.observedItem = item;
         [item addObserver:self forKeyPath:@"status"
                   options:NSKeyValueObservingOptionNew context:NULL];
+        [item addObserver:self forKeyPath:@"playbackLikelyToKeepUp"
+                  options:NSKeyValueObservingOptionNew context:NULL];
         // Local file: start on the first frame instead of waiting
         // to build a buffer (that wait was the opening hitch).
-        self.player.automaticallyWaitsToMinimizeStalling = NO;
+        // v2.85: system (iCloud) video streams -- let AVPlayer
+        // buffer enough to play smoothly, spinner meanwhile.
+        // Local files start on first frame as before.
+        self.player.automaticallyWaitsToMinimizeStalling =
+            [self.item[@"phAssetID"] length] > 0;
         self.playerLayer = [AVPlayerLayer playerLayerWithPlayer:self.player];
         self.playerLayer.videoGravity = AVLayerVideoGravityResizeAspect;
         // Player layer rides inside imageView so pinch zoom /
@@ -782,13 +805,33 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
 
 - (void)observeValueForKeyPath:(NSString *)keyPath ofObject:(id)object
                         change:(NSDictionary *)change context:(void *)context {
-    if (![keyPath isEqualToString:@"status"] ||
+    if ((![keyPath isEqualToString:@"status"] &&
+         ![keyPath isEqualToString:@"playbackLikelyToKeepUp"]) ||
         object != self.observedItem) {
         [super observeValueForKeyPath:keyPath ofObject:object
                                change:change context:context];
         return;
     }
     AVPlayerItem *it = object;
+    // v2.85: spinner tracks buffering; hide once likely to keep up.
+    if ([keyPath isEqualToString:@"playbackLikelyToKeepUp"]) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (self.player.currentItem != it) return;
+            if (it.playbackLikelyToKeepUp)
+                [self.loadingSpinner stopAnimating];
+            else if (self.active && [self.item[@"phAssetID"] length])
+                [self.loadingSpinner startAnimating];
+        });
+        return;
+    }
+    if (it.status == AVPlayerItemStatusReadyToPlay) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (self.player.currentItem == it &&
+                it.playbackLikelyToKeepUp)
+                [self.loadingSpinner stopAnimating];
+        });
+        return;
+    }
     if (it.status != AVPlayerItemStatusFailed) return;
     dispatch_async(dispatch_get_main_queue(), ^{
         if (self.player.currentItem != it) return;
@@ -813,12 +856,24 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     self.videoRequestInFlight = YES;
     PHAsset *asset = [PHAsset fetchAssetsWithLocalIdentifiers:
                       @[item[@"phAssetID"]] options:nil].firstObject;
-    if (!asset) { self.playButton.hidden = NO; return; }
+    if (!asset) {
+        [self.loadingSpinner stopAnimating];
+        self.playButton.hidden = NO;
+        return;
+    }
+    if (self.active) { // v2.85 spin while streaming in
+        self.playButton.hidden = YES;
+        [self.loadingSpinner startAnimating];
+    }
     NSUUID *token = self.loadToken;
     __weak typeof(self) weakSelf = self;
     PHVideoRequestOptions *vo = [[PHVideoRequestOptions alloc] init];
     vo.networkAccessAllowed = YES;
-    vo.deliveryMode = PHVideoRequestOptionsDeliveryModeHighQualityFormat;
+    // v2.85: Automatic = streaming AVPlayerItem (benchmark
+    // behaviour). HighQualityFormat (v2.84) forced the whole
+    // iCloud video to download before the callback, so it
+    // only played after a full download in Photos.
+    vo.deliveryMode = PHVideoRequestOptionsDeliveryModeAutomatic;
     self.videoRequestID = [[PHImageManager defaultManager]
         requestPlayerItemForVideo:asset options:vo
         resultHandler:^(AVPlayerItem *pi, NSDictionary *info) {
@@ -834,6 +889,7 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
                     return;
                 }
                 if (weakSelf.systemVideoRetried) {
+                    [weakSelf.loadingSpinner stopAnimating];
                     weakSelf.playButton.hidden = NO;
                     [weakSelf setPlayIcon:@"play.circle.fill"];
                     return;
@@ -841,7 +897,7 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
                 weakSelf.systemVideoRetried = YES;
                 PHVideoRequestOptions *vo2 = [[PHVideoRequestOptions alloc] init];
                 vo2.networkAccessAllowed = YES;
-                vo2.deliveryMode = PHVideoRequestOptionsDeliveryModeHighQualityFormat;
+                vo2.deliveryMode = PHVideoRequestOptionsDeliveryModeAutomatic; // v2.85 stream
                 weakSelf.videoRequestInFlight = YES;
                 weakSelf.videoRequestID = [[PHImageManager defaultManager]
                     requestAVAssetForVideo:asset options:vo2
@@ -851,6 +907,7 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
                             if (![weakSelf.loadToken isEqual:token]) return;
                             weakSelf.videoRequestInFlight = NO;
                             if (!av || !av.playable) {
+                                [weakSelf.loadingSpinner stopAnimating];
                                 weakSelf.playButton.hidden = NO;
                                 [weakSelf setPlayIcon:@"play.circle.fill"];
                                 return;
@@ -1405,10 +1462,21 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     // moment playback starts (root cause of the v2.8 flash was
     // showing pause.circle.fill for 0.8s on every open).
     self.playButton.hidden = YES;
-    [self.player playImmediatelyAtRate:
-        [LAAppSettings sharedSettings].playerRate];
+    if ([self.item[@"phAssetID"] length]) {
+        // v2.85: play (not playImmediately) so AVPlayer buffers
+        // the stream first; spinner shows until keep-up.
+        if (!self.player.currentItem.playbackLikelyToKeepUp)
+            [self.loadingSpinner startAnimating];
+        [self.player play];
+        float rate = [LAAppSettings sharedSettings].playerRate;
+        if (rate != 1.0f) self.player.rate = rate;
+    } else {
+        [self.player playImmediatelyAtRate:
+            [LAAppSettings sharedSettings].playerRate];
+    }
 }
 - (void)pause {
+    [self.loadingSpinner stopAnimating]; // v2.85
     [self.liveView stopPlayback];
     [self stopGIF];
     [self.player pause];
