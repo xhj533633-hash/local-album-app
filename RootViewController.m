@@ -15,7 +15,7 @@
 #import <ImageIO/ImageIO.h>
 #import <objc/runtime.h>
 #import <os/log.h>
-static os_log_t LASwitchLog(void){static os_log_t l;static dispatch_once_t o;dispatch_once(&o,^{l=os_log_create("com.jack.localalbum","switch");});return l;}
+static os_log_t LASwitchLog(void){static os_log_t l;static dispatch_once_t o;dispatch_once(&o,^{l=os_log_create("app.celery2320.parsnip828","switch");});return l;}
 
 #pragma mark - Grid cell
 

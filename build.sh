@@ -4,7 +4,7 @@
 # The app and extension are AD-HOC signed with their entitlements
 # embedded. This is not a distribution signature (the user's
 # sideloading tool re-signs everything); it exists so the App Group
-# capability (group.com.jack.localalbum) is declared in the code
+# capability (group.2a364fe17b46ec35.1) is declared in the code
 # signature, which is where AltStore/SideStore read capabilities
 # from. Without it they never create the shared container and the
 # share extension cannot reach the library (v1.0 bug).
@@ -132,7 +132,7 @@ for target in "$APP" "$APPEX"; do
   echo "--- $target ---"
   echo "$ENT"
   if ! echo "$ENT" | grep -q "com.apple.security.application-groups" ||
-     ! echo "$ENT" | grep -q "group.com.jack.localalbum"; then
+     ! echo "$ENT" | grep -q "group.2a364fe17b46ec35.1"; then
     echo "ERROR: App Group entitlement missing in $target" >&2
     exit 1
   fi

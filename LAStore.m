@@ -7,7 +7,7 @@
 #import <Photos/Photos.h>
 
 NSString * const LAStoreDidChangeNotification = @"LAStoreDidChange";
-NSString * const LAAppGroupID = @"group.com.jack.localalbum";
+NSString * const LAAppGroupID = @"group.2a364fe17b46ec35.1";
 NSString * const LAUncategorizedAlbumID = @"uncategorized";
 
 // Thumbnail sharpness (v1.5): grid cells are ~135pt at 3 columns and
@@ -66,7 +66,7 @@ static CGFloat LAImageMaxPixel(NSURL *url) {
 
 // App Group resolution + diagnostics. Sideloading tools such as
 // AltStore/SideStore rewrite the group id to
-// group.com.jack.localalbum.<TEAMID> when re-signing and record the
+// group.2a364fe17b46ec35.1.<TEAMID> when re-signing and record the
 // result in the ALTAppGroups Info.plist key of the app AND of every
 // appex, so that key must win over the id baked into the source.
 // Certificate-based tools instead rely on the provisioning profile

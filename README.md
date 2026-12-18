@@ -6,8 +6,8 @@
 「本地相册」，在相册选择器里选相册即存入。
 
 - Objective-C / UIKit，部署目标 iOS 15.0
-- Bundle ID `com.jack.localalbum`，共享扩展 `com.jack.localalbum.share`
-- App Group `group.com.jack.localalbum`（主 App 与扩展共用容器）
+- Bundle ID `app.celery2320.parsnip828`，共享扩展 `app.celery2320.parsnip828.share`
+- App Group `group.2a364fe17b46ec35.1`（主 App 与扩展共用容器）
 - 界面布局与操作逻辑参考 HashPhotos 本地图库，原创实现，
   不含其图标/素材/商标
 
