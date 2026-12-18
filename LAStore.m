@@ -868,6 +868,11 @@ static NSDictionary *LAAppGroupDiagnostics(void) {
                 loaded = LADownsampledImage([weakSelf fileURLForItem:item],
                                          MAX(target.width, target.height));
             }
+            // v2.93: force decode here (preload queue), so the
+            // fly-in first frame does not pay decode/upload on
+            // the main thread (open hitch).
+            if (loaded)
+                loaded = [loaded imageByPreparingForDisplay] ?: loaded;
             if (loaded)
                 [[LAStore viewerImageCache] setObject:loaded forKey:key
                     cost:[LAStore thumbCost:loaded]];

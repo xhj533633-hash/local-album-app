@@ -1267,6 +1267,16 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
         });
     }
     if ([self isLive]) {
+      // v2.93: requesting the Live photo + startPlayback during
+      // the fly-in competed with the spring (decode/upload on
+      // the main thread) = the open hitch. Poster still shows;
+      // Live loads/plays just after landing, like Photos' hint.
+      NSUUID *liveGateToken = self.loadToken;
+      __weak typeof(self) weakGate = self;
+      dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                   (int64_t)(0.48 * NSEC_PER_SEC)),
+                     dispatch_get_main_queue(), ^{
+        if (![weakGate.loadToken isEqual:liveGateToken]) return;
         // PHLivePhotoView over the still; the still stays as the
         // poster until the live photo object is ready.
         self.liveView = [[PHLivePhotoView alloc] initWithFrame:self.imageView.bounds];
@@ -1380,6 +1390,7 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
                     });
                 }];
         }
+      });
     } else if ([self isGIF] && [item[@"phAssetID"] length]) {
         // System GIF: pull the original data, decode like local.
         NSUUID *token = self.loadToken;
@@ -2723,7 +2734,16 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     // first frame is on screen: tap-to-open must be instant
     // (v2.19). The poster thumbnail covers the gap.
     __weak typeof(self) weakSelf = self;
-    dispatch_async(dispatch_get_main_queue(), ^{
+    // v2.93: dispatch_async ran on the next runloop, i.e. during
+    // the 0.42s fly-in: activation (Live/video start) + filmstrip
+    // reload/layout competed with the spring on the main thread
+    // and the open hitched (frame-measured: fly ~0.30s, hold,
+    // then a jump frame as chrome/content landed). Wait until
+    // the flyer has landed; the poster covers the gap.
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                 (int64_t)(0.48 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        if (!weakSelf.view.window) return;
         [weakSelf activateCurrentCell];
         [weakSelf refreshChromeHeavy];
     });
@@ -4655,7 +4675,7 @@ static CGRect LAAspectFitRect(CGSize imageSize, CGRect bounds) {
 
 - (NSTimeInterval)transitionDuration:(id<UIViewControllerContextTransitioning>)ctx {
     if (UIAccessibilityIsReduceMotionEnabled()) return 0.25;
-    if (self.presenting) return 0.30;
+    if (self.presenting) return 0.42; // v2.93 match fly spring
     LAViewerViewController *viewer =
         (LAViewerViewController *)[ctx viewControllerForKey:UITransitionContextFromViewControllerKey];
     // Button close fades the HUD first (0.12s); swipe-down already did.
