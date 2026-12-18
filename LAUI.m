@@ -368,7 +368,15 @@ void LAPresentAnchoredConfirm(UIButton *button, UIViewController *presenter,
                               NSString *title, NSString *message,
                               NSString *destructiveTitle,
                               void (^handler)(void)) {
-    if (!button || !presenter) return;
+    LAPresentAnchoredConfirmRect(button, button.bounds, presenter,
+                                 title, message, destructiveTitle, handler);
+}
+void LAPresentAnchoredConfirmRect(UIView *sourceView, CGRect sourceRect,
+                              UIViewController *presenter,
+                              NSString *title, NSString *message,
+                              NSString *destructiveTitle,
+                              void (^handler)(void)) {
+    if (!sourceView || !presenter) return;
     LAAnchoredConfirmVC *vc = [[LAAnchoredConfirmVC alloc] init];
     vc.confirmTitle = title;
     vc.confirmMessage = message;
@@ -377,8 +385,8 @@ void LAPresentAnchoredConfirm(UIButton *button, UIViewController *presenter,
     vc.preferredContentSize = CGSizeMake(280, 162);
     vc.modalPresentationStyle = UIModalPresentationPopover;
     UIPopoverPresentationController *pop = vc.popoverPresentationController;
-    pop.sourceView = button;
-    pop.sourceRect = button.bounds;
+    pop.sourceView = sourceView;
+    pop.sourceRect = sourceRect;
     pop.permittedArrowDirections = UIPopoverArrowDirectionDown;
     pop.delegate = vc;
     [presenter presentViewController:vc animated:YES completion:nil];
