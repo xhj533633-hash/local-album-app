@@ -87,7 +87,7 @@ static const double kLAPreviewMaxFPS = 30;
     NSString *key = [self keyForItem:item];
     @synchronized (self) {
         NSDate *failed = self.failedAt[key];
-        // A failure (iCloud-only, unreadable) is not retried on
+        // A failure (download failed, unreadable) is not retried on
         // every scroll pass, but a later visit after the file
         // downloads does retry.
         if (failed && [failed timeIntervalSinceNow] > -120) {
@@ -149,7 +149,7 @@ static const double kLAPreviewMaxFPS = 30;
         PHAsset *phAsset = fr.firstObject;
         if (phAsset) {
             PHVideoRequestOptions *vo = [[PHVideoRequestOptions alloc] init];
-            vo.networkAccessAllowed = NO; // never force an iCloud download
+            vo.networkAccessAllowed = YES; // user allowed iCloud download for previews
             vo.deliveryMode = PHVideoRequestOptionsDeliveryModeHighQualityFormat;
             dispatch_semaphore_t sem = dispatch_semaphore_create(0);
             __block AVAsset *result = nil;
@@ -161,7 +161,7 @@ static const double kLAPreviewMaxFPS = 30;
                              dispatch_semaphore_signal(sem);
                          }];
             dispatch_semaphore_wait(sem,
-                dispatch_time(DISPATCH_TIME_NOW, 30 * NSEC_PER_SEC));
+                dispatch_time(DISPATCH_TIME_NOW, 300 * NSEC_PER_SEC));
             asset = result;
         }
     } else {
