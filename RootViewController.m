@@ -3242,46 +3242,63 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     BOOL selecting = self.selecting;
     if (!self.bottomBarStateKnown ||
         self.bottomBarSelectingState != selecting) {
+        BOOL firstLayout = !self.bottomBarStateKnown;
         self.bottomBarStateKnown = YES;
         self.bottomBarSelectingState = selecting;
         NSUInteger token = ++self.bottomBarToken;
-        // state actually changed (or first layout): animate
-        if (!selecting) self.selectBar.hidden = NO;
-        else { self.moreGlass.hidden = NO; self.moreButton.hidden = NO; }
-        // v2.24 square-rebound audit: glass never animates alpha
-        // or scale; translation only, hidden toggled at the ends.
-        if (selecting) {
-            self.selectBar.transform = CGAffineTransformMakeTranslation(0, 70);
-            self.selectBar.hidden = NO;
-        } else {
-            self.moreGlass.transform = CGAffineTransformMakeTranslation(0, 70);
-            self.moreButton.transform = CGAffineTransformMakeTranslation(0, 70);
-        }
+        // v3.20 (benchmark frame check): the action bar simply
+        // slides up in / down out, ease-out, no overshoot. The
+        // old underdamped spring (0.86) overshot past the rest
+        // spot and bounced back -- the visible jump on cancel --
+        // and the ... button sliding down/up alongside was extra
+        // motion the benchmark does not have: it stays put while
+        // the bar rises and is already back at rest while the
+        // bar slides down away. Glass: translation only.
         if (self.bottomBarAnimator.state == UIViewAnimatingStateActive)
-            [self.bottomBarAnimator stopAnimation:YES];
-        self.bottomBarAnimator = LAAnimateSpring(0.38, 0.86, 0, ^{
-            self.moreGlass.transform = selecting
-                ? CGAffineTransformMakeTranslation(0, 70)
-                : CGAffineTransformIdentity;
-            self.moreButton.transform = selecting
-                ? CGAffineTransformMakeTranslation(0, 70)
-                : CGAffineTransformIdentity;
-            self.selectBar.transform = selecting
-                ? CGAffineTransformIdentity
-                : CGAffineTransformMakeTranslation(0, 70);
-        }, ^(BOOL done) {
-            (void)done;
-            if (token != self.bottomBarToken) return; // superseded
-            // v3.17: judge by the CURRENT mode, not the captured
-            // one -- a tap during the swap must not hide the bar.
-            BOOL nowSelecting = self.selecting;
-            self.moreGlass.hidden = nowSelecting;
-            self.moreButton.hidden = nowSelecting;
-            self.selectBar.hidden = !nowSelecting;
-            self.moreGlass.transform = CGAffineTransformIdentity;
-            self.moreButton.transform = CGAffineTransformIdentity;
+            LACapturePresentation(self.bottomBarAnimator,
+                @[self.selectBar, self.moreGlass, self.moreButton]);
+        self.moreGlass.transform = CGAffineTransformIdentity;
+        self.moreButton.transform = CGAffineTransformIdentity;
+        self.moreGlass.hidden = NO;
+        self.moreButton.hidden = NO;
+        if (firstLayout) {
             self.selectBar.transform = CGAffineTransformIdentity;
-        });
+            self.selectBar.hidden = !selecting;
+            self.moreGlass.hidden = selecting;
+            self.moreButton.hidden = selecting;
+        } else {
+            if (selecting &&
+                CGAffineTransformIsIdentity(self.selectBar.transform))
+                self.selectBar.transform =
+                    CGAffineTransformMakeTranslation(0, 70);
+            self.selectBar.hidden = NO;
+            UICubicTimingParameters *easeOut =
+                [[UICubicTimingParameters alloc]
+                    initWithAnimationCurve:UIViewAnimationCurveEaseOut];
+            UIViewPropertyAnimator *animator =
+                [[UIViewPropertyAnimator alloc] initWithDuration:0.28
+                    timingParameters:easeOut];
+            [animator addAnimations:^{
+                self.selectBar.transform = selecting
+                    ? CGAffineTransformIdentity
+                    : CGAffineTransformMakeTranslation(0, 70);
+            }];
+            [animator addCompletion:^(UIViewAnimatingPosition pos) {
+                (void)pos;
+                if (token != self.bottomBarToken) return; // superseded
+                // Judge by the CURRENT mode, not the captured
+                // one -- a tap during the swap must not hide the bar.
+                BOOL nowSelecting = self.selecting;
+                self.moreGlass.hidden = nowSelecting;
+                self.moreButton.hidden = nowSelecting;
+                self.selectBar.hidden = !nowSelecting;
+                self.moreGlass.transform = CGAffineTransformIdentity;
+                self.moreButton.transform = CGAffineTransformIdentity;
+                self.selectBar.transform = CGAffineTransformIdentity;
+            }];
+            self.bottomBarAnimator = animator;
+            [animator startAnimation];
+        }
     }
     UIButton *share = [self.selectBar viewWithTag:21];
     UIButton *move = [self.selectBar viewWithTag:22];
