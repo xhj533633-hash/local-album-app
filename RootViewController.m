@@ -2751,7 +2751,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
             selector:@selector(hideScrollArrows) userInfo:nil repeats:NO];
     }
 }
-// v3.10/v3.11: thumbnail autoplay. Existing players keep
+// v3.10/v3.11/v3.14: thumbnail autoplay (video + Live). Existing players keep
 // playing during scroll (benchmark recording); new ones only
 // start 0.2s after scrolling settles. v3.11 plays pre-generated
 // preview files (LAPreviewCache) with no concurrency cap --
@@ -2781,8 +2781,22 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
             if (ip.item < 0 || ip.item >= (NSInteger)self.items.count)
                 continue;
             NSDictionary *item = self.items[ip.item];
-            if (![item[@"kind"] isEqualToString:@"video"]) continue;
-            if ([LAStore isLiveItem:item]) continue;
+            // v3.14: Live photos autoplay their paired video in
+            // the grid too (preview-cached like videos); external
+            // Live = still with a same-basename .mov sibling.
+            BOOL playable = [item[@"kind"] isEqualToString:@"video"] ||
+                            [LAStore isLiveItem:item];
+            if (!playable && [item[@"externalPath"] length] &&
+                [item[@"kind"] isEqualToString:@"image"]) {
+                NSString *base = [item[@"externalPath"]
+                    stringByDeletingPathExtension];
+                NSFileManager *fm = [NSFileManager defaultManager];
+                playable = [fm fileExistsAtPath:
+                                [base stringByAppendingPathExtension:@"mov"]] ||
+                           [fm fileExistsAtPath:
+                                [base stringByAppendingPathExtension:@"MOV"]];
+            }
+            if (!playable) continue;
             UICollectionViewCell *c =
                 [self.collection cellForItemAtIndexPath:ip];
             if ([c isKindOfClass:[LAGridCell class]])

@@ -6,7 +6,7 @@ NS_ASSUME_NONNULL_BEGIN
 // autoplay. Playing the originals capped concurrency at 12 and
 // still stuttered on high-bitrate sources; a tiny cached preview
 // (max dimension 360, frame rate min(30, source fps) -- 60->30,
-// 30->30, 24->24, first 6 seconds looped, H.264, no audio) is
+// 30->30, 24->24, first 20 seconds looped (whole clip if shorter), SDR (HDR tone-mapped to BT.709), H.264, no audio) is
 // cheap enough to play every visible thumbnail with no cap.
 // Cache lives in Library/Caches/ThumbPreviews (not backed up,
 // system may purge it; Settings shows the size and can clear it,

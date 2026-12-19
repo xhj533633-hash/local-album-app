@@ -5,7 +5,7 @@
 #import <CommonCrypto/CommonDigest.h>
 
 static const CGFloat kLAPreviewMaxDimension = 360;
-static const double kLAPreviewClipSeconds = 6;
+static const double kLAPreviewClipSeconds = 20;
 static const double kLAPreviewMaxFPS = 30;
 
 @interface LAPreviewCache ()
@@ -52,7 +52,7 @@ static const double kLAPreviewMaxFPS = 30;
 // file (same path, new content) regenerates instead of replaying
 // the stale preview.
 - (NSString *)keyForItem:(NSDictionary *)item {
-    NSString *seed = [NSString stringWithFormat:@"%@|%@|%.0f",
+    NSString *seed = [NSString stringWithFormat:@"v2-20s-sdr|%@|%@|%.0f",
         item[@"id"] ?: @"", item[@"fileSize"] ?: @0,
         [item[@"createdAt"] doubleValue]];
     const char *utf8 = seed.UTF8String;
@@ -142,14 +142,49 @@ static const double kLAPreviewMaxFPS = 30;
                        epoch:(NSUInteger)epoch {
     if (epoch != self.epoch) { [self finishKey:key url:nil]; return; }
     AVAsset *asset = nil;
+    NSURL *tempURL = nil;
+    BOOL isLive = [LAStore isLiveItem:item];
     if ([item[@"phAssetID"] isKindOfClass:[NSString class]] && [item[@"phAssetID"] length]) {
         PHFetchResult *fr = [PHAsset
             fetchAssetsWithLocalIdentifiers:@[item[@"phAssetID"]]
                                     options:nil];
         PHAsset *phAsset = fr.firstObject;
-        if (phAsset) {
+        if (phAsset && isLive) {
+            // v3.14: Live thumbnail autoplay -- extract the paired
+            // video resource (no network, v3.12 behaviour) to a
+            // temp file and preview-transcode that.
+            PHAssetResource *paired = nil;
+            for (PHAssetResource *r in
+                     [PHAssetResource assetResourcesForAsset:phAsset])
+                if (r.type == PHAssetResourceTypePairedVideo) {
+                    paired = r; break;
+                }
+            if (paired) {
+                tempURL = [[self cacheDirectory]
+                    URLByAppendingPathComponent:
+                        [NSString stringWithFormat:@"live-%@.mov",
+                         NSUUID.UUID.UUIDString]];
+                PHAssetResourceRequestOptions *ro =
+                    [[PHAssetResourceRequestOptions alloc] init];
+                ro.networkAccessAllowed = NO;
+                dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+                __block BOOL ok = NO;
+                [[PHAssetResourceManager defaultManager]
+                    writeDataForAssetResource:paired toFile:tempURL
+                                      options:ro
+                            completionHandler:^(NSError *error) {
+                                ok = !error;
+                                dispatch_semaphore_signal(sem);
+                            }];
+                dispatch_semaphore_wait(sem,
+                    dispatch_time(DISPATCH_TIME_NOW, 30 * NSEC_PER_SEC));
+                if (ok)
+                    asset = [AVURLAsset URLAssetWithURL:tempURL
+                                                options:nil];
+            }
+        } else if (phAsset) {
             PHVideoRequestOptions *vo = [[PHVideoRequestOptions alloc] init];
-            vo.networkAccessAllowed = YES; // user allowed iCloud download for previews
+            vo.networkAccessAllowed = NO; // v3.14: v3.13 iCloud download scrapped, back to v3.12
             vo.deliveryMode = PHVideoRequestOptionsDeliveryModeHighQualityFormat;
             dispatch_semaphore_t sem = dispatch_semaphore_create(0);
             __block AVAsset *result = nil;
@@ -161,8 +196,27 @@ static const double kLAPreviewMaxFPS = 30;
                              dispatch_semaphore_signal(sem);
                          }];
             dispatch_semaphore_wait(sem,
-                dispatch_time(DISPATCH_TIME_NOW, 300 * NSEC_PER_SEC));
+                dispatch_time(DISPATCH_TIME_NOW, 30 * NSEC_PER_SEC));
             asset = result;
+        }
+    } else if (isLive) {
+        // Local Live: paired .mov stored beside the still.
+        NSURL *url = [[LAStore sharedStore] pairedVideoURLForItem:item];
+        if (url)
+            asset = [AVURLAsset URLAssetWithURL:url options:nil];
+    } else if ([item[@"externalPath"] length] &&
+               ![item[@"kind"] isEqualToString:@"video"]) {
+        // External Live: still + same-basename .mov sibling.
+        NSString *base = [item[@"externalPath"]
+            stringByDeletingPathExtension];
+        for (NSString *ext in @[@"mov", @"MOV", @"mp4", @"MP4"]) {
+            NSString *cand = [base stringByAppendingPathExtension:ext];
+            if ([[NSFileManager defaultManager]
+                    fileExistsAtPath:cand]) {
+                asset = [AVURLAsset URLAssetWithURL:
+                    [NSURL fileURLWithPath:cand] options:nil];
+                break;
+            }
         }
     } else {
         NSURL *url = [[LAStore sharedStore] fileURLForItem:item];
@@ -172,13 +226,19 @@ static const double kLAPreviewMaxFPS = 30;
     }
     NSURL *out = asset ? [self transcodeAsset:asset key:key epoch:epoch]
                        : nil;
+    if (tempURL)
+        [[NSFileManager defaultManager] removeItemAtURL:tempURL
+                                                  error:nil];
     [self finishKey:key url:out];
 }
 
-// Reader -> writer transcode: first 6s, scaled to max dimension
-// 360 (even dimensions), frames dropped to min(30, source fps),
-// H.264 at ~15kbps per fps, no audio. Rotation is carried as the
-// writer input transform (translation scaled with the picture).
+// Reader -> writer transcode: first 20s (whole clip if shorter),
+// scaled to max dimension 360 (even dimensions), frames dropped
+// to min(30, source fps), H.264 at ~15kbps per fps, no audio.
+// v3.14: goes through an AVMutableVideoComposition pinned to
+// BT.709 SDR so HDR sources are tone-mapped instead of carrying
+// PQ/HLG attachments into the preview (over-bright thumbnails);
+// rotation is baked into the composition layer transform.
 - (NSURL *)transcodeAsset:(AVAsset *)asset
                       key:(NSString *)key
                     epoch:(NSUInteger)epoch {
@@ -191,10 +251,15 @@ static const double kLAPreviewMaxFPS = 30;
     double fps = track.nominalFrameRate;
     if (!(fps > 0) || !isfinite(fps)) fps = 30;
     fps = MIN(kLAPreviewMaxFPS, fps);
-    CGFloat scale = MIN(1.0, kLAPreviewMaxDimension /
-                             MAX(natural.width, natural.height));
-    NSInteger outW = MAX(2, (NSInteger)(natural.width * scale) & ~1);
-    NSInteger outH = MAX(2, (NSInteger)(natural.height * scale) & ~1);
+    CGAffineTransform t = track.preferredTransform;
+    CGRect displayRect = CGRectApplyAffineTransform(
+        CGRectMake(0, 0, natural.width, natural.height), t);
+    CGFloat dispW = fabs(displayRect.size.width);
+    CGFloat dispH = fabs(displayRect.size.height);
+    if (dispW < 2 || dispH < 2) { dispW = natural.width; dispH = natural.height; t = CGAffineTransformIdentity; }
+    CGFloat scale = MIN(1.0, kLAPreviewMaxDimension / MAX(dispW, dispH));
+    NSInteger outW = MAX(2, (NSInteger)(dispW * scale) & ~1);
+    NSInteger outH = MAX(2, (NSInteger)(dispH * scale) & ~1);
     double clip = MIN(duration, kLAPreviewClipSeconds);
 
     NSError *error = nil;
@@ -203,14 +268,34 @@ static const double kLAPreviewMaxFPS = 30;
     if (!reader) return nil;
     reader.timeRange = CMTimeRangeMake(kCMTimeZero,
                                        CMTimeMakeWithSeconds(clip, 600));
-    AVAssetReaderTrackOutput *output = [[AVAssetReaderTrackOutput alloc]
-        initWithTrack:track
-       outputSettings:@{
-           (NSString *)kCVPixelBufferPixelFormatTypeKey:
-               @(kCVPixelFormatType_32BGRA),
-           (NSString *)kCVPixelBufferWidthKey: @(outW),
-           (NSString *)kCVPixelBufferHeightKey: @(outH),
-       }];
+    AVMutableVideoComposition *composition =
+        [AVMutableVideoComposition videoComposition];
+    composition.renderSize = CGSizeMake(outW, outH);
+    composition.frameDuration = CMTimeMake(1, (int32_t)MAX(1, (NSInteger)llround(fps)));
+    // SDR pin: system color conversion tone-maps HDR -> BT.709.
+    composition.colorPrimaries = AVVideoColorPrimaries_ITU_R_709_2;
+    composition.colorTransferFunction = AVVideoTransferFunction_ITU_R_709_2;
+    composition.colorYCbCrMatrix = AVVideoYCbCrMatrix_ITU_R_709_2;
+    AVMutableVideoCompositionInstruction *instruction =
+        [AVMutableVideoCompositionInstruction videoCompositionInstruction];
+    instruction.timeRange = CMTimeRangeMake(kCMTimeZero,
+        CMTimeMakeWithSeconds(clip, 600));
+    AVMutableVideoCompositionLayerInstruction *layer =
+        [AVMutableVideoCompositionLayerInstruction
+            videoCompositionLayerInstructionWithAssetTrack:track];
+    CGFloat uni = (CGFloat)outW / dispW;
+    [layer setTransform:CGAffineTransformConcat(t,
+        CGAffineTransformMakeScale(uni, uni)) atTime:kCMTimeZero];
+    instruction.layerInstructions = @[layer];
+    composition.instructions = @[instruction];
+    AVAssetReaderVideoCompositionOutput *output =
+        [[AVAssetReaderVideoCompositionOutput alloc]
+            initWithVideoTracks:@[track]
+                videoSettings:@{
+                    (NSString *)kCVPixelBufferPixelFormatTypeKey:
+                        @(kCVPixelFormatType_32BGRA),
+                }];
+    output.videoComposition = composition;
     output.alwaysCopiesSampleData = NO;
     if (![reader canAddOutput:output]) return nil;
     [reader addOutput:output];
@@ -231,14 +316,17 @@ static const double kLAPreviewMaxFPS = 30;
             AVVideoMaxKeyFrameIntervalKey: @((NSInteger)MAX(1, fps)),
             AVVideoProfileLevelKey: AVVideoProfileLevelH264BaselineAutoLevel,
         },
+        AVVideoColorPropertiesKey: @{
+            AVVideoColorPrimariesKey: AVVideoColorPrimaries_ITU_R_709_2,
+            AVVideoTransferFunctionKey: AVVideoTransferFunction_ITU_R_709_2,
+            AVVideoYCbCrMatrixKey: AVVideoYCbCrMatrix_ITU_R_709_2,
+        },
     };
     AVAssetWriterInput *input = [[AVAssetWriterInput alloc]
         initWithMediaType:AVMediaTypeVideo outputSettings:settings];
     input.expectsMediaDataInRealTime = NO;
-    CGAffineTransform t = track.preferredTransform;
-    CGFloat ts = (CGFloat)outW / natural.width;
-    input.transform = CGAffineTransformMake(t.a, t.b, t.c, t.d,
-                                            t.tx * ts, t.ty * ts);
+    // Rotation already baked into the composition; no writer
+    // transform (display size is the stored size now).
     if (![writer canAddInput:input]) return nil;
     [writer addInput:input];
     if (![reader startReading] || ![writer startWriting]) {
