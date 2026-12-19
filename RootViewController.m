@@ -6,6 +6,7 @@
 #import "LASettings.h"
 #import "LAAppSettings.h"
 #import "LALibraries.h"
+#import "LAPreviewCache.h"
 #import "LAFolderPicker.h"
 #import <PhotosUI/PhotosUI.h>
 #import <Photos/Photos.h>
@@ -38,7 +39,6 @@ static os_log_t LASwitchLog(void){static os_log_t l;static dispatch_once_t o;dis
 @property (nonatomic, strong, nullable) AVPlayer *thumbPlayer;
 @property (nonatomic, strong, nullable) AVPlayerLayer *thumbPlayerLayer;
 @property (nonatomic, copy, nullable) NSString *thumbPlayingID;
-@property (nonatomic, assign) PHImageRequestID thumbVideoRequestID;
 - (void)startThumbPlayback:(AVPlayerItem *)playerItem itemID:(NSString *)itemID;
 - (void)stopThumbPlayback;
 - (void)configureWithItem:(NSDictionary *)item selecting:(BOOL)selecting selected:(BOOL)selected;
@@ -62,7 +62,6 @@ static os_log_t LASwitchLog(void){static os_log_t l;static dispatch_once_t o;dis
     self = [super initWithFrame:frame];
     if (self) {
         self.aspect = 1;
-        self.thumbVideoRequestID = PHInvalidImageRequestID;
         self.backgroundColor = [UIColor clearColor];
         self.contentView.backgroundColor = [UIColor clearColor];
         self.imageView = [[UIImageView alloc] init];
@@ -357,7 +356,6 @@ static os_log_t LASwitchLog(void){static os_log_t l;static dispatch_once_t o;dis
         return;
     }
     [self stopThumbPlayback];
-    playerItem.preferredMaximumResolution = CGSizeMake(360, 360);
     playerItem.preferredForwardBufferDuration = 1.0;
     for (AVPlayerItemTrack *t in playerItem.tracks)
         if ([t.assetTrack.mediaType isEqualToString:AVMediaTypeAudio])
@@ -386,11 +384,6 @@ static os_log_t LASwitchLog(void){static os_log_t l;static dispatch_once_t o;dis
         }];
 }
 - (void)stopThumbPlayback {
-    if (self.thumbVideoRequestID != PHInvalidImageRequestID) {
-        [[PHImageManager defaultManager]
-            cancelImageRequest:self.thumbVideoRequestID];
-        self.thumbVideoRequestID = PHInvalidImageRequestID;
-    }
     if (!self.thumbPlayer) { self.thumbPlayingID = nil; return; }
     [[NSNotificationCenter defaultCenter] removeObserver:self
         name:AVPlayerItemDidPlayToEndTimeNotification
@@ -2758,13 +2751,13 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
             selector:@selector(hideScrollArrows) userInfo:nil repeats:NO];
     }
 }
-// v3.10: thumbnail autoplay. Existing players keep playing
-// during scroll (benchmark recording); new ones only start
-// 0.2s after scrolling settles, capped at 12 nearest screen
-// centre, muted, 360p cap, audio track disabled. Off-screen /
-// reused cells stop in prepareForReuse + the sweep below.
-// System videos: MediumQuality stream, no network (iCloud-only
-// stays a static poster instead of a download storm).
+// v3.10/v3.11: thumbnail autoplay. Existing players keep
+// playing during scroll (benchmark recording); new ones only
+// start 0.2s after scrolling settles. v3.11 plays pre-generated
+// preview files (LAPreviewCache) with no concurrency cap --
+// originals stuttered past a handful of simultaneous decodes.
+// Off-screen / reused cells stop in prepareForReuse + the sweep
+// in updateThumbPlayback.
 - (void)scheduleThumbPlayback {
     NSUInteger token = ++self.thumbPlayToken;
     __weak typeof(self) weakSelf = self;
@@ -2778,24 +2771,13 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 - (void)updateThumbPlayback {
     BOOL on = [LAAppSettings sharedSettings].thumbAutoPlay &&
               !self.presentedViewController && self.view.window;
-    NSMutableArray<LAGridCell *> *candidates = [NSMutableArray array];
+    // v3.11: every visible video thumbnail plays its cached
+    // preview file -- no concurrency cap. Not generated yet:
+    // static poster while LAPreviewCache transcodes in the
+    // background, then playback starts on completion.
+    NSMutableSet<LAGridCell *> *candidates = [NSMutableSet set];
     if (on) {
-        CGFloat midY = self.collection.contentOffset.y +
-                       self.collection.bounds.size.height / 2;
-        NSArray *paths = [self.collection indexPathsForVisibleItems];
-        paths = [paths sortedArrayUsingComparator:
-            ^NSComparisonResult(NSIndexPath *a, NSIndexPath *b) {
-                UICollectionViewCell *ca =
-                    [self.collection cellForItemAtIndexPath:a];
-                UICollectionViewCell *cb =
-                    [self.collection cellForItemAtIndexPath:b];
-                CGFloat da = fabs(CGRectGetMidY(ca.frame) - midY);
-                CGFloat db = fabs(CGRectGetMidY(cb.frame) - midY);
-                return da < db ? NSOrderedAscending
-                     : da > db ? NSOrderedDescending : NSOrderedSame;
-            }];
-        for (NSIndexPath *ip in paths) {
-            if (candidates.count >= 12) break;
+        for (NSIndexPath *ip in [self.collection indexPathsForVisibleItems]) {
             if (ip.item < 0 || ip.item >= (NSInteger)self.items.count)
                 continue;
             NSDictionary *item = self.items[ip.item];
@@ -2821,37 +2803,23 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         NSInteger idx = [self gridIndexForItemID:itemID];
         if (idx < 0) continue;
         NSDictionary *item = self.items[idx];
-        if ([item[@"phAssetID"] length]) {
-            if (cell.thumbVideoRequestID != PHInvalidImageRequestID)
-                continue;
-            PHFetchResult *fr = [PHAsset
-                fetchAssetsWithLocalIdentifiers:@[item[@"phAssetID"]]
-                                        options:nil];
-            PHAsset *asset = fr.firstObject;
-            if (!asset) continue;
-            PHVideoRequestOptions *vo = [[PHVideoRequestOptions alloc] init];
-            vo.networkAccessAllowed = NO;
-            vo.deliveryMode =
-                PHVideoRequestOptionsDeliveryModeMediumQualityFormat;
-            __weak LAGridCell *weakCell = cell;
-            cell.thumbVideoRequestID = [[PHImageManager defaultManager]
-                requestPlayerItemForVideo:asset options:vo
-                resultHandler:^(AVPlayerItem *pi, NSDictionary *info) {
-                    dispatch_async(dispatch_get_main_queue(), ^{
-                        weakCell.thumbVideoRequestID =
-                            PHInvalidImageRequestID;
-                        if (pi && pi.status != AVPlayerItemStatusFailed &&
-                            [weakCell.itemID isEqualToString:itemID] &&
-                            [LAAppSettings sharedSettings].thumbAutoPlay)
-                            [weakCell startThumbPlayback:pi itemID:itemID];
-                    });
-                }];
-        } else {
-            NSURL *url = [[LAStore sharedStore] fileURLForItem:item];
-            if (!url || ![[NSFileManager defaultManager]
-                    fileExistsAtPath:url.path]) continue;
-            [cell startThumbPlayback:[AVPlayerItem playerItemWithURL:url]
+        NSURL *preview = [[LAPreviewCache sharedCache]
+            cachedPreviewURLForItem:item];
+        if (preview) {
+            [cell startThumbPlayback:[AVPlayerItem playerItemWithURL:preview]
                               itemID:itemID];
+        } else {
+            __weak LAGridCell *weakCell = cell;
+            [[LAPreviewCache sharedCache] ensurePreviewForItem:item
+                completion:^(NSURL *url) {
+                    if (url &&
+                        [weakCell.itemID isEqualToString:itemID] &&
+                        ![weakCell.thumbPlayingID isEqualToString:itemID] &&
+                        [LAAppSettings sharedSettings].thumbAutoPlay)
+                        [weakCell startThumbPlayback:
+                            [AVPlayerItem playerItemWithURL:url]
+                                              itemID:itemID];
+                }];
         }
     }
 }

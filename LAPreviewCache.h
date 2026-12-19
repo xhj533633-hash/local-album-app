@@ -1,0 +1,28 @@
+#import <Foundation/Foundation.h>
+
+NS_ASSUME_NONNULL_BEGIN
+
+// v3.11: pre-generated low-res preview files for thumbnail
+// autoplay. Playing the originals capped concurrency at 12 and
+// still stuttered on high-bitrate sources; a tiny cached preview
+// (max dimension 360, frame rate min(30, source fps) -- 60->30,
+// 30->30, 24->24, first 6 seconds looped, H.264, no audio) is
+// cheap enough to play every visible thumbnail with no cap.
+// Cache lives in Library/Caches/ThumbPreviews (not backed up,
+// system may purge it; Settings shows the size and can clear it,
+// previews regenerate on demand).
+@interface LAPreviewCache : NSObject
++ (instancetype)sharedCache;
+// Existing preview file for the item, nil if not generated yet.
+- (nullable NSURL *)cachedPreviewURLForItem:(NSDictionary *)item;
+// Generate in the background (deduped, max 2 at once) if needed;
+// completion on the main queue with the preview URL or nil
+// (e.g. iCloud-only system video: network access is never
+// allowed, the poster stays static and a later visit retries).
+- (void)ensurePreviewForItem:(NSDictionary *)item
+                  completion:(void (^)(NSURL * _Nullable url))completion;
+- (long long)totalCacheBytes;
+- (void)clearCache;
+@end
+
+NS_ASSUME_NONNULL_END

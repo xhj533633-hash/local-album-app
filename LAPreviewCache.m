@@ -1,0 +1,329 @@
+#import "LAPreviewCache.h"
+#import "LAStore.h"
+#import <AVFoundation/AVFoundation.h>
+#import <Photos/Photos.h>
+#import <CommonCrypto/CommonDigest.h>
+
+static const CGFloat kLAPreviewMaxDimension = 360;
+static const double kLAPreviewClipSeconds = 6;
+static const double kLAPreviewMaxFPS = 30;
+
+@interface LAPreviewCache ()
+@property (nonatomic, strong) NSOperationQueue *queue;
+@property (nonatomic, strong) NSMutableDictionary<NSString *, NSMutableArray *> *pending;
+@property (nonatomic, strong) NSMutableDictionary<NSString *, NSDate *> *failedAt;
+@property (nonatomic, assign) NSUInteger epoch;
+@end
+
+@implementation LAPreviewCache
+
++ (instancetype)sharedCache {
+    static LAPreviewCache *cache;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ cache = [[LAPreviewCache alloc] init]; });
+    return cache;
+}
+
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        _queue = [[NSOperationQueue alloc] init];
+        _queue.maxConcurrentOperationCount = 2;
+        _queue.qualityOfService = NSQualityOfServiceUtility;
+        _pending = [NSMutableDictionary dictionary];
+        _failedAt = [NSMutableDictionary dictionary];
+    }
+    return self;
+}
+
+- (NSURL *)cacheDirectory {
+    NSURL *caches = [[NSFileManager defaultManager]
+        URLsForDirectory:NSCachesDirectory
+               inDomains:NSUserDomainMask].firstObject;
+    NSURL *dir = [caches URLByAppendingPathComponent:@"ThumbPreviews"
+                                         isDirectory:YES];
+    [[NSFileManager defaultManager] createDirectoryAtURL:dir
+                             withIntermediateDirectories:YES
+                                              attributes:nil error:nil];
+    return dir;
+}
+
+// Identity = item id + size + timestamp, so a replaced external
+// file (same path, new content) regenerates instead of replaying
+// the stale preview.
+- (NSString *)keyForItem:(NSDictionary *)item {
+    NSString *seed = [NSString stringWithFormat:@"%@|%@|%.0f",
+        item[@"id"] ?: @"", item[@"fileSize"] ?: @0,
+        [item[@"createdAt"] doubleValue]];
+    const char *utf8 = seed.UTF8String;
+    unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256(utf8, (CC_LONG)strlen(utf8), digest);
+    NSMutableString *hex = [NSMutableString stringWithCapacity:64];
+    for (int i = 0; i < CC_SHA256_DIGEST_LENGTH; i++)
+        [hex appendFormat:@"%02x", digest[i]];
+    return hex;
+}
+
+- (NSURL *)previewURLForKey:(NSString *)key {
+    return [[self cacheDirectory]
+        URLByAppendingPathComponent:[key stringByAppendingPathExtension:@"mp4"]];
+}
+
+- (NSURL *)cachedPreviewURLForItem:(NSDictionary *)item {
+    if (![item[@"id"] length]) return nil;
+    NSURL *url = [self previewURLForKey:[self keyForItem:item]];
+    NSDictionary *attrs = [[NSFileManager defaultManager]
+        attributesOfItemAtPath:url.path error:nil];
+    return [attrs[NSFileSize] longLongValue] > 0 ? url : nil;
+}
+
+- (void)ensurePreviewForItem:(NSDictionary *)item
+                  completion:(void (^)(NSURL * _Nullable))completion {
+    NSURL *cached = [self cachedPreviewURLForItem:item];
+    if (cached) {
+        if (completion) completion(cached);
+        return;
+    }
+    NSString *key = [self keyForItem:item];
+    @synchronized (self) {
+        NSDate *failed = self.failedAt[key];
+        // A failure (iCloud-only, unreadable) is not retried on
+        // every scroll pass, but a later visit after the file
+        // downloads does retry.
+        if (failed && [failed timeIntervalSinceNow] > -120) {
+            if (completion)
+                dispatch_async(dispatch_get_main_queue(),
+                               ^{ completion(nil); });
+            return;
+        }
+        NSMutableArray *callbacks = self.pending[key];
+        if (callbacks) {
+            if (completion) [callbacks addObject:[completion copy]];
+            return;
+        }
+        self.pending[key] = [NSMutableArray array];
+        if (completion) [self.pending[key] addObject:[completion copy]];
+    }
+    NSUInteger epoch = self.epoch;
+    __weak typeof(self) weakSelf = self;
+    [self.queue addOperationWithBlock:^{
+        [weakSelf generatePreviewForItem:item key:key epoch:epoch];
+    }];
+}
+
+- (void)finishKey:(NSString *)key url:(NSURL *)url {
+    NSArray *callbacks;
+    @synchronized (self) {
+        callbacks = self.pending[key];
+        [self.pending removeObjectForKey:key];
+        if (url) [self.failedAt removeObjectForKey:key];
+        else self.failedAt[key] = [NSDate date];
+    }
+    if (!callbacks.count) return;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        for (void (^cb)(NSURL *) in callbacks) cb(url);
+    });
+}
+
+- (void)generatePreviewForItem:(NSDictionary *)item
+                           key:(NSString *)key
+                         epoch:(NSUInteger)epoch {
+    if (epoch != self.epoch) { [self finishKey:key url:nil]; return; }
+    AVAsset *asset = nil;
+    if ([item[@"phAssetID"] length]) {
+        PHFetchResult *fr = [PHAsset
+            fetchAssetsWithLocalIdentifiers:@[item[@"phAssetID"]]
+                                    options:nil];
+        PHAsset *phAsset = fr.firstObject;
+        if (phAsset) {
+            PHVideoRequestOptions *vo = [[PHVideoRequestOptions alloc] init];
+            vo.networkAccessAllowed = NO; // never force an iCloud download
+            vo.deliveryMode = PHVideoRequestOptionsDeliveryModeHighQualityFormat;
+            dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+            __block AVAsset *result = nil;
+            [[PHImageManager defaultManager]
+                requestAVAssetForVideo:phAsset options:vo
+                         resultHandler:^(AVAsset *a, AVAudioMix *mix,
+                                         NSDictionary *info) {
+                             result = a;
+                             dispatch_semaphore_signal(sem);
+                         }];
+            dispatch_semaphore_wait(sem,
+                dispatch_time(DISPATCH_TIME_NOW, 30 * NSEC_PER_SEC));
+            asset = result;
+        }
+    } else {
+        NSURL *url = [[LAStore sharedStore] fileURLForItem:item];
+        if (url && [[NSFileManager defaultManager]
+                fileExistsAtPath:url.path])
+            asset = [AVURLAsset URLAssetWithURL:url options:nil];
+    }
+    NSURL *out = asset ? [self transcodeAsset:asset key:key epoch:epoch]
+                       : nil;
+    [self finishKey:key url:out];
+}
+
+// Reader -> writer transcode: first 6s, scaled to max dimension
+// 360 (even dimensions), frames dropped to min(30, source fps),
+// H.264 at ~15kbps per fps, no audio. Rotation is carried as the
+// writer input transform (translation scaled with the picture).
+- (NSURL *)transcodeAsset:(AVAsset *)asset
+                      key:(NSString *)key
+                    epoch:(NSUInteger)epoch {
+    AVAssetTrack *track = [asset tracksWithMediaType:AVMediaTypeVideo]
+        .firstObject;
+    double duration = CMTimeGetSeconds(asset.duration);
+    if (!track || !(duration > 0) || !isfinite(duration)) return nil;
+    CGSize natural = track.naturalSize;
+    if (natural.width < 2 || natural.height < 2) return nil;
+    double fps = track.nominalFrameRate;
+    if (!(fps > 0) || !isfinite(fps)) fps = 30;
+    fps = MIN(kLAPreviewMaxFPS, fps);
+    CGFloat scale = MIN(1.0, kLAPreviewMaxDimension /
+                             MAX(natural.width, natural.height));
+    NSInteger outW = MAX(2, (NSInteger)(natural.width * scale) & ~1);
+    NSInteger outH = MAX(2, (NSInteger)(natural.height * scale) & ~1);
+    double clip = MIN(duration, kLAPreviewClipSeconds);
+
+    NSError *error = nil;
+    AVAssetReader *reader = [[AVAssetReader alloc] initWithAsset:asset
+                                                           error:&error];
+    if (!reader) return nil;
+    reader.timeRange = CMTimeRangeMake(kCMTimeZero,
+                                       CMTimeMakeWithSeconds(clip, 600));
+    AVAssetReaderTrackOutput *output = [[AVAssetReaderTrackOutput alloc]
+        initWithTrack:track
+       outputSettings:@{
+           (NSString *)kCVPixelBufferPixelFormatTypeKey:
+               @(kCVPixelFormatType_32BGRA),
+           AVVideoWidthKey: @(outW),
+           AVVideoHeightKey: @(outH),
+       }];
+    output.alwaysCopiesSampleData = NO;
+    if (![reader canAddOutput:output]) return nil;
+    [reader addOutput:output];
+
+    NSURL *finalURL = [self previewURLForKey:key];
+    NSURL *tmpURL = [[self cacheDirectory] URLByAppendingPathComponent:
+        [NSString stringWithFormat:@"%@-%@.tmp.mp4", key,
+         NSUUID.UUID.UUIDString]];
+    AVAssetWriter *writer = [[AVAssetWriter alloc]
+        initWithURL:tmpURL fileType:AVFileTypeMPEG4 error:&error];
+    if (!writer) return nil;
+    NSDictionary *settings = @{
+        AVVideoCodecKey: AVVideoCodecTypeH264,
+        AVVideoWidthKey: @(outW),
+        AVVideoHeightKey: @(outH),
+        AVVideoCompressionPropertiesKey: @{
+            AVVideoAverageBitRateKey: @((NSInteger)(15000 * fps)),
+            AVVideoMaxKeyFrameIntervalKey: @((NSInteger)MAX(1, fps)),
+            AVVideoProfileLevelKey: AVVideoProfileLevelH264BaselineAutoLevel,
+        },
+    };
+    AVAssetWriterInput *input = [[AVAssetWriterInput alloc]
+        initWithMediaType:AVMediaTypeVideo outputSettings:settings];
+    input.expectsMediaDataInRealTime = NO;
+    CGAffineTransform t = track.preferredTransform;
+    CGFloat ts = (CGFloat)outW / natural.width;
+    input.transform = CGAffineTransformMake(t.a, t.b, t.c, t.d,
+                                            t.tx * ts, t.ty * ts);
+    if (![writer canAddInput:input]) return nil;
+    [writer addInput:input];
+    if (![reader startReading] || ![writer startWriting]) {
+        [reader cancelReading];
+        return nil;
+    }
+    [writer startSessionAtSourceTime:kCMTimeZero];
+
+    dispatch_semaphore_t done = dispatch_semaphore_create(0);
+    dispatch_queue_t feedQueue = dispatch_queue_create(
+        "la.preview.feed", DISPATCH_QUEUE_SERIAL);
+    __block double nextDue = 0;
+    __block BOOL failed = NO;
+    [input requestMediaDataWhenReadyOnQueue:feedQueue usingBlock:^{
+        while (input.readyForMoreMediaData) {
+            if (epoch != self.epoch) {
+                failed = YES;
+                [reader cancelReading];
+                [input markAsFinished];
+                dispatch_semaphore_signal(done);
+                return;
+            }
+            CMSampleBufferRef sample = [output copyNextSampleBuffer];
+            if (!sample) {
+                if (reader.status == AVAssetReaderStatusFailed)
+                    failed = YES;
+                [input markAsFinished];
+                dispatch_semaphore_signal(done);
+                return;
+            }
+            double pts = CMTimeGetSeconds(
+                CMSampleBufferGetPresentationTimeStamp(sample));
+            if (pts + 0.001 >= nextDue) {
+                nextDue = pts + 1.0 / fps;
+                if (![input appendSampleBuffer:sample]) failed = YES;
+            }
+            CFRelease(sample);
+            if (failed) {
+                [reader cancelReading];
+                [input markAsFinished];
+                dispatch_semaphore_signal(done);
+                return;
+            }
+        }
+    }];
+    dispatch_semaphore_wait(done,
+        dispatch_time(DISPATCH_TIME_NOW, 120 * NSEC_PER_SEC));
+    __block BOOL finished = NO;
+    dispatch_semaphore_t finishSem = dispatch_semaphore_create(0);
+    [writer finishWritingWithCompletionHandler:^{
+        finished = writer.status == AVAssetWriterStatusCompleted;
+        dispatch_semaphore_signal(finishSem);
+    }];
+    dispatch_semaphore_wait(finishSem,
+        dispatch_time(DISPATCH_TIME_NOW, 30 * NSEC_PER_SEC));
+
+    NSFileManager *fm = [NSFileManager defaultManager];
+    if (failed || !finished || epoch != self.epoch) {
+        [fm removeItemAtURL:tmpURL error:nil];
+        return nil;
+    }
+    [fm removeItemAtURL:finalURL error:nil];
+    if (![fm moveItemAtURL:tmpURL toURL:finalURL error:nil]) {
+        [fm removeItemAtURL:tmpURL error:nil];
+        return nil;
+    }
+    return finalURL;
+}
+
+- (long long)totalCacheBytes {
+    long long total = 0;
+    NSDirectoryEnumerator<NSURL *> *en = [[NSFileManager defaultManager]
+        enumeratorAtURL:[self cacheDirectory]
+        includingPropertiesForKeys:@[NSURLFileSizeKey,
+                                     NSURLIsRegularFileKey]
+                        options:0 errorHandler:nil];
+    for (NSURL *url in en) {
+        NSNumber *isFile = nil, *size = nil;
+        [url getResourceValue:&isFile forKey:NSURLIsRegularFileKey error:nil];
+        if (!isFile.boolValue) continue;
+        [url getResourceValue:&size forKey:NSURLFileSizeKey error:nil];
+        total += size.longLongValue;
+    }
+    return total;
+}
+
+- (void)clearCache {
+    @synchronized (self) {
+        self.epoch++;
+        [self.failedAt removeAllObjects];
+    }
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSURL *dir = [self cacheDirectory];
+    for (NSURL *url in [fm contentsOfDirectoryAtURL:dir
+                         includingPropertiesForKeys:nil
+                                            options:0 error:nil])
+        [fm removeItemAtURL:url error:nil];
+}
+
+@end

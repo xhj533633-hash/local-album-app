@@ -93,7 +93,7 @@ SWIFTC="$(xcrun --find swiftc)"
 echo "swiftc: $SWIFTC"
 mkdir -p build-obj
 MAIN_SOURCES=(main.m AppDelegate.m RootViewController.m LAViewer.m
-              LASettings.m LALibraries.m "${SHARED_SOURCES[@]}")
+              LASettings.m LALibraries.m LAPreviewCache.m "${SHARED_SOURCES[@]}")
 MAIN_OBJECTS=()
 for src in "${MAIN_SOURCES[@]}"; do
   obj="build-obj/$(basename "${src%.m}").o"
