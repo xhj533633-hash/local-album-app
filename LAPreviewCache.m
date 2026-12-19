@@ -52,7 +52,7 @@ static const double kLAPreviewMaxFPS = 30;
 // file (same path, new content) regenerates instead of replaying
 // the stale preview.
 - (NSString *)keyForItem:(NSDictionary *)item {
-    NSString *seed = [NSString stringWithFormat:@"v2-20s-sdr|%@|%@|%.0f",
+    NSString *seed = [NSString stringWithFormat:@"v3-20s-sdr-nobar|%@|%@|%.0f",
         item[@"id"] ?: @"", item[@"fileSize"] ?: @0,
         [item[@"createdAt"] doubleValue]];
     const char *utf8 = seed.UTF8String;
@@ -283,9 +283,21 @@ static const double kLAPreviewMaxFPS = 30;
     AVMutableVideoCompositionLayerInstruction *layer =
         [AVMutableVideoCompositionLayerInstruction
             videoCompositionLayerInstructionWithAssetTrack:track];
-    CGFloat uni = (CGFloat)outW / dispW;
-    [layer setTransform:CGAffineTransformConcat(t,
-        CGAffineTransformMakeScale(uni, uni)) atTime:kCMTimeZero];
+    // v3.15: Live paired-video preferredTransform carries a
+    // translation, so displayRect.origin is not (0,0) (~10% of
+    // the dimension). Without subtracting it the picture was
+    // pushed right (portrait) / down (landscape) leaving a
+    // one-sided black bar. Normalize origin to zero, then scale
+    // to fill renderSize on both axes (even-dimension rounding).
+    CGAffineTransform norm = CGAffineTransformConcat(t,
+        CGAffineTransformMakeTranslation(-displayRect.origin.x,
+                                         -displayRect.origin.y));
+    // Exact per-axis scale: displayRect maps precisely onto
+    // renderSize, so no edge can fall short (rounding <1px).
+    [layer setTransform:CGAffineTransformConcat(norm,
+        CGAffineTransformMakeScale((CGFloat)outW / dispW,
+                                   (CGFloat)outH / dispH))
+              atTime:kCMTimeZero];
     instruction.layerInstructions = @[layer];
     composition.instructions = @[instruction];
     AVAssetReaderVideoCompositionOutput *output =
