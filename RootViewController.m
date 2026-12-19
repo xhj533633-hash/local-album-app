@@ -438,7 +438,7 @@ static os_log_t LASwitchLog(void){static os_log_t l;static dispatch_once_t o;dis
 // v3.08 in computeFramesForColumns: -- delete those and the
 // feature is gone. Applies to 网格 (0) and 瀑布流 (3) only;
 // 马赛克 already spans, 自然 keeps its fixed box, square view
-// never spans. Aspect is h/w, so w/h > 4:3 means aspect < 0.75.
+// never spans. Aspect is h/w, so w/h >= 4:3 means aspect <= 0.75 (v3.09).
 // Kind-agnostic: photo / video / Live all feed the same aspect
 // array, so landscape media of every kind spans alike.
 - (BOOL)span2ActiveForColumns:(NSInteger)cols {
@@ -446,7 +446,7 @@ static os_log_t LASwitchLog(void){static os_log_t l;static dispatch_once_t o;dis
            (self.style == 0 || self.style == 3);
 }
 - (NSInteger)spanForItem:(NSInteger)i active:(BOOL)active {
-    return (active && [self aspectAt:i] < 0.75) ? 2 : 1;
+    return (active && [self aspectAt:i] <= 0.75) ? 2 : 1;
 }
 - (CGFloat)computeFramesForColumns:(NSInteger)cols colW:(CGFloat)colW
                               base:(NSInteger)base
