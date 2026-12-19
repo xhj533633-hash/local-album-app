@@ -94,6 +94,20 @@ static NSMutableDictionary *LARefreshWaiters(void) {
                                                          ascending:YES]];
     return o;
 }
+// v3.21: 最近项目 sorts by when the asset was added to the library,
+// not by the media's own creation date. PHAsset has no public
+// added-date property; the fetch sort key @"addedDate" is what the
+// Recently Added smart album itself orders by. Newest at the bottom,
+// same direction as everywhere else. Callers fall back to
+// creationDate if the key ever stops working.
++ (PHFetchOptions *)recentFetchOptions {
+    PHFetchOptions *o = [[PHFetchOptions alloc] init];
+    o.sortDescriptors = @[
+        [NSSortDescriptor sortDescriptorWithKey:@"addedDate" ascending:YES],
+        [NSSortDescriptor sortDescriptorWithKey:@"creationDate" ascending:YES],
+    ];
+    return o;
+}
 + (NSUInteger)countForSmart:(PHAssetCollectionSubtype)subtype {
     PHFetchResult<PHAssetCollection *> *cols =
         [PHAssetCollection fetchAssetCollectionsWithType:PHAssetCollectionTypeSmartAlbum
@@ -276,8 +290,18 @@ static NSMutableDictionary *LARefreshWaiters(void) {
             [PHAssetCollection fetchAssetCollectionsWithType:PHAssetCollectionTypeSmartAlbum
                                                      subtype:sub options:nil];
         if (!cols.count) return @[];
-        result = [PHAsset fetchAssetsInAssetCollection:cols.firstObject
-                                                options:[self fetchOptions]];
+        if ([scope[@"smart"] isEqualToString:@"recent"]) {
+            @try {
+                result = [PHAsset fetchAssetsInAssetCollection:cols.firstObject
+                                                        options:[self recentFetchOptions]];
+            } @catch (__unused NSException *e) { result = nil; }
+            if (!result)
+                result = [PHAsset fetchAssetsInAssetCollection:cols.firstObject
+                                                        options:[self fetchOptions]];
+        } else {
+            result = [PHAsset fetchAssetsInAssetCollection:cols.firstObject
+                                                    options:[self fetchOptions]];
+        }
     }
     NSMutableArray *items = [NSMutableArray arrayWithCapacity:result.count];
     [result enumerateObjectsUsingBlock:^(PHAsset *a, NSUInteger i, BOOL *stop) {
