@@ -70,7 +70,7 @@ static const double kLAPreviewMaxFPS = 30;
 }
 
 - (NSURL *)cachedPreviewURLForItem:(NSDictionary *)item {
-    if (![item[@"id"] length]) return nil;
+    if (![item[@"id"] isKindOfClass:[NSString class]] || ![item[@"id"] length]) return nil;
     NSURL *url = [self previewURLForKey:[self keyForItem:item]];
     NSDictionary *attrs = [[NSFileManager defaultManager]
         attributesOfItemAtPath:url.path error:nil];
@@ -128,9 +128,21 @@ static const double kLAPreviewMaxFPS = 30;
 - (void)generatePreviewForItem:(NSDictionary *)item
                            key:(NSString *)key
                          epoch:(NSUInteger)epoch {
+    // v3.12: preview generation must never take the app down --
+    // any AVFoundation exception degrades to a static poster.
+    @try {
+        [self generatePreviewInner:item key:key epoch:epoch];
+    } @catch (NSException *e) {
+        [self finishKey:key url:nil];
+    }
+}
+
+- (void)generatePreviewInner:(NSDictionary *)item
+                         key:(NSString *)key
+                       epoch:(NSUInteger)epoch {
     if (epoch != self.epoch) { [self finishKey:key url:nil]; return; }
     AVAsset *asset = nil;
-    if ([item[@"phAssetID"] length]) {
+    if ([item[@"phAssetID"] isKindOfClass:[NSString class]] && [item[@"phAssetID"] length]) {
         PHFetchResult *fr = [PHAsset
             fetchAssetsWithLocalIdentifiers:@[item[@"phAssetID"]]
                                     options:nil];
@@ -196,8 +208,8 @@ static const double kLAPreviewMaxFPS = 30;
        outputSettings:@{
            (NSString *)kCVPixelBufferPixelFormatTypeKey:
                @(kCVPixelFormatType_32BGRA),
-           AVVideoWidthKey: @(outW),
-           AVVideoHeightKey: @(outH),
+           (NSString *)kCVPixelBufferWidthKey: @(outW),
+           (NSString *)kCVPixelBufferHeightKey: @(outH),
        }];
     output.alwaysCopiesSampleData = NO;
     if (![reader canAddOutput:output]) return nil;
