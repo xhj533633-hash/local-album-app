@@ -2290,15 +2290,13 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         [self.collection reloadItemsAtIndexPaths:changed];
         [self refreshTopBar];
         [self refreshBottomBar];
-        // v3.17: sweeping everything off stays in selection mode.
-        if (self.selecting) {
-            self.selectBar.hidden = NO;
-            self.moreGlass.hidden = YES;
-            self.moreButton.hidden = YES;
-        }
     }
 }
 - (void)endDragSelect {
+    // v3.18: a deselect sweep that ends at zero selected exits
+    // selection mode on release, same as tapping down to zero.
+    if (self.selecting && self.selectedIDs.count == 0)
+        [self setSelecting:NO];
     self.collection.scrollEnabled = YES;
     self.dragAnchor = -1;
     self.dragLastIndex = -1;
@@ -2488,21 +2486,19 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     NSString *itemID = self.items[indexPath.item][@"id"];
     if ([self.selectedIDs containsObject:itemID]) [self.selectedIDs removeObject:itemID];
     else [self.selectedIDs addObject:itemID];
-    // v3.17: tapping a selected item only deselects that item.
-    // Selection mode is sticky -- even at zero selected it stays
-    // until cancel/done (or two-finger exit); re-assert the mode
-    // and its chrome so a deselect-to-zero tap can never read as
-    // exiting selection (bottom-bar swap animation completion
-    // could hide the select bar after such a tap).
-    _selecting = YES;
     [self.selectionFeedback prepare];
     [self.selectionFeedback selectionChanged]; // v2.6 tap haptic
+    // v3.18: deselecting down to zero exits selection mode
+    // cleanly -- check rings vanish, the action bar slides away
+    // and the ... button returns (setSelecting: reloads the
+    // visible cells and animates the bottom-bar swap).
+    if (self.selectedIDs.count == 0) {
+        [self setSelecting:NO];
+        return;
+    }
     [self.collection reloadItemsAtIndexPaths:@[indexPath]];
     [self refreshTopBar];
     [self refreshBottomBar];
-    self.selectBar.hidden = NO;
-    self.moreGlass.hidden = YES;
-    self.moreButton.hidden = YES;
 }
 
 #pragma mark Thumbnail prefetch (v2.28)
