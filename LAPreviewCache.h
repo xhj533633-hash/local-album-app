@@ -23,6 +23,10 @@ NS_ASSUME_NONNULL_BEGIN
                   completion:(void (^)(NSURL * _Nullable url))completion;
 - (long long)totalCacheBytes;
 - (void)clearCache;
+// v3.16: video / Live split. New files are prefixed v- / l-;
+// pre-split files (no prefix) count as video.
+- (long long)cacheBytesForLive:(BOOL)live;
+- (void)clearCacheForLive:(BOOL)live;
 @end
 
 NS_ASSUME_NONNULL_END

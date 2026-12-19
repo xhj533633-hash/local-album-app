@@ -127,8 +127,10 @@
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
         NSMutableDictionary *bd = [[[LAStore sharedStore]
             storageBreakdown] mutableCopy];
-        bd[@"previewBytes"] = @([[LAPreviewCache sharedCache]
-            totalCacheBytes]);
+        bd[@"previewVideoBytes"] = @([[LAPreviewCache sharedCache]
+            cacheBytesForLive:NO]);
+        bd[@"previewLiveBytes"] = @([[LAPreviewCache sharedCache]
+            cacheBytesForLive:YES]);
         dispatch_async(dispatch_get_main_queue(), ^{
             if (!weakSelf) return;
             weakSelf.cachedBreakdown = bd;
@@ -198,12 +200,18 @@
                      detail:@"开启后缩略图裁成正方形"],
             [self switchRow:@"横屏图占两列" key:@"landscapeSpan2"
                      detail:@"网格/瀑布流下宽屏图片与视频跨两列，4 列起生效"],
-            [self switchRow:@"缩略图自动播放" key:@"thumbAutoPlay"
+            [self switchRow:@"视频缩略图自动播放" key:@"thumbAutoPlay"
                      detail:@"可见视频缩略图静音循环播放（预生成预览缓存），关则静态"],
-            [self infoRow:@"预览缓存"
-                   detail:LAFormatBytes([bd[@"previewBytes"] longLongValue])],
-            [self actionRow:@"清除预览缓存"
-                     detail:@"清后缩略图预览会重新生成" action:@"clearPreview"],
+            [self switchRow:@"Live 图缩略图自动播放" key:@"liveThumbAutoPlay"
+                     detail:@"可见 Live 图缩略图静音循环播放，关则静态"],
+            [self infoRow:@"视频预览缓存"
+                   detail:LAFormatBytes([bd[@"previewVideoBytes"] longLongValue])],
+            [self actionRow:@"清除视频预览缓存"
+                     detail:@"清后视频缩略图预览会重新生成" action:@"clearPreviewVideo"],
+            [self infoRow:@"Live 图预览缓存"
+                   detail:LAFormatBytes([bd[@"previewLiveBytes"] longLongValue])],
+            [self actionRow:@"清除 Live 图预览缓存"
+                     detail:@"清后 Live 图缩略图预览会重新生成" action:@"clearPreviewLive"],
             [self menuRow:@"默认列数" key:@"columns" options:@[
                 @[@1, @"1 列"], @[@2, @"2 列"], @[@3, @"3 列"], @[@4, @"4 列"],
                 @[@5, @"5 列"], @[@6, @"6 列"], @[@7, @"7 列"], @[@8, @"8 列"]]],
@@ -310,7 +318,8 @@
             [self infoRow:@"原图（照片）" detail:LAFormatBytes([bd[@"photoBytes"] longLongValue])],
             [self infoRow:@"原图（视频）" detail:LAFormatBytes([bd[@"videoBytes"] longLongValue])],
             [self infoRow:@"缩略图缓存" detail:LAFormatBytes([bd[@"thumbBytes"] longLongValue])],
-            [self infoRow:@"预览缓存" detail:LAFormatBytes([bd[@"previewBytes"] longLongValue])],
+            [self infoRow:@"视频预览缓存" detail:LAFormatBytes([bd[@"previewVideoBytes"] longLongValue])],
+            [self infoRow:@"Live 图预览缓存" detail:LAFormatBytes([bd[@"previewLiveBytes"] longLongValue])],
             [self actionRow:@"备份本地库"
                      detail:@"导出 zip（含元数据与媒体，不含密码）" action:@"backup"],
             [self actionRow:@"从备份恢复"
@@ -527,10 +536,13 @@
     } else if ([action isEqualToString:@"guide"]) {
         [self.navigationController pushViewController:
             [[LAGuideViewController alloc] init] animated:YES];
-    } else if ([action isEqualToString:@"clearPreview"]) {
+    } else if ([action isEqualToString:@"clearPreviewVideo"] ||
+               [action isEqualToString:@"clearPreviewLive"]) {
+        BOOL live = [action isEqualToString:@"clearPreviewLive"];
         UIAlertController *alert = [UIAlertController
-            alertControllerWithTitle:@"清除预览缓存？"
-                             message:@"缩略图自动播放的预览文件会被删除，之后浏览时重新生成。"
+            alertControllerWithTitle:live ? @"清除 Live 图预览缓存？"
+                                          : @"清除视频预览缓存？"
+                             message:@"预览文件会被删除，之后浏览时重新生成。"
                       preferredStyle:UIAlertControllerStyleAlert];
         __weak typeof(self) weakSelf = self;
         [alert addAction:[UIAlertAction actionWithTitle:@"取消"
@@ -541,9 +553,11 @@
                                                 handler:^(UIAlertAction *a) {
             dispatch_async(dispatch_get_global_queue(
                 QOS_CLASS_UTILITY, 0), ^{
-                [[LAPreviewCache sharedCache] clearCache];
+                [[LAPreviewCache sharedCache] clearCacheForLive:live];
                 dispatch_async(dispatch_get_main_queue(), ^{
-                    LAShowToast(weakSelf.view, @"预览缓存已清除");
+                    LAShowToast(weakSelf.view,
+                        live ? @"Live 图预览缓存已清除"
+                             : @"视频预览缓存已清除");
                     [weakSelf refreshBreakdownAsync];
                 });
             });

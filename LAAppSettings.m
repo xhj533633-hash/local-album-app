@@ -132,6 +132,9 @@ NSString * const LAAppSettingsDidChangeNotification = @"LAAppSettingsDidChange";
 // v3.10 缩略图自动播放: whole feature hangs off this switch.
 - (BOOL)thumbAutoPlay { return [self boolForKey:@"la_thumb_autoplay" default:YES]; }
 - (void)setThumbAutoPlay:(BOOL)v { [self setBool:v forKey:@"la_thumb_autoplay"]; }
+// v3.16: Live split from video; la_thumb_autoplay stays the video switch.
+- (BOOL)liveThumbAutoPlay { return [self boolForKey:@"la_live_thumb_autoplay" default:YES]; }
+- (void)setLiveThumbAutoPlay:(BOOL)v { [self setBool:v forKey:@"la_live_thumb_autoplay"]; }
 - (NSInteger)thumbInfo { return [self intForKey:@"la_thumb_info" default:0]; }
 - (void)setThumbInfo:(NSInteger)v { [self setInt:MAX(0, MIN(3, v)) forKey:@"la_thumb_info"]; }
 - (NSString *)sortKey {

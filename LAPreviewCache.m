@@ -61,7 +61,12 @@ static const double kLAPreviewMaxFPS = 30;
     NSMutableString *hex = [NSMutableString stringWithCapacity:64];
     for (int i = 0; i < CC_SHA256_DIGEST_LENGTH; i++)
         [hex appendFormat:@"%02x", digest[i]];
-    return hex;
+    // v3.16: tag the file by kind so Settings can size/clear
+    // video and Live previews separately.
+    BOOL live = [LAStore isLiveItem:item] ||
+        ([item[@"kind"] isEqualToString:@"image"] &&
+         [item[@"externalPath"] length]);
+    return [NSString stringWithFormat:@"%@-%@", live ? @"l" : @"v", hex];
 }
 
 - (NSURL *)previewURLForKey:(NSString *)key {
@@ -71,10 +76,20 @@ static const double kLAPreviewMaxFPS = 30;
 
 - (NSURL *)cachedPreviewURLForItem:(NSDictionary *)item {
     if (![item[@"id"] isKindOfClass:[NSString class]] || ![item[@"id"] length]) return nil;
-    NSURL *url = [self previewURLForKey:[self keyForItem:item]];
+    NSString *key = [self keyForItem:item];
+    NSURL *url = [self previewURLForKey:key];
     NSDictionary *attrs = [[NSFileManager defaultManager]
         attributesOfItemAtPath:url.path error:nil];
-    return [attrs[NSFileSize] longLongValue] > 0 ? url : nil;
+    if ([attrs[NSFileSize] longLongValue] > 0) return url;
+    // Pre-v3.16 files have no kind prefix; keep using them
+    // (they are counted/cleared as video class).
+    if (key.length > 2) {
+        NSURL *legacy = [self previewURLForKey:[key substringFromIndex:2]];
+        NSDictionary *la = [[NSFileManager defaultManager]
+            attributesOfItemAtPath:legacy.path error:nil];
+        if ([la[NSFileSize] longLongValue] > 0) return legacy;
+    }
+    return nil;
 }
 
 - (void)ensurePreviewForItem:(NSDictionary *)item
@@ -408,7 +423,7 @@ static const double kLAPreviewMaxFPS = 30;
     return finalURL;
 }
 
-- (long long)totalCacheBytes {
+- (long long)cacheBytesForLive:(BOOL)live {
     long long total = 0;
     NSDirectoryEnumerator<NSURL *> *en = [[NSFileManager defaultManager]
         enumeratorAtURL:[self cacheDirectory]
@@ -419,13 +434,18 @@ static const double kLAPreviewMaxFPS = 30;
         NSNumber *isFile = nil, *size = nil;
         [url getResourceValue:&isFile forKey:NSURLIsRegularFileKey error:nil];
         if (!isFile.boolValue) continue;
+        BOOL isLiveFile = [url.lastPathComponent hasPrefix:@"l-"];
+        if (isLiveFile != live) continue;
         [url getResourceValue:&size forKey:NSURLFileSizeKey error:nil];
         total += size.longLongValue;
     }
     return total;
 }
 
-- (void)clearCache {
+- (long long)totalCacheBytes {
+    return [self cacheBytesForLive:NO] + [self cacheBytesForLive:YES];
+}
+- (void)clearCacheForLive:(BOOL)live {
     @synchronized (self) {
         self.epoch++;
         [self.failedAt removeAllObjects];
@@ -434,8 +454,14 @@ static const double kLAPreviewMaxFPS = 30;
     NSURL *dir = [self cacheDirectory];
     for (NSURL *url in [fm contentsOfDirectoryAtURL:dir
                          includingPropertiesForKeys:nil
-                                            options:0 error:nil])
-        [fm removeItemAtURL:url error:nil];
+                                            options:0 error:nil]) {
+        BOOL isLiveFile = [url.lastPathComponent hasPrefix:@"l-"];
+        if (isLiveFile == live) [fm removeItemAtURL:url error:nil];
+    }
+}
+- (void)clearCache {
+    [self clearCacheForLive:NO];
+    [self clearCacheForLive:YES];
 }
 
 @end

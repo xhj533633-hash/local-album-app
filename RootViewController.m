@@ -2769,7 +2769,9 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     });
 }
 - (void)updateThumbPlayback {
-    BOOL on = [LAAppSettings sharedSettings].thumbAutoPlay &&
+    LAAppSettings *playSettings = [LAAppSettings sharedSettings];
+    BOOL on = (playSettings.thumbAutoPlay ||
+               playSettings.liveThumbAutoPlay) &&
               !self.presentedViewController && self.view.window;
     // v3.11: every visible video thumbnail plays its cached
     // preview file -- no concurrency cap. Not generated yet:
@@ -2784,9 +2786,14 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
             // v3.14: Live photos autoplay their paired video in
             // the grid too (preview-cached like videos); external
             // Live = still with a same-basename .mov sibling.
-            BOOL playable = [item[@"kind"] isEqualToString:@"video"] ||
-                            [LAStore isLiveItem:item];
-            if (!playable && [item[@"externalPath"] length] &&
+            // v3.16: video and Live have separate switches.
+            BOOL isLive = [LAStore isLiveItem:item];
+            BOOL playable = ([item[@"kind"] isEqualToString:@"video"] &&
+                             playSettings.thumbAutoPlay) ||
+                            (isLive && playSettings.liveThumbAutoPlay);
+            if (!playable && !isLive &&
+                playSettings.liveThumbAutoPlay &&
+                [item[@"externalPath"] length] &&
                 [item[@"kind"] isEqualToString:@"image"]) {
                 NSString *base = [item[@"externalPath"]
                     stringByDeletingPathExtension];
@@ -2829,7 +2836,11 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
                     if (url &&
                         [weakCell.itemID isEqualToString:itemID] &&
                         ![weakCell.thumbPlayingID isEqualToString:itemID] &&
-                        [LAAppSettings sharedSettings].thumbAutoPlay)
+                        ([LAStore isLiveItem:item] ||
+                         ([item[@"kind"] isEqualToString:@"image"] &&
+                          [item[@"externalPath"] length])
+                            ? [LAAppSettings sharedSettings].liveThumbAutoPlay
+                            : [LAAppSettings sharedSettings].thumbAutoPlay))
                         [weakCell startThumbPlayback:
                             [AVPlayerItem playerItemWithURL:url]
                                               itemID:itemID];
