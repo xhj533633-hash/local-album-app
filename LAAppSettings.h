@@ -19,6 +19,7 @@ extern NSString * const LAAppSettingsDidChangeNotification;
 @property (nonatomic, assign) NSInteger thumbSize;      // 0适应 1完整 2一半 3超大 4大 5中 6小 7超小 -1自定义
 @property (nonatomic, assign) BOOL squareView;          // 正方形裁切
 @property (nonatomic, assign) BOOL landscapeSpan2;      // 横屏图占两列, default YES (v3.08)
+@property (nonatomic, assign) BOOL thumbAutoPlay;       // 缩略图自动播放, default YES (v3.10)
 @property (nonatomic, assign) NSInteger thumbInfo;      // 0文件大小 1无 2日期 3文件名
 @property (nonatomic, copy) NSString *sortKey;          // dateDesc/dateAsc/name/size
 @property (nonatomic, assign) NSInteger gridSpacing;    // 0 紧 1 中(default) 2 宽

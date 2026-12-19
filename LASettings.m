@@ -194,6 +194,8 @@
                      detail:@"开启后缩略图裁成正方形"],
             [self switchRow:@"横屏图占两列" key:@"landscapeSpan2"
                      detail:@"网格/瀑布流下宽屏图片与视频跨两列，4 列起生效"],
+            [self switchRow:@"缩略图自动播放" key:@"thumbAutoPlay"
+                     detail:@"可见视频缩略图静音循环播放，关则静态"],
             [self menuRow:@"默认列数" key:@"columns" options:@[
                 @[@1, @"1 列"], @[@2, @"2 列"], @[@3, @"3 列"], @[@4, @"4 列"],
                 @[@5, @"5 列"], @[@6, @"6 列"], @[@7, @"7 列"], @[@8, @"8 列"]]],
