@@ -1314,6 +1314,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 @property (nonatomic, assign) BOOL pendingScrollBottom;
 @property (nonatomic, assign) NSUInteger gridLoadToken;
 @property (nonatomic, assign) NSUInteger bottomBarToken;
+@property (nonatomic, strong) UIViewPropertyAnimator *bottomBarAnimator;
 @property (nonatomic, assign) BOOL bottomBarSelectingState;
 @property (nonatomic, assign) BOOL bottomBarStateKnown;
 @property (nonatomic, strong) NSMutableArray *sidebarCacheByMode;
@@ -2541,10 +2542,16 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     if (!selecting) [self.selectedIDs removeAllObjects];
     // Only visible cells change appearance; full reloadData
     // re-laid-out the whole grid on every select toggle.
-    NSArray *visible = [self.collection indexPathsForVisibleItems];
-    if (visible.count) [self.collection reloadItemsAtIndexPaths:visible];
-    [self refreshTopBar];
     [self refreshBottomBar];
+    // v3.19: start the bar spring before the synchronous cell
+    // reload + top-bar rebuild, which stole its first frames.
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        typeof(self) self = weakSelf; if (!self) return;
+        NSArray *visible = [self.collection indexPathsForVisibleItems];
+        if (visible.count) [self.collection reloadItemsAtIndexPaths:visible];
+        [self refreshTopBar];
+    });
 }
 
 - (void)twoFingerTapped {
@@ -3227,7 +3234,9 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 
 - (void)refreshBottomBar {
     BOOL trash = [self.scope[@"type"] isEqualToString:@"trash"];
-    BOOL hasSelection = self.selecting && self.selectedIDs.count > 0;
+    // v3.19: while exiting keep icons lit until the bar is hidden;
+    // greying first read as a stutter frame.
+    BOOL hasSelection = self.selectedIDs.count > 0 || !self.selecting;
     // Bottom controls cross-swap with a spring (scale+fade from
     // their resting spots) instead of a hidden hard-cut.
     BOOL selecting = self.selecting;
@@ -3248,7 +3257,9 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
             self.moreGlass.transform = CGAffineTransformMakeTranslation(0, 70);
             self.moreButton.transform = CGAffineTransformMakeTranslation(0, 70);
         }
-        LAAnimateSpring(0.36, 0.88, 0.2, ^{
+        if (self.bottomBarAnimator.state == UIViewAnimatingStateActive)
+            [self.bottomBarAnimator stopAnimation:YES];
+        self.bottomBarAnimator = LAAnimateSpring(0.38, 0.86, 0, ^{
             self.moreGlass.transform = selecting
                 ? CGAffineTransformMakeTranslation(0, 70)
                 : CGAffineTransformIdentity;
