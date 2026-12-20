@@ -203,12 +203,13 @@ static NSHashTable *LABackdropViews(void) {
 // is the lever: 0.22 white vs 0.22 black, a 0.44 swing, plus
 // the dark material variant. Panel stacks also unified below
 // (menu border/shadow matched to the sidebar panel).
+// v3.65: user asked wash back to 0.04 both ways.
 static BOOL LAFrostDark(void) {
     return [LAAppSettings sharedSettings].frostBrightness == 1;
 }
 static UIColor *LAFrostWashColor(void) {
-    return LAFrostDark() ? [UIColor colorWithWhite:0 alpha:0.22]
-                         : [UIColor colorWithWhite:1 alpha:0.22];
+    return LAFrostDark() ? [UIColor colorWithWhite:0 alpha:0.04]
+                         : [UIColor colorWithWhite:1 alpha:0.04];
 }
 static void LAApplyBackdropBlur(UIVisualEffectView *view) {
     UIViewPropertyAnimator *old =
