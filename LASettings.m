@@ -229,6 +229,8 @@
                      detail:@"关则滚动时不出现到顶部/到底部按钮"],
             [self switchRow:@"显示相册名药丸" key:@"albumNamePill"
                      detail:@"缩略图界面显示当前相册名，可按住拖动，近中间自动对齐"],
+            [self switchRow:@"滑动时隐藏左下三点" key:@"hideDotsOnScroll"
+                     detail:@"滑动缩略图时自动隐藏，停止滑动后显现"],
             [self switchRow:@"记住滚动位置" key:@"rememberScroll"
                      detail:@"切回相册时恢复上次滚动位置"],
             [self switchRow:@"双指点击退出选择模式" key:@"doubleTapExitSelect"

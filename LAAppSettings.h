@@ -48,6 +48,7 @@ extern NSString * const LAAppSettingsDidChangeNotification;
 @property (nonatomic, assign) BOOL doubleTapHideControls; // default YES (v3.24)
 @property (nonatomic, assign) BOOL scrollArrows; // default YES (v3.70)
 @property (nonatomic, assign) BOOL albumNamePill; // default NO (v3.72)
+@property (nonatomic, assign) BOOL hideDotsOnScroll; // default NO (v3.81)
 @property (nonatomic, assign) double albumPillCenterX; // 0..1 of bounds, -1 unset
 @property (nonatomic, assign) double albumPillCenterY; // 0..1 of bounds, -1 unset
 @property (nonatomic, assign) NSInteger videoFillDefault; // video only: 0左右铺满吸附顶部 1上下铺满, default 0

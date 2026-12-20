@@ -1407,6 +1407,8 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 @property (nonatomic, weak, nullable) LAGridFooterView *countFooter;
 @property (nonatomic, strong) UIButton *moreButton;
 @property (nonatomic, assign) BOOL moreHiddenByTripleTap; // v3.74
+@property (nonatomic, assign) BOOL moreHiddenByScroll; // v3.81
+@property (nonatomic, assign) NSUInteger moreVisibilityToken;
 @property (nonatomic, strong) UIVisualEffectView *albumPill; // v3.72
 @property (nonatomic, strong) UILabel *albumPillLabel;
 @property (nonatomic, assign) CGPoint albumPillDragStart;
@@ -1657,6 +1659,11 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         [self reloadAll];
 }
 - (void)settingsChanged {
+    if (![LAAppSettings sharedSettings].hideDotsOnScroll &&
+        self.moreHiddenByScroll) {
+        self.moreHiddenByScroll = NO;
+        [self applyMoreVisibilityAnimated:YES];
+    }
     [self refreshMoreMenu];
     [self scheduleThumbPlayback];
     if (self.applyingLocalChange) return;
@@ -2185,8 +2192,26 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     if ([self.collection indexPathForItemAtPoint:pt]) return;
     if (self.selecting) return;
     self.moreHiddenByTripleTap = !self.moreHiddenByTripleTap;
-    BOOL hide = self.moreHiddenByTripleTap;
-    if (!hide) {
+    [self applyMoreVisibilityAnimated:YES];
+}
+// v3.81: single visibility rule for the bottom-left ... --
+// hidden by triple-tap (v3.74) OR by scrolling (opt-in
+// la_hide_dots_on_scroll) OR while selecting. The two hide
+// sources are independent: ending a scroll never undoes a
+// triple-tap hide, and vice versa. Translation only; the
+// glass layer never animates alpha/scale.
+- (void)applyMoreVisibilityAnimated:(BOOL)animated {
+    BOOL hide = self.moreHiddenByTripleTap ||
+                self.moreHiddenByScroll || self.selecting;
+    NSUInteger token = ++self.moreVisibilityToken;
+    if (!animated) {
+        self.moreGlass.hidden = hide;
+        self.moreButton.hidden = hide;
+        self.moreGlass.transform = CGAffineTransformIdentity;
+        self.moreButton.transform = CGAffineTransformIdentity;
+        return;
+    }
+    if (!hide && self.moreGlass.hidden) {
         self.moreGlass.hidden = NO;
         self.moreButton.hidden = NO;
         self.moreGlass.transform = CGAffineTransformMakeTranslation(0, 70);
@@ -2203,7 +2228,10 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
             self.moreButton.transform = t;
         } completion:^(BOOL finished) {
             (void)finished;
-            if (self.moreHiddenByTripleTap) {
+            if (token != self.moreVisibilityToken) return;
+            BOOL nowHide = self.moreHiddenByTripleTap ||
+                           self.moreHiddenByScroll || self.selecting;
+            if (nowHide) {
                 self.moreGlass.hidden = YES;
                 self.moreButton.hidden = YES;
             }
@@ -2943,7 +2971,29 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 }
 
 - (void)scrollViewWillBeginDragging:(UIScrollView *)scrollView {
-    if (scrollView == self.collection) self.pendingScrollBottom = NO;
+    if (scrollView != self.collection) return;
+    self.pendingScrollBottom = NO;
+    // v3.81 opt-in: hide bottom-left ... while scrolling.
+    if ([LAAppSettings sharedSettings].hideDotsOnScroll &&
+        !self.selecting && !self.moreHiddenByScroll) {
+        self.moreHiddenByScroll = YES;
+        [self applyMoreVisibilityAnimated:YES];
+    }
+}
+- (void)scrollViewDidEndDragging:(UIScrollView *)scrollView
+                  willDecelerate:(BOOL)decelerate {
+    if (scrollView != self.collection || decelerate) return;
+    if (self.moreHiddenByScroll) {
+        self.moreHiddenByScroll = NO;
+        [self applyMoreVisibilityAnimated:YES];
+    }
+}
+- (void)scrollViewDidEndDecelerating:(UIScrollView *)scrollView {
+    if (scrollView != self.collection) return;
+    if (self.moreHiddenByScroll) {
+        self.moreHiddenByScroll = NO;
+        [self applyMoreVisibilityAnimated:YES];
+    }
 }
 // v2.57: official iOS 26 UIScrollEdgeEffect on the grid's
 // top edge (soft style, same as system Photos). No custom
@@ -3699,13 +3749,13 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
                 @[self.selectBar, self.moreGlass, self.moreButton]);
         self.moreGlass.transform = CGAffineTransformIdentity;
         self.moreButton.transform = CGAffineTransformIdentity;
-        self.moreGlass.hidden = self.moreHiddenByTripleTap;
-        self.moreButton.hidden = self.moreHiddenByTripleTap;
+        self.moreGlass.hidden = self.moreHiddenByTripleTap || self.moreHiddenByScroll;
+        self.moreButton.hidden = self.moreHiddenByTripleTap || self.moreHiddenByScroll;
         if (firstLayout) {
             self.selectBar.transform = CGAffineTransformIdentity;
             self.selectBar.hidden = !selecting;
-            self.moreGlass.hidden = selecting || self.moreHiddenByTripleTap;
-            self.moreButton.hidden = selecting || self.moreHiddenByTripleTap;
+            self.moreGlass.hidden = selecting || self.moreHiddenByTripleTap || self.moreHiddenByScroll;
+            self.moreButton.hidden = selecting || self.moreHiddenByTripleTap || self.moreHiddenByScroll;
         } else {
             if (selecting &&
                 CGAffineTransformIsIdentity(self.selectBar.transform))
@@ -3729,8 +3779,8 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
                 // Judge by the CURRENT mode, not the captured
                 // one -- a tap during the swap must not hide the bar.
                 BOOL nowSelecting = self.selecting;
-                self.moreGlass.hidden = nowSelecting || self.moreHiddenByTripleTap;
-                self.moreButton.hidden = nowSelecting || self.moreHiddenByTripleTap;
+                self.moreGlass.hidden = nowSelecting || self.moreHiddenByTripleTap || self.moreHiddenByScroll;
+                self.moreButton.hidden = nowSelecting || self.moreHiddenByTripleTap || self.moreHiddenByScroll;
                 self.selectBar.hidden = !nowSelecting;
                 self.moreGlass.transform = CGAffineTransformIdentity;
                 self.moreButton.transform = CGAffineTransformIdentity;

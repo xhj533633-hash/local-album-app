@@ -269,6 +269,8 @@ NSString * const LAAppSettingsDidChangeNotification = @"LAAppSettingsDidChange";
 - (void)setScrollArrows:(BOOL)v { [self setBool:v forKey:@"la_scroll_arrows"]; }
 - (BOOL)albumNamePill { return [self boolForKey:@"la_album_name_pill" default:NO]; }
 - (void)setAlbumNamePill:(BOOL)v { [self setBool:v forKey:@"la_album_name_pill"]; }
+- (BOOL)hideDotsOnScroll { return [self boolForKey:@"la_hide_dots_on_scroll" default:NO]; }
+- (void)setHideDotsOnScroll:(BOOL)v { [self setBool:v forKey:@"la_hide_dots_on_scroll"]; }
 // v3.72 pill position: silent (no changed notification) so
 // saving on drag-end never reloads the grid under the finger.
 - (double)albumPillCenterX { id v=[self.defaults objectForKey:@"la_album_pill_cx"]; return v?[v doubleValue]:-1; }
