@@ -104,7 +104,7 @@ done
 # v3.32: LALiveText.swift (VisionKit Live Text shim) joins too.
 for swift_src in LAFolderPicker.swift LALiveText.swift; do
   "$SWIFTC" -target arm64-apple-ios15.0 -sdk "$SDK" -O \
-    -parse-as-library -c "$swift_src" \
+    -swift-version 5 -parse-as-library -c "$swift_src" \
     -o "build-obj/$(basename "${swift_src%.swift}").o"
 done
 # swiftc records the deployment target as the SDK version in

@@ -13,6 +13,7 @@ import VisionKit
 // The interaction overlay rides inside imageView (the zooming
 // view), so it follows pinch zoom / fill mode automatically.
 // Below iOS 16 every entry point is a no-op.
+@MainActor
 @objc(LALiveTextController)
 public final class LALiveTextController: NSObject {
     private weak var imageView: UIImageView?
@@ -60,22 +61,22 @@ public final class LALiveTextController: NSObject {
             [.text, .machineReadableCode]
         if #available(iOS 17.0, *) { types.insert(.visualLookUp) }
         let configuration = ImageAnalyzer.Configuration(types)
+        // @MainActor class: the task inherits the main actor,
+        // analyze suspends off-thread and resumes here.
         Task { [weak self] in
             let analysis = try? await analyzer.analyze(
                 image, configuration: configuration)
-            await MainActor.run {
-                guard let self = self, self.generation == gen,
-                      let analysis = analysis else { return }
-                interaction.analysis = analysis
-                interaction.preferredInteractionTypes = .automatic
-                // Remember the overlay subviews the system just
-                // added so bringOverlayToFront can keep them
-                // visible above the Live photo view.
-                self.overlayViews = imageView.subviews
-                    .filter { !before.contains(ObjectIdentifier($0)) }
-                    .map { WeakView($0) }
-                self.bringOverlayToFront()
-            }
+            guard let self = self, self.generation == gen,
+                  let analysis = analysis else { return }
+            interaction.analysis = analysis
+            interaction.preferredInteractionTypes = .automatic
+            // Remember the overlay subviews the system just
+            // added so bringOverlayToFront can keep them
+            // visible above the Live photo view.
+            self.overlayViews = imageView.subviews
+                .filter { !before.contains(ObjectIdentifier($0)) }
+                .map { WeakView($0) }
+            self.bringOverlayToFront()
         }
     }
 
