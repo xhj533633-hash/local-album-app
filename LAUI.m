@@ -173,7 +173,8 @@ UIVisualEffectView *LAGlassViewStyled(CGFloat radius, BOOL interactive, NSIntege
     return v;
 }
 
-// v3.49 frosted backdrop for sidebar/menu, lightened in v3.50:
+// v3.49 frosted backdrop for sidebar/menu, lightened in v3.50,
+// blur halved again in v3.51 (fraction 0.55 -> 0.27):
 // user circled the sidebar interior -- outlines readable, details
 // not. SystemThinMaterialLight was too foggy, so: ultra-thin
 // material scrubbed to a partial fraction (paused animator, the
@@ -193,7 +194,7 @@ static void LAApplyBackdropBlur(UIVisualEffectView *view) {
             view.effect = [UIBlurEffect effectWithStyle:
                 UIBlurEffectStyleSystemUltraThinMaterialLight];
         }];
-    anim.fractionComplete = 0.55;
+    anim.fractionComplete = 0.27;
     objc_setAssociatedObject(view, kLABackdropAnimatorKey, anim,
                              OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 }
