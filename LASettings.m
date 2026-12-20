@@ -239,6 +239,8 @@
                      detail:@"开：上滑松手弹确认框；关：上滑直接删"],
             [self switchRow:@"双击缩放" key:@"doubleTapZoom"
                      detail:@"关则双击不放大"],
+            [self switchRow:@"双击放大隐藏控件" key:@"doubleTapHideControls"
+                     detail:@"双击铺满时底部控件下滑消失，单击原路回来"],
             [self menuRow:@"打开视频默认铺满" key:@"videoFillDefault" options:@[
                 @[@0, @"左右铺满"], @[@1, @"上下铺满"]]],
             [self menuRow:@"短视频摆放位置" key:@"shortVideoPlacement" options:@[

@@ -589,9 +589,10 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     self.manualZoom = NO;
     self.appliedFillMode = -1;
     [self applyFillModeAnimated:YES];
-    // v2.79: video height-fill = fullscreen chrome (bottom
-    // action bar hides, player bar sinks); width-fill restores.
-    if ([self isVideo] && self.onFillModeChanged)
+    // v2.79 video / v3.24 all kinds: height-fill hides the
+    // bottom controls; width-fill restores (gated by setting
+    // in the viewer for non-video).
+    if (self.onFillModeChanged)
         self.onFillModeChanged(self.fillMode);
 }
 
@@ -3331,21 +3332,28 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     // v2.80: truly gone once slid out -- hidden, so nothing
     // shows through the sunken player bar's glass. Unhide
     // before sliding back.
-    if (!on) self.bottomBar.hidden = NO;
+    if (!on) { self.bottomBar.hidden = NO; self.filmStrip.hidden = NO; }
     void (^apply)(void) = ^{
-        self.bottomBar.transform = on
-            ? CGAffineTransformMakeTranslation(0, dy)
+        // v3.24: every bottom control slides out together
+        // (translation only, glass alpha/scale untouched).
+        CGAffineTransform t = on
+            ? CGAffineTransformMakeTranslation(0, dy + 60)
             : CGAffineTransformIdentity;
+        self.bottomBar.transform = t;
+        self.filmStrip.transform = t;
+        self.albumBar.transform = t;
         [self layoutPlayerBar]; // frame sinks / rises with state
     };
     if (animated && self.chromeState == 0) {
         LAAnimateSpring(0.35, 0.88, 0, apply, ^(BOOL done) {
-            if (done && self.videoFullscreenChrome)
+            if (done && self.videoFullscreenChrome) {
                 self.bottomBar.hidden = YES;
+                self.filmStrip.hidden = YES;
+            }
         });
     } else {
         apply();
-        if (on) self.bottomBar.hidden = YES;
+        if (on) { self.bottomBar.hidden = YES; self.filmStrip.hidden = YES; }
     }
 }
 - (void)setChromeState:(NSInteger)state {
@@ -3367,10 +3375,11 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
                                  : CGAffineTransformIdentity;
         }
         for (UIView *v in bottomViews) {
-            if (v == self.bottomBar && !hidden &&
+            if ((v == self.bottomBar || v == self.filmStrip ||
+                 v == self.albumBar) && !hidden &&
                 self.videoFullscreenChrome) {
-                // v2.79: stay slid out while video is height-fill.
-                CGFloat dy = 50 + self.view.safeAreaInsets.bottom + 16;
+                // v2.79/v3.24: stay slid out while height-fill.
+                CGFloat dy = 50 + self.view.safeAreaInsets.bottom + 76;
                 v.transform = CGAffineTransformMakeTranslation(0, dy);
             } else {
                 v.transform = hidden ? CGAffineTransformMakeTranslation(0, 6)
@@ -3386,7 +3395,10 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
         if (!done) return;
         self.chromeAnimating = NO;
         // v2.80: fullscreen action bar stays truly hidden.
-        if (self.videoFullscreenChrome) self.bottomBar.hidden = YES;
+        if (self.videoFullscreenChrome) {
+            self.bottomBar.hidden = YES;
+            self.filmStrip.hidden = YES;
+        }
         NSDictionary *cur = self.currentItem;
         self.videoBadge.hidden = hidden ||
             !([LAStore isLiveItem:cur] || [LAStore isGIFItem:cur]);
@@ -3867,9 +3879,26 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
         // AND video (controls + filename hide, black backdrop,
         // status bar hides; tap again restores). Play/pause lives
         // on the player bar / centre button, not the tap.
+        // v3.24: single tap brings back controls hidden by
+        // double-tap fill, instead of advancing chrome state.
+        if (weakSelf.videoFullscreenChrome &&
+            [LAAppSettings sharedSettings].doubleTapHideControls) {
+            [weakSelf setVideoFullscreenChrome:NO animated:YES];
+            return;
+        }
         [weakSelf advanceChromeState];
     };
     cell.onFillModeChanged = ^(NSInteger fillMode) {
+        // v3.24: switch on = every kind hides; switch off =
+        // pre-v3.24 behaviour (video-only fullscreen chrome).
+        BOOL isVideo = [weakSelf.currentItem[@"kind"]
+            isEqualToString:@"video"];
+        if (!isVideo &&
+            ![LAAppSettings sharedSettings].doubleTapHideControls) {
+            if (weakSelf.videoFullscreenChrome)
+                [weakSelf setVideoFullscreenChrome:NO animated:YES];
+            return;
+        }
         [weakSelf setVideoFullscreenChrome:(fillMode == 1)
                                   animated:YES];
     };
