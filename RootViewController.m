@@ -1567,7 +1567,10 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     self.selectGlass.frame = CGRectMake(b.size.width - 64, topY, 48, 48);
 
     CGFloat bottomY = b.size.height - safe.bottom - 12 - 56;
-    self.moreGlass.frame = CGRectMake(16, bottomY + 8, 48, 48);
+    // v3.29: match viewer share circle (measured fig1: 50pt,
+    // x=20, bottom flush on safe area) -- was 48pt at x=16,
+    // bottom 12 above safe area (fig2: bigger/lower look).
+    self.moreGlass.frame = CGRectMake(20, b.size.height - safe.bottom - 50, 50, 50);
     // v2.51: multi-select bar = viewer bottom bar geometry:
     // 50 tall flush on safe-area bottom, margins 16.
     self.selectBar.frame = CGRectMake(16, b.size.height - safe.bottom - 50,
@@ -1579,10 +1582,10 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     self.importButton.frame = self.importGlass.frame;
     self.moreButton.frame = self.moreGlass.frame;
     // v2.54: both arrows bottom-centre, same row as ... circle.
-    CGFloat arrowX = (b.size.width - 48) / 2;
-    self.scrollTopGlass.frame = CGRectMake(arrowX, bottomY + 8, 48, 48);
+    CGFloat arrowX = (b.size.width - 50) / 2;
+    self.scrollTopGlass.frame = CGRectMake(arrowX, b.size.height - safe.bottom - 50, 50, 50);
     self.scrollTopButton.frame = self.scrollTopGlass.frame;
-    self.scrollBottomGlass.frame = CGRectMake(arrowX, bottomY + 8, 48, 48);
+    self.scrollBottomGlass.frame = CGRectMake(arrowX, b.size.height - safe.bottom - 50, 50, 50);
     self.scrollBottomButton.frame = self.scrollBottomGlass.frame;
     self.topEdgeContainer.frame = CGRectMake(0, 0, b.size.width, safe.top + 56);
     [self applyTopEdgeEffect];
@@ -3201,20 +3204,20 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 - (void)buildBottomControls {
     // Reference bottom row: "…" circle bottom-left, search circle
     // bottom-right. Multi-select swaps in a floating glass capsule.
-    self.moreGlass = LAGlassView(24, YES);
+    self.moreGlass = LAGlassView(25, YES); // v3.29: 50pt, same as viewer share circle
     [self.view addSubview:self.moreGlass];
     UIButton *more = LAIconButtonSized(@"ellipsis", [UIColor labelColor], 20);
     LAIconButtonSetLabel(more, @"更多操作");
-    // Frame == the 48pt glass circle, sibling above the glass (not
+    // Frame == the 50pt glass circle, sibling above the glass (not
     // inside its contentView) so the system UIMenu morphs from the
     // visible circle with no square ring (v2.1/v2.2 lessons).
-    more.frame = CGRectMake(16, 0, 48, 48);
+    more.frame = CGRectMake(20, 0, 50, 50);
     [self.view addSubview:more];
     self.moreButton = more;
     // v2.52: sustained-scroll jump arrows (glass circles matching
     // the bottom-left ... circle; bottom one mirrors it).
-    self.scrollTopGlass = LAGlassView(24, YES);
-    self.scrollBottomGlass = LAGlassView(24, YES);
+    self.scrollTopGlass = LAGlassView(25, YES);
+    self.scrollBottomGlass = LAGlassView(25, YES);
     self.scrollTopGlass.hidden = YES;
     self.scrollBottomGlass.hidden = YES;
     [self.view addSubview:self.scrollTopGlass];
