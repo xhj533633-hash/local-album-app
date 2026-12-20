@@ -229,8 +229,7 @@ static void LASidebarSetText(UILabel *label, NSString *text) {
     }
 }
 - (void)configureWithItem:(NSDictionary *)item selecting:(BOOL)selecting selected:(BOOL)selected {
-    NSInteger corner = [LAAppSettings sharedSettings].thumbCorner;
-    self.imageView.layer.cornerRadius = corner == 0 ? 0 : (corner == 2 ? 16 : 8);
+    self.imageView.layer.cornerRadius = [LAAppSettings sharedSettings].thumbCornerValue;
     LAStore *store = [LAStore sharedStore];
     // v2.38 flash fix: reconfiguring the SAME item (pinch layout
     // churn recycles/reconfigures cells) must not cancel the

@@ -365,19 +365,27 @@ NSString * const LAAppSettingsDidChangeNotification = @"LAAppSettingsDidChange";
 
 #pragma mark Derived
 
-- (CGFloat)gridSpacingPoints {
-    switch (self.gridSpacing) {
-        case 0: return 2;
-        case 2: return 16;
-        default: return 8; // pre-1.6 spacing
-    }
+- (CGFloat)gridSpacingValue {
+    id v=[self.defaults objectForKey:@"la_grid_spacing_value"];
+    if (v) return MIN(24,MAX(0,[v doubleValue]));
+    return self.gridSpacing==0?2:(self.gridSpacing==2?16:8);
 }
+- (void)setGridSpacingValue:(CGFloat)v {
+    [self.defaults setDouble:MIN(24,MAX(0,v)) forKey:@"la_grid_spacing_value"];
+    [self changed];
+}
+- (CGFloat)thumbCornerValue {
+    id v=[self.defaults objectForKey:@"la_thumb_corner_value"];
+    if (v) return MIN(32,MAX(0,[v doubleValue]));
+    return self.thumbCorner==0?0:(self.thumbCorner==2?16:8);
+}
+- (void)setThumbCornerValue:(CGFloat)v {
+    [self.defaults setDouble:MIN(32,MAX(0,v)) forKey:@"la_thumb_corner_value"];
+    [self changed];
+}
+- (CGFloat)gridSpacingPoints { return self.gridSpacingValue; }
 - (CGFloat)gridInsetPoints {
-    switch (self.gridSpacing) {
-        case 0: return 4;
-        case 2: return 16;
-        default: return 12; // pre-1.6 inset
-    }
+    return MIN(16,MAX(2,self.gridSpacingValue+4));
 }
 - (CGFloat)filmstripItemSide {
     switch (self.filmstripSize) {

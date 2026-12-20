@@ -23,7 +23,9 @@ extern NSString * const LAAppSettingsDidChangeNotification;
 @property (nonatomic, assign) BOOL liveThumbAutoPlay;   // Live 图缩略图自动播放, default YES (v3.16)
 @property (nonatomic, assign) NSInteger thumbInfo;      // 0文件大小 1无 2日期 3文件名
 @property (nonatomic, copy) NSString *sortKey;          // dateDesc/dateAsc/name/size
-@property (nonatomic, assign) NSInteger gridSpacing;    // 0 紧 1 中(default) 2 宽
+@property (nonatomic, assign) NSInteger gridSpacing;    // legacy档位
+@property (nonatomic, assign) CGFloat gridSpacingValue; // v3.82 无极 0..24pt
+@property (nonatomic, assign) CGFloat thumbCornerValue; // v3.82 无极 0..32pt
 @property (nonatomic, assign) BOOL badgeFileSize;       // default YES
 @property (nonatomic, assign) BOOL badgeDuration;       // default YES
 @property (nonatomic, assign) BOOL badgeFavorite;       // default YES

@@ -57,6 +57,147 @@
 }
 @end
 
+
+// v3.82: spacing/corner stepless sliders with live preview;
+// nothing is saved until 确定, 取消 restores original values.
+@interface LASpacingCornerViewController : UIViewController
+@property (nonatomic, strong) NSMutableArray<UIView *> *tiles;
+@property (nonatomic, strong) UIView *preview;
+@property (nonatomic, strong) UISlider *spacingSlider;
+@property (nonatomic, strong) UISlider *cornerSlider;
+@property (nonatomic, strong) UILabel *spacingValue;
+@property (nonatomic, strong) UILabel *cornerValue;
+@end
+@implementation LASpacingCornerViewController
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.title = @"间距和圆角";
+    self.view.backgroundColor = [UIColor systemGroupedBackgroundColor];
+    self.navigationItem.leftBarButtonItem = [[UIBarButtonItem alloc]
+        initWithTitle:@"取消" style:UIBarButtonItemStylePlain
+               target:self action:@selector(cancelTapped)];
+    UIBarButtonItem *done = [[UIBarButtonItem alloc]
+        initWithTitle:@"确定" style:UIBarButtonItemStyleDone
+               target:self action:@selector(doneTapped)];
+    self.navigationItem.rightBarButtonItem = done;
+    LAAppSettings *s = [LAAppSettings sharedSettings];
+    self.preview = [[UIView alloc] init];
+    self.preview.backgroundColor = [UIColor secondarySystemGroupedBackgroundColor];
+    self.preview.layer.cornerRadius = 16;
+    self.preview.clipsToBounds = YES;
+    [self.view addSubview:self.preview];
+    self.tiles = [NSMutableArray array];
+    NSArray<UIColor *> *colors = @[[UIColor systemBlueColor],
+        [UIColor systemOrangeColor], [UIColor systemGreenColor],
+        [UIColor systemPinkColor], [UIColor systemPurpleColor],
+        [UIColor systemTealColor], [UIColor systemIndigoColor],
+        [UIColor systemRedColor], [UIColor systemYellowColor],
+        [UIColor systemMintColor], [UIColor systemBrownColor],
+        [UIColor systemCyanColor]];
+    for (UIColor *c in colors) {
+        UIView *tile = [[UIView alloc] init];
+        tile.backgroundColor = [c colorWithAlphaComponent:0.75];
+        tile.clipsToBounds = YES;
+        [self.preview addSubview:tile];
+        [self.tiles addObject:tile];
+    }
+    UILabel *sl = [self label:@"间距"];
+    UILabel *cl = [self label:@"圆角"];
+    self.spacingValue = [self label:@""];
+    self.cornerValue = [self label:@""];
+    self.spacingValue.textAlignment = NSTextAlignmentRight;
+    self.cornerValue.textAlignment = NSTextAlignmentRight;
+    self.spacingSlider = [[UISlider alloc] init];
+    self.spacingSlider.minimumValue = 0;
+    self.spacingSlider.maximumValue = 24;
+    self.spacingSlider.value = s.gridSpacingValue;
+    self.cornerSlider = [[UISlider alloc] init];
+    self.cornerSlider.minimumValue = 0;
+    self.cornerSlider.maximumValue = 32;
+    self.cornerSlider.value = s.thumbCornerValue;
+    for (UISlider *slider in @[self.spacingSlider, self.cornerSlider]) {
+        slider.continuous = YES;
+        [slider addTarget:self action:@selector(sliderChanged)
+         forControlEvents:UIControlEventValueChanged];
+        [self.view addSubview:slider];
+    }
+    for (UIView *v in @[sl, cl, self.spacingValue, self.cornerValue])
+        [self.view addSubview:v];
+    self.preview.translatesAutoresizingMaskIntoConstraints = NO;
+    sl.translatesAutoresizingMaskIntoConstraints = NO;
+    cl.translatesAutoresizingMaskIntoConstraints = NO;
+    self.spacingValue.translatesAutoresizingMaskIntoConstraints = NO;
+    self.cornerValue.translatesAutoresizingMaskIntoConstraints = NO;
+    self.spacingSlider.translatesAutoresizingMaskIntoConstraints = NO;
+    self.cornerSlider.translatesAutoresizingMaskIntoConstraints = NO;
+    UILayoutGuide *g = self.view.safeAreaLayoutGuide;
+    [NSLayoutConstraint activateConstraints:@[
+        [self.preview.topAnchor constraintEqualToAnchor:g.topAnchor constant:20],
+        [self.preview.leadingAnchor constraintEqualToAnchor:g.leadingAnchor constant:20],
+        [self.preview.trailingAnchor constraintEqualToAnchor:g.trailingAnchor constant:-20],
+        [self.preview.heightAnchor constraintEqualToConstant:300],
+        [sl.topAnchor constraintEqualToAnchor:self.preview.bottomAnchor constant:28],
+        [sl.leadingAnchor constraintEqualToAnchor:g.leadingAnchor constant:20],
+        [self.spacingValue.topAnchor constraintEqualToAnchor:sl.topAnchor],
+        [self.spacingValue.trailingAnchor constraintEqualToAnchor:g.trailingAnchor constant:-20],
+        [self.spacingSlider.topAnchor constraintEqualToAnchor:sl.bottomAnchor constant:8],
+        [self.spacingSlider.leadingAnchor constraintEqualToAnchor:g.leadingAnchor constant:20],
+        [self.spacingSlider.trailingAnchor constraintEqualToAnchor:g.trailingAnchor constant:-20],
+        [cl.topAnchor constraintEqualToAnchor:self.spacingSlider.bottomAnchor constant:24],
+        [cl.leadingAnchor constraintEqualToAnchor:g.leadingAnchor constant:20],
+        [self.cornerValue.topAnchor constraintEqualToAnchor:cl.topAnchor],
+        [self.cornerValue.trailingAnchor constraintEqualToAnchor:g.trailingAnchor constant:-20],
+        [self.cornerSlider.topAnchor constraintEqualToAnchor:cl.bottomAnchor constant:8],
+        [self.cornerSlider.leadingAnchor constraintEqualToAnchor:g.leadingAnchor constant:20],
+        [self.cornerSlider.trailingAnchor constraintEqualToAnchor:g.trailingAnchor constant:-20],
+    ]];
+    [self sliderChanged];
+}
+- (UILabel *)label:(NSString *)text {
+    UILabel *l = [[UILabel alloc] init];
+    l.text = text;
+    l.font = LAFont(UIFontTextStyleBody);
+    l.adjustsFontForContentSizeCategory = YES;
+    l.textColor = [UIColor labelColor];
+    return l;
+}
+- (void)sliderChanged {
+    self.spacingValue.text = [NSString stringWithFormat:@"%.1f pt",
+        self.spacingSlider.value];
+    self.cornerValue.text = [NSString stringWithFormat:@"%.1f pt",
+        self.cornerSlider.value];
+    [self layoutPreview];
+}
+- (void)viewDidLayoutSubviews {
+    [super viewDidLayoutSubviews];
+    [self layoutPreview];
+}
+- (void)layoutPreview {
+    if (!self.preview || self.preview.bounds.size.width <= 0) return;
+    CGFloat spacing = self.spacingSlider.value;
+    CGFloat corner = self.cornerSlider.value;
+    CGFloat inset = MIN(16, MAX(2, spacing + 4));
+    NSInteger cols = 4;
+    CGFloat w = (self.preview.bounds.size.width - inset * 2 -
+                 spacing * (cols - 1)) / cols;
+    for (NSInteger i = 0; i < (NSInteger)self.tiles.count; i++) {
+        NSInteger col = i % cols, row = i / cols;
+        self.tiles[i].frame = CGRectMake(
+            inset + col * (w + spacing), inset + row * (w + spacing), w, w);
+        self.tiles[i].layer.cornerRadius = corner;
+    }
+}
+- (void)cancelTapped {
+    [self dismissViewControllerAnimated:YES completion:nil];
+}
+- (void)doneTapped {
+    LAAppSettings *s = [LAAppSettings sharedSettings];
+    s.gridSpacingValue = self.spacingSlider.value;
+    s.thumbCornerValue = self.cornerSlider.value;
+    [self dismissViewControllerAnimated:YES completion:nil];
+}
+@end
+
 @interface LASettingsViewController () <UITableViewDataSource, UITableViewDelegate,
                                         UIDocumentPickerDelegate>
 @property (nonatomic, strong) UITableView *table;
@@ -215,16 +356,17 @@
             [self menuRow:@"默认列数" key:@"columns" options:@[
                 @[@1, @"1 列"], @[@2, @"2 列"], @[@3, @"3 列"], @[@4, @"4 列"],
                 @[@5, @"5 列"], @[@6, @"6 列"], @[@7, @"7 列"], @[@8, @"8 列"]]],
-            [self menuRow:@"间距" key:@"gridSpacing" options:@[
-                @[@0, @"紧"], @[@1, @"中"], @[@2, @"宽"]]],
             [self menuRow:@"默认排序" key:@"sortKey" options:@[
                 @[@"dateAsc", @"日期（新到旧）"], @[@"dateDesc", @"日期（旧到新）"],
                 @[@"name", @"名称"], @[@"size", @"大小"]]],
             [self menuRow:@"缩略图信息" key:@"thumbInfo" options:@[
                 @[@0, @"文件大小"], @[@1, @"无"], @[@2, @"日期"], @[@3, @"文件名"]]],
             [self switchRow:@"显示收藏标记" key:@"badgeFavorite" detail:nil],
-            [self menuRow:@"圆角" key:@"thumbCorner" options:@[
-                @[@0, @"无"], @[@1, @"小"], @[@2, @"大"]]],
+            [self actionRow:@"间距和圆角"
+                     detail:[NSString stringWithFormat:@"间距 %.1f pt · 圆角 %.1f pt",
+                         [LAAppSettings sharedSettings].gridSpacingValue,
+                         [LAAppSettings sharedSettings].thumbCornerValue]
+                     action:@"spacingCorner"],
             [self switchRow:@"上滑下滑出现到顶部到底部按钮" key:@"scrollArrows"
                      detail:@"关则滚动时不出现到顶部/到底部按钮"],
             [self switchRow:@"显示相册名药丸" key:@"albumNamePill"
@@ -575,6 +717,12 @@
             });
         }]];
         [self presentViewController:alert animated:YES completion:nil];
+    } else if ([action isEqualToString:@"spacingCorner"]) {
+        LASpacingCornerViewController *vc =
+            [[LASpacingCornerViewController alloc] init];
+        UINavigationController *nav = [[UINavigationController alloc]
+            initWithRootViewController:vc];
+        [self presentViewController:nav animated:YES completion:nil];
     } else if ([action isEqualToString:@"backup"]) {
         [self backupTapped];
     } else if ([action isEqualToString:@"restore"]) {
