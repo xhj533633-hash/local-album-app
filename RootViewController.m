@@ -1282,6 +1282,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 @property (nonatomic, assign) CFTimeInterval gridDeleteLastTick;
 @property (nonatomic, assign) CFTimeInterval gridDeleteElapsed;
 @property (nonatomic, assign) CGFloat gridDeleteProgress;
+@property (nonatomic, assign) CGFloat gridDeleteFinalOffsetY;
 @property (nonatomic, weak, nullable) UICollectionViewCell *pressCell;
 @property (nonatomic, assign) CGPoint pressStartPoint;
 @property (nonatomic, assign) BOOL pressProgressActive;
@@ -4110,10 +4111,33 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
             @"deleted": @([ids containsObject:item[@"id"]]),
             @"manual": @NO}];
     }
+    // v3.28: deleting the bottom row(s) shrinks content height;
+    // survivors keep their content frames, so the offset clamp
+    // at reload shifted the whole grid down in one frame (no
+    // sink animation, a flash). Fold the offset delta into the
+    // fill targets: tiles travel to their final screen spots
+    // (benchmark sink), finish then sets the final offset under
+    // a snapshot so screen positions do not move.
+    CGFloat oldOffsetY = self.collection.contentOffset.y;
+    CGFloat oldMaxY = MAX(-self.collection.contentInset.top,
+        self.gridLayout.contentSize.height -
+        self.collection.bounds.size.height +
+        self.collection.contentInset.bottom);
+    BOOL wasAtBottom = oldOffsetY >= oldMaxY - 2;
     // Switch data + layout to final geometry, read targets.
     self.items = kept;
     [self syncLayoutAspects];
     [self.gridLayout prepareLayout];
+    CGFloat finalMaxY = MAX(-self.collection.contentInset.top,
+        self.gridLayout.contentSize.height -
+        self.collection.bounds.size.height +
+        self.collection.contentInset.bottom);
+    CGFloat finalOffsetY = wasAtBottom ? finalMaxY
+        : MIN(oldOffsetY, finalMaxY);
+    finalOffsetY = MAX(finalOffsetY,
+                       -self.collection.contentInset.top);
+    self.gridDeleteFinalOffsetY = finalOffsetY;
+    CGFloat shiftY = oldOffsetY - finalOffsetY;
     NSMutableArray *finalAnims = [NSMutableArray array];
     for (NSDictionary *a in anims) {
         CGRect from = [a[@"from"] CGRectValue];
@@ -4125,6 +4149,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
             NSInteger ni = [newIndexByID[a[@"id"]] integerValue];
             to = [self.gridLayout frameForItem:ni];
             if (CGRectIsEmpty(to)) to = from;
+            else to.origin.y += shiftY; // final screen spot
         }
         NSMutableDictionary *m = [a mutableCopy];
         m[@"to"] = [NSValue valueWithCGRect:to];
@@ -4135,8 +4160,9 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         if ([visibleIDs containsObject:item[@"id"]]) continue;
         NSInteger ni = [newIndexByID[item[@"id"]] integerValue];
         CGRect to = [self.gridLayout frameForItem:ni];
-        if (CGRectIsEmpty(to) ||
-            !CGRectIntersectsRect(to, visibleRect)) continue;
+        if (CGRectIsEmpty(to)) continue;
+        to.origin.y += shiftY; // final screen spot (v3.28)
+        if (!CGRectIntersectsRect(to, visibleRect)) continue;
         NSValue *oldV = oldFrameByID[item[@"id"]];
         CGRect from = oldV ? [oldV CGRectValue]
             : CGRectOffset(to, 0, to.size.height + self.gridLayout.spacing);
@@ -4196,6 +4222,23 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 - (void)finishGridDeleteAnimation {
     [self.gridDeleteLink invalidate];
     self.gridDeleteLink = nil;
+    // Land exactly on targets (progress stops at 0.995).
+    for (NSDictionary *a in self.gridDeleteAnims) {
+        UICollectionViewCell *cell = a[@"cell"];
+        cell.frame = [a[@"to"] CGRectValue];
+        cell.alpha = [a[@"deleted"] boolValue] ? 0 : 1.0;
+    }
+    // v3.28: reloadAll's reloadData reconfigured every cell and
+    // thumbnails reloaded async -- the settle flash (middle
+    // delete) and the offset-clamp jump (bottom delete). Mask
+    // the reload with a snapshot of the settled grid, pin the
+    // final offset, then fade the snapshot out over the fresh
+    // cells (identical screen positions, no visible change).
+    UIView *mask = [self.collection
+        snapshotViewAfterScreenUpdates:NO];
+    mask.frame = self.collection.frame;
+    mask.userInteractionEnabled = NO;
+    [self.view insertSubview:mask aboveSubview:self.collection];
     for (NSDictionary *a in self.gridDeleteAnims) {
         UICollectionViewCell *cell = a[@"cell"];
         cell.alpha = 1.0;
@@ -4205,8 +4248,16 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     self.gridDeleteAnimating = NO;
     self.pendingGridDeleteIDs = nil;
     self.collection.scrollEnabled = YES;
+    self.pendingScrollBottom = NO;
+    self.pendingRestoreOffset = @(self.gridDeleteFinalOffsetY);
     [self reloadAll]; // counts/sidebar/empty state sync
+    [self.collection layoutIfNeeded];
+    [self restoreGridOffsetY:self.gridDeleteFinalOffsetY];
     [self scheduleThumbPlayback];
+    [UIView animateWithDuration:0.15 delay:0.05
+        options:UIViewAnimationOptionCurveEaseOut
+        animations:^{ mask.alpha = 0; }
+        completion:^(BOOL done) { [mask removeFromSuperview]; }];
 }
 - (void)deleteTapped {
     // v2.52: deleting must not jump to the top. Pin the current
