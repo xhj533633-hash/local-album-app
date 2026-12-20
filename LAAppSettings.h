@@ -46,6 +46,7 @@ extern NSString * const LAAppSettingsDidChangeNotification;
 @property (nonatomic, assign) BOOL use24Hour;           // default NO
 @property (nonatomic, assign) BOOL doubleTapZoom;       // default YES
 @property (nonatomic, assign) BOOL doubleTapHideControls; // default YES (v3.24)
+@property (nonatomic, assign) BOOL scrollArrows; // default YES (v3.70)
 @property (nonatomic, assign) NSInteger videoFillDefault; // video only: 0左右铺满吸附顶部 1上下铺满, default 0
 @property (nonatomic, assign) NSInteger shortVideoPlacement; // video <9:16: 0居中 1居中往上 2置顶, default 0
 @property (nonatomic, assign) BOOL defaultImmersive;    // default NO

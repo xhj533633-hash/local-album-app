@@ -2900,6 +2900,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         return;
     }
     // Sustained same-direction scroll: >500pt over >0.6s.
+    if (![LAAppSettings sharedSettings].scrollArrows) { [self hideScrollArrows]; return; }
     if (fabs(y - self.scrollTrackStartY) > 500 &&
         now - self.scrollTrackStartTime > 0.6) {
         CGFloat maxY = scrollView.contentSize.height -

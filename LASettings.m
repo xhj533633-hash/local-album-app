@@ -226,6 +226,8 @@
             [self switchRow:@"显示收藏标记" key:@"badgeFavorite" detail:nil],
             [self menuRow:@"圆角" key:@"thumbCorner" options:@[
                 @[@0, @"无"], @[@1, @"小"], @[@2, @"大"]]],
+            [self switchRow:@"上滑下滑出现到顶部到底部按钮" key:@"scrollArrows"
+                     detail:@"关则滚动时不出现到顶部/到底部按钮"],
             [self switchRow:@"记住滚动位置" key:@"rememberScroll"
                      detail:@"切回相册时恢复上次滚动位置"],
             [self switchRow:@"双指点击退出选择模式" key:@"doubleTapExitSelect"

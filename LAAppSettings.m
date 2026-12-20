@@ -258,6 +258,8 @@ NSString * const LAAppSettingsDidChangeNotification = @"LAAppSettingsDidChange";
 - (void)setDoubleTapZoom:(BOOL)v { [self setBool:v forKey:@"la_double_tap_zoom"]; }
 - (BOOL)doubleTapHideControls { return [self boolForKey:@"la_dt_hide_controls" default:YES]; }
 - (void)setDoubleTapHideControls:(BOOL)v { [self setBool:v forKey:@"la_dt_hide_controls"]; }
+- (BOOL)scrollArrows { return [self boolForKey:@"la_scroll_arrows" default:YES]; }
+- (void)setScrollArrows:(BOOL)v { [self setBool:v forKey:@"la_scroll_arrows"]; }
 - (NSInteger)videoFillDefault { return [self intForKey:@"la_media_fill_default" default:0]; }
 - (void)setVideoFillDefault:(NSInteger)v { [self setInt:MAX(0,MIN(1,v)) forKey:@"la_media_fill_default"]; }
 - (NSInteger)shortVideoPlacement { return [self intForKey:@"la_short_video_placement" default:0]; }
