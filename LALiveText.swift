@@ -57,10 +57,17 @@ public final class LALiveTextController: NSObject {
         interaction.analysis = nil
         guard let image = image else { return }
         let before = Set(imageView.subviews.map { ObjectIdentifier($0) })
-        var types: ImageAnalyzer.AnalysisTypes =
-            [.text, .machineReadableCode]
-        if #available(iOS 17.0, *) { types.insert(.visualLookUp) }
-        let configuration = ImageAnalyzer.Configuration(types)
+        // v3.34: text only. v3.33 added .dataDetectors (and the
+        // analysis carried machine-readable codes / visual look
+        // up); long-pressing text that looks like a phone number
+        // or address then makes the system touch Contacts, and
+        // without NSContactsUsageDescription that is a privacy
+        // SIGABRT -- haptic, then the app vanished to a white
+        // screen on device. Pure text analysis never computes
+        // data detectors, so selection/copy/translate stay
+        // stable; the usage description is also in Info.plist
+        // as a guard so no system path can abort the app.
+        let configuration = ImageAnalyzer.Configuration([.text])
         // @MainActor class: the task inherits the main actor,
         // analyze suspends off-thread and resumes here.
         Task { [weak self] in
@@ -71,12 +78,11 @@ public final class LALiveTextController: NSObject {
             interaction.analysis = analysis
             // v3.33: name text selection explicitly (long-press
             // select) instead of relying on .automatic.
-            var interactionTypes: ImageAnalysisInteraction.InteractionTypes =
-                [.textSelection, .dataDetectors]
-            if #available(iOS 17.0, *) {
-                interactionTypes.insert(.visualLookUp)
-            }
-            interaction.preferredInteractionTypes = interactionTypes
+            // v3.34: text selection ONLY -- .dataDetectors /
+            // .visualLookUp here re-armed the Contacts privacy
+            // crash above on long-press.
+            interaction.allowLongPressForDataDetectorsInTextMode = false
+            interaction.preferredInteractionTypes = [.textSelection]
             // Remember the overlay subviews the system just
             // added so bringOverlayToFront can keep them
             // visible above the Live photo view.
