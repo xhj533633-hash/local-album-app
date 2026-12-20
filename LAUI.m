@@ -298,6 +298,15 @@ BOOL LAApplyNativeGlassButton(UIButton *button, NSString *symbol,
         cfg.preferredSymbolConfigurationForImage = symCfg;
         cfg.baseForegroundColor = [UIColor labelColor];
         cfg.cornerStyle = UIButtonConfigurationCornerStyleCapsule;
+        if (dots) {
+            // v3.31: benchmark circle edge is a visible ~0.5pt grey
+            // ring (edge grey 175-235 vs interior ~251 on white);
+            // ours had none (~253). Stroke lives in the button
+            // configuration background so it morphs with the menu.
+            cfg.background.strokeWidth = 0.5;
+            cfg.background.strokeColor =
+                [[UIColor labelColor] colorWithAlphaComponent:0.18];
+        }
         cfg.contentInsets = NSDirectionalEdgeInsetsZero;
         if ([button isKindOfClass:[LAFeedbackButton class]])
             ((LAFeedbackButton *)button).nativeGlass = YES;
