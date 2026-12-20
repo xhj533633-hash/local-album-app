@@ -1,24 +1,26 @@
 import UIKit
 import VisionKit
 
-// v3.38: long-pressing text blanked the whole screen; with
-// a black viewer background the screen went fully black, so
-// the picture was being moved/cleared, not covered by an
-// opaque overlay. Suspect: selection/menu presentation
-// triggers layout, and the cell's fill re-assert rewrote
-// zoom/offset before hasActiveTextSelection flipped true,
-// pushing the picture out of the visible area. Two fixes
-// stacked: (1) layoutFrozen is set in shouldSelectTextAt --
-// earlier than hasActiveTextSelection -- and the cell skips
-// every fill/layout rewrite until selection ends; (2) back
-// to Apple's stock combination, never yet device-tested
-// here: interaction directly on the imageView, no
-// contentsRect delegate (UIImageView computes it from
-// contentMode), .automaticTextOnly on iOS 17+ (.automatic
-// below), allowLongPressForDataDetectorsInTextMode left at
-// its default. v3.37's transparent host is gone. Analysis
-// stays text-only; NSContactsUsageDescription remains in
-// Info.plist as a guard.
+// v3.39: minimal-test verdict (LiveTextTest, device):
+// only variant 4 blanked -- interaction directly on the
+// zooming imageView inside a collection cell whose
+// scrollView carries mediaRect bounds + 1200pt inset +
+// fill offset. Variants 1/2 (plain), 3 (standard zoom
+// scrollView) and 5 (transparent host + contentsRect)
+// all selected fine. So the interaction must not sit on
+// the zooming view itself in this geometry: VisionKit
+// takes over / repositions that view on selection and
+// the picture leaves the screen (toolbar stays, black
+// background = whole screen black, no crash).
+// Fix, minimal: transparent host as a SUBVIEW of the
+// imageView, filling its bounds with autoresizing -- it
+// rides the zoom transform, needs no manual frame sync
+// (v3.37's sibling host with hand-synced frames still
+// blanked), and contentsRect is computed from the
+// image's aspect-fit rect inside the bounds. The cell
+// also pins contentOffset while layoutFrozen, so a
+// system scroll-to-reveal during selection cannot move
+// the picture either. Layout freeze (v3.38) kept.
 @MainActor
 @objc(LALiveTextController)
 public final class LALiveTextController: NSObject {
@@ -37,7 +39,15 @@ public final class LALiveTextController: NSObject {
     @objc public var onHasTextChanged: ((Bool) -> Void)?
     // v3.38: true from shouldSelectTextAt until selection
     // ends; the cell freezes fill/layout rewrites meanwhile.
-    @objc public private(set) var layoutFrozen = false
+    @objc public private(set) var layoutFrozen = false {
+        didSet {
+            if layoutFrozen != oldValue {
+                onLayoutFrozenChanged?(layoutFrozen)
+            }
+        }
+    }
+    // v3.39: cell pins contentOffset while frozen.
+    @objc public var onLayoutFrozenChanged: ((Bool) -> Void)?
 
     // Breadcrumb into LADiagnostics (ObjC, runtime lookup --
     // this file compiles standalone without a bridging header).
@@ -60,9 +70,20 @@ public final class LALiveTextController: NSObject {
         }
         interaction.delegate = self
         hostView.isUserInteractionEnabled = true
-        hostView.addInteraction(interaction)
+        // v3.39: host is a transparent subview filling the
+        // imageView bounds (autoresizing, rides the zoom
+        // transform); the interaction never touches the
+        // zooming view itself. See header note.
+        let host = UIView(frame: hostView.bounds)
+        host.backgroundColor = .clear
+        host.isOpaque = false
+        host.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        host.isUserInteractionEnabled = true
+        hostView.addSubview(host)
+        host.addInteraction(interaction)
+        self.hostView = host
         interactionBox = interaction
-        diag("liveText interaction attached to imageView (stock)")
+        diag("liveText interaction on bounds-filling subview host")
     }
 
     // Analyse `image` (the still currently displayed) and hand
@@ -93,6 +114,9 @@ public final class LALiveTextController: NSObject {
                 self.interactionBox as? ImageAnalysisInteraction {
                 interaction.analysis = analysis
             }
+            if let host = self.hostView {
+                host.superview?.bringSubviewToFront(host)
+            }
             self.hasText = analysis.hasResults(for: .text)
             self.diag("liveText analysis finished hasText=\(self.hasText)")
         }
@@ -110,8 +134,23 @@ public final class LALiveTextController: NSObject {
 
 @available(iOS 16.0, *)
 extension LALiveTextController: ImageAnalysisInteractionDelegate {
-    // No contentsRect: the interaction sits on the UIImageView
-    // itself, which computes it from contentMode (stock path).
+    // Host fills the imageView bounds; the picture is the
+    // aspect-fit rect of the image inside those bounds.
+    public func contentsRect(
+        for interaction: ImageAnalysisInteraction) -> CGRect {
+        guard let host = hostView,
+              let iv = host.superview as? UIImageView,
+              let img = iv.image,
+              host.bounds.width > 0, host.bounds.height > 0,
+              img.size.width > 0, img.size.height > 0
+        else { return CGRect(x: 0, y: 0, width: 1, height: 1) }
+        let scale = min(host.bounds.width / img.size.width,
+                        host.bounds.height / img.size.height)
+        let w = img.size.width * scale / host.bounds.width
+        let h = img.size.height * scale / host.bounds.height
+        return CGRect(x: (1 - w) / 2, y: (1 - h) / 2,
+                      width: w, height: h)
+    }
     public func imageAnalysisInteraction(
         _ interaction: ImageAnalysisInteraction,
         shouldSelectTextAt point: CGPoint) -> Bool {

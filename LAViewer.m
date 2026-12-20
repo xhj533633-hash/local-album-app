@@ -60,6 +60,7 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
 @property (nonatomic, strong, nullable) UIImage *lastDisplayedImage; // v3.37
 @property (nonatomic, assign) BOOL liveTextDone; // v3.32 analysed this activation
 @property (nonatomic, strong) UILongPressGestureRecognizer *longPress; // v3.33
+@property (nonatomic, assign) CGPoint liveTextFrozenOffset; // v3.39
 @property (nonatomic, strong, nullable) NSArray<UIImage *> *gifFrames;
 @property (nonatomic, strong, nullable) NSArray<NSNumber *> *gifDelays;
 @property (nonatomic, strong, nullable) NSTimer *gifTimer;
@@ -176,15 +177,22 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
         self.imageView = [[UIImageView alloc] initWithFrame:self.bounds];
         self.imageView.contentMode = UIViewContentModeScaleAspectFit;
         [self.scrollView addSubview:self.imageView];
-        // v3.38: native Live Text (system button / selection /
-        // menu) directly on the imageView -- Apple's stock
-        // combination (no contentsRect delegate,
-        // .automaticTextOnly). Long-press blanked the screen
-        // in v3.32-v3.37; layoutFrozen (set in
-        // shouldSelectTextAt) now freezes the fill/layout
-        // rewrites below until selection ends.
+        // v3.39: native Live Text on a transparent
+        // bounds-filling subview of imageView. Minimal test
+        // proved only the zooming-view geometry (this cell:
+        // mediaRect bounds + 1200 inset + fill offset)
+        // blanked on long-press; plain/standard-zoom/host
+        // variants were fine. While layoutFrozen the cell
+        // also pins contentOffset (scrollViewDidScroll) so
+        // selection cannot scroll the picture away.
         self.liveText = [[LALiveTextController alloc]
             initWithHostView:self.imageView];
+        __weak typeof(self) weakCell = self;
+        self.liveText.onLayoutFrozenChanged = ^(BOOL frozen) {
+            if (frozen)
+                weakCell.liveTextFrozenOffset =
+                    weakCell.scrollView.contentOffset;
+        };
 
         self.playButton = LAIconButtonSized(@"play.circle.fill",
                                             [UIColor colorWithWhite:1 alpha:0.9], 56);
@@ -296,6 +304,19 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
 
 - (UIView *)viewForZoomingInScrollView:(UIScrollView *)scrollView {
     return self.imageView; // Live rides inside imageView
+}
+// v3.39: while text selection is forming/active, pin the
+// offset captured at freeze time. With the 1200pt inset a
+// system scroll-to-reveal can move the picture wholly
+// offscreen (the long-press blank); pinning makes any
+// such scroll a no-op. User pan/zoom is already owned by
+// selection meanwhile.
+- (void)scrollViewDidScroll:(UIScrollView *)scrollView {
+    if (!self.liveText.layoutFrozen) return;
+    CGPoint want = self.liveTextFrozenOffset;
+    if (fabs(scrollView.contentOffset.x - want.x) > 0.5 ||
+        fabs(scrollView.contentOffset.y - want.y) > 0.5)
+        scrollView.contentOffset = want;
 }
 // Centre play button keeps its own tap; cell taps ignore it.
 - (BOOL)gestureRecognizer:(UIGestureRecognizer *)gesture
