@@ -883,6 +883,63 @@ static NSMutableDictionary *LARefreshWaiters(void) {
     });
     return [exts containsObject:path.pathExtension.lowercaseString];
 }
+// v3.69: external items carried width/height 0, so every tile
+// laid out 1:1 -- waterfall looked identical to grid (and grid
+// itself was square). Probe real dimensions during the
+// background scan (header-only ImageIO for stills, track size
+// for video), cached by path+size+mtime so rescans are free.
++ (void)probeExternalURL:(NSURL *)url video:(BOOL)video
+                    size:(NSNumber *)size date:(NSDate *)date
+                   width:(CGFloat *)outW height:(CGFloat *)outH
+                duration:(double *)outDur {
+    *outW = 0; *outH = 0; *outDur = 0;
+    static NSCache<NSString *, NSArray<NSNumber *> *> *cache;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        cache = [[NSCache alloc] init]; cache.countLimit = 8000;
+    });
+    NSString *key = [NSString stringWithFormat:@"%@|%lld|%.0f",
+        url.path, size.longLongValue, date.timeIntervalSince1970];
+    NSArray<NSNumber *> *hit = [cache objectForKey:key];
+    if (hit) {
+        *outW = hit[0].doubleValue; *outH = hit[1].doubleValue;
+        *outDur = hit[2].doubleValue;
+        return;
+    }
+    @try {
+        if (video) {
+            AVURLAsset *asset = [AVURLAsset URLAssetWithURL:url
+                                                    options:nil];
+            AVAssetTrack *track =
+                [asset tracksWithMediaType:AVMediaTypeVideo].firstObject;
+            if (track) {
+                CGSize s = CGSizeApplyAffineTransform(
+                    track.naturalSize, track.preferredTransform);
+                *outW = fabs(s.width); *outH = fabs(s.height);
+            }
+            double d = CMTimeGetSeconds(asset.duration);
+            if (isfinite(d) && d > 0) *outDur = d;
+        } else {
+            CGImageSourceRef src = CGImageSourceCreateWithURL(
+                (__bridge CFURLRef)url, NULL);
+            if (src) {
+                NSDictionary *props = (__bridge_transfer NSDictionary *)
+                    CGImageSourceCopyPropertiesAtIndex(src, 0, NULL);
+                double w = [props[(id)kCGImagePropertyPixelWidth]
+                               doubleValue];
+                double h = [props[(id)kCGImagePropertyPixelHeight]
+                               doubleValue];
+                NSInteger ori = [props[(id)kCGImagePropertyOrientation]
+                                    integerValue];
+                if (ori >= 5 && ori <= 8) { double t = w; w = h; h = t; }
+                *outW = w; *outH = h;
+                CFRelease(src);
+            }
+        }
+    } @catch (__unused NSException *e) {}
+    if (*outW > 0 && *outH > 0)
+        [cache setObject:@[@(*outW), @(*outH), @(*outDur)] forKey:key];
+}
 
 
 + (void)resolveInfoForItem:(NSDictionary *)item
@@ -994,11 +1051,18 @@ static NSMutableDictionary *LARefreshWaiters(void) {
         NSString *kind = video ? @"video"
             : ([url.pathExtension.lowercaseString isEqualToString:@"gif"]
                    ? @"gif" : @"image");
-        // v2.25: no AVURLAsset/ImageIO probe per file during scan
-        // (that was the external switch stall). width/height/
-        // duration stay 0; grid aspect + viewer probe lazily.
+        // v3.69: probe dimensions (cached, header-only). Scan
+        // runs on the background queue and cached items show
+        // instantly, so this no longer stalls switching; the
+        // old 0/0 made every layout square. iCloud placeholders
+        // not yet downloaded are skipped (no forced download).
         CGFloat w = 0, h = 0;
         double duration = 0;
+        if (!dlStatus || [dlStatus isEqualToString:
+                NSURLUbiquitousItemDownloadingStatusCurrent])
+            [self probeExternalURL:url video:video size:size
+                              date:date width:&w height:&h
+                          duration:&duration];
         [items addObject:@{
             @"id": url.path, @"externalPath": url.path,
             @"source": @"external", @"kind": kind,

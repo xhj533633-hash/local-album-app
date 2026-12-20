@@ -3170,7 +3170,21 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
                     if ([i[@"favorite"] boolValue]) [f addObject:i];
                 filtered = f;
             }
-            if (filtered.count == weakSelf.items.count &&
+            // v3.69: same ids but newly probed external dimensions
+            // must still land, or layouts stay square forever.
+            BOOL dimsChanged = NO;
+            if (filtered.count == weakSelf.items.count) {
+                for (NSUInteger i = 0; i < filtered.count; i++) {
+                    if ([filtered[i][@"width"] doubleValue] !=
+                            [weakSelf.items[i][@"width"] doubleValue] ||
+                        [filtered[i][@"height"] doubleValue] !=
+                            [weakSelf.items[i][@"height"] doubleValue]) {
+                        dimsChanged = YES; break;
+                    }
+                }
+            }
+            if (!dimsChanged &&
+                filtered.count == weakSelf.items.count &&
                 [filtered.firstObject[@"id"] isEqual:weakSelf.items.firstObject[@"id"]] &&
                 [filtered.lastObject[@"id"] isEqual:weakSelf.items.lastObject[@"id"]]) {
                 // Settle pending flags or the next reload jumps.
