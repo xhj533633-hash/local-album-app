@@ -312,6 +312,12 @@ NSString * const LAAppSettingsDidChangeNotification = @"LAAppSettingsDidChange";
 // with no restart. System UIMenu material is fixed by the OS.
 - (NSInteger)glassStyle { return [self intForKey:@"la_glass_style" default:0]; }
 - (void)setGlassStyle:(NSInteger)v { [self setInt:MAX(0, MIN(1, v)) forKey:@"la_glass_style"]; }
+// v3.58: backdrop frost brightness, sidebar + menu unified.
+// 0 bright (default, sidebar look: light material + white wash),
+// 1 dark (adaptive material + black wash). LAUI refreshes live
+// backdrops on the change notification.
+- (NSInteger)frostBrightness { return [self intForKey:@"la_frost_brightness" default:0]; }
+- (void)setFrostBrightness:(NSInteger)v { [self setInt:MAX(0, MIN(1, v)) forKey:@"la_frost_brightness"]; }
 - (NSInteger)launchDestination { return [self intForKey:@"la_launch_dest" default:0]; }
 - (void)setLaunchDestination:(NSInteger)v { [self setInt:v forKey:@"la_launch_dest"]; }
 - (NSInteger)newAlbumPosition { return [self intForKey:@"la_new_album_pos" default:0]; }

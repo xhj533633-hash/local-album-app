@@ -191,19 +191,35 @@ static NSHashTable *LABackdropViews(void) {
     dispatch_once(&once, ^{ t = [NSHashTable weakObjectsHashTable]; });
     return t;
 }
+// v3.58 frost brightness (la_frost_brightness): sidebar and menu
+// share this one factory, so both always match. 0 bright (default,
+// the sidebar look): ultra-thin LIGHT material + white wash 0.04.
+// 1 dark (the menu's darker look): adaptive ultra-thin material
+// (no light lift) + black wash 0.04. Blur fraction unchanged.
+static BOOL LAFrostDark(void) {
+    return [LAAppSettings sharedSettings].frostBrightness == 1;
+}
+static UIColor *LAFrostWashColor(void) {
+    return LAFrostDark() ? [UIColor colorWithWhite:0 alpha:0.04]
+                         : [UIColor colorWithWhite:1 alpha:0.04];
+}
 static void LAApplyBackdropBlur(UIVisualEffectView *view) {
     UIViewPropertyAnimator *old =
         objc_getAssociatedObject(view, kLABackdropAnimatorKey);
     [old stopAnimation:YES];
     view.effect = nil;
+    UIBlurEffectStyle style = LAFrostDark()
+        ? UIBlurEffectStyleSystemUltraThinMaterial
+        : UIBlurEffectStyleSystemUltraThinMaterialLight;
     UIViewPropertyAnimator *anim = [[UIViewPropertyAnimator alloc]
         initWithDuration:1 curve:UIViewAnimationCurveLinear animations:^{
-            view.effect = [UIBlurEffect effectWithStyle:
-                UIBlurEffectStyleSystemUltraThinMaterialLight];
+            view.effect = [UIBlurEffect effectWithStyle:style];
         }];
     anim.fractionComplete = kLABackdropBlurFraction;
     objc_setAssociatedObject(view, kLABackdropAnimatorKey, anim,
                              OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    for (UIView *sub in view.contentView.subviews)
+        if (sub.tag == 58) sub.backgroundColor = LAFrostWashColor();
 }
 // v3.53: a paused scrub animator does not survive the app going
 // to the background / the view leaving the window -- the system
@@ -230,17 +246,25 @@ static void LAObserveBackdropLifecycle(void) {
             addObserverForName:UIApplicationDidBecomeActiveNotification
                         object:nil queue:[NSOperationQueue mainQueue]
                     usingBlock:reapply];
+        // v3.58: frost brightness switch applies immediately to
+        // every live frosted backdrop (sidebar + menu).
+        [[NSNotificationCenter defaultCenter]
+            addObserverForName:LAAppSettingsDidChangeNotification
+                        object:nil queue:[NSOperationQueue mainQueue]
+                    usingBlock:reapply];
     });
 }
 UIVisualEffectView *LABackdropBlurView(void) {
     UIVisualEffectView *v;
     if (UIAccessibilityIsReduceTransparencyEnabled()) {
         v = [[UIVisualEffectView alloc] initWithEffect:nil];
-        v.backgroundColor = [UIColor colorWithWhite:1 alpha:0.35];
+        v.backgroundColor = LAFrostDark() ? [UIColor colorWithWhite:0 alpha:0.35]
+                                          : [UIColor colorWithWhite:1 alpha:0.35];
     } else {
         v = [[UIVisualEffectView alloc] initWithEffect:nil];
         UIView *wash = [[UIView alloc] init];
-        wash.backgroundColor = [UIColor colorWithWhite:1 alpha:0.04];
+        wash.tag = 58;
+        wash.backgroundColor = LAFrostWashColor();
         wash.autoresizingMask = UIViewAutoresizingFlexibleWidth |
                                 UIViewAutoresizingFlexibleHeight;
         [v.contentView addSubview:wash];
@@ -283,7 +307,9 @@ void LASetBackdropFrosted(UIVisualEffectView *view, BOOL frosted) {
             objc_getAssociatedObject(view, kLABackdropAnimatorKey);
         [old stopAnimation:YES];
         view.effect = nil;
-        view.backgroundColor = [UIColor colorWithWhite:1 alpha:0.35];
+        view.backgroundColor = LAFrostDark()
+            ? [UIColor colorWithWhite:0 alpha:0.35]
+            : [UIColor colorWithWhite:1 alpha:0.35];
     } else {
         UIViewPropertyAnimator *old =
             objc_getAssociatedObject(view, kLABackdropAnimatorKey);
