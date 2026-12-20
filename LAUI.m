@@ -193,15 +193,22 @@ static NSHashTable *LABackdropViews(void) {
 }
 // v3.58 frost brightness (la_frost_brightness): sidebar and menu
 // share this one factory, so both always match. 0 bright (default,
-// the sidebar look): ultra-thin LIGHT material + white wash 0.04.
-// 1 dark (the menu's darker look): adaptive ultra-thin material
-// (no light lift) + black wash 0.04. Blur fraction unchanged.
+// the sidebar look): ultra-thin LIGHT material + white wash.
+// 1 dark: ultra-thin DARK material + black wash.
+// v3.59: user could not tell bright/dark apart and sidebar vs
+// menu still differed. Root: the blur is scrubbed to fraction
+// 0.18, so the material's own light/dark tint is diluted to
+// ~18% of itself, and wash 0.04 vs 0.04 was a 0.08 swing --
+// both below perception. The wash (full alpha, not scrubbed)
+// is the lever: 0.22 white vs 0.22 black, a 0.44 swing, plus
+// the dark material variant. Panel stacks also unified below
+// (menu border/shadow matched to the sidebar panel).
 static BOOL LAFrostDark(void) {
     return [LAAppSettings sharedSettings].frostBrightness == 1;
 }
 static UIColor *LAFrostWashColor(void) {
-    return LAFrostDark() ? [UIColor colorWithWhite:0 alpha:0.04]
-                         : [UIColor colorWithWhite:1 alpha:0.04];
+    return LAFrostDark() ? [UIColor colorWithWhite:0 alpha:0.22]
+                         : [UIColor colorWithWhite:1 alpha:0.22];
 }
 static void LAApplyBackdropBlur(UIVisualEffectView *view) {
     UIViewPropertyAnimator *old =
@@ -209,7 +216,7 @@ static void LAApplyBackdropBlur(UIVisualEffectView *view) {
     [old stopAnimation:YES];
     view.effect = nil;
     UIBlurEffectStyle style = LAFrostDark()
-        ? UIBlurEffectStyleSystemUltraThinMaterial
+        ? UIBlurEffectStyleSystemUltraThinMaterialDark
         : UIBlurEffectStyleSystemUltraThinMaterialLight;
     UIViewPropertyAnimator *anim = [[UIViewPropertyAnimator alloc]
         initWithDuration:1 curve:UIViewAnimationCurveLinear animations:^{
@@ -219,7 +226,14 @@ static void LAApplyBackdropBlur(UIVisualEffectView *view) {
     objc_setAssociatedObject(view, kLABackdropAnimatorKey, anim,
                              OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     for (UIView *sub in view.contentView.subviews)
-        if (sub.tag == 58) sub.backgroundColor = LAFrostWashColor();
+        if (sub.tag == 58) {
+            sub.backgroundColor = LAFrostWashColor();
+            // v3.59: pin wash to full bounds explicitly -- it was
+            // created at zero frame and relied on autoresizing
+            // deltas, which can differ between the long-lived
+            // sidebar backdrop and a fresh menu backdrop.
+            sub.frame = view.bounds;
+        }
 }
 // v3.53: a paused scrub animator does not survive the app going
 // to the background / the view leaving the window -- the system
@@ -258,8 +272,8 @@ UIVisualEffectView *LABackdropBlurView(void) {
     UIVisualEffectView *v;
     if (UIAccessibilityIsReduceTransparencyEnabled()) {
         v = [[UIVisualEffectView alloc] initWithEffect:nil];
-        v.backgroundColor = LAFrostDark() ? [UIColor colorWithWhite:0 alpha:0.35]
-                                          : [UIColor colorWithWhite:1 alpha:0.35];
+        v.backgroundColor = LAFrostDark() ? [UIColor colorWithWhite:0 alpha:0.55]
+                                          : [UIColor colorWithWhite:1 alpha:0.55];
     } else {
         v = [[UIVisualEffectView alloc] initWithEffect:nil];
         UIView *wash = [[UIView alloc] init];
@@ -308,8 +322,8 @@ void LASetBackdropFrosted(UIVisualEffectView *view, BOOL frosted) {
         [old stopAnimation:YES];
         view.effect = nil;
         view.backgroundColor = LAFrostDark()
-            ? [UIColor colorWithWhite:0 alpha:0.35]
-            : [UIColor colorWithWhite:1 alpha:0.35];
+            ? [UIColor colorWithWhite:0 alpha:0.55]
+            : [UIColor colorWithWhite:1 alpha:0.55];
     } else {
         UIViewPropertyAnimator *old =
             objc_getAssociatedObject(view, kLABackdropAnimatorKey);
@@ -701,7 +715,7 @@ static void LAUpdateMenuMode(UIButton *button);
     [self addGestureRecognizer:tap];
     _panel = [[UIView alloc] init];
     _panel.layer.shadowColor = [UIColor blackColor].CGColor;
-    _panel.layer.shadowOpacity = 0.18;
+    _panel.layer.shadowOpacity = 0.12; // v3.59: sidebar panel has no shadow; keep menu shadow light so panel brightness matches
     _panel.layer.shadowRadius = 24;
     _panel.layer.shadowOffset = CGSizeMake(0, 8);
     [self addSubview:_panel];
@@ -715,7 +729,7 @@ static void LAUpdateMenuMode(UIButton *button);
     glass.tag = 77;
     glass.layer.borderWidth = 0.5;
     glass.layer.borderColor =
-        [[UIColor labelColor] colorWithAlphaComponent:0.18].CGColor;
+        [UIColor colorWithWhite:1 alpha:0.28].CGColor; // v3.59: same as sidebar panel border
     [_panel addSubview:glass];
     _scroll = [[UIScrollView alloc] init];
     _scroll.showsVerticalScrollIndicator = NO;
