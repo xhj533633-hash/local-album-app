@@ -773,6 +773,19 @@ static void LAUpdateMenuMode(UIButton *button);
         y += h;
     }
     y += 6;
+    // v3.57: single-row system menu measured 175px = 58pt tall
+    // with capsule ends (right-edge trace fits R = h/2 = 29pt
+    // semicircle exactly). Pad short menus to 58, rows centred,
+    // so the capped radius matches that arc, not a smaller one.
+    if (y < 58) {
+        CGFloat dy = (58 - y) / 2;
+        for (UIView *v in _content.subviews) {
+            CGRect f = v.frame;
+            f.origin.y += dy;
+            v.frame = f;
+        }
+        y = 58;
+    }
     _content.frame = CGRectMake(0, 0, w, y);
     _scroll.contentSize = CGSizeMake(w, y);
     return y;
@@ -865,6 +878,11 @@ static void LAUpdateMenuMode(UIButton *button);
     CGFloat t = MIN(MAX((frame.size.width - _anchorRect.size.width)
                         / span, 0), 1);
     CGFloat radius = anchorR + (38 - anchorR) * t;
+    // v3.57: cap at half the panel height -- a single-row menu
+    // is 50pt tall, and radius 38 > 25 pinched both ends into
+    // points. Capping per layout pass keeps the morph in sync
+    // for every row count (tall menus still reach 38).
+    radius = MIN(radius, frame.size.height / 2);
     glass.layer.cornerRadius = radius;
     glass.layer.cornerCurve = kCACornerCurveContinuous;
     glass.contentView.layer.cornerRadius = radius;
