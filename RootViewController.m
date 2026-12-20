@@ -1306,6 +1306,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 @property (nonatomic, strong) UILabel *emptyLabel;
 @property (nonatomic, weak, nullable) LAGridFooterView *countFooter;
 @property (nonatomic, strong) UIButton *moreButton;
+@property (nonatomic, assign) BOOL moreHiddenByTripleTap; // v3.74
 @property (nonatomic, strong) UIVisualEffectView *albumPill; // v3.72
 @property (nonatomic, strong) UILabel *albumPillLabel;
 @property (nonatomic, assign) CGPoint albumPillDragStart;
@@ -2055,6 +2056,13 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         initWithTarget:self action:@selector(twoFingerTapped)];
     twoFingerTap.numberOfTouchesRequired = 2;
     [self.collection addGestureRecognizer:twoFingerTap];
+    // v3.74: triple-tap blank grid area toggles bottom-left ... .
+    UITapGestureRecognizer *blankTripleTap =
+        [[UITapGestureRecognizer alloc] initWithTarget:self
+            action:@selector(blankTripleTapped:)];
+    blankTripleTap.numberOfTapsRequired = 3;
+    blankTripleTap.cancelsTouchesInView = NO;
+    [self.collection addGestureRecognizer:blankTripleTap];
 
     self.emptyLabel = [[UILabel alloc] init];
     self.emptyLabel.textAlignment = NSTextAlignmentCenter;
@@ -2064,6 +2072,40 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     [self.view addSubview:self.emptyLabel];
 }
 
+- (void)blankTripleTapped:(UITapGestureRecognizer *)tap {
+    if (tap.state != UIGestureRecognizerStateEnded) return;
+    CGPoint pt = [tap locationInView:self.collection];
+    // Blank only: a media cell under the taps means no toggle
+    // (and normal tap/long-press selection is untouched).
+    if ([self.collection indexPathForItemAtPoint:pt]) return;
+    if (self.selecting) return;
+    self.moreHiddenByTripleTap = !self.moreHiddenByTripleTap;
+    BOOL hide = self.moreHiddenByTripleTap;
+    if (!hide) {
+        self.moreGlass.hidden = NO;
+        self.moreButton.hidden = NO;
+        self.moreGlass.transform = CGAffineTransformMakeTranslation(0, 70);
+        self.moreButton.transform = CGAffineTransformMakeTranslation(0, 70);
+    }
+    [UIView animateWithDuration:0.28 delay:0
+        options:UIViewAnimationOptionCurveEaseOut |
+                UIViewAnimationOptionBeginFromCurrentState
+        animations:^{
+            CGAffineTransform t = hide
+                ? CGAffineTransformMakeTranslation(0, 70)
+                : CGAffineTransformIdentity;
+            self.moreGlass.transform = t;
+            self.moreButton.transform = t;
+        } completion:^(BOOL finished) {
+            (void)finished;
+            if (self.moreHiddenByTripleTap) {
+                self.moreGlass.hidden = YES;
+                self.moreButton.hidden = YES;
+            }
+            self.moreGlass.transform = CGAffineTransformIdentity;
+            self.moreButton.transform = CGAffineTransformIdentity;
+        }];
+}
 - (void)applyGridSpacing {
     LAAppSettings *settings = [LAAppSettings sharedSettings];
     self.gridLayout.columns = self.columns;
@@ -3551,13 +3593,13 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
                 @[self.selectBar, self.moreGlass, self.moreButton]);
         self.moreGlass.transform = CGAffineTransformIdentity;
         self.moreButton.transform = CGAffineTransformIdentity;
-        self.moreGlass.hidden = NO;
-        self.moreButton.hidden = NO;
+        self.moreGlass.hidden = self.moreHiddenByTripleTap;
+        self.moreButton.hidden = self.moreHiddenByTripleTap;
         if (firstLayout) {
             self.selectBar.transform = CGAffineTransformIdentity;
             self.selectBar.hidden = !selecting;
-            self.moreGlass.hidden = selecting;
-            self.moreButton.hidden = selecting;
+            self.moreGlass.hidden = selecting || self.moreHiddenByTripleTap;
+            self.moreButton.hidden = selecting || self.moreHiddenByTripleTap;
         } else {
             if (selecting &&
                 CGAffineTransformIsIdentity(self.selectBar.transform))
@@ -3581,8 +3623,8 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
                 // Judge by the CURRENT mode, not the captured
                 // one -- a tap during the swap must not hide the bar.
                 BOOL nowSelecting = self.selecting;
-                self.moreGlass.hidden = nowSelecting;
-                self.moreButton.hidden = nowSelecting;
+                self.moreGlass.hidden = nowSelecting || self.moreHiddenByTripleTap;
+                self.moreButton.hidden = nowSelecting || self.moreHiddenByTripleTap;
                 self.selectBar.hidden = !nowSelecting;
                 self.moreGlass.transform = CGAffineTransformIdentity;
                 self.moreButton.transform = CGAffineTransformIdentity;
