@@ -2231,6 +2231,7 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
 @property (nonatomic, copy, nullable) NSString *playerIconState;
 @property (nonatomic, assign) NSInteger chromeState; // 0 controls, 1 bottom filename, 2 no UI (v2.23)
 @property (nonatomic, assign) BOOL videoFullscreenChrome; // v2.79
+@property (nonatomic, assign) BOOL videoPlayerBarHiddenByTap; // v3.68
 - (BOOL)chromeHidden;
 @property (nonatomic, assign) BOOL albumBarVisible;
 @property (nonatomic, strong) UIPanGestureRecognizer *dismissPan;
@@ -3597,6 +3598,8 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
 - (void)setVideoFullscreenChrome:(BOOL)on animated:(BOOL)animated {
     if (self.videoFullscreenChrome == on) return;
     self.videoFullscreenChrome = on;
+    // v3.68: leaving fill restores the player bar too.
+    if (!on) self.videoPlayerBarHiddenByTap = NO;
     CGFloat dy = 50 + self.view.safeAreaInsets.bottom + 16;
     // v2.80: truly gone once slid out -- hidden, so nothing
     // shows through the sunken player bar's glass. Unhide
@@ -3611,6 +3614,7 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
         self.bottomBar.transform = t;
         self.filmStrip.transform = t;
         self.albumBar.transform = t;
+        self.playerWrap.transform = CGAffineTransformIdentity;
         [self layoutPlayerBar]; // frame sinks / rises with state
     };
     if (animated && self.chromeState == 0) {
@@ -3623,6 +3627,30 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     } else {
         apply();
         if (on) { self.bottomBar.hidden = YES; self.filmStrip.hidden = YES; }
+    }
+}
+// v3.68: video fill state -- single tap toggles ONLY the
+// progress/play bar; bottom action bar returns on double-tap.
+- (void)toggleVideoPlayerBarByTap {
+    BOOL hide = !self.videoPlayerBarHiddenByTap;
+    CGFloat dy = 50 + self.view.safeAreaInsets.bottom + 76;
+    if (hide) {
+        self.videoPlayerBarHiddenByTap = YES;
+        LAAnimateSpring(0.35, 0.88, 0, ^{
+            self.playerWrap.transform =
+                CGAffineTransformMakeTranslation(0, dy);
+        }, ^(BOOL done) {
+            if (done && self.videoPlayerBarHiddenByTap)
+                self.playerWrap.hidden = YES;
+        });
+    } else {
+        self.videoPlayerBarHiddenByTap = NO;
+        [self layoutPlayerBar];
+        self.playerWrap.transform =
+            CGAffineTransformMakeTranslation(0, dy);
+        LAAnimateSpring(0.35, 0.88, 0, ^{
+            self.playerWrap.transform = CGAffineTransformIdentity;
+        }, nil);
     }
 }
 - (void)setChromeState:(NSInteger)state {
@@ -4154,6 +4182,14 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
         // on the player bar / centre button, not the tap.
         // v3.24: single tap brings back controls hidden by
         // double-tap fill, instead of advancing chrome state.
+        // v3.68: video differs from photo -- in fill state a
+        // single tap toggles only the progress/play bar; the
+        // bottom action bar comes back on double-tap only.
+        if (weakSelf.videoFullscreenChrome &&
+            [weakSelf.currentItem[@"kind"] isEqualToString:@"video"]) {
+            [weakSelf toggleVideoPlayerBarByTap];
+            return;
+        }
         if (weakSelf.videoFullscreenChrome &&
             [LAAppSettings sharedSettings].doubleTapHideControls) {
             [weakSelf setVideoFullscreenChrome:NO animated:YES];
@@ -4277,7 +4313,7 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
 - (CGFloat)playerBarHeight { return [self playerIsFull] ? 76 : 48; }
 - (BOOL)playerBarVisible {
     return [self.currentItem[@"kind"] isEqualToString:@"video"] &&
-           !self.chromeHidden;
+           !self.chromeHidden && !self.videoPlayerBarHiddenByTap;
 }
 - (UIButton *)playerButton:(NSString *)symbol action:(SEL)action label:(NSString *)label {
     UIButton *b = LAIconButtonSized(symbol, [UIColor labelColor], 18);
@@ -4353,6 +4389,13 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     [self.thumbStrip addGestureRecognizer:tap];
 }
 - (void)layoutPlayerBar {
+    // v3.68: tap-hidden player bar stays out; mid slide-out
+    // (transform applied) don't cut the animation short.
+    if (self.videoPlayerBarHiddenByTap) {
+        if (CGAffineTransformIsIdentity(self.playerWrap.transform))
+            self.playerWrap.hidden = YES;
+        return;
+    }
     BOOL visible = [self playerBarVisible];
     self.playerWrap.hidden = !visible;
     if (!visible) return;
