@@ -102,6 +102,7 @@ static NSHashTable *LAMenuButtons(void) {
     return t;
 }
 
+static void LAUpdateMenuMode(UIButton *button);
 static NSInteger LALastGlassStyle = -1;
 static void LARefreshGlassStyle(void) {
     NSInteger style = LAGlassEffectStyle();
@@ -120,7 +121,7 @@ static void LARefreshGlassStyle(void) {
         }
     }
     for (UIButton *b in [LAMenuButtons() allObjects])
-        LAApplyMenuAppearance(b);
+        LAUpdateMenuMode(b);
     for (UIButton *b in [LAGlassButtons() allObjects]) {
         NSString *symbol = objc_getAssociatedObject(b, kLAGlassSymbolKey);
         CGFloat ps = [objc_getAssociatedObject(b, kLAGlassPointSizeKey)
@@ -494,11 +495,333 @@ UIMenu *LAMenuGroup(NSArray<UIMenuElement *> *children) {
                          options:UIMenuOptionsDisplayInline
                         children:children];
 }
+// v3.47 clear-mode menu: system UIMenu material is regular glass
+// fixed by the OS -- it cannot be made clear, and morphing out of
+// a clear-glass button it flips dark over dark thumbnails. User
+// wants the menu transparent like the sidebar in clear mode, so
+// clear mode draws its own menu: one clear-glass panel (same
+// LAGlassView factory, so it follows the switch), dark semibold
+// text like the sidebar, morphing out of the anchor button frame
+// with a spring. Regular mode keeps the system UIMenu untouched.
+// Menu content is read from the same UIMenu tree the system menu
+// would show (titles/icons/subtitles/checkmarks/destructive/
+// submenus/inline groups); actions fire via performWithSender:.
+@class LAGlassMenuOverlay;
+static void LAUpdateMenuMode(UIButton *button);
+@interface LAGlassMenuPresenter : NSObject
++ (instancetype)shared;
+- (void)buttonTapped:(UIButton *)button;
+@end
+
+@interface LAGlassMenuOverlay : UIView
+@property (nonatomic, strong) UIButton *anchor;
+@property (nonatomic, strong) NSMutableArray<UIMenu *> *stack;
+@property (nonatomic, strong) UIView *panel;
+@property (nonatomic, strong) UIScrollView *scroll;
+@property (nonatomic, strong) UIView *content;
+@property (nonatomic) CGRect anchorRect;
+@property (nonatomic) BOOL growUp;
+@property (nonatomic) BOOL dismissing;
+- (instancetype)initWithMenu:(UIMenu *)menu anchor:(UIButton *)anchor;
+- (void)show;
+- (void)dismissThen:(void (^)(void))done;
+@end
+
+@implementation LAGlassMenuOverlay
+- (instancetype)initWithMenu:(UIMenu *)menu anchor:(UIButton *)anchor {
+    UIWindow *win = anchor.window;
+    self = [super initWithFrame:win.bounds];
+    if (!self) return nil;
+    _anchor = anchor;
+    _stack = [NSMutableArray arrayWithObject:menu];
+    _anchorRect = [anchor convertRect:anchor.bounds toView:win];
+    _growUp = CGRectGetMidY(_anchorRect) > win.bounds.size.height / 2;
+    self.backgroundColor = [UIColor colorWithWhite:0 alpha:0.08];
+    UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc]
+        initWithTarget:self action:@selector(backgroundTapped:)];
+    tap.cancelsTouchesInView = NO;
+    [self addGestureRecognizer:tap];
+    _panel = [[UIView alloc] init];
+    _panel.layer.shadowColor = [UIColor blackColor].CGColor;
+    _panel.layer.shadowOpacity = 0.18;
+    _panel.layer.shadowRadius = 24;
+    _panel.layer.shadowOffset = CGSizeMake(0, 8);
+    [self addSubview:_panel];
+    UIVisualEffectView *glass = LAGlassView(28, NO);
+    glass.tag = 77;
+    glass.layer.borderWidth = 0.5;
+    glass.layer.borderColor =
+        [[UIColor labelColor] colorWithAlphaComponent:0.18].CGColor;
+    [_panel addSubview:glass];
+    _scroll = [[UIScrollView alloc] init];
+    _scroll.showsVerticalScrollIndicator = NO;
+    _scroll.alwaysBounceVertical = NO;
+    [_panel addSubview:_scroll];
+    _content = [[UIView alloc] init];
+    [_scroll addSubview:_content];
+    return self;
+}
+- (void)backgroundTapped:(UITapGestureRecognizer *)g {
+    if (!CGRectContainsPoint(_panel.frame, [g locationInView:self]))
+        [self dismissThen:nil];
+}
+// Flatten inline groups into rows + separator markers (NSNull).
+- (void)flatten:(NSArray<UIMenuElement *> *)children
+           into:(NSMutableArray *)rows top:(BOOL)top {
+    BOOL first = YES;
+    for (UIMenuElement *el in children) {
+        if ([el isKindOfClass:[UIMenu class]] &&
+            (((UIMenu *)el).options & UIMenuOptionsDisplayInline)) {
+            if (!top || !first) [rows addObject:[NSNull null]];
+            [self flatten:((UIMenu *)el).children into:rows top:NO];
+        } else {
+            [rows addObject:el];
+        }
+        first = NO;
+    }
+}
+- (CGFloat)buildRows {
+    for (UIView *v in [_content.subviews copy]) [v removeFromSuperview];
+    UIMenu *menu = _stack.lastObject;
+    NSMutableArray *rows = [NSMutableArray array];
+    [self flatten:menu.children into:rows top:YES];
+    CGFloat w = 258, y = 8;
+    if (_stack.count > 1) {
+        UIButton *back = [self rowButtonHeight:50];
+        back.frame = CGRectMake(0, y, w, 50);
+        [self fillRow:back title:menu.title ?: @""
+                 icon:[UIImage systemImageNamed:@"chevron.left"]
+             subtitle:nil checked:NO destructive:NO chevron:NO];
+        [back addTarget:self action:@selector(backTapped)
+            forControlEvents:UIControlEventTouchUpInside];
+        [_content addSubview:back];
+        y += 50;
+        [self addSeparatorAtY:y width:w];
+        y += 9;
+    }
+    for (id item in rows) {
+        if ([item isKindOfClass:[NSNull class]]) {
+            y += 4;
+            [self addSeparatorAtY:y width:w];
+            y += 5;
+            continue;
+        }
+        UIMenuElement *el = item;
+        BOOL isMenu = [el isKindOfClass:[UIMenu class]];
+        UIAction *act = isMenu ? nil : (UIAction *)el;
+        NSString *subtitle = isMenu ? ((UIMenu *)el).subtitle
+                                    : act.subtitle;
+        CGFloat h = subtitle.length ? 66 : 52;
+        UIButton *row = [self rowButtonHeight:h];
+        row.frame = CGRectMake(0, y, w, h);
+        BOOL destructive = act &&
+            (act.attributes & UIMenuElementAttributesDestructive);
+        BOOL disabled = act &&
+            (act.attributes & UIMenuElementAttributesDisabled);
+        [self fillRow:row title:el.title icon:el.image
+             subtitle:subtitle
+              checked:(act && act.state == UIMenuElementStateOn)
+          destructive:destructive chevron:isMenu];
+        row.enabled = !disabled;
+        row.alpha = disabled ? 0.35 : 1.0;
+        objc_setAssociatedObject(row, @selector(rowTapped:), el,
+                                 OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        [row addTarget:self action:@selector(rowTapped:)
+            forControlEvents:UIControlEventTouchUpInside];
+        [_content addSubview:row];
+        y += h;
+    }
+    y += 8;
+    _content.frame = CGRectMake(0, 0, w, y);
+    _scroll.contentSize = CGSizeMake(w, y);
+    return y;
+}
+- (UIButton *)rowButtonHeight:(CGFloat)h {
+    LAFeedbackButton *b = [[LAFeedbackButton alloc] init];
+    b.highlightOnly = YES;
+    b.layer.cornerRadius = 16;
+    b.layer.cornerCurve = kCACornerCurveContinuous;
+    b.clipsToBounds = YES;
+    return b;
+}
+- (void)addSeparatorAtY:(CGFloat)y width:(CGFloat)w {
+    UIView *sep = [[UIView alloc]
+        initWithFrame:CGRectMake(20, y, w - 40, 0.5)];
+    sep.backgroundColor =
+        [[UIColor labelColor] colorWithAlphaComponent:0.14];
+    [_content addSubview:sep];
+}
+- (void)fillRow:(UIButton *)row title:(NSString *)title
+           icon:(UIImage *)icon subtitle:(NSString *)subtitle
+        checked:(BOOL)checked destructive:(BOOL)destructive
+        chevron:(BOOL)chevron {
+    CGFloat w = 258, h = row.bounds.size.height;
+    UIColor *fg = destructive ? [UIColor systemRedColor]
+                              : [UIColor labelColor];
+    if (icon) {
+        UIImageView *iv = [[UIImageView alloc] initWithImage:
+            [icon imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate]];
+        iv.tintColor = fg;
+        iv.contentMode = UIViewContentModeScaleAspectFit;
+        iv.frame = CGRectMake(20, (h - 24) / 2, 24, 24);
+        iv.userInteractionEnabled = NO;
+        [row addSubview:iv];
+    }
+    UILabel *t = [[UILabel alloc] initWithFrame:
+        CGRectMake(58, subtitle.length ? 10 : (h - 24) / 2,
+                   w - 58 - 44, 24)];
+    t.text = title;
+    t.font = [UIFont systemFontOfSize:17 weight:UIFontWeightSemibold];
+    t.textColor = fg;
+    t.userInteractionEnabled = NO;
+    [row addSubview:t];
+    if (subtitle.length) {
+        UILabel *s = [[UILabel alloc] initWithFrame:
+            CGRectMake(58, 36, w - 58 - 44, 20)];
+        s.text = subtitle;
+        s.font = [UIFont systemFontOfSize:14];
+        s.textColor = [UIColor secondaryLabelColor];
+        s.userInteractionEnabled = NO;
+        [row addSubview:s];
+    }
+    NSString *mark = checked ? @"checkmark"
+                             : (chevron ? @"chevron.right" : nil);
+    if (mark) {
+        UIImageView *iv = [[UIImageView alloc] initWithImage:
+            [[UIImage systemImageNamed:mark]
+                imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate]];
+        iv.tintColor = [UIColor secondaryLabelColor];
+        iv.contentMode = UIViewContentModeScaleAspectFit;
+        iv.frame = CGRectMake(w - 36, (h - 16) / 2, 16, 16);
+        iv.userInteractionEnabled = NO;
+        [row addSubview:iv];
+    }
+}
+- (CGRect)finalFrameForHeight:(CGFloat)h {
+    CGSize win = self.bounds.size;
+    CGFloat w = 258;
+    CGFloat maxH = win.height * 0.72;
+    h = MIN(h, maxH);
+    CGFloat x = MIN(MAX(CGRectGetMinX(_anchorRect) - 4, 12),
+                    win.width - w - 12);
+    CGFloat y = _growUp ? CGRectGetMinY(_anchorRect) - 10 - h
+                        : CGRectGetMaxY(_anchorRect) + 10;
+    y = MIN(MAX(y, 12), win.height - h - 12);
+    return CGRectMake(x, y, w, h);
+}
+- (void)layoutPanel:(CGRect)frame {
+    _panel.frame = frame;
+    [_panel viewWithTag:77].frame = _panel.bounds;
+    _scroll.frame = _panel.bounds;
+}
+- (void)show {
+    UIWindow *win = _anchor.window;
+    if (!win) return;
+    [win addSubview:self];
+    CGFloat h = [self buildRows];
+    CGRect final = [self finalFrameForHeight:h];
+    // Morph out of the anchor: start at the button rect (rows
+    // clipped inside), spring to the menu frame.
+    CGRect start = _anchorRect;
+    start.size.width = MAX(start.size.width, 44);
+    start.size.height = MAX(start.size.height, 44);
+    [self layoutPanel:start];
+    _content.alpha = 0;
+    LAHapticLight();
+    [UIView animateWithDuration:0.42 delay:0
+        usingSpringWithDamping:0.82 initialSpringVelocity:0.4
+        options:UIViewAnimationOptionAllowUserInteraction
+        animations:^{ [self layoutPanel:final]; } completion:nil];
+    [UIView animateWithDuration:0.22 delay:0.08 options:0
+        animations:^{ self->_content.alpha = 1; } completion:nil];
+}
+- (void)relayoutAnimated {
+    CGFloat h = [self buildRows];
+    CGRect final = [self finalFrameForHeight:h];
+    [UIView animateWithDuration:0.36 delay:0
+        usingSpringWithDamping:0.86 initialSpringVelocity:0
+        options:UIViewAnimationOptionAllowUserInteraction
+        animations:^{ [self layoutPanel:final]; } completion:nil];
+}
+- (void)backTapped {
+    if (_stack.count > 1) [_stack removeLastObject];
+    [self relayoutAnimated];
+}
+- (void)rowTapped:(UIButton *)row {
+    UIMenuElement *el = objc_getAssociatedObject(row,
+                                                 @selector(rowTapped:));
+    if ([el isKindOfClass:[UIMenu class]]) {
+        [_stack addObject:(UIMenu *)el];
+        [self relayoutAnimated];
+        return;
+    }
+    UIAction *act = (UIAction *)el;
+    UIButton *anchor = _anchor;
+    [self dismissThen:^{
+        [act performWithSender:anchor target:nil];
+    }];
+}
+- (void)dismissThen:(void (^)(void))done {
+    if (_dismissing) return;
+    _dismissing = YES;
+    CGRect start = _anchorRect;
+    start.size.width = MAX(start.size.width, 44);
+    start.size.height = MAX(start.size.height, 44);
+    [UIView animateWithDuration:0.16 animations:^{
+        self->_content.alpha = 0;
+        self.backgroundColor = [UIColor clearColor];
+    }];
+    [UIView animateWithDuration:0.34 delay:0
+        usingSpringWithDamping:0.88 initialSpringVelocity:0
+        options:UIViewAnimationOptionAllowUserInteraction
+        animations:^{ [self layoutPanel:start]; }
+        completion:^(BOOL finished) {
+            [self removeFromSuperview];
+            if (done) done();
+        }];
+}
+@end
+
+@implementation LAGlassMenuPresenter
++ (instancetype)shared {
+    static LAGlassMenuPresenter *p;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ p = [[LAGlassMenuPresenter alloc] init]; });
+    return p;
+}
+- (void)buttonTapped:(UIButton *)button {
+    if (!button.menu || !button.window) return;
+    LAGlassMenuOverlay *o =
+        [[LAGlassMenuOverlay alloc] initWithMenu:button.menu
+                                          anchor:button];
+    [o show];
+}
+@end
+
+// Clear mode: intercept the tap and draw the clear-glass menu.
+// Regular mode: hand the button back to the system UIMenu.
+static void LAUpdateMenuMode(UIButton *button) {
+    if (!button) return;
+    LAApplyMenuAppearance(button);
+    BOOL clear = [LAAppSettings sharedSettings].glassStyle == 0;
+    [button removeTarget:[LAGlassMenuPresenter shared]
+                  action:@selector(buttonTapped:)
+        forControlEvents:UIControlEventTouchUpInside];
+    if (clear) {
+        button.showsMenuAsPrimaryAction = NO;
+        [button addTarget:[LAGlassMenuPresenter shared]
+                   action:@selector(buttonTapped:)
+         forControlEvents:UIControlEventTouchUpInside];
+    } else {
+        button.showsMenuAsPrimaryAction = YES;
+    }
+}
+
 void LAAttachSystemMenu(UIButton *button, UIMenu *menu) {
     if (!button || !menu) return;
     LAObserveGlassStyle();
-    LAApplyMenuAppearance(button);
     [LAMenuButtons() addObject:button];
+    LAUpdateMenuMode(button);
     button.menu = menu;
     button.showsMenuAsPrimaryAction = YES;
 }
