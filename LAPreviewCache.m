@@ -29,7 +29,7 @@ static const double kLAPreviewMaxFPS = 30;
     if (self) {
         _queue = [[NSOperationQueue alloc] init];
         _queue.maxConcurrentOperationCount = 2;
-        _queue.qualityOfService = NSQualityOfServiceUtility;
+        _queue.qualityOfService = NSQualityOfServiceUserInitiated; // v3.71 visible previews first
         _pending = [NSMutableDictionary dictionary];
         _failedAt = [NSMutableDictionary dictionary];
     }
@@ -121,9 +121,15 @@ static const double kLAPreviewMaxFPS = 30;
     }
     NSUInteger epoch = self.epoch;
     __weak typeof(self) weakSelf = self;
-    [self.queue addOperationWithBlock:^{
+    // v3.71: newest visible request jumps the queue; older
+    // queued (likely scrolled past) work drops to low.
+    for (NSOperation *op in self.queue.operations)
+        if (!op.isExecuting) op.queuePriority = NSOperationQueuePriorityLow;
+    NSBlockOperation *op = [NSBlockOperation blockOperationWithBlock:^{
         [weakSelf generatePreviewForItem:item key:key epoch:epoch];
     }];
+    op.queuePriority = NSOperationQueuePriorityVeryHigh;
+    [self.queue addOperation:op];
 }
 
 - (void)finishKey:(NSString *)key url:(NSURL *)url {

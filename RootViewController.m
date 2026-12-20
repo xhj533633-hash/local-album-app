@@ -364,7 +364,7 @@ static void LASidebarSetText(UILabel *label, NSString *text) {
         return;
     }
     [self stopThumbPlayback];
-    playerItem.preferredForwardBufferDuration = 1.0;
+    playerItem.preferredForwardBufferDuration = 0; // v3.71 local preview file, no buffering wait
     for (AVPlayerItemTrack *t in playerItem.tracks)
         if ([t.assetTrack.mediaType isEqualToString:AVMediaTypeAudio])
             t.enabled = NO;
@@ -381,7 +381,7 @@ static void LASidebarSetText(UILabel *label, NSString *text) {
     [[NSNotificationCenter defaultCenter] addObserver:self
         selector:@selector(thumbPlaybackEnded:)
         name:AVPlayerItemDidPlayToEndTimeNotification object:playerItem];
-    [player play];
+    [player playImmediatelyAtRate:1.0]; // v3.71 no rate ramp wait
 }
 - (void)thumbPlaybackEnded:(NSNotification *)note {
     AVPlayerItem *pi = note.object;
@@ -1403,6 +1403,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 @property (nonatomic, strong) NSMutableDictionary<NSString *, NSUUID *> *prefetchTokens;
 @property (nonatomic, assign) NSUInteger viewerPreloadToken;
 @property (nonatomic, assign) NSUInteger thumbPlayToken;
+@property (nonatomic, assign) NSTimeInterval lastThumbPlayUpdate; // v3.71 throttle
 @property (nonatomic, assign) NSUInteger countPhotos;
 @property (nonatomic, assign) NSUInteger countVideos;
 @property (nonatomic, copy, nullable) NSString *titleCoverKey;
@@ -2886,6 +2887,15 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 }
 - (void)scrollViewDidScroll:(UIScrollView *)scrollView {
     if (scrollView != self.collection) return;
+    // v3.71: start newly visible previews during the scroll
+    // (throttled), not only 0.2s after it settles -- the old
+    // debounce reset on every scroll event, so fresh cells
+    // waited for the whole gesture plus 0.2s.
+    NSTimeInterval tNow = [NSDate date].timeIntervalSince1970;
+    if (tNow - self.lastThumbPlayUpdate > 0.08) {
+        self.lastThumbPlayUpdate = tNow;
+        [self updateThumbPlayback];
+    }
     [self scheduleThumbPlayback];
     CGFloat y = scrollView.contentOffset.y;
     CGFloat dy = y - self.scrollTrackY;
