@@ -69,7 +69,14 @@ public final class LALiveTextController: NSObject {
             guard let self = self, self.generation == gen,
                   let analysis = analysis else { return }
             interaction.analysis = analysis
-            interaction.preferredInteractionTypes = .automatic
+            // v3.33: name text selection explicitly (long-press
+            // select) instead of relying on .automatic.
+            var interactionTypes: ImageAnalysisInteraction.InteractionTypes =
+                [.textSelection, .dataDetectors]
+            if #available(iOS 17.0, *) {
+                interactionTypes.insert(.visualLookUp)
+            }
+            interaction.preferredInteractionTypes = interactionTypes
             // Remember the overlay subviews the system just
             // added so bringOverlayToFront can keep them
             // visible above the Live photo view.

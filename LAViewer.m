@@ -57,6 +57,7 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
 @property (nonatomic, strong, nullable) PHLivePhotoView *liveView;
 @property (nonatomic, strong) LALiveTextController *liveText; // v3.32
 @property (nonatomic, assign) BOOL liveTextDone; // v3.32 analysed this activation
+@property (nonatomic, strong) UILongPressGestureRecognizer *longPress; // v3.33
 @property (nonatomic, strong, nullable) NSArray<UIImage *> *gifFrames;
 @property (nonatomic, strong, nullable) NSArray<NSNumber *> *gifDelays;
 @property (nonatomic, strong, nullable) NSTimer *gifTimer;
@@ -161,6 +162,9 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
         // Collection and filmstrip already use Never.
         self.scrollView.contentInsetAdjustmentBehavior =
             UIScrollViewContentInsetAdjustmentNever;
+        // v3.33: deliver touches to the Live Text overlay
+        // without the scroll-view delay.
+        self.scrollView.delaysContentTouches = NO;
         self.scrollView.showsHorizontalScrollIndicator = NO;
         self.scrollView.showsVerticalScrollIndicator = NO;
         self.scrollView.backgroundColor = [UIColor clearColor];
@@ -209,6 +213,15 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
                                                           action:@selector(longPressed:)];
         longPress.minimumPressDuration = 0.35;
         longPress.delegate = self;
+        // v3.33: never cancel/delay the touch -- at 0.35s this
+        // recognizer beat ImageAnalysisInteraction's own long
+        // press and cancelled touches to its overlay, so Live
+        // Text long-press selection never started (button tap
+        // still worked). Live play / video 2x still fire.
+        longPress.cancelsTouchesInView = NO;
+        longPress.delaysTouchesBegan = NO;
+        longPress.delaysTouchesEnded = NO;
+        self.longPress = longPress;
         [self.contentView addGestureRecognizer:longPress];
     }
     return self;
@@ -456,7 +469,12 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
 }
 - (void)longPressed:(UILongPressGestureRecognizer *)press {
     // v3.32: a Live Text selection owns the long press.
-    if (self.liveText.hasActiveSelection) return;
+    // v3.33: selection may form after Live playback started
+    // (touch no longer cancelled) -- stop it then.
+    if (self.liveText.hasActiveSelection) {
+        [self.liveView stopPlayback];
+        return;
+    }
     if ([self isLive]) {
         if (press.state == UIGestureRecognizerStateBegan) [self playLive];
         return;
@@ -1158,6 +1176,10 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     if ([item[@"externalPath"] length])
         [LALibraries ensureExternalAccessForPath:item[@"externalPath"]];
     self.item = item;
+    // v3.33: long press only acts on Live (play) / video (2x);
+    // on stills it was a no-op that still stole the touch from
+    // Live Text selection. Disable there entirely.
+    self.longPress.enabled = [self isLive] || [self isVideo];
     self.loadToken = [NSUUID UUID];
     self.fullResLoaded = NO;
     self.fullResLoading = NO;
