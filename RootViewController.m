@@ -1196,6 +1196,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 @property (nonatomic, strong) UILabel *countLabel;
 @property (nonatomic, strong) UIImageView *chevView;
 @property (nonatomic, assign) BOOL indentRow;
+@property (nonatomic, assign) NSInteger indentLevel; // v3.98 external nesting
 @property (nonatomic, assign) BOOL rowSelected;
 @property (nonatomic, strong) UIView *selCapsule;
 @end
@@ -1249,7 +1250,8 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     CGRect b = self.contentView.bounds;
     // v3.42 benchmark: icon x35 in panel (table x8 + 27), name
     // x67, count right 31 from panel edge, capsule inset 15/37/r18.
-    CGFloat x = 27 + (self.indentRow ? 20 : 0);
+    CGFloat x = 27 + (self.indentRow ? 20 : 0) +
+        MIN(MAX(self.indentLevel, 0), 6) * 14; // v3.98
     self.iconView.frame = CGRectMake(x, (b.size.height - 28) / 2, 28, 28);
     // Symbol icons unclipped; cover photos
     // (AspectFill) stay clipped to the rounded rect.
@@ -2979,7 +2981,17 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 }
 - (void)switchToScope:(NSDictionary *)scope {
     self.pendingRestoreMode = -1;
-    if ([scope isEqual:self.scope]) { [self scrollGridToBottom]; return; }
+    if ([scope isEqual:self.scope]) {
+        // v3.98: re-entering the current external source must
+        // re-trigger its scan; the old early return left an
+        // empty grid at 诊断：尚未扫描 with no scan ever queued.
+        if ([scope[@"type"] isEqualToString:@"external"] &&
+            self.items.count == 0) {
+            [self reloadGrid];
+            return;
+        }
+        [self scrollGridToBottom]; return;
+    }
     if ([LAAppSettings sharedSettings].rememberScroll && self.scope) {
         NSString *key = [NSString stringWithFormat:@"la_scroll_%@_%@",
             self.scope[@"type"], self.scope[@"albumId"] ?: @""];
@@ -3498,6 +3510,23 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
                 filtered.count == weakSelf.items.count &&
                 [filtered.firstObject[@"id"] isEqual:weakSelf.items.firstObject[@"id"]] &&
                 [filtered.lastObject[@"id"] isEqual:weakSelf.items.lastObject[@"id"]]) {
+                // v3.98: an empty external scan lands here
+                // (0 == 0, first/last id both nil); refresh the
+                // empty-state diagnostic or it stays at the
+                // pre-scan 尚未扫描 text forever.
+                if (filtered.count == 0 &&
+                    [scopeCopy[@"type"] isEqualToString:@"external"] &&
+                    ![scopeCopy[@"hiddenOnly"] boolValue]) {
+                    weakSelf.emptyLabel.hidden = NO;
+                    weakSelf.emptyLabel.text =
+                        [NSString stringWithFormat:
+                            @"这里还没有内容\n诊断：%@",
+                            [LALibraries
+                                externalScanDiagnosticForSourceID:
+                                    scopeCopy[@"sourceId"]]];
+                    weakSelf.countFooter.label.text =
+                        [weakSelf countText];
+                }
                 // Settle pending flags or the next reload jumps.
                 if (weakSelf.pendingRestoreOffset) {
                     CGFloat y = weakSelf.pendingRestoreOffset.doubleValue;
@@ -6139,8 +6168,8 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         [sig appendFormat:@"%@:%d;", sec[@"key"],
             [self.collapsedSections containsObject:sec[@"key"]]];
         for (NSDictionary *row in sec[@"rows"]) {
-            [sig appendFormat:@"%@/%@/%@/%@,", row[@"kind"], row[@"id"],
-                row[@"name"], row[@"count"]];
+            [sig appendFormat:@"%@/%@/%@/%@/%@,", row[@"kind"], row[@"id"],
+                row[@"name"], row[@"count"], row[@"subpath"] ?: @""];
             if ([row[@"kind"] isEqualToString:@"album"]) {
                 [sig appendFormat:@"%lu:%@,",
                     (unsigned long)[store countForAlbumID:row[@"id"]],
@@ -6482,27 +6511,30 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     for (NSDictionary *src in [LALibraries externalSources]) {
         NSArray *items = [LALibraries cachedItemsForScope:
             @{@"type": @"external", @"sourceId": src[@"id"]}];
-        NSString *root = [[LALibraries externalRootPathForSourceID:src[@"id"]]
-            stringByResolvingSymlinksInPath];
+        NSString *root = [LALibraries canonicalExternalPath:
+            [LALibraries externalRootPathForSourceID:src[@"id"]]];
+        // v3.98: every ancestor folder at every nesting depth
+        // gets a row (subpath = full relative path, count =
+        // recursive media under it), so any level can be
+        // tapped into. Canonical paths keep /var vs
+        // /private/var spellings from inventing bogus rows.
         NSMutableDictionary<NSString *, NSNumber *> *subCounts =
             [NSMutableDictionary dictionary];
-        NSUInteger direct = 0;
         for (NSDictionary *item in items) {
-            NSString *path = [(item[@"externalPath"] ?: @"")
-                stringByResolvingSymlinksInPath];
-            // v3.97: match on a path-component boundary; a bare
-            // prefix could also match a sibling folder whose
-            // name extends the root name.
-            NSString *rootPrefix = [root hasSuffix:@"/"] ? root
-                : [root stringByAppendingString:@"/"];
-            NSString *rel = root.length && [path hasPrefix:rootPrefix]
-                ? [path substringFromIndex:rootPrefix.length] : path;
-            while ([rel hasPrefix:@"/"]) rel = [rel substringFromIndex:1];
-            NSArray *comps = rel.pathComponents;
-            if (comps.count >= 2) {
-                NSString *sub = comps.firstObject;
-                subCounts[sub] = @(subCounts[sub].unsignedIntegerValue + 1);
-            } else direct++;
+            NSString *path = [LALibraries canonicalExternalPath:
+                item[@"externalPath"] ?: @""];
+            NSString *rootPrefix = [root stringByAppendingString:@"/"];
+            if (!root.length || ![path hasPrefix:rootPrefix]) continue;
+            NSArray *comps = [[path substringFromIndex:
+                rootPrefix.length] pathComponents];
+            NSMutableString *acc = [NSMutableString string];
+            for (NSUInteger i = 0; i + 1 < comps.count; i++) {
+                if (i) [acc appendString:@"/"];
+                [acc appendString:comps[i]];
+                NSString *key = [acc copy];
+                subCounts[key] =
+                    @(subCounts[key].unsignedIntegerValue + 1);
+            }
         }
         NSMutableArray *rows = [NSMutableArray array];
         // v3.97: always show the source root row with the total
@@ -6510,7 +6542,6 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         // held only subfolders, leaving no row that enters the
         // whole source (subfolder rows alone, count zero when
         // the scan had not reached inside them).
-        (void)direct;
         if (YES) {
             [rows addObject:@{@"kind": @"externalSource", @"id": src[@"id"],
                 @"name": src[@"name"], @"symbol": @"folder",
@@ -6519,8 +6550,10 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         }
         for (NSString *sub in [subCounts.allKeys
                  sortedArrayUsingSelector:@selector(localizedStandardCompare:)]) {
+            NSUInteger depth = sub.pathComponents.count;
             [rows addObject:@{@"kind": @"externalSource", @"id": src[@"id"],
-                @"name": sub, @"symbol": @"folder", @"subpath": sub,
+                @"name": sub.lastPathComponent, @"symbol": @"folder",
+                @"subpath": sub, @"indentLevel": @(depth - 1),
                 @"sourceName": src[@"name"], @"count": subCounts[sub]}];
         }
         // v3.91: 已隐藏 recovery row per source, only while
@@ -6963,6 +6996,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     LAStore *store = [LAStore sharedStore];
     NSString *kind = row[@"kind"];
     cell.indentRow = [row[@"indent"] boolValue];
+    cell.indentLevel = [row[@"indentLevel"] integerValue];
     cell.rowSelected = NO;
     cell.chevView.hidden = YES;
     cell.countLabel.hidden = NO;

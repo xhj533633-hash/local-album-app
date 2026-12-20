@@ -1313,6 +1313,47 @@ static NSData *LAMakeBookmark(NSURL *url) {
     return files;
 }
 
++ (NSString *)canonicalExternalPath:(NSString *)path {
+    if (!path.length) return @"";
+    NSString *r = [path stringByResolvingSymlinksInPath];
+    if ([r hasPrefix:@"/private/"]) r = [r substringFromIndex:8];
+    while (r.length > 1 && [r hasSuffix:@"/"])
+        r = [r substringToIndex:r.length - 1];
+    return r;
+}
+// v3.98: a subfolder scope is a filter over the root scan, not
+// a second scan of a reconstructed child path. The root scan
+// already enumerated every nested file (device diag: 枚举5188
+// 媒体4377 显示4377), yet tapping a subfolder row showed an
+// empty grid: the child-path rescan queued behind full root
+// scans and its path spelling could diverge from the scanned
+// paths. Filtering by relative path components is instant,
+// consistent with the root count, and works at any nesting
+// depth (subpath may itself be "A/B/C").
++ (NSArray<NSDictionary *> *)filterExternalItems:(NSArray<NSDictionary *> *)items
+                                        rootPath:(NSString *)rootPath
+                                         subpath:(NSString *)subpath {
+    if (!subpath.length) return items;
+    NSString *root = [self canonicalExternalPath:rootPath];
+    NSArray<NSString *> *subComps = subpath.pathComponents;
+    NSMutableArray *out = [NSMutableArray array];
+    for (NSDictionary *item in items) {
+        NSString *path = [self canonicalExternalPath:
+            item[@"externalPath"] ?: @""];
+        NSString *prefix = [root stringByAppendingString:@"/"];
+        if (!root.length || ![path hasPrefix:prefix]) continue;
+        NSArray<NSString *> *rel =
+            [[path substringFromIndex:prefix.length] pathComponents];
+        if (rel.count <= subComps.count) continue;
+        BOOL match = YES;
+        for (NSUInteger i = 0; i < subComps.count; i++)
+            if (![rel[i] isEqualToString:subComps[i]]) {
+                match = NO; break;
+            }
+        if (match) [out addObject:item];
+    }
+    return out;
+}
 + (NSArray<NSDictionary *> *)externalItemsForSourceID:(NSString *)sourceID {
     return [self externalItemsForSourceID:sourceID subpath:nil];
 }
@@ -1325,14 +1366,20 @@ static NSData *LAMakeBookmark(NSURL *url) {
                                               subpath:(NSString *)subpath
                                            hiddenOnly:(BOOL)hiddenOnly {
     NSURL *root = [self resolveSourceID:sourceID];
-    if (!root) return @[];
+    if (!root) {
+        // v3.98: never leave the empty state at 尚未扫描 when
+        // the scan did run but the bookmark would not resolve.
+        if (!hiddenOnly)
+            LASetExtDiag(sourceID, @"书签无法解析（来源不存在或授权失效）");
+        return @[];
+    }
     // v3.95: hold the security scope for the whole scan
     // (balanced start/stop; the cached session grant in
     // resolveSourceID stays open underneath).
     NSURL *scopedRoot = root;
     BOOL scoped = [scopedRoot startAccessingSecurityScopedResource];
-    if (subpath.length)
-        root = [root URLByAppendingPathComponent:subpath isDirectory:YES];
+    // v3.98: always scan the source root; subpath filters the
+    // result below (see filterExternalItems).
     NSMutableArray *items = [NSMutableArray array];
     NSSet *favPaths = [self externalPathSetForKey:@"la_external_favorites"];
     NSSet *hiddenPaths = [self externalPathSetForKey:@"la_external_hidden"];
@@ -1407,7 +1454,15 @@ static NSData *LAMakeBookmark(NSURL *url) {
         return ta < tb ? NSOrderedAscending
              : ta > tb ? NSOrderedDescending : NSOrderedSame;
     }];
-    if (!subpath.length && !hiddenOnly) {
+    if (subpath.length) {
+        NSArray *filtered = [self filterExternalItems:items
+            rootPath:scopedRoot.path subpath:subpath];
+        items = [filtered mutableCopy];
+    }
+    // v3.98: subfolder scans write the diagnostic too; entering
+    // a subfolder row used to leave it at 尚未扫描 forever
+    // because only root scans recorded one.
+    if (!hiddenOnly) {
         BOOL exists = NO, isDir = NO;
         exists = [[NSFileManager defaultManager]
             fileExistsAtPath:scopedRoot.path isDirectory:&isDir];
@@ -1501,8 +1556,26 @@ static NSData *LAMakeBookmark(NSURL *url) {
 }
 + (NSArray<NSDictionary *> *)cachedItemsForScope:(NSDictionary *)scope {
     @synchronized (LACache()) {
-        return LACache()[LAScopeKey(scope)] ?: @[];
+        NSArray *hit = LACache()[LAScopeKey(scope)];
+        if (hit) return hit;
     }
+    // v3.98: subfolder scope with no own cache yet derives
+    // instantly from the root scan cache (any nesting depth).
+    if ([scope[@"type"] isEqualToString:@"external"] &&
+        [scope[@"subpath"] length] &&
+        ![scope[@"hiddenOnly"] boolValue]) {
+        NSArray *rootItems = nil;
+        @synchronized (LACache()) {
+            rootItems = LACache()[[@"ext:" stringByAppendingString:
+                scope[@"sourceId"] ?: @""]];
+        }
+        if (rootItems)
+            return [self filterExternalItems:rootItems
+                rootPath:[self externalRootPathForSourceID:
+                    scope[@"sourceId"]]
+                subpath:scope[@"subpath"]];
+    }
+    return @[];
 }
 + (void)refreshItemsForScope:(NSDictionary *)scope
                   completion:(void (^)(NSArray<NSDictionary *> *))completion {
@@ -1520,12 +1593,48 @@ static NSData *LAMakeBookmark(NSURL *url) {
         }
         [LARefreshInFlight() addObject:key];
     }
-    dispatch_async(LAWorkQueue(), ^{
-        NSArray *items = [scopeCopy[@"type"] isEqualToString:@"external"]
-            ? [self externalItemsForSourceID:scopeCopy[@"sourceId"]
-                                     subpath:scopeCopy[@"subpath"]
-                                  hiddenOnly:[scopeCopy[@"hiddenOnly"] boolValue]]
-            : [self systemItemsForScope:scopeCopy];
+    // v3.98: external scans run off the serial work queue.
+    // Entering an external source queued its scan behind
+    // system-library section fetches on LAWorkQueue, so the
+    // grid sat empty at 尚未扫描; coalescing above still
+    // prevents duplicate scans of the same scope.
+    dispatch_queue_t queue =
+        [scopeCopy[@"type"] isEqualToString:@"external"]
+        ? dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0)
+        : LAWorkQueue();
+    dispatch_async(queue, ^{
+        NSArray *items = nil;
+        if ([scopeCopy[@"type"] isEqualToString:@"external"] &&
+            [scopeCopy[@"subpath"] length] &&
+            ![scopeCopy[@"hiddenOnly"] boolValue]) {
+            // v3.98: filter the root scan (cached if present,
+            // otherwise scan root once and cache it) instead
+            // of rescanning the subfolder path.
+            NSString *rootKey = [@"ext:" stringByAppendingString:
+                scopeCopy[@"sourceId"] ?: @""];
+            NSArray *rootItems = nil;
+            @synchronized (LACache()) { rootItems = LACache()[rootKey]; }
+            if (!rootItems) {
+                rootItems = [self externalItemsForSourceID:
+                    scopeCopy[@"sourceId"] subpath:nil hiddenOnly:NO];
+                @synchronized (LACache()) {
+                    LACache()[rootKey] = rootItems;
+                    LACache()[[@"extcount:" stringByAppendingString:
+                        scopeCopy[@"sourceId"] ?: @""]] =
+                        @(rootItems.count);
+                }
+            }
+            items = [self filterExternalItems:rootItems
+                rootPath:[self externalRootPathForSourceID:
+                    scopeCopy[@"sourceId"]]
+                subpath:scopeCopy[@"subpath"]];
+        } else {
+            items = [scopeCopy[@"type"] isEqualToString:@"external"]
+                ? [self externalItemsForSourceID:scopeCopy[@"sourceId"]
+                                         subpath:scopeCopy[@"subpath"]
+                                      hiddenOnly:[scopeCopy[@"hiddenOnly"] boolValue]]
+                : [self systemItemsForScope:scopeCopy];
+        }
         @synchronized (LACache()) {
             LACache()[key] = items;
             if ([scopeCopy[@"type"] isEqualToString:@"external"] &&

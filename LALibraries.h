@@ -131,6 +131,10 @@ extern NSNotificationName const LALibrariesSystemDidChangeNotification;
 + (void)renameExternalSourceID:(NSString *)sourceID name:(NSString *)name;
 + (void)invalidateExternalSourceID:(NSString *)sourceID;
 + (NSString *)externalRootPathForSourceID:(NSString *)sourceID;
+// v3.98: canonical form for external path comparison (symlinks
+// resolved, /private prefix stripped) so /var and /private/var
+// spellings of the same folder match.
++ (NSString *)canonicalExternalPath:(NSString *)path;
 + (void)removeExternalSourceID:(NSString *)sourceID;
 + (NSArray<NSDictionary *> *)externalItemsForSourceID:(NSString *)sourceID;
 + (NSUInteger)externalCountForSourceID:(NSString *)sourceID;
