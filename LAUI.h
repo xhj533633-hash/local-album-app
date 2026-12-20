@@ -17,6 +17,9 @@ UIVisualEffectView *LAGlassViewStyled(CGFloat radius, BOOL interactive, NSIntege
 // dark text stay readable over busy thumbnails. Caller drives
 // alpha 0->1 in sync with the panel/menu animation.
 UIVisualEffectView *LABackdropBlurView(void);
+// Frosted only in clear-glass mode (user 2026-12-20); regular
+// mode keeps the old plain light dim. Safe to call per frame.
+void LASetBackdropFrosted(UIVisualEffectView *view, BOOL frosted);
 
 // Fill surface for controls that sit ON glass (segment capsule,
 // sidebar bottom buttons, viewer chips): no second glass layer.

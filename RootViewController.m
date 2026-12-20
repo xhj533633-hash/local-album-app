@@ -1580,6 +1580,11 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     CGFloat sideW = MIN(280.0, self.view.bounds.size.width - 16); // v3.41
     self.sidebar.transform =
         CGAffineTransformMakeTranslation(-(1.0 - p) * (sideW + 8), 0);
+    // Frosted backdrop only in clear-glass mode; regular keeps
+    // the plain light dim. Alpha = progress: blur fades in with
+    // the slide/pan and reverses on close.
+    LASetBackdropFrosted((UIVisualEffectView *)self.dimView,
+                         [LAAppSettings sharedSettings].glassStyle == 0);
     self.dimView.alpha = MAX(0, MIN(1, p));
     self.sidebar.accessibilityElementsHidden = p < 0.01;
     CGFloat bgScale = 1.0 - 0.015 * MAX(0, MIN(1, p));

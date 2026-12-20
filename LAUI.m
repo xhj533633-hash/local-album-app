@@ -196,6 +196,25 @@ UIVisualEffectView *LABackdropBlurView(void) {
     v.alpha = 0;
     return v;
 }
+void LASetBackdropFrosted(UIVisualEffectView *view, BOOL frosted) {
+    if (!view) return;
+    BOOL isFrosted = view.effect != nil;
+    if (frosted == isFrosted &&
+        !UIAccessibilityIsReduceTransparencyEnabled()) return;
+    if (frosted && !UIAccessibilityIsReduceTransparencyEnabled()) {
+        view.backgroundColor = [UIColor clearColor];
+        view.effect = [UIBlurEffect effectWithStyle:
+            UIBlurEffectStyleSystemThinMaterialLight];
+        for (UIView *sub in view.contentView.subviews) sub.alpha = 1;
+    } else if (frosted) {
+        view.effect = nil;
+        view.backgroundColor = [UIColor colorWithWhite:1 alpha:0.55];
+    } else {
+        view.effect = nil;
+        view.backgroundColor = [UIColor colorWithWhite:0 alpha:0.10];
+        for (UIView *sub in view.contentView.subviews) sub.alpha = 0;
+    }
+}
 
 UIView *LAFillView(CGFloat radius) {
     UIView *v = [[UIView alloc] init];
@@ -770,7 +789,7 @@ static void LAUpdateMenuMode(UIButton *button);
         animations:^{ [self layoutPanel:final]; } completion:nil];
     [UIView animateWithDuration:0.22 delay:0.08 options:0
         animations:^{ self->_content.alpha = 1; } completion:nil];
-    [UIView animateWithDuration:0.32 delay:0
+    [UIView animateWithDuration:0.38 delay:0
         options:UIViewAnimationOptionCurveEaseOut
         animations:^{ self->_backdrop.alpha = 1; } completion:nil];
 }
@@ -806,7 +825,7 @@ static void LAUpdateMenuMode(UIButton *button);
     CGRect start = _anchorRect;
     start.size.width = MAX(start.size.width, 44);
     start.size.height = MAX(start.size.height, 44);
-    [UIView animateWithDuration:0.26 delay:0
+    [UIView animateWithDuration:0.30 delay:0
         options:UIViewAnimationOptionCurveEaseIn
         animations:^{
             self->_content.alpha = 0;
@@ -839,22 +858,24 @@ static void LAUpdateMenuMode(UIButton *button);
 }
 @end
 
-// Both modes draw our menu (panel glass follows the switch via
-// the factory): v3.47 clear mode needed it (system menu cannot
-// be clear), v3.49 regular mode too, so the frosted backdrop
-// can fade in sync with the menu morph -- a system UIMenu gives
-// no presentation hook to sync a backdrop with. Size/order/text
-// were matched to the system menu in v3.48.
+// Clear mode: intercept the tap and draw the clear-glass menu
+// over the frosted backdrop (v3.49; backdrop only in clear
+// mode per user). Regular mode: system UIMenu, untouched.
 static void LAUpdateMenuMode(UIButton *button) {
     if (!button) return;
     LAApplyMenuAppearance(button);
+    BOOL clear = [LAAppSettings sharedSettings].glassStyle == 0;
     [button removeTarget:[LAGlassMenuPresenter shared]
                   action:@selector(buttonTapped:)
         forControlEvents:UIControlEventTouchUpInside];
-    button.showsMenuAsPrimaryAction = NO;
-    [button addTarget:[LAGlassMenuPresenter shared]
-               action:@selector(buttonTapped:)
-     forControlEvents:UIControlEventTouchUpInside];
+    if (clear) {
+        button.showsMenuAsPrimaryAction = NO;
+        [button addTarget:[LAGlassMenuPresenter shared]
+                   action:@selector(buttonTapped:)
+         forControlEvents:UIControlEventTouchUpInside];
+    } else {
+        button.showsMenuAsPrimaryAction = YES;
+    }
 }
 
 void LAAttachSystemMenu(UIButton *button, UIMenu *menu) {
