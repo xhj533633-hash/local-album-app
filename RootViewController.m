@@ -6490,8 +6490,13 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         for (NSDictionary *item in items) {
             NSString *path = [(item[@"externalPath"] ?: @"")
                 stringByResolvingSymlinksInPath];
-            NSString *rel = root.length && [path hasPrefix:root]
-                ? [path substringFromIndex:root.length] : path;
+            // v3.97: match on a path-component boundary; a bare
+            // prefix could also match a sibling folder whose
+            // name extends the root name.
+            NSString *rootPrefix = [root hasSuffix:@"/"] ? root
+                : [root stringByAppendingString:@"/"];
+            NSString *rel = root.length && [path hasPrefix:rootPrefix]
+                ? [path substringFromIndex:rootPrefix.length] : path;
             while ([rel hasPrefix:@"/"]) rel = [rel substringFromIndex:1];
             NSArray *comps = rel.pathComponents;
             if (comps.count >= 2) {
@@ -6500,7 +6505,13 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
             } else direct++;
         }
         NSMutableArray *rows = [NSMutableArray array];
-        if (direct > 0 || subCounts.count == 0) {
+        // v3.97: always show the source root row with the total
+        // recursive count. It used to be omitted when the root
+        // held only subfolders, leaving no row that enters the
+        // whole source (subfolder rows alone, count zero when
+        // the scan had not reached inside them).
+        (void)direct;
+        if (YES) {
             [rows addObject:@{@"kind": @"externalSource", @"id": src[@"id"],
                 @"name": src[@"name"], @"symbol": @"folder",
                 @"subpath": @"", @"sourceName": src[@"name"],

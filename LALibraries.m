@@ -1249,6 +1249,70 @@ static NSData *LAMakeBookmark(NSURL *url) {
     }
     return n;
 }
+
+// v3.97: manual recursive walk. A source whose root holds only
+// subfolders showed count zero / empty grid on device while a
+// flat folder worked: NSDirectoryEnumerator descent into
+// file-provider subdirectories can silently yield nothing past
+// the top level (error handler continues, subtree skipped).
+// Listing each directory explicitly and descending ourselves
+// does not depend on enumerator descent; per-directory errors
+// are counted, not fatal, and visited resolved paths stop
+// symlink loops.
++ (NSArray<NSURL *> *)collectExternalFileURLsAtRoot:(NSURL *)root
+    total:(NSUInteger *)outTotal dirs:(NSUInteger *)outDirs
+    errors:(NSUInteger *)outErrors firstError:(NSString **)outFirst {
+    NSMutableArray<NSURL *> *files = [NSMutableArray array];
+    NSMutableArray<NSURL *> *stack = [NSMutableArray arrayWithObject:root];
+    NSMutableSet<NSString *> *visited = [NSMutableSet set];
+    NSUInteger total = 0, dirs = 0, errors = 0;
+    NSString *first = nil;
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSArray *keys = @[NSURLFileSizeKey,
+                      NSURLContentModificationDateKey,
+                      NSURLIsDirectoryKey, NSURLIsSymbolicLinkKey,
+                      NSURLUbiquitousItemDownloadingStatusKey];
+    while (stack.count) {
+        NSURL *dir = stack.lastObject;
+        [stack removeLastObject];
+        NSString *resolved = [dir.path stringByResolvingSymlinksInPath];
+        if ([visited containsObject:resolved]) continue;
+        [visited addObject:resolved];
+        NSError *err = nil;
+        NSArray<NSURL *> *entries =
+            [fm contentsOfDirectoryAtURL:dir
+              includingPropertiesForKeys:keys
+                                 options:NSDirectoryEnumerationSkipsHiddenFiles
+                                   error:&err];
+        if (!entries) {
+            errors++;
+            if (!first && err)
+                first = [NSString stringWithFormat:@"%@/%ld %@",
+                    err.domain ?: @"?", (long)err.code,
+                    err.localizedDescription ?: @""];
+            continue;
+        }
+        for (NSURL *url in entries) {
+            total++;
+            NSNumber *isDir = nil, *isLink = nil;
+            [url getResourceValue:&isDir forKey:NSURLIsDirectoryKey error:nil];
+            [url getResourceValue:&isLink forKey:NSURLIsSymbolicLinkKey error:nil];
+            BOOL dirEntry = isDir.boolValue;
+            if (!dirEntry && isLink.boolValue) {
+                BOOL d = NO;
+                if ([fm fileExistsAtPath:url.path isDirectory:&d]) dirEntry = d;
+            }
+            if (dirEntry) { dirs++; [stack addObject:url]; }
+            else [files addObject:url];
+        }
+    }
+    if (outTotal) *outTotal = total;
+    if (outDirs) *outDirs = dirs;
+    if (outErrors) *outErrors = errors;
+    if (outFirst) *outFirst = first;
+    return files;
+}
+
 + (NSArray<NSDictionary *> *)externalItemsForSourceID:(NSString *)sourceID {
     return [self externalItemsForSourceID:sourceID subpath:nil];
 }
@@ -1278,27 +1342,12 @@ static NSData *LAMakeBookmark(NSURL *url) {
     __block NSString *diagFirstError = nil;
     NSMutableDictionary<NSString *, NSNumber *> *diagExts =
         [NSMutableDictionary dictionary];
-    NSDirectoryEnumerator<NSURL *> *en =
-        [[NSFileManager defaultManager]
-            enumeratorAtURL:root
-            includingPropertiesForKeys:@[NSURLFileSizeKey,
-                                         NSURLContentModificationDateKey,
-                                         NSURLIsDirectoryKey,
-                                         NSURLUbiquitousItemDownloadingStatusKey]
-            options:NSDirectoryEnumerationSkipsHiddenFiles
-            errorHandler:^BOOL(NSURL *u, NSError *e) {
-                diagErrors++;
-                if (!diagFirstError)
-                    diagFirstError = [NSString stringWithFormat:
-                        @"%@/%ld %@", e.domain ?: @"?", (long)e.code,
-                        e.localizedDescription ?: @""];
-                return YES;
-            }];
-    for (NSURL *url in en) {
-        diagTotal++;
-        NSNumber *isDir = nil;
-        [url getResourceValue:&isDir forKey:NSURLIsDirectoryKey error:nil];
-        if (isDir.boolValue) { diagDirs++; continue; }
+    // v3.97: explicit recursive descent (see collector above);
+    // the enumerator never reached media inside subfolders.
+    NSArray<NSURL *> *fileURLs =
+        [self collectExternalFileURLsAtRoot:root total:&diagTotal
+            dirs:&diagDirs errors:&diagErrors firstError:&diagFirstError];
+    for (NSURL *url in fileURLs) {
         if (![self isMediaPath:url.path]) {
             NSString *ext = url.pathExtension.lowercaseString;
             if (ext.length && diagExts.count < 8)
@@ -1404,17 +1453,11 @@ static NSData *LAMakeBookmark(NSURL *url) {
     if (!root) return 0;
     BOOL scoped = [root startAccessingSecurityScopedResource];
     NSUInteger n = 0;
-    NSDirectoryEnumerator<NSURL *> *en =
-        [[NSFileManager defaultManager]
-            enumeratorAtURL:root
-            includingPropertiesForKeys:@[NSURLIsDirectoryKey]
-            options:NSDirectoryEnumerationSkipsHiddenFiles
-            errorHandler:nil];
-    for (NSURL *url in en) {
-        NSNumber *isDir = nil;
-        [url getResourceValue:&isDir forKey:NSURLIsDirectoryKey error:nil];
-        if (!isDir.boolValue && [self isMediaPath:url.path]) n++;
-    }
+    // v3.97: same explicit recursion as the item scan, so the
+    // sidebar count includes media nested in subfolders.
+    for (NSURL *url in [self collectExternalFileURLsAtRoot:root
+            total:nil dirs:nil errors:nil firstError:nil])
+        if ([self isMediaPath:url.path]) n++;
     if (scoped) [root stopAccessingSecurityScopedResource];
     return n;
 }
