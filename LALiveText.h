@@ -4,18 +4,18 @@
 // Declared by hand so the ObjC compile does not depend on a
 // build-generated -Swift.h header; the runtime class name is
 // pinned by the @objc attribute on the Swift side.
-// v3.36 diagnostic: v3.35 selection layer scrapped; the
-// v3.34 chain is restored (interaction on the viewer cell's
-// imageView, long-press selects in place) under LADiagnostics
-// crash capture so the white-screen crash leaves a log.
+// v3.37: the interaction sits on a transparent plain-UIView
+// host covering the displayed image rect, NOT on the zooming
+// imageView itself -- on the imageView, forming a selection
+// blanked the photo (app alive, no crash).
 NS_ASSUME_NONNULL_BEGIN
 @interface LALiveTextController : NSObject
-- (instancetype)initWithImageView:(UIImageView *)imageView;
+- (instancetype)initWithHostView:(UIView *)hostView;
 // Analyse the displayed still for text presence; nil clears.
 - (void)setImage:(UIImage * _Nullable)image;
 - (void)clear;
-- (void)bringOverlayToFront;
 @property (nonatomic, readonly) BOOL hasActiveSelection;
 @property (nonatomic, readonly) BOOL hasText;
+@property (nonatomic, copy, nullable) void (^onHasTextChanged)(BOOL hasText);
 @end
 NS_ASSUME_NONNULL_END

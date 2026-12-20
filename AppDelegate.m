@@ -1,7 +1,6 @@
 #import "AppDelegate.h"
 #import "RootViewController.h"
 #import "LAAppSettings.h"
-#import "LADiagnostics.h"
 
 @implementation AppDelegate
 - (BOOL)application:(UIApplication *)application
@@ -12,12 +11,8 @@
     // Settings 一般·外观 (follow system by default).
     [[LAAppSettings sharedSettings] applyAppearanceToWindow:self.window];
     [self.window makeKeyAndVisible];
-    // v3.36: surface last session's crash log, if any.
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
-        (int64_t)(0.6 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        [LADiagnostics presentPendingCrashIfAnyFrom:
-            self.window.rootViewController];
-    });
+    // v3.37: diagnostic crash popup removed (blank photo was
+    // not a crash); LADiagnostics breadcrumbs still log.
     return YES;
 }
 @end
