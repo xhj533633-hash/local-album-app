@@ -173,6 +173,30 @@ UIVisualEffectView *LAGlassViewStyled(CGFloat radius, BOOL interactive, NSIntege
     return v;
 }
 
+// v3.49: frosted backdrop for sidebar/menu. Thin light material
+// blurs the whole thumbnail grid and lifts it toward white, so
+// the clear-glass panel + dark text read clearly; a faint extra
+// white wash in contentView evens out dark thumbnails. Driven by
+// alpha from the caller, in sync with panel slide / menu morph.
+UIVisualEffectView *LABackdropBlurView(void) {
+    UIVisualEffectView *v;
+    if (UIAccessibilityIsReduceTransparencyEnabled()) {
+        v = [[UIVisualEffectView alloc] initWithEffect:nil];
+        v.backgroundColor = [UIColor colorWithWhite:1 alpha:0.55];
+    } else {
+        v = [[UIVisualEffectView alloc] initWithEffect:
+            [UIBlurEffect effectWithStyle:
+                UIBlurEffectStyleSystemThinMaterialLight]];
+        UIView *wash = [[UIView alloc] init];
+        wash.backgroundColor = [UIColor colorWithWhite:1 alpha:0.10];
+        wash.autoresizingMask = UIViewAutoresizingFlexibleWidth |
+                                UIViewAutoresizingFlexibleHeight;
+        [v.contentView addSubview:wash];
+    }
+    v.alpha = 0;
+    return v;
+}
+
 UIView *LAFillView(CGFloat radius) {
     UIView *v = [[UIView alloc] init];
     // Semantic fill, not a second material: controls on glass stay
@@ -516,6 +540,7 @@ static void LAUpdateMenuMode(UIButton *button);
 @interface LAGlassMenuOverlay : UIView
 @property (nonatomic, strong) UIButton *anchor;
 @property (nonatomic, strong) NSMutableArray<UIMenu *> *stack;
+@property (nonatomic, strong) UIVisualEffectView *backdrop;
 @property (nonatomic, strong) UIView *panel;
 @property (nonatomic, strong) UIScrollView *scroll;
 @property (nonatomic, strong) UIView *content;
@@ -536,7 +561,15 @@ static void LAUpdateMenuMode(UIButton *button);
     _stack = [NSMutableArray arrayWithObject:menu];
     _anchorRect = [anchor convertRect:anchor.bounds toView:win];
     _growUp = CGRectGetMidY(_anchorRect) > win.bounds.size.height / 2;
-    self.backgroundColor = [UIColor colorWithWhite:0 alpha:0.08];
+    self.backgroundColor = [UIColor clearColor];
+    // v3.49: frosted backdrop over the whole grid, alpha synced
+    // with the menu morph in show/dismissThen:.
+    _backdrop = LABackdropBlurView();
+    _backdrop.frame = self.bounds;
+    _backdrop.autoresizingMask = UIViewAutoresizingFlexibleWidth |
+                                 UIViewAutoresizingFlexibleHeight;
+    _backdrop.userInteractionEnabled = NO;
+    [self addSubview:_backdrop];
     UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc]
         initWithTarget:self action:@selector(backgroundTapped:)];
     tap.cancelsTouchesInView = NO;
@@ -737,6 +770,9 @@ static void LAUpdateMenuMode(UIButton *button);
         animations:^{ [self layoutPanel:final]; } completion:nil];
     [UIView animateWithDuration:0.22 delay:0.08 options:0
         animations:^{ self->_content.alpha = 1; } completion:nil];
+    [UIView animateWithDuration:0.32 delay:0
+        options:UIViewAnimationOptionCurveEaseOut
+        animations:^{ self->_backdrop.alpha = 1; } completion:nil];
 }
 - (void)relayoutAnimated {
     CGFloat h = [self buildRows];
@@ -770,10 +806,12 @@ static void LAUpdateMenuMode(UIButton *button);
     CGRect start = _anchorRect;
     start.size.width = MAX(start.size.width, 44);
     start.size.height = MAX(start.size.height, 44);
-    [UIView animateWithDuration:0.16 animations:^{
-        self->_content.alpha = 0;
-        self.backgroundColor = [UIColor clearColor];
-    }];
+    [UIView animateWithDuration:0.26 delay:0
+        options:UIViewAnimationOptionCurveEaseIn
+        animations:^{
+            self->_content.alpha = 0;
+            self->_backdrop.alpha = 0;
+        } completion:nil];
     [UIView animateWithDuration:0.34 delay:0
         usingSpringWithDamping:0.88 initialSpringVelocity:0
         options:UIViewAnimationOptionAllowUserInteraction
@@ -801,32 +839,30 @@ static void LAUpdateMenuMode(UIButton *button);
 }
 @end
 
-// Clear mode: intercept the tap and draw the clear-glass menu.
-// Regular mode: hand the button back to the system UIMenu.
+// Both modes draw our menu (panel glass follows the switch via
+// the factory): v3.47 clear mode needed it (system menu cannot
+// be clear), v3.49 regular mode too, so the frosted backdrop
+// can fade in sync with the menu morph -- a system UIMenu gives
+// no presentation hook to sync a backdrop with. Size/order/text
+// were matched to the system menu in v3.48.
 static void LAUpdateMenuMode(UIButton *button) {
     if (!button) return;
     LAApplyMenuAppearance(button);
-    BOOL clear = [LAAppSettings sharedSettings].glassStyle == 0;
     [button removeTarget:[LAGlassMenuPresenter shared]
                   action:@selector(buttonTapped:)
         forControlEvents:UIControlEventTouchUpInside];
-    if (clear) {
-        button.showsMenuAsPrimaryAction = NO;
-        [button addTarget:[LAGlassMenuPresenter shared]
-                   action:@selector(buttonTapped:)
-         forControlEvents:UIControlEventTouchUpInside];
-    } else {
-        button.showsMenuAsPrimaryAction = YES;
-    }
+    button.showsMenuAsPrimaryAction = NO;
+    [button addTarget:[LAGlassMenuPresenter shared]
+               action:@selector(buttonTapped:)
+     forControlEvents:UIControlEventTouchUpInside];
 }
 
 void LAAttachSystemMenu(UIButton *button, UIMenu *menu) {
     if (!button || !menu) return;
     LAObserveGlassStyle();
     [LAMenuButtons() addObject:button];
-    LAUpdateMenuMode(button);
     button.menu = menu;
-    button.showsMenuAsPrimaryAction = YES;
+    LAUpdateMenuMode(button); // v3.49 sets showsMenuAsPrimaryAction=NO
 }
 
 @interface LAAnchoredConfirmVC : UIViewController <UIPopoverPresentationControllerDelegate>

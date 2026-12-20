@@ -4400,9 +4400,10 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 #pragma mark Sidebar
 
 - (void)buildSidebar {
-    self.dimView = [[UIView alloc] init];
-    self.dimView.backgroundColor = [UIColor colorWithWhite:0 alpha:0.10]; // v3.42
-    self.dimView.alpha = 0;
+    // v3.49: frosted backdrop (blur + light wash) over the whole
+    // grid while the sidebar is open; alpha rides sidebarProgress
+    // in applySidebarProgress, so pan/spring/reverse all sync.
+    self.dimView = LABackdropBlurView();
     self.dimView.hidden = YES;
     [self.dimView addGestureRecognizer:
         [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(closeSidebar)]];

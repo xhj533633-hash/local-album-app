@@ -12,6 +12,11 @@ UIVisualEffectView *LAGlassView(CGFloat radius, BOOL interactive);
 // style arg is legacy; v3.46 the global la_glass_style switch
 // (0 clear default / 1 regular) drives every glass surface.
 UIVisualEffectView *LAGlassViewStyled(CGFloat radius, BOOL interactive, NSInteger style);
+// v3.49 backdrop frost: whole-grid blur + light wash shown while
+// the sidebar / "..." menu is open, so clear-glass panels and
+// dark text stay readable over busy thumbnails. Caller drives
+// alpha 0->1 in sync with the panel/menu animation.
+UIVisualEffectView *LABackdropBlurView(void);
 
 // Fill surface for controls that sit ON glass (segment capsule,
 // sidebar bottom buttons, viewer chips): no second glass layer.
