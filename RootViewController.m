@@ -1050,6 +1050,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
                    (long)extra] forState:UIControlStateNormal];
 }
 - (void)closeTapped { [self dismissViewControllerAnimated:YES completion:nil]; }
+
 - (void)deleteTapped {
     NSMutableArray *ids = [NSMutableArray array];
     for (NSArray *group in self.groups)
@@ -1273,6 +1274,14 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 @property (nonatomic, assign) CGPoint pinchAnchorFraction;
 @property (nonatomic, assign) CGPoint pinchStartOffset;
 @property (nonatomic, assign) CGPoint pinchStartLoc;
+// v3.27 grid delete fill animation (pinch damping reused)
+@property (nonatomic, strong, nullable) NSSet *pendingGridDeleteIDs;
+@property (nonatomic, assign) BOOL gridDeleteAnimating;
+@property (nonatomic, strong, nullable) CADisplayLink *gridDeleteLink;
+@property (nonatomic, strong, nullable) NSArray *gridDeleteAnims;
+@property (nonatomic, assign) CFTimeInterval gridDeleteLastTick;
+@property (nonatomic, assign) CFTimeInterval gridDeleteElapsed;
+@property (nonatomic, assign) CGFloat gridDeleteProgress;
 @property (nonatomic, weak, nullable) UICollectionViewCell *pressCell;
 @property (nonatomic, assign) CGPoint pressStartPoint;
 @property (nonatomic, assign) BOOL pressProgressActive;
@@ -1427,6 +1436,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 }
 
 - (void)storeChanged {
+    if (self.pendingGridDeleteIDs || self.gridDeleteAnimating) return;
     static BOOL pending = NO;
     if (pending) return;
     pending = YES;
@@ -2586,6 +2596,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     __weak typeof(self) weakSelf = self;
     dispatch_async(dispatch_get_main_queue(), ^{
         typeof(self) self = weakSelf; if (!self) return;
+        if (self.gridDeleteAnimating) { [self refreshTopBar]; return; }
         NSArray *visible = [self.collection indexPathsForVisibleItems];
         if (visible.count) [self.collection reloadItemsAtIndexPaths:visible];
         [self refreshTopBar];
@@ -4045,6 +4056,158 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     LAConfigureSheet(nav);
     [self presentViewController:nav animated:YES completion:nil];
 }
+// v3.27: grid multi-select delete fill animation, benchmark
+// form: deleted tiles shrink+fade, survivors travel to their
+// new slots, tiles below the fold travel in. Motion reuses
+// the pinch column-change damping verbatim -- the same
+// exponential approach alpha = 1-exp(-dt/0.09) pinchTick:
+// uses -- so delete fill and pinch settle feel identical.
+// Data/layout switch to final geometry up front (no
+// reloadData); visible cells are interpolated frame by
+// frame, then one reloadAll at the end syncs counts/sidebar.
+- (void)animateGridDeletionOfIDs:(NSSet *)ids {
+    if (!ids.count || self.pinchActive ||
+        UIAccessibilityIsReduceMotionEnabled()) {
+        self.pendingGridDeleteIDs = nil;
+        [self reloadGrid];
+        return;
+    }
+    NSMutableArray *kept = [NSMutableArray array];
+    NSMutableDictionary *newIndexByID = [NSMutableDictionary dictionary];
+    for (NSDictionary *item in self.items) {
+        if ([ids containsObject:item[@"id"]]) continue;
+        newIndexByID[item[@"id"]] = @(kept.count);
+        [kept addObject:item];
+    }
+    if (kept.count == self.items.count) {
+        self.pendingGridDeleteIDs = nil;
+        [self reloadGrid];
+        return;
+    }
+    CGRect visibleRect = CGRectMake(0, self.collection.contentOffset.y,
+        self.collection.bounds.size.width,
+        self.collection.bounds.size.height);
+    // Old frames for kept tiles near/below the fold (entering).
+    NSMutableDictionary *oldFrameByID = [NSMutableDictionary dictionary];
+    CGRect expanded = CGRectInset(visibleRect, 0,
+        -self.collection.bounds.size.height);
+    for (NSInteger i = 0; i < (NSInteger)self.items.count; i++) {
+        CGRect f = [self.gridLayout frameForItem:i];
+        if (CGRectIntersectsRect(f, expanded))
+            oldFrameByID[self.items[i][@"id"]] =
+                [NSValue valueWithCGRect:f];
+    }
+    NSMutableArray *anims = [NSMutableArray array];
+    NSMutableSet *visibleIDs = [NSMutableSet set];
+    for (UICollectionViewCell *cell in self.collection.visibleCells) {
+        NSIndexPath *ip = [self.collection indexPathForCell:cell];
+        if (!ip || ip.item >= (NSInteger)self.items.count) continue;
+        NSDictionary *item = self.items[ip.item];
+        [visibleIDs addObject:item[@"id"]];
+        cell.transform = CGAffineTransformIdentity;
+        [anims addObject:@{@"cell": cell, @"id": item[@"id"],
+            @"from": [NSValue valueWithCGRect:cell.frame],
+            @"deleted": @([ids containsObject:item[@"id"]]),
+            @"manual": @NO}];
+    }
+    // Switch data + layout to final geometry, read targets.
+    self.items = kept;
+    [self syncLayoutAspects];
+    [self.gridLayout prepareLayout];
+    NSMutableArray *finalAnims = [NSMutableArray array];
+    for (NSDictionary *a in anims) {
+        CGRect from = [a[@"from"] CGRectValue];
+        CGRect to;
+        if ([a[@"deleted"] boolValue]) {
+            to = CGRectInset(from, from.size.width * 0.12,
+                             from.size.height * 0.12);
+        } else {
+            NSInteger ni = [newIndexByID[a[@"id"]] integerValue];
+            to = [self.gridLayout frameForItem:ni];
+            if (CGRectIsEmpty(to)) to = from;
+        }
+        NSMutableDictionary *m = [a mutableCopy];
+        m[@"to"] = [NSValue valueWithCGRect:to];
+        [finalAnims addObject:m];
+    }
+    // Entering tiles: final frame on screen, was not visible.
+    for (NSDictionary *item in kept) {
+        if ([visibleIDs containsObject:item[@"id"]]) continue;
+        NSInteger ni = [newIndexByID[item[@"id"]] integerValue];
+        CGRect to = [self.gridLayout frameForItem:ni];
+        if (CGRectIsEmpty(to) ||
+            !CGRectIntersectsRect(to, visibleRect)) continue;
+        NSValue *oldV = oldFrameByID[item[@"id"]];
+        CGRect from = oldV ? [oldV CGRectValue]
+            : CGRectOffset(to, 0, to.size.height + self.gridLayout.spacing);
+        LAGridCell *cell = [[LAGridCell alloc] initWithFrame:from];
+        cell.effLayoutStyle = [self effLayoutStyle];
+        cell.effSquareView = [self effSquareView];
+        cell.effThumbInfo = [self effThumbInfo];
+        [cell configureWithItem:item selecting:NO selected:NO];
+        [self.collection addSubview:cell];
+        [finalAnims addObject:@{@"cell": cell, @"id": item[@"id"],
+            @"from": [NSValue valueWithCGRect:from],
+            @"to": [NSValue valueWithCGRect:to],
+            @"deleted": @NO, @"manual": @YES}];
+    }
+    self.gridDeleteAnims = finalAnims;
+    self.gridDeleteAnimating = YES;
+    self.gridDeleteProgress = 0;
+    self.gridDeleteElapsed = 0;
+    self.gridDeleteLastTick = 0;
+    self.collection.scrollEnabled = NO;
+    self.gridDeleteLink = [CADisplayLink
+        displayLinkWithTarget:self
+                     selector:@selector(gridDeleteTick:)];
+    if (@available(iOS 15.0, *)) {
+        self.gridDeleteLink.preferredFrameRateRange =
+            CAFrameRateRangeMake(80, 120, 120);
+    }
+    [self.gridDeleteLink addToRunLoop:[NSRunLoop mainRunLoop]
+                              forMode:NSRunLoopCommonModes];
+}
+- (void)gridDeleteTick:(CADisplayLink *)link {
+    CFTimeInterval now = link.timestamp;
+    CFTimeInterval dt = self.gridDeleteLastTick > 0
+        ? MIN(MAX(now - self.gridDeleteLastTick, 0), 0.05)
+        : 1.0 / 120.0;
+    self.gridDeleteLastTick = now;
+    self.gridDeleteElapsed += dt;
+    // Same damping as pinchTick: (tau = 0.09s).
+    CGFloat alpha = 1.0 - exp(-dt / 0.09);
+    self.gridDeleteProgress +=
+        (1.0 - self.gridDeleteProgress) * alpha;
+    CGFloat p = self.gridDeleteProgress;
+    for (NSDictionary *a in self.gridDeleteAnims) {
+        UICollectionViewCell *cell = a[@"cell"];
+        CGRect from = [a[@"from"] CGRectValue];
+        CGRect to = [a[@"to"] CGRectValue];
+        cell.frame = CGRectMake(
+            from.origin.x + (to.origin.x - from.origin.x) * p,
+            from.origin.y + (to.origin.y - from.origin.y) * p,
+            from.size.width + (to.size.width - from.size.width) * p,
+            from.size.height + (to.size.height - from.size.height) * p);
+        if ([a[@"deleted"] boolValue]) cell.alpha = 1.0 - p;
+    }
+    if (p > 0.995 || self.gridDeleteElapsed > 0.6)
+        [self finishGridDeleteAnimation];
+}
+- (void)finishGridDeleteAnimation {
+    [self.gridDeleteLink invalidate];
+    self.gridDeleteLink = nil;
+    for (NSDictionary *a in self.gridDeleteAnims) {
+        UICollectionViewCell *cell = a[@"cell"];
+        cell.alpha = 1.0;
+        if ([a[@"manual"] boolValue]) [cell removeFromSuperview];
+    }
+    self.gridDeleteAnims = nil;
+    self.gridDeleteAnimating = NO;
+    self.pendingGridDeleteIDs = nil;
+    self.collection.scrollEnabled = YES;
+    [self reloadAll]; // counts/sidebar/empty state sync
+    [self scheduleThumbPlayback];
+}
 - (void)deleteTapped {
     // v2.52: deleting must not jump to the top. Pin the current
     // offset across the PhotoKit/store change reloads.
@@ -4054,16 +4217,19 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         // PhotoKit shows the system delete confirmation itself;
         // no local confirm stacked on top.
         NSArray<NSString *> *ids = [self selectedArray];
+        self.pendingGridDeleteIDs = [NSSet setWithArray:ids];
         __weak typeof(self) weakSelf = self;
         [LALibraries deleteSystemAssetIDs:ids
             completion:^(BOOL ok, NSString *err) {
             if (ok) {
                 LAShowToast(weakSelf.view, @"已删除");
                 [weakSelf setSelecting:NO];
-                [weakSelf reloadGrid];
+                [weakSelf animateGridDeletionOfIDs:
+                    [NSSet setWithArray:ids]];
                 [weakSelf scheduleSidebarRefresh];
-            } else if (err) {
-                LAShowToast(weakSelf.view, err);
+            } else {
+                weakSelf.pendingGridDeleteIDs = nil;
+                if (err) LAShowToast(weakSelf.view, err);
             }
         }];
         return;
@@ -4072,8 +4238,11 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     // Settings 一般·删除前确认 off: straight to 最近删除 (still
     // recoverable). Permanent delete always confirms.
     if (!trash && ![LAAppSettings sharedSettings].confirmDelete) {
-        [[LAStore sharedStore] trashItemIDs:[self selectedArray]];
+        NSArray<NSString *> *ids = [self selectedArray];
+        self.pendingGridDeleteIDs = [NSSet setWithArray:ids];
+        [[LAStore sharedStore] trashItemIDs:ids];
         [self setSelecting:NO];
+        [self animateGridDeletionOfIDs:[NSSet setWithArray:ids]];
         LAShowToast(self.view, @"已移到最近删除");
         return;
     }
@@ -4088,9 +4257,12 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     [alert addAction:[UIAlertAction actionWithTitle:trash ? @"永久删除" : @"删除"
                                               style:UIAlertActionStyleDestructive
                                             handler:^(UIAlertAction *a) {
-        if (trash) [[LAStore sharedStore] purgeItemIDs:[weakSelf selectedArray]];
-        else [[LAStore sharedStore] trashItemIDs:[weakSelf selectedArray]];
+        NSArray<NSString *> *ids = [weakSelf selectedArray];
+        weakSelf.pendingGridDeleteIDs = [NSSet setWithArray:ids];
+        if (trash) [[LAStore sharedStore] purgeItemIDs:ids];
+        else [[LAStore sharedStore] trashItemIDs:ids];
         [weakSelf setSelecting:NO];
+        [weakSelf animateGridDeletionOfIDs:[NSSet setWithArray:ids]];
     }]];
     [alert addAction:[UIAlertAction actionWithTitle:@"取消"
                                               style:UIAlertActionStyleCancel handler:nil]];
@@ -4467,6 +4639,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     // Unified coordinator, throttled in LALibraries. Only the
     // visible library refreshes; the others just go dirty.
     if (![self scopeSystem]) { self.systemLibraryDirty = YES; return; }
+    if (self.pendingGridDeleteIDs || self.gridDeleteAnimating) return;
     [self scheduleSidebarRefresh];
     [self reloadGrid]; // cached items now, fresh in background
 }
