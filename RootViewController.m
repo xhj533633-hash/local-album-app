@@ -1185,7 +1185,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         self.selectionStyle = UITableViewCellSelectionStyleNone;
         // v3.41 selected capsule: inset 8 (table x) / h36 / r14.
         self.selCapsule = [[UIView alloc] init];
-        self.selCapsule.layer.cornerRadius = 14;
+        self.selCapsule.layer.cornerRadius = 18; // v3.42
         self.selCapsule.layer.cornerCurve = kCACornerCurveContinuous;
         self.selCapsule.userInteractionEnabled = NO;
         [self.contentView addSubview:self.selCapsule];
@@ -1223,15 +1223,16 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 - (void)layoutSubviews {
     [super layoutSubviews];
     CGRect b = self.contentView.bounds;
-    CGFloat x = 16 + (self.indentRow ? 20 : 0);
+    // v3.42 benchmark: icon x35 in panel (table x8 + 27), name
+    // x67, count right 31 from panel edge, capsule inset 15/37/r18.
+    CGFloat x = 27 + (self.indentRow ? 20 : 0);
     self.iconView.frame = CGRectMake(x, (b.size.height - 28) / 2, 28, 28);
-    self.chevView.frame = CGRectMake(b.size.width - 34, (b.size.height - 24) / 2, 24, 24);
-    // v3.41 count right edge 34 from panel (table inset 8).
-    self.countLabel.frame = CGRectMake(b.size.width - 102, 0, 76, b.size.height);
-    self.nameLabel.frame = CGRectMake(x + 40, 0,
-                                      b.size.width - (x + 40) - 110, b.size.height);
-    self.selCapsule.frame = CGRectMake(0, (b.size.height - 36) / 2,
-                                       b.size.width, 36);
+    self.chevView.frame = CGRectMake(b.size.width - 40, (b.size.height - 24) / 2, 24, 24);
+    self.countLabel.frame = CGRectMake(b.size.width - 98, 0, 76, b.size.height);
+    self.nameLabel.frame = CGRectMake(x + 32, 0,
+                                      b.size.width - (x + 32) - 104, b.size.height);
+    self.selCapsule.frame = CGRectMake(7, (b.size.height - 37) / 2,
+                                       b.size.width - 14, 37);
     self.selCapsule.backgroundColor = self.rowSelected
         ? [UIColor colorWithDynamicProvider:^UIColor *(UITraitCollection *tc) {
             return tc.userInterfaceStyle == UIUserInterfaceStyleDark
@@ -1565,7 +1566,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 
 - (void)applySidebarProgress {
     CGFloat p = self.sidebarProgress;
-    CGFloat sideW = MIN(279.0, self.view.bounds.size.width - 16); // v3.41
+    CGFloat sideW = MIN(280.0, self.view.bounds.size.width - 16); // v3.41
     self.sidebar.transform =
         CGAffineTransformMakeTranslation(-(1.0 - p) * (sideW + 8), 0);
     self.dimView.alpha = MAX(0, MIN(1, p));
@@ -1642,8 +1643,8 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 
     // Floating glass sidebar panel: margins on every side, grid
     // visible (lightly dimmed) around it.
-    CGFloat sideW = MIN(279.0, b.size.width - 16); // v3.41 measured
-    CGFloat panelY = safe.top + 6;
+    CGFloat sideW = MIN(280.0, b.size.width - 16); // v3.41 measured
+    CGFloat panelY = safe.top; // v3.42 benchmark top 62
     CGFloat panelH = b.size.height - panelY - safe.bottom; // flush
     // v2.26: panel frame FIXED at the open position; progress is
     // a transform translation only. Moving the frame every pan /
@@ -4389,7 +4390,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 
 - (void)buildSidebar {
     self.dimView = [[UIView alloc] init];
-    self.dimView.backgroundColor = [UIColor colorWithWhite:0 alpha:0.25];
+    self.dimView.backgroundColor = [UIColor colorWithWhite:0 alpha:0.10]; // v3.42
     self.dimView.alpha = 0;
     self.dimView.hidden = YES;
     [self.dimView addGestureRecognizer:
@@ -4403,8 +4404,8 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     // than the doc's ultraThinMaterial + 42% white overlay, which
     // would flatten the glass); ultraThinMaterial is the fallback
     // inside LAGlassView for older systems.
-    self.sidebar = LAGlassView(32, NO);
-    self.sidebar.layer.borderWidth = 0.6;
+    self.sidebar = LAGlassViewStyled(32, NO, 1); // v3.42 clear
+    self.sidebar.layer.borderWidth = 0.5;
     self.sidebar.layer.borderColor =
         [UIColor colorWithWhite:1 alpha:0.28].CGColor;
     [self.view addSubview:self.sidebar];
@@ -4418,7 +4419,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     self.segmentCapsule = LAGlassView(22, YES);
     [panel addSubview:self.segmentCapsule];
     UIView *segContent = ((UIVisualEffectView *)self.segmentCapsule).contentView;
-    self.segmentPill = LAFillView(18);
+    self.segmentPill = LAFillView(19);
     [segContent addSubview:self.segmentPill];
     NSMutableArray<UIButton *> *segBtns = [NSMutableArray array];
     NSArray *segLabels = @[@"系统图库", @"本地图库", @"外部来源"];
@@ -4462,6 +4463,11 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         t.backgroundView = nil;
         t.separatorStyle = UITableViewCellSeparatorStyleNone;
         t.showsVerticalScrollIndicator = NO;
+        // v3.42: benchmark group pitch is exactly the 50pt header;
+        // default top padding + safe-area inset added ~22pt/section.
+        t.contentInsetAdjustmentBehavior =
+            UIScrollViewContentInsetAdjustmentNever;
+        if (@available(iOS 15.0, *)) t.sectionHeaderTopPadding = 0;
         [t registerClass:[LASidebarCell class]
             forCellReuseIdentifier:@"side"];
         t.hidden = i != 0;
@@ -4478,13 +4484,13 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     // Bottom row: round gear (settings) only — the … + ＋ capsule
     // was removed per user (v2.3); create flows live in the
     // section … menus, lock in the private section menu.
-    UIVisualEffectView *gearFill = LAGlassView(22, YES);
+    UIVisualEffectView *gearFill = LAGlassView(25, YES);
     gearFill.tag = 43;
     [panel addSubview:gearFill];
-    UIButton *gear = LAIconButtonSized(@"gearshape", [UIColor labelColor], 20);
+    UIButton *gear = LAIconButtonSized(@"gearshape", [UIColor labelColor], 21);
     LAIconButtonSetLabel(gear, @"设置");
     gear.tag = 36;
-    gear.frame = CGRectMake(0, 0, 44, 44);
+    gear.frame = CGRectMake(0, 0, 50, 50);
     [gear addTarget:self action:@selector(settingsTapped)
    forControlEvents:UIControlEventTouchUpInside];
     [gearFill.contentView addSubview:gear];
@@ -4492,14 +4498,14 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     // Bottom-right … + capsule (benchmark): external mode adds
     // sources from Files; local mode creates album/folder. Menu
     // anchors live OUTSIDE the glass container (square-morph).
-    self.sidebarBottomCapsule = LAGlassView(22, YES);
+    self.sidebarBottomCapsule = LAGlassView(25, YES);
     [panel addSubview:self.sidebarBottomCapsule];
     self.sidebarDotsButton = LAIconButtonSized(@"ellipsis",
                                                [UIColor labelColor], 16);
     LAIconButtonSetLabel(self.sidebarDotsButton, @"更多");
     [panel addSubview:self.sidebarDotsButton];
     self.sidebarPlusButton = LAIconButtonSized(@"plus",
-                                               [UIColor labelColor], 18);
+                                               [UIColor labelColor], 16);
     LAIconButtonSetLabel(self.sidebarPlusButton, @"添加");
     [panel addSubview:self.sidebarPlusButton];
     [self refreshSidebarBottomMenus];
@@ -4572,26 +4578,26 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 - (void)layoutSidebar {
     CGRect b = self.sidebar.bounds;
     UIView *panel = self.sidebar.contentView;
-    self.segmentCapsule.frame = CGRectMake(16, 14, b.size.width - 32, 44);
+    self.segmentCapsule.frame = CGRectMake(30, 10, b.size.width - 60, 44); // v3.42
     CGFloat segW = self.segmentCapsule.bounds.size.width / 3;
     NSInteger sel = self.libraryMode == 0 ? 1
                   : self.libraryMode == 1 ? 0 : 2;
     self.segmentPill.frame = CGRectMake(sel * segW + 3, 3, segW - 6, 38);
     for (NSInteger i = 0; i < 3; i++)
         self.segmentButtons[i].frame = CGRectMake(i * segW, 0, segW, 44);
-    CGFloat bottomH = 72;
+    CGFloat bottomH = 84;
     for (UITableView *t in self.sidebarTables)
-        t.frame = CGRectMake(8, 70, b.size.width - 16,
-                             b.size.height - 70 - bottomH);
+        t.frame = CGRectMake(8, 58, b.size.width - 16,
+                             b.size.height - 58 - bottomH);
     UIView *gearFill = [panel viewWithTag:43];
-    gearFill.frame = CGRectMake(16, b.size.height - 60, 44, 44);
+    gearFill.frame = CGRectMake(27, b.size.height - 75, 50, 50); // v3.42
     self.sidebarBottomCapsule.frame =
-        CGRectMake(b.size.width - 16 - 104, b.size.height - 60, 104, 44);
+        CGRectMake(b.size.width - 29 - 105, b.size.height - 75, 105, 50);
     self.sidebarBottomCapsule.hidden = NO; // v3.41 system too
     CGFloat capX = self.sidebarBottomCapsule.frame.origin.x;
     CGFloat capY = self.sidebarBottomCapsule.frame.origin.y;
-    self.sidebarDotsButton.frame = CGRectMake(capX, capY, 52, 44);
-    self.sidebarPlusButton.frame = CGRectMake(capX + 52, capY, 52, 44);
+    self.sidebarDotsButton.frame = CGRectMake(capX, capY, 52, 50);
+    self.sidebarPlusButton.frame = CGRectMake(capX + 53, capY, 52, 50);
     self.sidebarDotsButton.hidden = NO;
     self.sidebarPlusButton.hidden = NO;
     BOOL extEmpty = self.libraryMode == 2 && self.externalEmptyCached;
@@ -4615,7 +4621,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 - (UIImage *)flowerIcon {
     static UIImage *cached;
     if (cached) return cached;
-    CGSize size = CGSizeMake(26, 26);
+    CGSize size = CGSizeMake(24, 24);
     UIGraphicsImageRenderer *r =
         [[UIGraphicsImageRenderer alloc] initWithSize:size];
     UIImage *img = [r imageWithActions:^(UIGraphicsImageRendererContext *ctx) {
@@ -4627,10 +4633,17 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
             [UIColor systemPurpleColor], [UIColor systemPinkColor]];
         for (NSInteger i = 0; i < 8; i++) {
             CGFloat a = i * M_PI / 4;
-            CGPoint c = CGPointMake(13 + cos(a) * 6.5, 13 + sin(a) * 6.5);
+            CGPoint c = CGPointMake(12 + cos(a) * 5.5, 12 + sin(a) * 5.5);
             [colors[i] setFill];
+            // v3.42 elongated translucent petals, not solid dots.
+            CGContextRef g = UIGraphicsGetCurrentContext();
+            CGContextSaveGState(g);
+            CGContextTranslateCTM(g, c.x, c.y);
+            CGContextRotateCTM(g, a);
+            [[colors[i] colorWithAlphaComponent:0.75] setFill];
             [[UIBezierPath bezierPathWithOvalInRect:
-                CGRectMake(c.x - 4.5, c.y - 4.5, 9, 9)] fill];
+                CGRectMake(-5, -3.2, 10, 6.4)] fill];
+            CGContextRestoreGState(g);
         }
     }];
     cached = img;
@@ -4639,7 +4652,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 - (UIImage *)ringIcon {
     static UIImage *cached;
     if (cached) return cached;
-    CGSize size = CGSizeMake(24, 24);
+    CGSize size = CGSizeMake(20, 20);
     UIGraphicsImageRenderer *r =
         [[UIGraphicsImageRenderer alloc] initWithSize:size];
     UIImage *img = [r imageWithActions:^(UIGraphicsImageRendererContext *ctx) {
@@ -4650,10 +4663,10 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         for (NSInteger i = 0; i < 4; i++) {
             [colors[i] setStroke];
             UIBezierPath *p = [UIBezierPath bezierPathWithArcCenter:
-                CGPointMake(12, 12) radius:8
+                CGPointMake(10, 10) radius:7
                 startAngle:i * M_PI_2 endAngle:(i + 1) * M_PI_2
                 clockwise:YES];
-            p.lineWidth = 4.5;
+            p.lineWidth = 2.6; // v3.42 thin ring
             [p stroke];
         }
     }];
@@ -4667,7 +4680,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     [self.segmentButtons[1] setImage:[self ringIcon]
                              forState:UIControlStateNormal];
     [self.segmentButtons[2] setImage:
-        LASymbolImage(@"externaldrive", 18) forState:UIControlStateNormal];
+        LASymbolImage(@"externaldrive", 17) forState:UIControlStateNormal];
     self.segmentButtons[2].tintColor = [UIColor labelColor];
 }
 #pragma mark Library sessions (v2.28)
@@ -5444,7 +5457,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     NSDictionary *sec = [self sectionsForTable:tableView][section];
     UIView *header = [[UIView alloc] init];
     header.backgroundColor = [UIColor clearColor];
-    UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(16, 9, 160, 32)];
+    UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(24, 9, 160, 32)]; // v3.42 x32 in panel
     title.text = sec[@"title"];
     title.font = [UIFont systemFontOfSize:15 weight:UIFontWeightSemibold]; // v2.89
     title.adjustsFontForContentSizeCategory = YES;
@@ -5470,7 +5483,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     chev.transform = collapsed ? CGAffineTransformIdentity
         : CGAffineTransformMakeRotation(M_PI_2);
     chev.tag = 1000 + section;
-    chev.frame = CGRectMake(w - 48, 3, 44, 44);
+    chev.frame = CGRectMake(w - 54, 3, 44, 44);
     [chev addTarget:self action:@selector(sectionCollapseTapped:)
    forControlEvents:UIControlEventTouchUpInside];
     [header addSubview:chev];
@@ -5484,23 +5497,26 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         (tableMode == 1 && ([secKey isEqualToString:@"syslib"] ||
                             [secKey isEqualToString:@"sysalbums"])) ||
         (tableMode == 2 && sec[@"sourceId"] != nil);
-    if (showDots) {
-        UIVisualEffectView *dotFill = LAGlassView(11, YES);
-        dotFill.frame = CGRectMake(w - 84, 14, 22, 22);
-        dotFill.userInteractionEnabled = NO;
-        [header addSubview:dotFill];
-    }
+    // v3.42 benchmark dots: bare black outline circle, no glass fill.
+    (void)showDots;
     // Menu button sits in the header itself, NOT inside the
     // glass contentView: the system menu morphs from the button
     // and the glass container's clipping/transform stretched it
     // into a square overflowing card (v2.1 recording).
-    UIButton *dots = LAIconButtonSized(@"ellipsis", [UIColor labelColor], 11);
+    UIButton *dots = LAIconButtonSized(@"ellipsis", [UIColor labelColor], 10);
     LAIconButtonSetLabel(dots, @"分区菜单");
     // Frame == the 22pt glass circle (hit area via hitSlop):
     // a 44pt transparent frame made the system menu morph from
     // an oversized square and left a square ring (v2.2).
-    dots.frame = CGRectMake(w - 84, 14, 22, 22);
-    ((LAFeedbackButton *)dots).hitSlop = 11;
+    dots.frame = CGRectMake(w - 67, 15, 19, 19);
+    dots.layer.borderWidth = 1.2;
+    dots.layer.borderColor =
+        [UIColor colorWithDynamicProvider:^UIColor *(UITraitCollection *tc) {
+            return tc.userInterfaceStyle == UIUserInterfaceStyleDark
+                ? [UIColor colorWithWhite:1 alpha:0.85]
+                : [UIColor colorWithWhite:0 alpha:0.85];
+        }].CGColor;
+    ((LAFeedbackButton *)dots).hitSlop = 12;
     dots.tag = 2000 + section;
     dots.hidden = !showDots;
     [header addSubview:dots];

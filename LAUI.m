@@ -1,6 +1,9 @@
 #import "LAUI.h"
 
 UIVisualEffectView *LAGlassView(CGFloat radius, BOOL interactive) {
+    return LAGlassViewStyled(radius, interactive, 0);
+}
+UIVisualEffectView *LAGlassViewStyled(CGFloat radius, BOOL interactive, NSInteger style) {
     if (UIAccessibilityIsReduceTransparencyEnabled()) {
         UIVisualEffectView *v = [[UIVisualEffectView alloc] initWithEffect:nil];
         v.backgroundColor = [UIColor secondarySystemBackgroundColor];
@@ -27,13 +30,13 @@ UIVisualEffectView *LAGlassView(CGFloat radius, BOOL interactive) {
             id glass = [[glassCls alloc] init];
             if (glass) {
                 if ([glass respondsToSelector:NSSelectorFromString(@"setStyle:")]) {
-                    [glass setValue:@0 forKey:@"style"]; // regular
+                    [glass setValue:@(style) forKey:@"style"];
                 }
                 if ([glass respondsToSelector:NSSelectorFromString(@"setInteractive:")]) {
                     [glass setValue:@(interactive) forKey:@"interactive"];
                 }
                 if ([glass respondsToSelector:NSSelectorFromString(@"setTintColor:")]) {
-                    [glass setValue:[UIColor colorWithWhite:1.0 alpha:0.03]
+                    [glass setValue:[UIColor colorWithWhite:1.0 alpha:(style == 1 ? 0.0 : 0.03)]
                              forKey:@"tintColor"];
                 }
                 if ([glass isKindOfClass:[UIVisualEffect class]]) {
