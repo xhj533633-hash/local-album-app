@@ -37,6 +37,11 @@ extern NSNotificationName const LALibrariesSystemDidChangeNotification;
 // v3.91 selection menu (fig2): hide / duplicate in place.
 + (void)setSystemAssetIDs:(NSArray<NSString *> *)ids hidden:(BOOL)hidden
                completion:(void (^ _Nullable)(BOOL ok, NSString * _Nullable message))completion;
+// v3.94 move-to-local: export each asset's primary (+paired
+// Live) resources; groups carry id/url/pairedURL?/kind/
+// createdAt/favorite/hidden. Completion on main queue.
++ (void)exportSystemAssetGroupsForIDs:(NSArray<NSString *> *)ids
+    completion:(void (^)(NSArray<NSDictionary *> *groups))completion;
 + (void)duplicateSystemAssetIDs:(NSArray<NSString *> *)ids
                  inCollectionID:(NSString * _Nullable)collectionID
                      completion:(void (^ _Nullable)(BOOL ok, NSString * _Nullable message))completion;

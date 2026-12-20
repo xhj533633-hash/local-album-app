@@ -709,6 +709,7 @@ static void LAUpdateMenuMode(UIButton *button);
 @property (nonatomic) BOOL growUp;
 @property (nonatomic) BOOL dismissing;
 @property (nonatomic) BOOL selectionMenu; // v3.92 measured geometry
+@property (nonatomic) BOOL localMoveMenu; // v3.94 fig1 geometry
 - (instancetype)initWithMenu:(UIMenu *)menu anchor:(UIButton *)anchor;
 - (void)show;
 - (void)dismissThen:(void (^)(void))done;
@@ -733,6 +734,10 @@ static BOOL LAIsPaletteMenu(UIMenu *menu) {
         if ([el isKindOfClass:[UIMenu class]] &&
             [((UIMenu *)el).title isEqualToString:@"添加到"])
             _selectionMenu = YES;
+    // v3.94: move-to-local menu (fig1: panel x501..1250px =
+    // 250pt wide, 本地相册 header row, album rows, 选择 row).
+    if ([menu.title isEqualToString:@"本地相册"])
+        _localMoveMenu = YES;
     _anchorRect = [anchor convertRect:anchor.bounds toView:win];
     _growUp = CGRectGetMidY(_anchorRect) > win.bounds.size.height / 2;
     self.backgroundColor = [UIColor clearColor];
@@ -817,7 +822,9 @@ static BOOL LAIsPaletteMenu(UIMenu *menu) {
 }
 // v3.93: measured submenu geometry only below the top
 // level; the top level matches the grid ... menu (252 wide).
-- (BOOL)selSub { return _selectionMenu && _stack.count > 1; }
+- (BOOL)selSub {
+    return (_selectionMenu && _stack.count > 1) || _localMoveMenu;
+}
 - (CGFloat)menuWidth { return [self selSub] ? 250 : 252; }
 - (CGFloat)buildRows {
     for (UIView *v in [_content.subviews copy]) [v removeFromSuperview];
@@ -855,7 +862,7 @@ static BOOL LAIsPaletteMenu(UIMenu *menu) {
     // 25. Other menus keep w252/y6.
     CGFloat w = [self menuWidth];
     CGFloat y = [self selSub] ? 0 : 6;
-    if (_stack.count > 1) {
+    if (_stack.count > 1 || (_localMoveMenu && menu.title.length)) {
         CGFloat bh = [self selSub] ? 58 : 38;
         UIButton *back = [self rowButtonHeight:bh];
         back.frame = CGRectMake(0, y, w, bh);
@@ -870,7 +877,9 @@ static BOOL LAIsPaletteMenu(UIMenu *menu) {
                      icon:[UIImage systemImageNamed:@"chevron.left"]
                  subtitle:nil checked:NO destructive:NO chevron:NO];
         }
-        [back addTarget:self action:@selector(backTapped)
+        [back addTarget:self
+                 action:_stack.count > 1 ? @selector(backTapped)
+                                         : @selector(headerTapped)
             forControlEvents:UIControlEventTouchUpInside];
         [_content addSubview:back];
         y += bh;
@@ -1159,6 +1168,7 @@ static BOOL LAIsPaletteMenu(UIMenu *menu) {
         options:UIViewAnimationOptionAllowUserInteraction
         animations:^{ [self layoutPanel:final]; } completion:nil];
 }
+- (void)headerTapped { [self dismissThen:nil]; }
 - (void)backTapped {
     if (_stack.count > 1) [_stack removeLastObject];
     [self relayoutAnimated];
@@ -1243,6 +1253,15 @@ void LAAttachSystemMenu(UIButton *button, UIMenu *menu) {
     [LAMenuButtons() addObject:button];
     button.menu = menu;
     LAUpdateMenuMode(button); // v3.49 sets showsMenuAsPrimaryAction=NO
+}
+void LADetachSystemMenu(UIButton *button) {
+    if (!button) return;
+    [LAMenuButtons() removeObject:button];
+    [button removeTarget:[LAGlassMenuPresenter shared]
+                  action:@selector(buttonTapped:)
+        forControlEvents:UIControlEventTouchUpInside];
+    button.menu = nil;
+    button.showsMenuAsPrimaryAction = NO;
 }
 
 @interface LAAnchoredConfirmVC : UIViewController <UIPopoverPresentationControllerDelegate>

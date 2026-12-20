@@ -1719,6 +1719,30 @@ static NSMutableDictionary *LARefreshWaiters(void) {
                 addAssets:placeholders];
     } completion:completion];
 }
++ (void)exportSystemAssetGroupsForIDs:(NSArray<NSString *> *)ids
+    completion:(void (^)(NSArray<NSDictionary *> *))completion {
+    NSMutableArray *groups = [NSMutableArray array];
+    dispatch_group_t group = dispatch_group_create();
+    for (NSString *aid in ids) {
+        PHAsset *asset = [PHAsset
+            fetchAssetsWithLocalIdentifiers:@[aid] options:nil]
+            .firstObject;
+        if (!asset) continue;
+        dispatch_group_enter(group);
+        [self exportAssetGroup:asset
+            completion:^(NSDictionary *g) {
+            if (g) {
+                NSMutableDictionary *m = [g mutableCopy];
+                m[@"id"] = aid;
+                @synchronized (groups) { [groups addObject:m]; }
+            }
+            dispatch_group_leave(group);
+        }];
+    }
+    dispatch_group_notify(group, dispatch_get_main_queue(), ^{
+        if (completion) completion(groups);
+    });
+}
 + (void)duplicateSystemAssetIDs:(NSArray<NSString *> *)ids
                  inCollectionID:(NSString *)collectionID
                      completion:(void (^)(BOOL, NSString *))completion {

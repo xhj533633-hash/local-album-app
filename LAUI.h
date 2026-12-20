@@ -108,6 +108,9 @@ UIMenu *LAMenuTitledGroup(NSString *title,
 // regular mode; the clear-glass menu renders the same columns.
 UIMenu *LAMenuPaletteGroup(NSArray<UIMenuElement *> *children);
 void LAAttachSystemMenu(UIButton *button, UIMenu *menu);
+// v3.94: selection folder button carries a menu only in the
+// system library; detach restores its plain tap elsewhere.
+void LADetachSystemMenu(UIButton *button);
 // System sheet presentation: page sheet + medium/large detents +
 // grabber, so settings/picker/info/dupes ride the official
 // interactive sheet transition instead of a custom pop.

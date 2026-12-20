@@ -3895,10 +3895,14 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     UIButton *more = [self.selectBar viewWithTag:23];
     BOOL systemLib = [self scopeSystem];
     BOOL external = [self scopeExternal];
-    [move setImage:LASymbolImage(trash ? @"arrow.uturn.backward" : @"folder", 19)
+    // v3.94: system-library folder button becomes
+    // move-to-local (tray.and.arrow.down, fig1 bottom bar);
+    // other libraries keep the folder glyph.
+    [move setImage:LASymbolImage(trash ? @"arrow.uturn.backward"
+        : systemLib ? @"tray.and.arrow.down" : @"folder", 19)
           forState:UIControlStateNormal];
     move.accessibilityLabel = trash ? @"恢复"
-        : systemLib ? @"添加到相册"
+        : systemLib ? @"移动到本地相册"
         : external ? @"添加到本地相册" : @"移动到相册";
     // v3.91: ... dots at the benchmark 17pt Regular size.
     [more setImage:LASymbolImage(@"ellipsis", 17)
@@ -3915,6 +3919,12 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     more.alpha = more.enabled ? 1 : 0.3;
     if (selecting && hasSelection)
         [self refreshSelectionMenu:more];
+    // v3.94: move button menu only in the system library;
+    // elsewhere its plain tap (moveTapped) must stay live.
+    if (systemLib && selecting && hasSelection)
+        [self refreshMoveMenu:move];
+    else if (!systemLib)
+        LADetachSystemMenu(move);
     del.tintColor = trash ? [UIColor systemRedColor] : [UIColor labelColor];
     self.countFooter.label.text = [self countText];
 }
@@ -4966,6 +4976,143 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
                          ^{ [weakSelf copySelected]; }),
         ]]);
 }
+
+// v3.94 move-to-local (fig1): header 本地相册, local album
+// rows, 选择 row at the bottom. Panel measured 250pt wide;
+// height follows the album count (38pt rows). The album most
+// recently moved to sits lowest (nearest the thumb, just
+// above 选择); recency persists in la_move_local_recent
+// (oldest first). Never-moved albums keep name order above.
+- (NSArray<NSDictionary *> *)moveLocalDestinations {
+    LAStore *store = [LAStore sharedStore];
+    NSMutableArray *dests = [NSMutableArray arrayWithObject:
+        @{@"id": @"", @"name": @"未分类"}];
+    NSArray *albums = [[store albumsPrivate:NO space:@"real"]
+        sortedArrayUsingComparator:
+        ^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+            return [a[@"name"] localizedStandardCompare:b[@"name"]];
+        }];
+    for (NSDictionary *a in albums)
+        [dests addObject:@{@"id": a[@"id"],
+                           @"name": a[@"name"] ?: @"相册"}];
+    NSArray *recent = [[NSUserDefaults standardUserDefaults]
+        arrayForKey:@"la_move_local_recent"] ?: @[];
+    return [dests sortedArrayUsingComparator:
+        ^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+            NSInteger ia = [recent indexOfObject:a[@"id"]];
+            NSInteger ib = [recent indexOfObject:b[@"id"]];
+            if (ia == NSNotFound) ia = -1;
+            if (ib == NSNotFound) ib = -1;
+            if (ia != ib) return ia < ib ? NSOrderedAscending
+                                         : NSOrderedDescending;
+            return NSOrderedSame; // stable: keep name order
+        }];
+}
+- (void)refreshMoveMenu:(UIButton *)button {
+    __weak typeof(self) weakSelf = self;
+    NSMutableArray<UIMenuElement *> *rows = [NSMutableArray array];
+    for (NSDictionary *d in [self moveLocalDestinations]) {
+        NSString *aid = d[@"id"], *name = d[@"name"];
+        [rows addObject:LAMenuAction(name, @"rectangle.stack",
+            nil, NO, NO,
+            ^{ [weakSelf moveSelectedToLocalAlbumID:aid
+                                                name:name]; })];
+    }
+    // Visual top to bottom: header / albums / 选择. Upward
+    // menus display children reversed, so encode bottom-first.
+    UIMenu *menu = [UIMenu menuWithTitle:@"本地相册"
+        image:[UIImage systemImageNamed:@"photo.stack"]
+        identifier:nil options:0 children:@[
+            LAMenuGroup(@[LAMenuAction(@"选择",
+                @"ellipsis.circle", nil, NO, NO,
+                ^{ [weakSelf presentLocalMovePicker]; })]),
+            LAMenuGroup([[rows reverseObjectEnumerator]
+                allObjects]),
+        ]];
+    LAAttachSystemMenu(button, menu);
+}
+- (void)presentLocalMovePicker {
+    LAPickerViewController *picker =
+        [[LAPickerViewController alloc] init];
+    picker.pickerTitle = @"移动到本地相册";
+    picker.includePrivate = NO;
+    picker.allowCreate = YES;
+    picker.showCancel = YES;
+    __weak typeof(self) weakSelf = self;
+    picker.onPickAlbum = ^(NSString *albumID) {
+        NSDictionary *album =
+            [[LAStore sharedStore] albumWithID:albumID];
+        [weakSelf moveSelectedToLocalAlbumID:albumID
+            name:album[@"name"] ?: @"未分类"];
+    };
+    UINavigationController *nav = [[UINavigationController alloc]
+        initWithRootViewController:picker];
+    LAConfigureSheet(nav);
+    [self presentViewController:nav animated:YES completion:nil];
+}
+// Import the selection into the local album, then delete the
+// system originals (PhotoKit shows its own confirmation, as
+// in the benchmark recording). Only successfully imported
+// assets are deleted; cancelling the system dialog keeps the
+// originals and the imported copies.
+- (void)moveSelectedToLocalAlbumID:(NSString *)albumID
+                              name:(NSString *)name {
+    NSArray<NSString *> *ids = [self selectedArray];
+    if (!ids.count) return;
+    LAShowToast(self.view, @"正在移动…");
+    __weak typeof(self) weakSelf = self;
+    [LALibraries exportSystemAssetGroupsForIDs:ids
+        completion:^(NSArray<NSDictionary *> *groups) {
+        LAStore *store = [LAStore sharedStore];
+        NSMutableArray<NSString *> *imported = [NSMutableArray array];
+        for (NSDictionary *g in groups) {
+            NSString *newID = [store importFileAtURL:g[@"url"]
+                pairedVideoURL:g[@"pairedURL"]
+                       albumID:albumID
+                  originalName:g[@"url"] ?
+                      [g[@"url"] lastPathComponent] : nil];
+            if (!newID) continue;
+            if ([g[@"createdAt"] doubleValue] > 0)
+                [store setItemID:newID
+                       createdAt:[g[@"createdAt"] doubleValue]];
+            if ([g[@"favorite"] boolValue])
+                [store setItemIDs:@[newID] favorite:YES];
+            if ([g[@"hidden"] boolValue])
+                [store setItemIDs:@[newID] hidden:YES];
+            [imported addObject:g[@"id"]];
+        }
+        if (!imported.count) {
+            LAShowToast(weakSelf.view,
+                @"移动失败，请检查网络后重试");
+            return;
+        }
+        // Most-recent destination goes lowest next time.
+        NSUserDefaults *defs = [NSUserDefaults standardUserDefaults];
+        NSMutableArray *recent = [[defs
+            arrayForKey:@"la_move_local_recent"] ?: @[]
+            mutableCopy];
+        [recent removeObject:albumID ?: @""];
+        [recent addObject:albumID ?: @""];
+        [defs setObject:recent forKey:@"la_move_local_recent"];
+        weakSelf.pendingRestoreOffset =
+            @(weakSelf.collection.contentOffset.y);
+        [LALibraries deleteSystemAssetIDs:imported
+            completion:^(BOOL ok, NSString *err) {
+            if (ok) {
+                [weakSelf finishSelectionAction:
+                    [NSString stringWithFormat:
+                        @"已移动到「%@」", name]];
+            } else {
+                // System dialog cancelled: copies stay local,
+                // originals stay in Photos.
+                [weakSelf finishSelectionAction:
+                    [NSString stringWithFormat:
+                        @"已导入「%@」，系统原图未删除", name]];
+            }
+            [weakSelf scheduleSidebarRefresh];
+        }];
+    }];
+}
 - (void)presentSystemAlbumPickerForIDs:(NSArray<NSString *> *)ids {
     UIAlertController *sheet = [UIAlertController
         alertControllerWithTitle:@"添加到相册" message:nil
@@ -5134,7 +5281,9 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     [self presentViewController:share animated:YES completion:nil];
 }
 - (void)moveTapped {
-    if ([self scopeSystem]) { [self presentSystemBatchMenu]; return; }
+    // v3.94: system library shows the move-to-local menu via
+    // LAAttachSystemMenu; this target only keeps it wired.
+    if ([self scopeSystem]) return;
     if ([self scopeExternal]) {
         // Folder button imports copies into a local album;
         // originals stay put (read-only external library).
