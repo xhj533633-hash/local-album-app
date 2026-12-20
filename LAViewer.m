@@ -94,6 +94,7 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
 @property (nonatomic, assign) NSInteger appliedFillMode;
 @property (nonatomic, assign) CGSize appliedFillBoundsSize;
 @property (nonatomic, assign) CGRect appliedFillMediaRect;
+@property (nonatomic, assign) CGPoint appliedFillOffset; // v3.22 drift check
 @property (nonatomic, assign) BOOL manualZoom;
 @property (nonatomic, assign) BOOL programmaticZoom; // v2.66
 @property (nonatomic, assign) BOOL hasTapAnchor; // v2.73
@@ -149,6 +150,14 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
         // lets go it stays, down to 0.3x; double-tap restores fit.
         self.scrollView.minimumZoomScale = 0.3;
         self.scrollView.maximumZoomScale = 10.0; // 上下铺满宽屏需 >5
+        // v3.22: full-screen media must never take the safe-area
+        // inset. With automatic adjustment UIKit shifted
+        // contentOffset by -safeTop (62pt) when the cell entered
+        // the window, leaving a white gap above super-long media
+        // whose fill zoom != 1 (layout never re-applied fit).
+        // Collection and filmstrip already use Never.
+        self.scrollView.contentInsetAdjustmentBehavior =
+            UIScrollViewContentInsetAdjustmentNever;
         self.scrollView.showsHorizontalScrollIndicator = NO;
         self.scrollView.showsVerticalScrollIndicator = NO;
         self.scrollView.backgroundColor = [UIColor clearColor];
@@ -212,7 +221,12 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
                                         self.bounds.size.height);
     self.scrollView.center = CGPointMake(CGRectGetMidX(self.bounds),
                                          CGRectGetMidY(self.bounds));
-    if (self.scrollView.zoomScale == 1.0) {
+    // v3.22: also re-assert fit when fill zoom != 1 (super-long
+    // media shrink in mediaRect, then width-fill zoom > 1):
+    // an offset drift there was never corrected. Manual pinch
+    // and the double-tap animation own the offset meanwhile.
+    if (self.scrollView.zoomScale == 1.0 ||
+        (!self.manualZoom && !self.programmaticZoom)) {
         // Explicit media rect (v2.19): bottom-anchored above the
         // chrome stack, full width growing upward; super-long
         // media shrink to fit. No transform on the scroll view,
@@ -300,7 +314,12 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     // mode landing exactly on 1x re-ran on every layout.
     if (!animated && self.appliedFillMode == self.fillMode &&
         CGSizeEqualToSize(self.appliedFillBoundsSize, self.bounds.size) &&
-        CGRectEqualToRect(self.appliedFillMediaRect, self.mediaRect)) return;
+        CGRectEqualToRect(self.appliedFillMediaRect, self.mediaRect) &&
+        // height-fill cropped: user pans sideways on purpose
+        ([self isHeightFillCropped] ||
+         (fabs(self.scrollView.contentOffset.x - self.appliedFillOffset.x) < 0.5 &&
+          fabs(self.scrollView.contentOffset.y - self.appliedFillOffset.y) < 0.5)))
+        return; // v3.22: offset drift (safe-area shift) re-applies
     CGFloat W = self.bounds.size.width, H = self.bounds.size.height;
     CGFloat mw = self.mediaRect.size.width, mh = self.mediaRect.size.height;
     if (mw <= 0 || mh <= 0) return;
@@ -371,6 +390,7 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     self.appliedFillMode = self.fillMode;
     self.appliedFillBoundsSize = self.bounds.size;
     self.appliedFillMediaRect = self.mediaRect;
+    self.appliedFillOffset = offset;
     // v2.66: programmatic zoom must not mark manualZoom via
     // scrollViewWillBeginZooming -- on open that made the cell
     // think the user had pinched, so fill layout never applied
