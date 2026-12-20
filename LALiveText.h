@@ -4,10 +4,13 @@
 // Declared by hand so the ObjC compile does not depend on a
 // build-generated -Swift.h header; the runtime class name is
 // pinned by the @objc attribute on the Swift side.
-// v3.39: interaction on a transparent bounds-filling
-// subview of the cell's imageView (minimal test: only the
-// zooming-view geometry blanked); layoutFrozen turns on in
-// shouldSelectTextAt, cell freezes layout + pins offset.
+// v3.40: interaction on a transparent host owned by the
+// cell in its contentView -- sibling above the scrollView,
+// frame = picture display rect, contentsRect unit (literal
+// copy of minimal-test variant 5; anything inside the
+// album's zoom scrollView blanked on device). Host eats
+// touches only when hasText. layoutFrozen turns on in
+// shouldSelectTextAt; cell freezes layout meanwhile.
 NS_ASSUME_NONNULL_BEGIN
 @interface LALiveTextController : NSObject
 - (instancetype)initWithHostView:(UIView *)hostView;
@@ -18,6 +21,5 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, readonly) BOOL layoutFrozen; // v3.38
 @property (nonatomic, readonly) BOOL hasText;
 @property (nonatomic, copy, nullable) void (^onHasTextChanged)(BOOL hasText);
-@property (nonatomic, copy, nullable) void (^onLayoutFrozenChanged)(BOOL frozen); // v3.39
 @end
 NS_ASSUME_NONNULL_END

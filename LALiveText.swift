@@ -1,26 +1,23 @@
 import UIKit
 import VisionKit
 
-// v3.39: minimal-test verdict (LiveTextTest, device):
-// only variant 4 blanked -- interaction directly on the
-// zooming imageView inside a collection cell whose
-// scrollView carries mediaRect bounds + 1200pt inset +
-// fill offset. Variants 1/2 (plain), 3 (standard zoom
-// scrollView) and 5 (transparent host + contentsRect)
-// all selected fine. So the interaction must not sit on
-// the zooming view itself in this geometry: VisionKit
-// takes over / repositions that view on selection and
-// the picture leaves the screen (toolbar stays, black
-// background = whole screen black, no crash).
-// Fix, minimal: transparent host as a SUBVIEW of the
-// imageView, filling its bounds with autoresizing -- it
-// rides the zoom transform, needs no manual frame sync
-// (v3.37's sibling host with hand-synced frames still
-// blanked), and contentsRect is computed from the
-// image's aspect-fit rect inside the bounds. The cell
-// also pins contentOffset while layoutFrozen, so a
-// system scroll-to-reveal during selection cannot move
-// the picture either. Layout freeze (v3.38) kept.
+// v3.40: literal copy of minimal-test variant 5, the
+// only host shape proven on device. Variant 4 (the
+// album geometry: collection cell, zooming imageView,
+// mediaRect bounds + 1200pt inset + fill offset) blanked
+// with the interaction anywhere INSIDE that scrollView
+// -- on the imageView (v3.32-3.38) and on a bounds-
+// filling subview of it (v3.39, still blank on device).
+// Variant 5 selected fine: transparent host as a SIBLING
+// of the image, frame = the picture's display rect,
+// contentsRect = unit rect. So the cell now owns the
+// host in its contentView (sibling above the scrollView,
+// below the play button), syncs its frame to the
+// displayed picture rect on layout/scroll/zoom (never
+// while layoutFrozen), and this controller attaches the
+// interaction directly to that host. Host eats touches
+// only when text exists. Layout freeze (v3.38) kept;
+// the v3.39 contentOffset pin is gone.
 @MainActor
 @objc(LALiveTextController)
 public final class LALiveTextController: NSObject {
@@ -32,22 +29,20 @@ public final class LALiveTextController: NSObject {
     private var generation = 0
 
     @objc public var hasText = false {
-        didSet { onHasTextChanged?(hasText) }
+        didSet {
+            // v3.40: host eats touches only when text exists,
+            // so video / GIF / text-less stills and the
+            // pre-analysis moment keep their old touch path.
+            hostView?.isUserInteractionEnabled = hasText
+            onHasTextChanged?(hasText)
+        }
     }
     // Cell enables the host only when text exists, so video /
     // GIF / text-less stills keep their old touch path.
     @objc public var onHasTextChanged: ((Bool) -> Void)?
     // v3.38: true from shouldSelectTextAt until selection
     // ends; the cell freezes fill/layout rewrites meanwhile.
-    @objc public private(set) var layoutFrozen = false {
-        didSet {
-            if layoutFrozen != oldValue {
-                onLayoutFrozenChanged?(layoutFrozen)
-            }
-        }
-    }
-    // v3.39: cell pins contentOffset while frozen.
-    @objc public var onLayoutFrozenChanged: ((Bool) -> Void)?
+    @objc public private(set) var layoutFrozen = false
 
     // Breadcrumb into LADiagnostics (ObjC, runtime lookup --
     // this file compiles standalone without a bridging header).
@@ -69,21 +64,14 @@ public final class LALiveTextController: NSObject {
             interaction.preferredInteractionTypes = .automatic
         }
         interaction.delegate = self
-        hostView.isUserInteractionEnabled = true
-        // v3.39: host is a transparent subview filling the
-        // imageView bounds (autoresizing, rides the zoom
-        // transform); the interaction never touches the
-        // zooming view itself. See header note.
-        let host = UIView(frame: hostView.bounds)
-        host.backgroundColor = .clear
-        host.isOpaque = false
-        host.autoresizingMask = [.flexibleWidth, .flexibleHeight]
-        host.isUserInteractionEnabled = true
-        hostView.addSubview(host)
-        host.addInteraction(interaction)
-        self.hostView = host
+        // v3.40: interaction directly on the cell-owned
+        // transparent sibling host (variant 5 literal).
+        hostView.backgroundColor = .clear
+        hostView.isOpaque = false
+        hostView.isUserInteractionEnabled = false
+        hostView.addInteraction(interaction)
         interactionBox = interaction
-        diag("liveText interaction on bounds-filling subview host")
+        diag("liveText interaction on sibling host outside scrollView")
     }
 
     // Analyse `image` (the still currently displayed) and hand
@@ -114,9 +102,6 @@ public final class LALiveTextController: NSObject {
                 self.interactionBox as? ImageAnalysisInteraction {
                 interaction.analysis = analysis
             }
-            if let host = self.hostView {
-                host.superview?.bringSubviewToFront(host)
-            }
             self.hasText = analysis.hasResults(for: .text)
             self.diag("liveText analysis finished hasText=\(self.hasText)")
         }
@@ -134,22 +119,11 @@ public final class LALiveTextController: NSObject {
 
 @available(iOS 16.0, *)
 extension LALiveTextController: ImageAnalysisInteractionDelegate {
-    // Host fills the imageView bounds; the picture is the
-    // aspect-fit rect of the image inside those bounds.
+    // v3.40: host frame IS the picture display rect
+    // (variant 5), so contents are the whole host.
     public func contentsRect(
         for interaction: ImageAnalysisInteraction) -> CGRect {
-        guard let host = hostView,
-              let iv = host.superview as? UIImageView,
-              let img = iv.image,
-              host.bounds.width > 0, host.bounds.height > 0,
-              img.size.width > 0, img.size.height > 0
-        else { return CGRect(x: 0, y: 0, width: 1, height: 1) }
-        let scale = min(host.bounds.width / img.size.width,
-                        host.bounds.height / img.size.height)
-        let w = img.size.width * scale / host.bounds.width
-        let h = img.size.height * scale / host.bounds.height
-        return CGRect(x: (1 - w) / 2, y: (1 - h) / 2,
-                      width: w, height: h)
+        CGRect(x: 0, y: 0, width: 1, height: 1)
     }
     public func imageAnalysisInteraction(
         _ interaction: ImageAnalysisInteraction,

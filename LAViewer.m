@@ -60,7 +60,12 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
 @property (nonatomic, strong, nullable) UIImage *lastDisplayedImage; // v3.37
 @property (nonatomic, assign) BOOL liveTextDone; // v3.32 analysed this activation
 @property (nonatomic, strong) UILongPressGestureRecognizer *longPress; // v3.33
-@property (nonatomic, assign) CGPoint liveTextFrozenOffset; // v3.39
+@property (nonatomic, strong) UIView *liveTextHost; // v3.40 sibling host
+@property (nonatomic, strong) UIPinchGestureRecognizer *liveTextPinch; // v3.40
+@property (nonatomic, strong) UIPanGestureRecognizer *liveTextPan; // v3.40
+@property (nonatomic, assign) CGFloat liveTextPinchStartZoom; // v3.40
+@property (nonatomic, assign) CGPoint liveTextPinchAnchor; // v3.40 content pt
+@property (nonatomic, assign) CGPoint liveTextPanLast; // v3.40
 @property (nonatomic, strong, nullable) NSArray<UIImage *> *gifFrames;
 @property (nonatomic, strong, nullable) NSArray<NSNumber *> *gifDelays;
 @property (nonatomic, strong, nullable) NSTimer *gifTimer;
@@ -177,22 +182,35 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
         self.imageView = [[UIImageView alloc] initWithFrame:self.bounds];
         self.imageView.contentMode = UIViewContentModeScaleAspectFit;
         [self.scrollView addSubview:self.imageView];
-        // v3.39: native Live Text on a transparent
-        // bounds-filling subview of imageView. Minimal test
-        // proved only the zooming-view geometry (this cell:
-        // mediaRect bounds + 1200 inset + fill offset)
-        // blanked on long-press; plain/standard-zoom/host
-        // variants were fine. While layoutFrozen the cell
-        // also pins contentOffset (scrollViewDidScroll) so
-        // selection cannot scroll the picture away.
+        // v3.40: native Live Text host OUTSIDE the scrollView,
+        // literal copy of minimal-test variant 5 (the only
+        // host shape proven on device): transparent sibling
+        // in contentView above the scrollView, below the play
+        // button added next; frame synced to the picture's
+        // display rect (syncLiveTextHostFrame), contentsRect
+        // unit. Anything inside this zoom scrollView (on the
+        // imageView v3.32-3.38, bounds-filling subview v3.39)
+        // blanked the picture on long-press.
+        self.liveTextHost = [[UIView alloc] initWithFrame:CGRectZero];
+        self.liveTextHost.backgroundColor = [UIColor clearColor];
+        self.liveTextHost.opaque = NO;
+        self.liveTextHost.userInteractionEnabled = NO; // hasText only
+        [self.contentView addSubview:self.liveTextHost];
         self.liveText = [[LALiveTextController alloc]
-            initWithHostView:self.imageView];
-        __weak typeof(self) weakCell = self;
-        self.liveText.onLayoutFrozenChanged = ^(BOOL frozen) {
-            if (frozen)
-                weakCell.liveTextFrozenOffset =
-                    weakCell.scrollView.contentOffset;
-        };
+            initWithHostView:self.liveTextHost];
+        // The host covers the picture while text exists, so
+        // pinch / enlarged-pan touches land on it instead of
+        // the scrollView: forward both, same arbitration as
+        // the scrollView's own recognizers (gestureRecognizer
+        // ShouldBegin), so zoom/pan feel is unchanged.
+        self.liveTextPinch = [[UIPinchGestureRecognizer alloc]
+            initWithTarget:self action:@selector(liveTextPinched:)];
+        self.liveTextPinch.delegate = self;
+        [self.liveTextHost addGestureRecognizer:self.liveTextPinch];
+        self.liveTextPan = [[UIPanGestureRecognizer alloc]
+            initWithTarget:self action:@selector(liveTextPanned:)];
+        self.liveTextPan.delegate = self;
+        [self.liveTextHost addGestureRecognizer:self.liveTextPan];
 
         self.playButton = LAIconButtonSized(@"play.circle.fill",
                                             [UIColor colorWithWhite:1 alpha:0.9], 56);
@@ -300,23 +318,94 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
         !CGRectIsEmpty(self.chromeAvailRect) && self.item) {
         [self applyChromeFitAvailRect:self.chromeAvailRect];
     }
+    [self syncLiveTextHostFrame]; // v3.40
+}
+
+// v3.40: host frame = picture display rect in contentView
+// coordinates (variant 5 literal). Picture rect inside the
+// imageView bounds is its aspect-fit rect; convertRect
+// carries it through the zoom transform + offset. Never
+// written while layoutFrozen: selection owns the geometry
+// then, and writing the host frame mid-selection is part
+// of what blanked earlier variants.
+- (void)syncLiveTextHostFrame {
+    if (self.liveText.layoutFrozen) return;
+    UIImage *img = self.imageView.image;
+    CGRect b = self.imageView.bounds;
+    if (!img || img.size.width <= 0 || img.size.height <= 0 ||
+        b.size.width <= 0 || b.size.height <= 0) {
+        self.liveTextHost.frame = CGRectZero;
+        return;
+    }
+    CGFloat scale = MIN(b.size.width / img.size.width,
+                        b.size.height / img.size.height);
+    CGSize fit = CGSizeMake(img.size.width * scale,
+                            img.size.height * scale);
+    CGRect pic = CGRectMake((b.size.width - fit.width) / 2,
+                            (b.size.height - fit.height) / 2,
+                            fit.width, fit.height);
+    self.liveTextHost.frame =
+        [self.imageView convertRect:pic toView:self.contentView];
+}
+
+// v3.40: pinch/pan forwarding for touches the host eats
+// (see init). Pinch anchors the content point under the
+// fingers, exactly what the scrollView pinch does.
+- (void)liveTextPinched:(UIPinchGestureRecognizer *)pinch {
+    CGPoint pt = [pinch locationInView:self.contentView];
+    if (pinch.state == UIGestureRecognizerStateBegan) {
+        self.manualZoom = YES;
+        self.liveTextPinchStartZoom = self.scrollView.zoomScale;
+        CGFloat z = MAX(0.01, self.scrollView.zoomScale);
+        self.liveTextPinchAnchor = CGPointMake(
+            (pt.x + self.scrollView.contentOffset.x) / z,
+            (pt.y + self.scrollView.contentOffset.y) / z);
+        return;
+    }
+    if (pinch.state == UIGestureRecognizerStateChanged) {
+        CGFloat z = MAX(self.scrollView.minimumZoomScale,
+                    MIN(self.scrollView.maximumZoomScale,
+                        self.liveTextPinchStartZoom * pinch.scale));
+        self.scrollView.zoomScale = z;
+        self.scrollView.contentOffset = CGPointMake(
+            self.liveTextPinchAnchor.x * z - pt.x,
+            self.liveTextPinchAnchor.y * z - pt.y);
+        [self syncLiveTextHostFrame];
+        return;
+    }
+    if (pinch.state == UIGestureRecognizerStateEnded ||
+        pinch.state == UIGestureRecognizerStateCancelled ||
+        pinch.state == UIGestureRecognizerStateFailed)
+        [self scrollViewDidEndZooming:self.scrollView
+                             withView:self.imageView
+                              atScale:self.scrollView.zoomScale];
+}
+- (void)liveTextPanned:(UIPanGestureRecognizer *)pan {
+    CGPoint pt = [pan locationInView:self.contentView];
+    if (pan.state == UIGestureRecognizerStateBegan) {
+        self.liveTextPanLast = pt;
+        return;
+    }
+    if (pan.state == UIGestureRecognizerStateChanged) {
+        CGPoint off = self.scrollView.contentOffset;
+        off.x -= pt.x - self.liveTextPanLast.x;
+        off.y -= pt.y - self.liveTextPanLast.y;
+        self.liveTextPanLast = pt;
+        self.scrollView.contentOffset = off;
+        [self syncLiveTextHostFrame];
+    }
 }
 
 - (UIView *)viewForZoomingInScrollView:(UIScrollView *)scrollView {
     return self.imageView; // Live rides inside imageView
 }
-// v3.39: while text selection is forming/active, pin the
-// offset captured at freeze time. With the 1200pt inset a
-// system scroll-to-reveal can move the picture wholly
-// offscreen (the long-press blank); pinning makes any
-// such scroll a no-op. User pan/zoom is already owned by
-// selection meanwhile.
+// v3.40: host follows the picture on scroll (sync is a
+// no-op while layoutFrozen). The v3.39 offset pin is gone:
+// with the host outside the scrollView (variant 5) the
+// picture itself is never repositioned by selection.
 - (void)scrollViewDidScroll:(UIScrollView *)scrollView {
-    if (!self.liveText.layoutFrozen) return;
-    CGPoint want = self.liveTextFrozenOffset;
-    if (fabs(scrollView.contentOffset.x - want.x) > 0.5 ||
-        fabs(scrollView.contentOffset.y - want.y) > 0.5)
-        scrollView.contentOffset = want;
+    (void)scrollView;
+    [self syncLiveTextHostFrame];
 }
 // Centre play button keeps its own tap; cell taps ignore it.
 - (BOOL)gestureRecognizer:(UIGestureRecognizer *)gesture
@@ -564,6 +653,7 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     NSInteger vm = [self videoPanMode];
     scrollView.panGestureRecognizer.enabled = vm == 1 || vm == 3;
     if (s > 1.05) [self loadFullResolutionIfNeeded];
+    [self syncLiveTextHostFrame]; // v3.40
 }
 // v2.83: see displayedImagePixelArea. Returns YES if applied.
 - (BOOL)applyDisplayedImage:(UIImage *)img final:(BOOL)final {
@@ -715,6 +805,18 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     return 0; // back at fill scale: swipe down closes
 }
 - (BOOL)gestureRecognizerShouldBegin:(UIGestureRecognizer *)gesture {
+    // v3.40: host forwarding recognizers. Pinch always
+    // (except mid-selection); pan only in the states the
+    // scrollView pan itself would own, never mid-selection
+    // (selection drag owns the finger then).
+    if (gesture == self.liveTextPinch)
+        return !self.liveText.layoutFrozen;
+    if (gesture == self.liveTextPan) {
+        if (self.liveText.layoutFrozen ||
+            self.liveText.hasActiveSelection) return NO;
+        NSInteger m = [self videoPanMode];
+        return m == 1 || m == 3;
+    }
     if (gesture != self.scrollView.panGestureRecognizer) return YES;
     NSInteger mode = [self videoPanMode];
     if (mode == 1) return YES; // enlarged: drag moves
