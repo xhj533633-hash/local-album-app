@@ -71,6 +71,7 @@ FRAMEWORKS=(
   -framework ImageIO
   -framework CoreLocation
   -framework SwiftUI
+  -framework VisionKit
 )
 CFLAGS=(
   -target arm64-apple-ios15.0
@@ -100,9 +101,12 @@ for src in "${MAIN_SOURCES[@]}"; do
   "$CLANG" "${CFLAGS[@]}" -c "$src" -o "$obj"
   MAIN_OBJECTS+=("$obj")
 done
-"$SWIFTC" -target arm64-apple-ios15.0 -sdk "$SDK" -O \
-  -parse-as-library -c LAFolderPicker.swift \
-  -o build-obj/LAFolderPicker.o
+# v3.32: LALiveText.swift (VisionKit Live Text shim) joins too.
+for swift_src in LAFolderPicker.swift LALiveText.swift; do
+  "$SWIFTC" -target arm64-apple-ios15.0 -sdk "$SDK" -O \
+    -parse-as-library -c "$swift_src" \
+    -o "build-obj/$(basename "${swift_src%.swift}").o"
+done
 # swiftc records the deployment target as the SDK version in
 # LC_BUILD_VERSION; force the real SDK version or Liquid Glass
 # falls back to opaque material (SDK < 26 marker).
@@ -110,7 +114,7 @@ done
   -Xlinker -platform_version -Xlinker ios \
   -Xlinker 15.0 -Xlinker "$SDK_VER" \
   "${FRAMEWORKS[@]}" "${LDFLAGS[@]}" \
-  "${MAIN_OBJECTS[@]}" build-obj/LAFolderPicker.o \
+  "${MAIN_OBJECTS[@]}" build-obj/LAFolderPicker.o build-obj/LALiveText.o \
   -o "$APP/LocalAlbum"
 
 echo "=== Building share extension ==="

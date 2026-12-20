@@ -3,6 +3,7 @@
 #import "LAPicker.h"
 #import "LAAppSettings.h"
 #import "LALibraries.h"
+#import "LALiveText.h"
 #import <AVFoundation/AVFoundation.h>
 #import <Photos/Photos.h>
 #import <PhotosUI/PhotosUI.h>
@@ -54,6 +55,8 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
 @property (nonatomic, assign) BOOL active;
 @property (nonatomic, strong, nullable) NSUUID *loadToken;
 @property (nonatomic, strong, nullable) PHLivePhotoView *liveView;
+@property (nonatomic, strong) LALiveTextController *liveText; // v3.32
+@property (nonatomic, assign) BOOL liveTextDone; // v3.32 analysed this activation
 @property (nonatomic, strong, nullable) NSArray<UIImage *> *gifFrames;
 @property (nonatomic, strong, nullable) NSArray<NSNumber *> *gifDelays;
 @property (nonatomic, strong, nullable) NSTimer *gifTimer;
@@ -167,6 +170,11 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
         self.imageView = [[UIImageView alloc] initWithFrame:self.bounds];
         self.imageView.contentMode = UIViewContentModeScaleAspectFit;
         [self.scrollView addSubview:self.imageView];
+        // v3.32: native Live Text on the still image (system
+        // button / selection / menu; overlay rides the zooming
+        // imageView so it follows pinch and fill mode).
+        self.liveText = [[LALiveTextController alloc]
+            initWithImageView:self.imageView];
 
         self.playButton = LAIconButtonSized(@"play.circle.fill",
                                             [UIColor colorWithWhite:1 alpha:0.9], 56);
@@ -431,7 +439,24 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     // pinch re-enables it in scrollViewDidZoom (mode 1).
     self.scrollView.panGestureRecognizer.enabled = heightFillPan;
 }
+// v3.32 Live Text: still images in all three libraries, Live
+// stills included; video posters and GIF frames are not
+// analysed (system Photos analyses paused video frames, which
+// needs a frame grab -- not in this version).
+- (BOOL)liveTextEligible {
+    return self.item && ![self isVideo] && ![self isGIF];
+}
+- (void)refreshLiveText {
+    if (!self.active || self.liveTextDone ||
+        ![self liveTextEligible] || !self.imageView.image ||
+        !self.displayedImageIsFinal)
+        return;
+    self.liveTextDone = YES;
+    [self.liveText setImage:self.imageView.image];
+}
 - (void)longPressed:(UILongPressGestureRecognizer *)press {
+    // v3.32: a Live Text selection owns the long press.
+    if (self.liveText.hasActiveSelection) return;
     if ([self isLive]) {
         if (press.state == UIGestureRecognizerStateBegan) [self playLive];
         return;
@@ -500,6 +525,7 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     self.displayedImagePixelArea = MAX(area,
                                        self.displayedImagePixelArea);
     self.displayedImageIsFinal = final;
+    if (final) [self refreshLiveText]; // v3.32
     return YES;
 }
 // v2.47: zooming past fit loads the ORIGINAL once (system:
@@ -573,8 +599,12 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     }
 }
 
-- (void)singleTapped { if (self.onTap) self.onTap(); }
+- (void)singleTapped {
+    if (self.liveText.hasActiveSelection) return; // v3.32
+    if (self.onTap) self.onTap();
+}
 - (void)doubleTapped:(UITapGestureRecognizer *)tap {
+    if (self.liveText.hasActiveSelection) return; // v3.32
     if (![LAAppSettings sharedSettings].doubleTapZoom) return;
     // Toggle 上下铺满 <-> 左右铺满 for every kind (v2.73).
     // Anchor: media point under the tap (screen + offset) /
@@ -736,6 +766,10 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
 }
 - (void)setActive:(BOOL)active {
     _active = active;
+    // v3.32: only the current page shows the Live Text button;
+    // neighbours clear so paging peeks stay clean.
+    if (active) [self refreshLiveText];
+    else { [self.liveText clear]; self.liveTextDone = NO; }
     if ([self isLive]) {
         if (active) [self playLive]; // auto-play once on open/page-in
         else [self.liveView stopPlayback];
@@ -1117,6 +1151,8 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     self.scrollView.contentInset = UIEdgeInsetsZero;
     self.scrollView.contentOffset = CGPointZero;
     _active = NO;
+    [self.liveText clear]; // v3.32
+    self.liveTextDone = NO;
     // v2.25: external files need the folder's security scope
     // open before AVPlayer/ImageIO touch the path.
     if ([item[@"externalPath"] length])
@@ -1305,7 +1341,12 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
         self.liveView.muted = NO;
         self.liveView.autoresizingMask =
             UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+        // v3.32: touches pass to the still's Live Text
+        // interaction; long-press play is our contentView
+        // recognizer, not the live view's own.
+        self.liveView.userInteractionEnabled = NO;
         [self.imageView addSubview:self.liveView];
+        [self.liveText bringOverlayToFront];
         NSUUID *token = self.loadToken;
         NSURL *still = [store fileURLForItem:item];
         NSURL *paired = [store pairedVideoURLForItem:item];
@@ -1699,6 +1740,8 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     [self teardownLiveView];
     [self releasePlayer];
     _active = NO;
+    [self.liveText clear]; // v3.32
+    self.liveTextDone = NO;
     self.item = nil;
     self.preloadedItem = nil;
     self.imageView.image = nil;
