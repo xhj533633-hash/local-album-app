@@ -1399,6 +1399,8 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 @property (nonatomic, strong) UISearchBar *searchBar;
 @property (nonatomic, assign) BOOL searchVisible;
 @property (nonatomic, strong) UICollectionView *collection;
+@property (nonatomic, strong) NSNumber *previewSpacing;
+@property (nonatomic, strong) NSNumber *previewCorner;
 @property (nonatomic, strong) UIView *topEdgeContainer;
 @property (nonatomic, assign) BOOL topEdgeInstalled;
 @property (nonatomic, strong) LANaturalGridLayout *gridLayout;
@@ -1955,12 +1957,28 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         badgeDurationForScopeKey:[self scopeViewKey]];
 }
 - (CGFloat)effGridSpacing {
+    if (self.previewSpacing) return self.previewSpacing.doubleValue;
     return [[LAAppSettings sharedSettings]
         gridSpacingValueForScopeKey:[self scopeViewKey]];
 }
 - (CGFloat)effThumbCornerValue {
+    if (self.previewCorner) return self.previewCorner.doubleValue;
     return [[LAAppSettings sharedSettings]
         thumbCornerValueForScopeKey:[self scopeViewKey]];
+}
+- (void)applySpacingCornerPreview:(NSNumber *)spacing corner:(NSNumber *)corner {
+    self.previewSpacing = spacing;
+    self.previewCorner = corner;
+    [self applyGridSpacing];
+    [self.gridLayout prepareLayout];
+    [self.collection.collectionViewLayout invalidateLayout];
+    for (UICollectionViewCell *c in self.collection.visibleCells) {
+        if ([c respondsToSelector:@selector(setEffThumbCorner:)]) {
+            [(id)c setEffThumbCorner:[self effThumbCornerValue]];
+            [c setNeedsLayout];
+        }
+    }
+    [self.collection layoutIfNeeded];
 }
 - (void)syncEffectiveSortKey {
     self.sortKey = [[LAAppSettings sharedSettings]
@@ -4172,8 +4190,28 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         LASpacingCornerViewController *vc =
             [[LASpacingCornerViewController alloc] init];
         vc.scopeKey = [self scopeViewKey];
+        __weak typeof(self) weakSelf = self;
+        vc.onPreview = ^(CGFloat sp, CGFloat co) {
+            [weakSelf applySpacingCornerPreview:@(sp) corner:@(co)];
+        };
+        vc.onCancel = ^{
+            [weakSelf applySpacingCornerPreview:nil corner:nil];
+        };
         UINavigationController *nav = [[UINavigationController alloc]
             initWithRootViewController:vc];
+        nav.modalPresentationStyle = UIModalPresentationPageSheet;
+        if (@available(iOS 16.0, *)) {
+            UISheetPresentationController *sheet = nav.sheetPresentationController;
+            UISheetPresentationControllerDetent *third =
+                [UISheetPresentationControllerDetent
+                    customDetentWithIdentifier:@"la-third"
+                    resolver:^CGFloat(id<UISheetPresentationControllerDetentResolutionContext> ctx) {
+                        return ctx.maximumDetentValue / 3.0;
+                    }];
+            sheet.detents = @[third];
+            sheet.prefersGrabberVisible = YES;
+            sheet.largestUndimmedDetentIdentifier = @"la-third";
+        }
         [self presentViewController:nav animated:YES completion:nil];
     } else if ([key isEqualToString:@"settings"]) {
         [self settingsTapped];

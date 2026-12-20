@@ -58,17 +58,16 @@
 @end
 
 
-// v3.82: spacing/corner stepless sliders with live preview;
-// v3.83: entry moved to grid … menu (3rd from top).
-// nothing is saved until 确定, 取消 restores original values.
+// v3.84: bottom-third sheet, sliders live-preview on the real
+// grid above (no colour tiles). Default = pre-slider values
+// spacing 8pt / corner 8pt. 确定 saves, 取消 restores.
 @interface LASpacingCornerViewController ()
-@property (nonatomic, strong) NSMutableArray<UIView *> *tiles;
-@property (nonatomic, strong) UIView *preview;
 @property (nonatomic, strong) UISlider *spacingSlider;
 @property (nonatomic, strong) UISlider *cornerSlider;
 @property (nonatomic, strong) UILabel *spacingValue;
 @property (nonatomic, strong) UILabel *cornerValue;
 @property (nonatomic, assign) BOOL pendingRestoreDefault;
+@property (nonatomic, assign) BOOL finished;
 @end
 @implementation LASpacingCornerViewController
 - (void)viewDidLoad {
@@ -78,31 +77,10 @@
     self.navigationItem.leftBarButtonItem = [[UIBarButtonItem alloc]
         initWithTitle:@"取消" style:UIBarButtonItemStylePlain
                target:self action:@selector(cancelTapped)];
-    UIBarButtonItem *done = [[UIBarButtonItem alloc]
+    self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc]
         initWithTitle:@"确定" style:UIBarButtonItemStyleDone
                target:self action:@selector(doneTapped)];
-    self.navigationItem.rightBarButtonItem = done;
     LAAppSettings *s = [LAAppSettings sharedSettings];
-    self.preview = [[UIView alloc] init];
-    self.preview.backgroundColor = [UIColor secondarySystemGroupedBackgroundColor];
-    self.preview.layer.cornerRadius = 16;
-    self.preview.clipsToBounds = YES;
-    [self.view addSubview:self.preview];
-    self.tiles = [NSMutableArray array];
-    NSArray<UIColor *> *colors = @[[UIColor systemBlueColor],
-        [UIColor systemOrangeColor], [UIColor systemGreenColor],
-        [UIColor systemPinkColor], [UIColor systemPurpleColor],
-        [UIColor systemTealColor], [UIColor systemIndigoColor],
-        [UIColor systemRedColor], [UIColor systemYellowColor],
-        [UIColor systemMintColor], [UIColor systemBrownColor],
-        [UIColor systemCyanColor]];
-    for (UIColor *c in colors) {
-        UIView *tile = [[UIView alloc] init];
-        tile.backgroundColor = [c colorWithAlphaComponent:0.75];
-        tile.clipsToBounds = YES;
-        [self.preview addSubview:tile];
-        [self.tiles addObject:tile];
-    }
     UILabel *sl = [self label:@"间距"];
     UILabel *cl = [self label:@"圆角"];
     self.spacingValue = [self label:@""];
@@ -132,34 +110,26 @@
       forControlEvents:UIControlEventTouchUpInside];
     restore.translatesAutoresizingMaskIntoConstraints = NO;
     [self.view addSubview:restore];
-    self.preview.translatesAutoresizingMaskIntoConstraints = NO;
-    sl.translatesAutoresizingMaskIntoConstraints = NO;
-    cl.translatesAutoresizingMaskIntoConstraints = NO;
-    self.spacingValue.translatesAutoresizingMaskIntoConstraints = NO;
-    self.cornerValue.translatesAutoresizingMaskIntoConstraints = NO;
-    self.spacingSlider.translatesAutoresizingMaskIntoConstraints = NO;
-    self.cornerSlider.translatesAutoresizingMaskIntoConstraints = NO;
+    for (UIView *v in @[sl, cl, self.spacingValue, self.cornerValue,
+                        self.spacingSlider, self.cornerSlider])
+        v.translatesAutoresizingMaskIntoConstraints = NO;
     UILayoutGuide *g = self.view.safeAreaLayoutGuide;
     [NSLayoutConstraint activateConstraints:@[
-        [self.preview.topAnchor constraintEqualToAnchor:g.topAnchor constant:20],
-        [self.preview.leadingAnchor constraintEqualToAnchor:g.leadingAnchor constant:20],
-        [self.preview.trailingAnchor constraintEqualToAnchor:g.trailingAnchor constant:-20],
-        [self.preview.heightAnchor constraintEqualToConstant:300],
-        [sl.topAnchor constraintEqualToAnchor:self.preview.bottomAnchor constant:28],
+        [sl.topAnchor constraintEqualToAnchor:g.topAnchor constant:16],
         [sl.leadingAnchor constraintEqualToAnchor:g.leadingAnchor constant:20],
         [self.spacingValue.topAnchor constraintEqualToAnchor:sl.topAnchor],
         [self.spacingValue.trailingAnchor constraintEqualToAnchor:g.trailingAnchor constant:-20],
-        [self.spacingSlider.topAnchor constraintEqualToAnchor:sl.bottomAnchor constant:8],
+        [self.spacingSlider.topAnchor constraintEqualToAnchor:sl.bottomAnchor constant:4],
         [self.spacingSlider.leadingAnchor constraintEqualToAnchor:g.leadingAnchor constant:20],
         [self.spacingSlider.trailingAnchor constraintEqualToAnchor:g.trailingAnchor constant:-20],
-        [cl.topAnchor constraintEqualToAnchor:self.spacingSlider.bottomAnchor constant:24],
+        [cl.topAnchor constraintEqualToAnchor:self.spacingSlider.bottomAnchor constant:16],
         [cl.leadingAnchor constraintEqualToAnchor:g.leadingAnchor constant:20],
         [self.cornerValue.topAnchor constraintEqualToAnchor:cl.topAnchor],
         [self.cornerValue.trailingAnchor constraintEqualToAnchor:g.trailingAnchor constant:-20],
-        [self.cornerSlider.topAnchor constraintEqualToAnchor:cl.bottomAnchor constant:8],
+        [self.cornerSlider.topAnchor constraintEqualToAnchor:cl.bottomAnchor constant:4],
         [self.cornerSlider.leadingAnchor constraintEqualToAnchor:g.leadingAnchor constant:20],
         [self.cornerSlider.trailingAnchor constraintEqualToAnchor:g.trailingAnchor constant:-20],
-        [restore.topAnchor constraintEqualToAnchor:self.cornerSlider.bottomAnchor constant:32],
+        [restore.topAnchor constraintEqualToAnchor:self.cornerSlider.bottomAnchor constant:20],
         [restore.centerXAnchor constraintEqualToAnchor:g.centerXAnchor],
         [restore.heightAnchor constraintGreaterThanOrEqualToConstant:44],
     ]];
@@ -182,43 +152,36 @@
         self.spacingSlider.value];
     self.cornerValue.text = [NSString stringWithFormat:@"%.1f pt",
         self.cornerSlider.value];
-    [self layoutPreview];
-}
-- (void)viewDidLayoutSubviews {
-    [super viewDidLayoutSubviews];
-    [self layoutPreview];
-}
-- (void)layoutPreview {
-    if (!self.preview || self.preview.bounds.size.width <= 0) return;
-    CGFloat spacing = self.spacingSlider.value;
-    CGFloat corner = self.cornerSlider.value;
-    CGFloat inset = MIN(16, MAX(2, spacing + 4));
-    NSInteger cols = 4;
-    CGFloat w = (self.preview.bounds.size.width - inset * 2 -
-                 spacing * (cols - 1)) / cols;
-    for (NSInteger i = 0; i < (NSInteger)self.tiles.count; i++) {
-        NSInteger col = i % cols, row = i / cols;
-        self.tiles[i].frame = CGRectMake(
-            inset + col * (w + spacing), inset + row * (w + spacing), w, w);
-        self.tiles[i].layer.cornerRadius = corner;
-    }
+    if (self.onPreview) self.onPreview(self.spacingSlider.value,
+                                       self.cornerSlider.value);
 }
 - (void)restoreDefaultTapped {
-    // Preview the global values; 确定 clears this album's
-    // spacing/corner override, 取消 discards.
-    LAAppSettings *s = [LAAppSettings sharedSettings];
+    // Pre-slider defaults: spacing 8pt, corner 8pt.
     self.pendingRestoreDefault = YES;
-    self.spacingSlider.value = s.gridSpacingValue;
-    self.cornerSlider.value = s.thumbCornerValue;
+    self.spacingSlider.value = 8;
+    self.cornerSlider.value = 8;
     [self sliderChanged];
 }
+- (void)viewWillDisappear:(BOOL)animated {
+    [super viewWillDisappear:animated];
+    if (!self.finished && self.isBeingDismissed && self.onCancel)
+        self.onCancel();
+}
 - (void)cancelTapped {
+    self.finished = YES;
+    if (self.onCancel) self.onCancel();
     [self dismissViewControllerAnimated:YES completion:nil];
 }
 - (void)doneTapped {
     LAAppSettings *s = [LAAppSettings sharedSettings];
-    if (self.scopeKey.length && self.pendingRestoreDefault) {
-        [s clearSpacingCornerOverrideForScopeKey:self.scopeKey];
+    self.finished = YES;
+    if (self.pendingRestoreDefault) {
+        // Default is the pre-slider 8/8, regardless of any
+        // global value written by the v3.82 settings page.
+        if (self.scopeKey.length)
+            [s setGridSpacingValue:8 thumbCornerValue:8
+                       forScopeKey:self.scopeKey];
+        else { s.gridSpacingValue = 8; s.thumbCornerValue = 8; }
     } else if (self.scopeKey.length) {
         [s setGridSpacingValue:self.spacingSlider.value
               thumbCornerValue:self.cornerSlider.value

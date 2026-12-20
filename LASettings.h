@@ -4,6 +4,8 @@ NS_ASSUME_NONNULL_BEGIN
 
 @interface LASpacingCornerViewController : UIViewController
 @property (nonatomic, copy, nullable) NSString *scopeKey; // v3.83 per-album
+@property (nonatomic, copy, nullable) void (^onPreview)(CGFloat spacing, CGFloat corner);
+@property (nonatomic, copy, nullable) void (^onCancel)(void);
 @end
 
 @interface LASettingsViewController : UIViewController
