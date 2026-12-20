@@ -142,7 +142,9 @@ static NSMutableDictionary *LARefreshWaiters(void) {
         count:0 scope:@{@"smart": @"hidden"}]];
     [sections addObject:@{@"title": @"系统图库", @"key": @"syslib",
                           @"rows": lib}];
-    // 置顶：截屏/由我拍摄 (only rows that exist on this device).
+    // v3.41 置顶 rows are assembled after every group exists
+    // (defaults 截屏/由我拍摄 + user-pinned rows, persisted in
+    // la_system_pinned as smart:<key> / col:<id>).
     NSMutableArray *pinned = [NSMutableArray array];
     NSArray *pinDefs = @[
         @[@"截屏", @"camera.viewfinder",
@@ -155,9 +157,6 @@ static NSMutableDictionary *LARefreshWaiters(void) {
         if (n) [pinned addObject:[self systemRow:d[0] symbol:d[1]
                                            count:n scope:@{@"smart": d[3]}]];
     }
-    if (pinned.count)
-        [sections addObject:@{@"title": @"置顶", @"key": @"syspin",
-                              @"rows": pinned}];
     // 相册： user albums (regular + synced), real counts.
     NSMutableArray *albumRows = [NSMutableArray array];
     for (NSNumber *typeNum in @[@(PHAssetCollectionTypeAlbum),
@@ -221,7 +220,49 @@ static NSMutableDictionary *LARefreshWaiters(void) {
     if (typeRows.count)
         [sections addObject:@{@"title": @"媒体类型", @"key": @"systypes",
                               @"rows": typeRows}];
-    return sections;
+    // v3.41: user-pinned rows duplicate into 置顶 (defaults stay).
+    NSArray *pinKeys = [[NSUserDefaults standardUserDefaults]
+        arrayForKey:@"la_system_pinned"] ?: @[];
+    if (pinKeys.count) {
+        NSMutableDictionary *byKey = [NSMutableDictionary dictionary];
+        for (NSDictionary *sec in sections)
+            for (NSDictionary *row in sec[@"rows"]) {
+                NSDictionary *sc = row[@"scope"];
+                NSString *k = sc[@"collectionID"]
+                    ? [@"col:" stringByAppendingString:sc[@"collectionID"]]
+                    : [@"smart:" stringByAppendingString:sc[@"smart"] ?: @""];
+                if (!byKey[k]) byKey[k] = row;
+            }
+        for (NSString *k in pinKeys) {
+            NSDictionary *row = byKey[k];
+            if (row && ![pinned containsObject:row])
+                [pinned addObject:row];
+        }
+    }
+    if (pinned.count)
+        [sections insertObject:@{@"title": @"置顶", @"key": @"syspin",
+                                 @"rows": pinned} atIndex:1];
+    // Annotate secKey/pinKey/pinned for the sidebar menus.
+    NSSet *pinSet = [NSSet setWithArray:pinKeys];
+    NSMutableArray *out = [NSMutableArray array];
+    for (NSDictionary *sec in sections) {
+        NSMutableArray *rows = [NSMutableArray array];
+        for (NSDictionary *row in sec[@"rows"]) {
+            NSMutableDictionary *r = [row mutableCopy];
+            NSDictionary *sc = row[@"scope"];
+            NSString *k = sc[@"collectionID"]
+                ? [@"col:" stringByAppendingString:sc[@"collectionID"]]
+                : [@"smart:" stringByAppendingString:sc[@"smart"] ?: @""];
+            r[@"secKey"] = sec[@"key"];
+            r[@"pinKey"] = k;
+            r[@"pinned"] = @([pinSet containsObject:k]);
+            [rows addObject:r];
+        }
+        NSMutableDictionary *s = [sec mutableCopy];
+        s[@"rows"] = rows;
+        [out addObject:s];
+    }
+    return out;
 }
 
 + (PHAssetCollectionSubtype)subtypeForSmart:(NSString *)smart {
@@ -1169,6 +1210,31 @@ static NSMutableDictionary *LARefreshWaiters(void) {
     // delete confirmation inside performChanges.
     [self performSystemChange:^{
         [PHAssetChangeRequest deleteAssets:assets];
+    } completion:completion];
+}
++ (void)renameSystemCollectionID:(NSString *)cid name:(NSString *)name
+                      completion:(void (^)(BOOL, NSString *))completion {
+    PHAssetCollection *col = [self collectionForID:cid];
+    if (!col || !name.length) {
+        if (completion) completion(NO, @"找不到相册"); return;
+    }
+    if (![col canPerformEditOperation:PHCollectionEditOperationRename]) {
+        if (completion) completion(NO, @"这个相册不能重命名"); return;
+    }
+    [self performSystemChange:^{
+        [PHAssetCollectionChangeRequest
+            changeRequestForAssetCollection:col].title = name;
+    } completion:completion];
+}
++ (void)deleteSystemCollectionID:(NSString *)cid
+                      completion:(void (^)(BOOL, NSString *))completion {
+    PHAssetCollection *col = [self collectionForID:cid];
+    if (!col) { if (completion) completion(NO, @"找不到相册"); return; }
+    if (![col canPerformEditOperation:PHCollectionEditOperationDelete]) {
+        if (completion) completion(NO, @"这个相册不能删除"); return;
+    }
+    [self performSystemChange:^{
+        [PHAssetCollectionChangeRequest deleteAssetCollections:@[col]];
     } completion:completion];
 }
 + (void)createSystemAlbumNamed:(NSString *)name
