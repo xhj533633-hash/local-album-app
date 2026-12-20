@@ -199,13 +199,20 @@ NSString * const LAAppSettingsDidChangeNotification = @"LAAppSettingsDidChange";
     [self setOverrideValue:@(MAX(0, MIN(3, v)))
                      field:@"thumbInfo" forScopeKey:key];
 }
+// v3.89: an album never adjusted by hand defaults straight to
+// the pre-slider 8/8. It must not inherit the global values the
+// v3.82 settings page wrote (la_grid_spacing_value /
+// la_thumb_corner_value, or the older tier keys) -- that made
+// every album come up non-default after reinstall/upgrade until
+// the user opened the sheet and tapped 恢复默认 per album.
+// Hand-adjusted per-album overrides are kept as-is.
 - (CGFloat)gridSpacingValueForScopeKey:(NSString *)key {
     id v = [self overrideValue:@"gridSpacingValue" forScopeKey:key];
-    return v ? MIN(24, MAX(0, [v doubleValue])) : self.gridSpacingValue;
+    return v ? MIN(24, MAX(0, [v doubleValue])) : 8;
 }
 - (CGFloat)thumbCornerValueForScopeKey:(NSString *)key {
     id v = [self overrideValue:@"thumbCornerValue" forScopeKey:key];
-    return v ? MIN(32, MAX(0, [v doubleValue])) : self.thumbCornerValue;
+    return v ? MIN(32, MAX(0, [v doubleValue])) : 8;
 }
 - (void)setGridSpacingValue:(CGFloat)spacing
            thumbCornerValue:(CGFloat)corner
@@ -400,18 +407,18 @@ NSString * const LAAppSettingsDidChangeNotification = @"LAAppSettingsDidChange";
 #pragma mark Derived
 
 - (CGFloat)gridSpacingValue {
-    id v=[self.defaults objectForKey:@"la_grid_spacing_value"];
-    if (v) return MIN(24,MAX(0,[v doubleValue]));
-    return self.gridSpacing==0?2:(self.gridSpacing==2?16:8);
+    // v3.89: legacy global keys are ignored (see above); the
+    // only spacing that counts is the per-album override, else 8.
+    return 8;
 }
 - (void)setGridSpacingValue:(CGFloat)v {
     [self.defaults setDouble:MIN(24,MAX(0,v)) forKey:@"la_grid_spacing_value"];
     [self changed];
 }
 - (CGFloat)thumbCornerValue {
-    id v=[self.defaults objectForKey:@"la_thumb_corner_value"];
-    if (v) return MIN(32,MAX(0,[v doubleValue]));
-    return self.thumbCorner==0?0:(self.thumbCorner==2?16:8);
+    // v3.89: legacy global keys are ignored (see above); the
+    // only corner that counts is the per-album override, else 8.
+    return 8;
 }
 - (void)setThumbCornerValue:(CGFloat)v {
     [self.defaults setDouble:MIN(32,MAX(0,v)) forKey:@"la_thumb_corner_value"];

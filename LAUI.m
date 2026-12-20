@@ -206,12 +206,13 @@ static NSHashTable *LABackdropViews(void) {
 // v3.65: user asked wash back to 0.04 both ways.
 // v3.87: user asked blur 0.18 -> 0.30, wash 0.04 -> 0.10 both ways.
 // v3.88: user asked blur 0.30 -> 0.15, wash stays 0.10.
+// v3.89: user asked blur stays 0.15, wash 0.10 -> 0 both ways.
 static BOOL LAFrostDark(void) {
     return [LAAppSettings sharedSettings].frostBrightness == 1;
 }
 static UIColor *LAFrostWashColor(void) {
-    return LAFrostDark() ? [UIColor colorWithWhite:0 alpha:0.10]
-                         : [UIColor colorWithWhite:1 alpha:0.10];
+    return LAFrostDark() ? [UIColor colorWithWhite:0 alpha:0]
+                         : [UIColor colorWithWhite:1 alpha:0];
 }
 static void LAApplyBackdropBlur(UIVisualEffectView *view) {
     UIViewPropertyAnimator *old =
