@@ -46,6 +46,7 @@ static void LASidebarSetText(UILabel *label, NSString *text) {
 @property (nonatomic, assign) NSInteger effLayoutStyle; // v3.25 per-album
 @property (nonatomic, assign) BOOL effSquareView;
 @property (nonatomic, assign) NSInteger effThumbInfo;
+@property (nonatomic, assign) BOOL effBadgeDuration; // v3.76 per-album
 @property (nonatomic, strong, nullable) AVPlayer *thumbPlayer;
 @property (nonatomic, strong, nullable) AVPlayerLayer *thumbPlayerLayer;
 @property (nonatomic, copy, nullable) NSString *thumbPlayingID;
@@ -296,9 +297,9 @@ static void LASidebarSetText(UILabel *label, NSString *text) {
     BOOL isLive = [LAStore isLiveItem:item];
     BOOL isGIF = [LAStore isGIFItem:item];
     self.badgeKind = isLive ? 2 : isGIF ? 3 : isVideo ? 1 : 0;
-    self.liveIcon.hidden = !isLive || !settings.badgeDuration;
+    self.liveIcon.hidden = !isLive || !self.effBadgeDuration;
     self.durationBadge.hidden = !(isVideo || isGIF) ||
-                                !settings.badgeDuration;
+                                !self.effBadgeDuration;
     if (isGIF) {
         self.badgeIconText = @"";
         self.durationText.text = @"GIF";
@@ -1842,6 +1843,10 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     return [[LAAppSettings sharedSettings]
         thumbInfoForScopeKey:[self scopeViewKey]];
 }
+- (BOOL)effBadgeDuration {
+    return [[LAAppSettings sharedSettings]
+        badgeDurationForScopeKey:[self scopeViewKey]];
+}
 - (void)syncEffectiveSortKey {
     self.sortKey = [[LAAppSettings sharedSettings]
         sortKeyForScopeKey:[self scopeViewKey]];
@@ -2544,6 +2549,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     cell.effLayoutStyle = [self effLayoutStyle];
     cell.effSquareView = [self effSquareView];
     cell.effThumbInfo = [self effThumbInfo];
+    cell.effBadgeDuration = [self effBadgeDuration];
     [cell configureWithItem:item
                   selecting:self.selecting
                    selected:[self.selectedIDs containsObject:item[@"id"]]];
@@ -3713,6 +3719,9 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         [items addObject:[self menuItem:@"缩略图信息" icon:@"info.circle"
             key:@"thumbInfo" subtitle:[self thumbInfoName]
             check:NO chevron:YES separator:NO]];
+        [items addObject:[self menuItem:@"视频时长角标" icon:@"clock"
+            key:@"badgeDuration" subtitle:nil check:[self effBadgeDuration]
+            chevron:NO separator:NO]];
         if ([settings hasViewOverrideForScopeKey:[self scopeViewKey]]) {
             [items addObject:[self menuItem:@"恢复全局设置" icon:@"arrow.uturn.backward"
                 key:@"resetAlbumView" subtitle:nil check:NO
@@ -3824,10 +3833,11 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 - (void)refreshMoreMenu {
     if (!self.moreButton) return;
     LAAppSettings *st = [LAAppSettings sharedSettings];
-    NSString *sig = [NSString stringWithFormat:@"%ld|%d|%@|%ld|%d|%@|%d",
+    NSString *sig = [NSString stringWithFormat:@"%ld|%d|%@|%ld|%d|%@|%d|%d",
         (long)[self effLayoutStyle], [self effSquareView], self.sortKey,
         (long)[self effThumbInfo], self.favFilter, [self scopeViewKey],
-        [st hasViewOverrideForScopeKey:[self scopeViewKey]]];
+        [st hasViewOverrideForScopeKey:[self scopeViewKey]],
+        [self effBadgeDuration]];
     if ([sig isEqualToString:self.moreMenuSignature]) return;
     self.moreMenuSignature = sig;
     LAAttachSystemMenu(self.moreButton,
@@ -3933,6 +3943,12 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         self.favFilter = !self.favFilter;
         if (self.selecting) [self setSelecting:NO];
         [self refreshTopBar];
+        viewChange = YES;
+    } else if ([key isEqualToString:@"badgeDuration"]) {
+        self.applyingLocalChange = YES;
+        [settings setBadgeDuration:![self effBadgeDuration]
+                    forScopeKey:[self scopeViewKey]];
+        self.applyingLocalChange = NO;
         viewChange = YES;
     } else if ([key isEqualToString:@"badgeFavorite"]) {
         settings.badgeFavorite = !settings.badgeFavorite;
@@ -4430,6 +4446,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         cell.effLayoutStyle = [self effLayoutStyle];
         cell.effSquareView = [self effSquareView];
         cell.effThumbInfo = [self effThumbInfo];
+        cell.effBadgeDuration = [self effBadgeDuration];
         [cell configureWithItem:item selecting:NO selected:NO];
         [self.collection addSubview:cell];
         [finalAnims addObject:@{@"cell": cell, @"id": item[@"id"],

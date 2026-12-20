@@ -222,7 +222,6 @@
                 @[@"name", @"名称"], @[@"size", @"大小"]]],
             [self menuRow:@"缩略图信息" key:@"thumbInfo" options:@[
                 @[@0, @"文件大小"], @[@1, @"无"], @[@2, @"日期"], @[@3, @"文件名"]]],
-            [self switchRow:@"视频时长角标" key:@"badgeDuration" detail:nil],
             [self switchRow:@"显示收藏标记" key:@"badgeFavorite" detail:nil],
             [self menuRow:@"圆角" key:@"thumbCorner" options:@[
                 @[@0, @"无"], @[@1, @"小"], @[@2, @"大"]]],

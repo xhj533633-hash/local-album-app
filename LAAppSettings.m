@@ -179,6 +179,10 @@ NSString * const LAAppSettingsDidChangeNotification = @"LAAppSettingsDidChange";
     id v = [self overrideValue:@"thumbInfo" forScopeKey:key];
     return v ? MAX(0, MIN(3, [v integerValue])) : self.thumbInfo;
 }
+- (BOOL)badgeDurationForScopeKey:(NSString *)key {
+    id v = [self overrideValue:@"badgeDuration" forScopeKey:key];
+    return v ? [v boolValue] : self.badgeDuration;
+}
 - (NSString *)sortKeyForScopeKey:(NSString *)key {
     id v = [self overrideValue:@"sortKey" forScopeKey:key];
     return [v isKindOfClass:[NSString class]] && [v length]
@@ -194,6 +198,9 @@ NSString * const LAAppSettingsDidChangeNotification = @"LAAppSettingsDidChange";
 - (void)setThumbInfo:(NSInteger)v forScopeKey:(NSString *)key {
     [self setOverrideValue:@(MAX(0, MIN(3, v)))
                      field:@"thumbInfo" forScopeKey:key];
+}
+- (void)setBadgeDuration:(BOOL)v forScopeKey:(NSString *)key {
+    [self setOverrideValue:@(v) field:@"badgeDuration" forScopeKey:key];
 }
 - (void)setSortKey:(NSString *)v forScopeKey:(NSString *)key {
     [self setOverrideValue:v ?: @"dateAsc"
