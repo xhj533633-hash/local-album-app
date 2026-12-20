@@ -1417,18 +1417,36 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     return [LAAppSettings sharedSettings].hideStatusBar;
 }
 
+- (NSDictionary *)launchScope {
+    // v3.66: 0 所有照片 / 1 上次相册 / 2 最近项目 (default).
+    // 最近项目 = all system media sorted by added-to-library time
+    // (existing fetch, untouched).
+    NSInteger dest = [LAAppSettings sharedSettings].launchDestination;
+    if (dest == 0)
+        return @{@"type": @"system", @"smart": @"all",
+                 @"title": @"所有照片", @"symbol": @"photo.on.rectangle"};
+    if (dest == 1) {
+        NSString *aid = [LAAppSettings sharedSettings].lastAlbumID;
+        NSDictionary *album = aid.length
+            ? [[LAStore sharedStore] albumWithID:aid] : nil;
+        if (album && ![album[@"private"] boolValue])
+            return @{@"type": @"album", @"albumId": aid};
+    }
+    return @{@"type": @"system", @"smart": @"recent",
+             @"title": @"最近项目", @"symbol": @"clock"};
+}
+
 - (void)viewDidLoad {
     [super viewDidLoad];
     self.view.backgroundColor = [UIColor systemBackgroundColor];
-    // v2.50: launch defaults to system library (benchmark
-    // opens on 最近项目), segment selected on system.
-    self.scope = @{@"type": @"system", @"smart": @"recent",
-                   @"title": @"最近项目", @"symbol": @"clock"};
+    // v3.66: launch destination from settings (default 最近项目，
+    // sorting untouched: recent still by added-to-library time).
+    self.scope = [self launchScope];
     self.selectedIDs = [NSMutableSet set];
     self.dragAnchor = -1;
     self.dragLastIndex = -1;
     self.selectionFeedback = [[UISelectionFeedbackGenerator alloc] init];
-    self.libraryMode = 1;
+    self.libraryMode = [self.scope[@"type"] isEqualToString:@"system"] ? 1 : 0;
     self.librarySessions = [NSMutableArray array];
     for (NSInteger i = 0; i < 3; i++)
         [self.librarySessions addObject:[NSMutableDictionary dictionary]];

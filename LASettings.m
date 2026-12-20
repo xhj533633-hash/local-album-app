@@ -283,7 +283,8 @@
             [self menuRow:@"磨砂亮度" key:@"frostBrightness" options:@[
                 @[@0, @"亮磨砂"], @[@1, @"暗磨砂"]]],
             [self menuRow:@"启动目的地" key:@"launchDestination" options:@[
-                @[@0, @"所有照片"], @[@1, @"上次打开的相册"]]],
+                @[@0, @"所有照片"], @[@1, @"上次打开的相册"],
+                @[@2, @"最近项目"]]],
             [self menuRow:@"新建相册位置" key:@"newAlbumPosition" options:@[
                 @[@0, @"列表末尾"], @[@1, @"列表顶部"]]],
             [self switchRow:@"删除前确认" key:@"confirmDelete"

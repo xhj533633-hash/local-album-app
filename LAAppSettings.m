@@ -318,7 +318,7 @@ NSString * const LAAppSettingsDidChangeNotification = @"LAAppSettingsDidChange";
 // backdrops on the change notification.
 - (NSInteger)frostBrightness { return [self intForKey:@"la_frost_brightness" default:0]; }
 - (void)setFrostBrightness:(NSInteger)v { [self setInt:MAX(0, MIN(1, v)) forKey:@"la_frost_brightness"]; }
-- (NSInteger)launchDestination { return [self intForKey:@"la_launch_dest" default:0]; }
+- (NSInteger)launchDestination { return [self intForKey:@"la_launch_dest" default:2]; }
 - (void)setLaunchDestination:(NSInteger)v { [self setInt:v forKey:@"la_launch_dest"]; }
 - (NSInteger)newAlbumPosition { return [self intForKey:@"la_new_album_pos" default:0]; }
 - (void)setNewAlbumPosition:(NSInteger)v { [self setInt:v forKey:@"la_new_album_pos"]; }
