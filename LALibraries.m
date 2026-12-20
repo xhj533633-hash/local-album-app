@@ -50,7 +50,11 @@ static NSString *LAScopeKey(NSDictionary *scope) {
     if ([scope[@"type"] isEqualToString:@"external"]) {
         NSString *base = [@"ext:" stringByAppendingString:scope[@"sourceId"] ?: @""];
         NSString *sub = scope[@"subpath"];
-        return sub.length ? [base stringByAppendingFormat:@"/%@", sub] : base;
+        NSString *key = sub.length
+            ? [base stringByAppendingFormat:@"/%@", sub] : base;
+        if ([scope[@"hiddenOnly"] boolValue])
+            key = [key stringByAppendingString:@"#hidden"];
+        return key;
     }
     if (scope[@"collectionID"])
         return [@"col:" stringByAppendingString:scope[@"collectionID"]];
@@ -493,6 +497,7 @@ static NSMutableDictionary *LARefreshWaiters(void) {
         @"width": @(a.pixelWidth), @"height": @(a.pixelHeight),
         @"duration": @(a.duration), @"fileSize": @0,
         @"originalName": name, @"favorite": @(a.isFavorite),
+        @"hidden": @(a.isHidden),
         @"createdAt": @(a.creationDate.timeIntervalSince1970),
         @"pairedVideoName": live ? @"live.mov" : @"",
     };
@@ -1153,16 +1158,58 @@ static NSMutableDictionary *LARefreshWaiters(void) {
     });
 }
 
++ (NSSet<NSString *> *)externalPathSetForKey:(NSString *)key {
+    NSArray *raw = [[NSUserDefaults standardUserDefaults]
+        arrayForKey:key];
+    return [raw isKindOfClass:[NSArray class]]
+        ? [NSSet setWithArray:raw] : [NSSet set];
+}
++ (void)setExternalPaths:(NSArray<NSString *> *)paths
+                     key:(NSString *)key on:(BOOL)on {
+    NSMutableSet *set = [[self externalPathSetForKey:key] mutableCopy];
+    for (NSString *p in paths) {
+        if (!p.length) continue;
+        if (on) [set addObject:p]; else [set removeObject:p];
+    }
+    [[NSUserDefaults standardUserDefaults]
+        setObject:set.allObjects forKey:key];
+}
++ (void)setExternalPaths:(NSArray<NSString *> *)paths favorite:(BOOL)favorite {
+    [self setExternalPaths:paths key:@"la_external_favorites" on:favorite];
+}
++ (void)setExternalPaths:(NSArray<NSString *> *)paths hidden:(BOOL)hidden {
+    [self setExternalPaths:paths key:@"la_external_hidden" on:hidden];
+}
++ (NSUInteger)externalHiddenCountForSourceID:(NSString *)sourceID {
+    NSString *root = [[self resolveSourceID:sourceID].path
+        stringByResolvingSymlinksInPath];
+    if (!root.length) return 0;
+    NSUInteger n = 0;
+    NSFileManager *fm = [NSFileManager defaultManager];
+    for (NSString *p in [self externalPathSetForKey:@"la_external_hidden"]) {
+        NSString *norm = [p stringByResolvingSymlinksInPath];
+        if ([norm hasPrefix:root] && [fm fileExistsAtPath:p]) n++;
+    }
+    return n;
+}
 + (NSArray<NSDictionary *> *)externalItemsForSourceID:(NSString *)sourceID {
     return [self externalItemsForSourceID:sourceID subpath:nil];
 }
 + (NSArray<NSDictionary *> *)externalItemsForSourceID:(NSString *)sourceID
                                               subpath:(NSString *)subpath {
+    return [self externalItemsForSourceID:sourceID subpath:subpath
+                               hiddenOnly:NO];
+}
++ (NSArray<NSDictionary *> *)externalItemsForSourceID:(NSString *)sourceID
+                                              subpath:(NSString *)subpath
+                                           hiddenOnly:(BOOL)hiddenOnly {
     NSURL *root = [self resolveSourceID:sourceID];
     if (!root) return @[];
     if (subpath.length)
         root = [root URLByAppendingPathComponent:subpath isDirectory:YES];
     NSMutableArray *items = [NSMutableArray array];
+    NSSet *favPaths = [self externalPathSetForKey:@"la_external_favorites"];
+    NSSet *hiddenPaths = [self externalPathSetForKey:@"la_external_hidden"];
     NSDirectoryEnumerator<NSURL *> *en =
         [[NSFileManager defaultManager]
             enumeratorAtURL:root
@@ -1177,6 +1224,8 @@ static NSMutableDictionary *LARefreshWaiters(void) {
         [url getResourceValue:&isDir forKey:NSURLIsDirectoryKey error:nil];
         if (isDir.boolValue) continue;
         if (![self isMediaPath:url.path]) continue;
+        BOOL isHidden = [hiddenPaths containsObject:url.path];
+        if (hiddenOnly != isHidden) continue;
         // iCloud placeholder: not downloaded yet -> kick download,
         // item still listed so grid shows it and refresh fills in.
         NSString *dlStatus = nil;
@@ -1214,7 +1263,8 @@ static NSMutableDictionary *LARefreshWaiters(void) {
             @"duration": @(isfinite(duration) ? duration : 0),
             @"fileSize": size ?: @0,
             @"originalName": url.lastPathComponent,
-            @"favorite": @NO,
+            @"favorite": @([favPaths containsObject:url.path]),
+            @"hidden": @(isHidden),
             @"createdAt": @(date.timeIntervalSince1970),
         }];
     }
@@ -1310,12 +1360,15 @@ static NSMutableDictionary *LARefreshWaiters(void) {
     }
     dispatch_async(LAWorkQueue(), ^{
         NSArray *items = [scopeCopy[@"type"] isEqualToString:@"external"]
-            ? [self externalItemsForSourceID:scopeCopy[@"sourceId"] subpath:scopeCopy[@"subpath"]]
+            ? [self externalItemsForSourceID:scopeCopy[@"sourceId"]
+                                     subpath:scopeCopy[@"subpath"]
+                                  hiddenOnly:[scopeCopy[@"hiddenOnly"] boolValue]]
             : [self systemItemsForScope:scopeCopy];
         @synchronized (LACache()) {
             LACache()[key] = items;
             if ([scopeCopy[@"type"] isEqualToString:@"external"] &&
-                ![scopeCopy[@"subpath"] length])
+                ![scopeCopy[@"subpath"] length] &&
+                ![scopeCopy[@"hiddenOnly"] boolValue])
                 LACache()[[@"extcount:" stringByAppendingString:
                     scopeCopy[@"sourceId"] ?: @""]] = @(items.count);
         }
@@ -1526,6 +1579,157 @@ static NSMutableDictionary *LARefreshWaiters(void) {
         for (PHAsset *a in assets)
             [PHAssetChangeRequest changeRequestForAsset:a].favorite = favorite;
     } completion:completion];
+}
++ (void)setSystemAssetIDs:(NSArray<NSString *> *)ids hidden:(BOOL)hidden
+               completion:(void (^)(BOOL, NSString *))completion {
+    NSArray<PHAsset *> *assets = [self assetsForIDs:ids];
+    if (!assets.count) { if (completion) completion(NO, @"找不到这项"); return; }
+    [self performSystemChange:^{
+        for (PHAsset *a in assets)
+            [PHAssetChangeRequest changeRequestForAsset:a].hidden = hidden;
+    } completion:completion];
+}
+// Write one asset's primary (+paired Live) resources to temp
+// files; completion on an unspecified queue, exactly once.
++ (void)exportAssetGroup:(PHAsset *)asset
+              completion:(void (^)(NSDictionary * _Nullable))completion {
+    NSArray<PHAssetResource *> *resources =
+        [PHAssetResource assetResourcesForAsset:asset];
+    PHAssetResource *primary = nil, *paired = nil;
+    NSArray<NSNumber *> *order = asset.mediaType == PHAssetMediaTypeVideo
+        ? @[@(PHAssetResourceTypeFullSizeVideo), @(PHAssetResourceTypeVideo)]
+        : @[@(PHAssetResourceTypeFullSizePhoto), @(PHAssetResourceTypePhoto)];
+    for (NSNumber *t in order) {
+        for (PHAssetResource *r in resources)
+            if (r.type == t.integerValue) { primary = r; break; }
+        if (primary) break;
+    }
+    if (!primary) primary = resources.firstObject;
+    for (PHAssetResource *r in resources)
+        if (r.type == PHAssetResourceTypePairedVideo) paired = r;
+    if (!primary) { completion(nil); return; }
+    NSString *dir = [NSTemporaryDirectory()
+        stringByAppendingPathComponent:[NSUUID UUID].UUIDString];
+    [[NSFileManager defaultManager] createDirectoryAtPath:dir
+        withIntermediateDirectories:YES attributes:nil error:nil];
+    NSURL *url = [NSURL fileURLWithPath:[dir stringByAppendingPathComponent:
+        primary.originalFilename.length ? primary.originalFilename
+            : (asset.mediaType == PHAssetMediaTypeVideo
+                   ? @"video.mov" : @"photo.jpg")]];
+    NSURL *pairedURL = paired ? [NSURL fileURLWithPath:
+        [dir stringByAppendingPathComponent:
+            paired.originalFilename.length ? paired.originalFilename
+                                           : @"live.mov"]] : nil;
+    PHAssetResourceRequestOptions *o =
+        [[PHAssetResourceRequestOptions alloc] init];
+    o.networkAccessAllowed = YES;
+    dispatch_group_t group = dispatch_group_create();
+    __block BOOL okPrimary = NO, okPaired = NO;
+    dispatch_group_enter(group);
+    [[PHAssetResourceManager defaultManager]
+        writeDataForAssetResource:primary toFile:url options:o
+        completionHandler:^(NSError *err) {
+            okPrimary = !err &&
+                [[NSFileManager defaultManager] fileExistsAtPath:url.path];
+            dispatch_group_leave(group);
+        }];
+    if (paired) {
+        dispatch_group_enter(group);
+        [[PHAssetResourceManager defaultManager]
+            writeDataForAssetResource:paired toFile:pairedURL options:o
+            completionHandler:^(NSError *err) {
+                okPaired = !err && [[NSFileManager defaultManager]
+                    fileExistsAtPath:pairedURL.path];
+                dispatch_group_leave(group);
+            }];
+    }
+    dispatch_group_notify(group,
+        dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        if (!okPrimary) { completion(nil); return; }
+        NSMutableDictionary *g = [@{@"url": url,
+            @"kind": asset.mediaType == PHAssetMediaTypeVideo
+                ? @"video" : @"image",
+            @"createdAt": @(asset.creationDate.timeIntervalSince1970),
+            @"favorite": @(asset.isFavorite),
+            @"hidden": @(asset.isHidden)} mutableCopy];
+        if (okPaired) g[@"pairedURL"] = pairedURL;
+        if (asset.location) g[@"location"] = asset.location;
+        completion(g);
+    });
+}
++ (void)saveMediaGroups:(NSArray<NSDictionary *> *)groups
+         toCollectionID:(NSString *)collectionID
+             completion:(void (^)(BOOL, NSString *))completion {
+    if (!groups.count) {
+        if (completion) completion(NO, @"没有可保存的媒体"); return;
+    }
+    PHAssetCollection *col = collectionID.length
+        ? [self collectionForID:collectionID] : nil;
+    if (collectionID.length && !col) {
+        if (completion) completion(NO, @"找不到相册"); return;
+    }
+    [self performSystemChange:^{
+        NSMutableArray *placeholders = [NSMutableArray array];
+        for (NSDictionary *g in groups) {
+            NSURL *url = g[@"url"];
+            if (!url) continue;
+            PHAssetCreationRequest *req =
+                [PHAssetCreationRequest creationRequestForAsset];
+            BOOL video = [g[@"kind"] isEqualToString:@"video"];
+            PHAssetResourceCreationOptions *o =
+                [[PHAssetResourceCreationOptions alloc] init];
+            o.originalFilename = url.lastPathComponent;
+            [req addResourceWithType:video ? PHAssetResourceTypeVideo
+                                           : PHAssetResourceTypePhoto
+                             fileURL:url options:o];
+            NSURL *paired = g[@"pairedURL"];
+            if (paired && !video) {
+                PHAssetResourceCreationOptions *po =
+                    [[PHAssetResourceCreationOptions alloc] init];
+                po.originalFilename = paired.lastPathComponent;
+                [req addResourceWithType:PHAssetResourceTypePairedVideo
+                                 fileURL:paired options:po];
+            }
+            double created = [g[@"createdAt"] doubleValue];
+            if (created > 0)
+                req.creationDate = [NSDate dateWithTimeIntervalSince1970:created];
+            if (g[@"location"]) req.location = g[@"location"];
+            req.favorite = [g[@"favorite"] boolValue];
+            req.hidden = [g[@"hidden"] boolValue];
+            if (req.placeholderForCreatedAsset)
+                [placeholders addObject:req.placeholderForCreatedAsset];
+        }
+        if (col && placeholders.count)
+            [[PHAssetCollectionChangeRequest
+                changeRequestForAssetCollection:col]
+                addAssets:placeholders];
+    } completion:completion];
+}
++ (void)duplicateSystemAssetIDs:(NSArray<NSString *> *)ids
+                 inCollectionID:(NSString *)collectionID
+                     completion:(void (^)(BOOL, NSString *))completion {
+    NSArray<PHAsset *> *assets = [self assetsForIDs:ids];
+    if (!assets.count) {
+        if (completion) completion(NO, @"找不到这项"); return;
+    }
+    NSMutableArray *groups = [NSMutableArray array];
+    dispatch_group_t group = dispatch_group_create();
+    for (PHAsset *a in assets) {
+        dispatch_group_enter(group);
+        [self exportAssetGroup:a completion:^(NSDictionary *g) {
+            if (g) @synchronized (groups) { [groups addObject:g]; }
+            dispatch_group_leave(group);
+        }];
+    }
+    dispatch_group_notify(group, dispatch_get_main_queue(), ^{
+        if (!groups.count) {
+            if (completion)
+                completion(NO, @"复制失败，请检查网络后重试");
+            return;
+        }
+        [self saveMediaGroups:groups toCollectionID:collectionID
+                   completion:completion];
+    });
 }
 + (void)setSystemAssetID:(NSString *)assetID creationDate:(NSDate *)date
               completion:(void (^)(BOOL, NSString *))completion {

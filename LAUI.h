@@ -100,6 +100,10 @@ UIMenu *LAMenuSubmenu(NSString *title, NSString * _Nullable icon,
                       NSArray<UIMenuElement *> *children);
 // Inline group (separator-delimited section inside a menu).
 UIMenu *LAMenuGroup(NSArray<UIMenuElement *> *children);
+// v3.91 palette group: system Photos-style top row (icon over
+// label, equal columns) via UIMenuOptionsDisplayAsPalette in
+// regular mode; the clear-glass menu renders the same columns.
+UIMenu *LAMenuPaletteGroup(NSArray<UIMenuElement *> *children);
 void LAAttachSystemMenu(UIButton *button, UIMenu *menu);
 // System sheet presentation: page sheet + medium/large detents +
 // grabber, so settings/picker/info/dupes ride the official

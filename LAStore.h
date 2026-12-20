@@ -148,6 +148,11 @@ extern NSString * const LAUncategorizedAlbumID; // legacy v1 pseudo-id, migratio
 
 - (void)moveItemIDs:(NSArray<NSString *> *)itemIDs toAlbumID:(NSString *)albumID;
 - (void)setItemIDs:(NSArray<NSString *> *)itemIDs favorite:(BOOL)favorite;
+// v3.91 selection menu: hide (hidden scope recovers), duplicate
+// into the same album preserving favorite/hidden/note/date.
+- (void)setItemIDs:(NSArray<NSString *> *)itemIDs hidden:(BOOL)hidden;
+- (NSUInteger)duplicateItemIDs:(NSArray<NSString *> *)itemIDs;
+- (NSUInteger)countForHiddenUnlockMode:(LAUnlockMode)mode;
 - (void)trashItemIDs:(NSArray<NSString *> *)itemIDs;    // -> 最近删除
 - (void)restoreItemIDs:(NSArray<NSString *> *)itemIDs;  // 最近删除 -> 原相册
 - (void)purgeItemIDs:(NSArray<NSString *> *)itemIDs;    // permanent, deletes files

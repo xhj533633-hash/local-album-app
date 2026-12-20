@@ -1421,6 +1421,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 @property (nonatomic, assign) BOOL topEdgeInstalled;
 @property (nonatomic, strong) LANaturalGridLayout *gridLayout;
 @property (nonatomic, strong) UIView *selectBar;
+- (void)refreshSelectionMenu:(UIButton *)button;
 @property (nonatomic, strong) UILabel *emptyLabel;
 @property (nonatomic, weak, nullable) LAGridFooterView *countFooter;
 @property (nonatomic, strong) UIButton *moreButton;
@@ -2050,6 +2051,8 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     if ([type isEqualToString:@"all"] && self.favFilter) return @"收藏";
     if ([type isEqualToString:@"trash"])
         return self.favFilter ? @"最近删除 · 收藏" : @"最近删除";
+    if ([type isEqualToString:@"hidden"])
+        return self.favFilter ? @"已隐藏 · 收藏" : @"已隐藏";
     if ([self scopeReadOnly]) return self.scope[@"title"] ?: @"图库";
     if ([type isEqualToString:@"album"]) {
         NSDictionary *album = [[LAStore sharedStore] albumWithID:self.scope[@"albumId"]];
@@ -2617,7 +2620,8 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     CGPoint point = [press locationInView:self.collection];
     self.dragTouchInView = [press locationInView:self.view];
     if (press.state == UIGestureRecognizerStateBegan) {
-        if ([self scopeExternal]) return; // read-only: no multi-select
+        // v3.91: external selects too (fig2 menu works there;
+        // originals stay read-only, delete stays disabled).
         NSIndexPath *path = [self.collection indexPathForItemAtPoint:point];
         if (!path) return;
         if (!self.selecting) [self setSelecting:YES];
@@ -2641,7 +2645,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     CGPoint point = [pan locationInView:self.collection];
     self.dragTouchInView = [pan locationInView:self.view];
     if (pan.state == UIGestureRecognizerStateBegan) {
-        if ([self scopeExternal] || !self.selecting) return;
+        if (!self.selecting) return;
         NSIndexPath *path = [self.collection indexPathForItemAtPoint:point];
         if (!path) return;
         [self beginDragSelectAtIndex:path.item];
@@ -3481,7 +3485,11 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
                     if ([filtered[i][@"width"] doubleValue] !=
                             [weakSelf.items[i][@"width"] doubleValue] ||
                         [filtered[i][@"height"] doubleValue] !=
-                            [weakSelf.items[i][@"height"] doubleValue]) {
+                            [weakSelf.items[i][@"height"] doubleValue] ||
+                        [filtered[i][@"favorite"] boolValue] !=
+                            [weakSelf.items[i][@"favorite"] boolValue] ||
+                        [filtered[i][@"hidden"] boolValue] !=
+                            [weakSelf.items[i][@"hidden"] boolValue]) {
                         dimsChanged = YES; break;
                     }
                 }
@@ -3561,6 +3569,9 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         NSString *type = self.scope[@"type"];
         if ([type isEqualToString:@"trash"]) {
             self.emptyLabel.text = @"最近删除是空的";
+        } else if ([type isEqualToString:@"hidden"] ||
+                   [self.scope[@"hiddenOnly"] boolValue]) {
+            self.emptyLabel.text = @"没有隐藏的照片或视频";
         } else if (self.favFilter) {
             self.emptyLabel.text = @"还没有收藏的照片\n打开照片点底部爱心即可收藏";
         } else if (search.length) {
@@ -3763,6 +3774,9 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     // v2.51: same style as the viewer bottom bar -- left glass
     // circle (share), centre glass capsule (album/move +
     // cancel), right glass circle (delete), icon-only.
+    // v3.91: cancel X becomes ... opening the fig2 menu
+    // (palette 拷贝/复制/隐藏, 收藏, 添加到). Exit selection by
+    // deselecting to zero / two-finger tap, as before.
     self.selectBar = [[UIView alloc] init];
     self.selectBar.hidden = YES;
     [self.view addSubview:self.selectBar];
@@ -3775,7 +3789,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     NSArray *defs = @[
         @[@"square.and.arrow.up", @"shareTapped", @"分享", left],
         @[@"folder", @"moveTapped", @"移动", capsule],
-        @[@"xmark", @"selectTapped", @"取消", capsule],
+        @[@"ellipsis", @"selectMenuTapped", @"更多操作", capsule],
         @[@"trash", @"deleteTapped", @"删除", right],
     ];
     NSInteger tag = 21;
@@ -3878,19 +3892,29 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     UIButton *share = [self.selectBar viewWithTag:21];
     UIButton *move = [self.selectBar viewWithTag:22];
     UIButton *del = [self.selectBar viewWithTag:24];
-    UIButton *cancel = [self.selectBar viewWithTag:23];
-    cancel.alpha = 1;
+    UIButton *more = [self.selectBar viewWithTag:23];
     BOOL systemLib = [self scopeSystem];
+    BOOL external = [self scopeExternal];
     [move setImage:LASymbolImage(trash ? @"arrow.uturn.backward" : @"folder", 19)
           forState:UIControlStateNormal];
     move.accessibilityLabel = trash ? @"恢复"
-        : systemLib ? @"添加到相册" : @"移动到相册";
+        : systemLib ? @"添加到相册"
+        : external ? @"添加到本地相册" : @"移动到相册";
+    // v3.91: ... dots at the benchmark 17pt Regular size.
+    [more setImage:LASymbolImage(@"ellipsis", 17)
+          forState:UIControlStateNormal];
+    more.accessibilityLabel = @"更多操作";
     share.enabled = hasSelection && !trash;
     move.enabled = hasSelection;
-    del.enabled = hasSelection;
+    // External originals are read-only: no delete there.
+    del.enabled = hasSelection && !external;
+    more.enabled = hasSelection;
     share.alpha = share.enabled ? 1 : 0.3;
     move.alpha = move.enabled ? 1 : 0.3;
     del.alpha = del.enabled ? 1 : 0.3;
+    more.alpha = more.enabled ? 1 : 0.3;
+    if (selecting && hasSelection)
+        [self refreshSelectionMenu:more];
     del.tintColor = trash ? [UIColor systemRedColor] : [UIColor labelColor];
     self.countFooter.label.text = [self countText];
 }
@@ -3965,11 +3989,10 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
                 [self effGridSpacing], [self effThumbCornerValue]]
             check:NO chevron:NO separator:NO]];
         // v3.86: 恢复全局设置 row removed per user.
-        if (![self scopeExternal]) {
-            [items addObject:[self menuItem:@"收藏" icon:@"heart"
-                key:@"favFilter" subtitle:nil check:self.favFilter
-                chevron:NO separator:NO]];
-        }
+        // v3.91: external favorites exist (overlay), filter too.
+        [items addObject:[self menuItem:@"收藏" icon:@"heart"
+            key:@"favFilter" subtitle:nil check:self.favFilter
+            chevron:NO separator:NO]];
         if (![self scopeReadOnly]) {
             [items addObject:[self menuItem:@"添加" icon:@"plus"
                 key:@"add" subtitle:nil check:NO chevron:YES separator:YES]];
@@ -4424,6 +4447,430 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 - (NSArray<NSString *> *)selectedArray {
     return [self.selectedIDs allObjects];
 }
+// v3.91 fig2 selection menu. Visual order (top to bottom):
+// palette row 拷贝/复制/隐藏, 收藏, 添加到›. Upward system
+// menus display children reversed (first child nearest the
+// anchor), so children are built bottom-first: 添加到,
+// 收藏 inline group, palette group. Clear mode mirrors it.
+- (void)selectMenuTapped {
+    // Menu presentation is owned by LAAttachSystemMenu
+    // (system UIMenu in regular mode, clear-glass menu in
+    // clear mode); this target only keeps the button wired.
+}
+- (NSArray<NSDictionary *> *)selectedItems {
+    NSMutableArray *out = [NSMutableArray array];
+    for (NSDictionary *item in self.items)
+        if ([self.selectedIDs containsObject:item[@"id"]])
+            [out addObject:item];
+    return out;
+}
+- (NSURL *)externalPairedURLForItem:(NSDictionary *)item {
+    if (![item[@"kind"] isEqualToString:@"image"]) return nil;
+    NSString *base = [item[@"externalPath"] stringByDeletingPathExtension];
+    if (!base.length) return nil;
+    for (NSString *ext in @[@"mov", @"MOV", @"mp4", @"MP4"]) {
+        NSString *cand = [base stringByAppendingPathExtension:ext];
+        if ([[NSFileManager defaultManager] fileExistsAtPath:cand])
+            return [NSURL fileURLWithPath:cand];
+    }
+    return nil;
+}
+// File groups for copy / cross-library add. System assets
+// export first (iCloud download included, v3.75 path).
+- (void)selectedFileGroups:(void (^)(NSArray<NSDictionary *> *))done {
+    NSArray<NSDictionary *> *items = [self selectedItems];
+    if ([self scopeSystem]) {
+        NSMutableArray *groups = [NSMutableArray array];
+        dispatch_group_t group = dispatch_group_create();
+        for (NSDictionary *item in items) {
+            dispatch_group_enter(group);
+            [LALibraries exportSystemAssetID:item[@"id"]
+                completion:^(NSURL *url, NSString *message) {
+                (void)message;
+                if (url) @synchronized (groups) {
+                    [groups addObject:@{@"url": url,
+                        @"kind": item[@"kind"] ?: @"image",
+                        @"createdAt": item[@"createdAt"] ?: @0,
+                        @"favorite": item[@"favorite"] ?: @NO,
+                        @"hidden": item[@"hidden"] ?: @NO}];
+                }
+                dispatch_group_leave(group);
+            }];
+        }
+        dispatch_group_notify(group, dispatch_get_main_queue(), ^{
+            done(groups);
+        });
+        return;
+    }
+    NSMutableArray *groups = [NSMutableArray array];
+    LAStore *store = [LAStore sharedStore];
+    for (NSDictionary *item in items) {
+        NSURL *url = [self scopeExternal]
+            ? [NSURL fileURLWithPath:item[@"externalPath"] ?: @""]
+            : [store fileURLForItem:item];
+        if (!url.path.length) continue;
+        NSMutableDictionary *g = [@{@"url": url,
+            @"kind": item[@"kind"] ?: @"image",
+            @"createdAt": item[@"createdAt"] ?: @0,
+            @"favorite": item[@"favorite"] ?: @NO,
+            @"hidden": item[@"hidden"] ?: @NO,
+            @"originalName": item[@"originalName"] ?: url.lastPathComponent}
+            mutableCopy];
+        NSURL *paired = [self scopeExternal]
+            ? [self externalPairedURLForItem:item]
+            : [store pairedVideoURLForItem:item];
+        if (paired) g[@"pairedURL"] = paired;
+        [groups addObject:g];
+    }
+    done(groups);
+}
+- (void)finishSelectionAction:(NSString *)toast {
+    [self setSelecting:NO];
+    [self reloadGrid];
+    [self rebuildSidebar];
+    if (toast.length) LAShowToast(self.view, toast);
+}
+- (void)copySelected {
+    LAShowToast(self.view, @"正在拷贝…");
+    __weak typeof(self) weakSelf = self;
+    [self selectedFileGroups:^(NSArray<NSDictionary *> *groups) {
+        if (!groups.count) {
+            LAShowToast(weakSelf.view, @"拷贝失败，请检查网络后重试");
+            return;
+        }
+        NSMutableArray<NSItemProvider *> *providers = [NSMutableArray array];
+        for (NSDictionary *g in groups) {
+            NSURL *url = g[@"url"];
+            NSItemProvider *p = [[NSItemProvider alloc]
+                initWithContentsOfURL:url];
+            if (!p) {
+                NSData *data = [NSData dataWithContentsOfURL:url];
+                UTType *type = [UTType typeWithFilenameExtension:
+                    url.pathExtension];
+                if (data.length && type) {
+                    p = [[NSItemProvider alloc] init];
+                    [p registerDataRepresentationForTypeIdentifier:
+                        type.identifier
+                        visibility:NSItemProviderRepresentationVisibilityAll
+                        loadHandler:^NSProgress *(
+                            void (^done)(NSData *, NSError *)) {
+                            done(data, nil);
+                            return nil;
+                        }];
+                }
+            }
+            if (p) [providers addObject:p];
+        }
+        if (!providers.count) {
+            LAShowToast(weakSelf.view, @"拷贝失败");
+            return;
+        }
+        if (@available(iOS 16.0, *)) {
+            [[UIPasteboard generalPasteboard]
+                setItemProviders:providers localOnly:NO
+                  expirationDate:nil];
+        } else {
+            NSMutableArray *items = [NSMutableArray array];
+            for (NSDictionary *g in groups) {
+                NSURL *url = g[@"url"];
+                NSData *data = [NSData dataWithContentsOfURL:url];
+                UTType *type = [UTType typeWithFilenameExtension:
+                    url.pathExtension];
+                if (data.length && type)
+                    [items addObject:@{type.identifier: data}];
+            }
+            [UIPasteboard generalPasteboard].items = items;
+        }
+        [weakSelf finishSelectionAction:@"已拷贝"];
+    }];
+}
+- (void)duplicateSelected {
+    NSArray<NSString *> *ids = [self selectedArray];
+    __weak typeof(self) weakSelf = self;
+    if ([self scopeSystem]) {
+        LAShowToast(self.view, @"正在复制…");
+        [LALibraries duplicateSystemAssetIDs:ids
+            inCollectionID:self.scope[@"collectionID"]
+            completion:^(BOOL ok, NSString *err) {
+            if (ok) [weakSelf finishSelectionAction:@"已复制"];
+            else LAShowToast(weakSelf.view, err ?: @"复制失败");
+        }];
+        return;
+    }
+    if ([self scopeExternal]) {
+        // Duplicate beside the original in the same folder;
+        // the grant is read/write for user-picked folders, and
+        // a refusal surfaces as a toast, never a silent copy
+        // into the sandbox.
+        NSUInteger done = 0;
+        NSFileManager *fm = [NSFileManager defaultManager];
+        for (NSDictionary *item in [self selectedItems]) {
+            NSString *path = item[@"externalPath"];
+            if (!path.length) continue;
+            [LALibraries ensureExternalAccessForPath:path];
+            NSString *dir = path.stringByDeletingLastPathComponent;
+            NSString *base = path.lastPathComponent
+                .stringByDeletingPathExtension;
+            NSString *ext = path.pathExtension;
+            NSString *name = [NSString stringWithFormat:@"%@ 副本", base];
+            NSString *dest = [[dir stringByAppendingPathComponent:name]
+                stringByAppendingPathExtension:ext];
+            NSInteger n = 2;
+            while ([fm fileExistsAtPath:dest]) {
+                name = [NSString stringWithFormat:@"%@ 副本 %ld",
+                        base, (long)n++];
+                dest = [[dir stringByAppendingPathComponent:name]
+                    stringByAppendingPathExtension:ext];
+            }
+            NSError *err = nil;
+            if (![fm copyItemAtPath:path toPath:dest error:&err])
+                continue;
+            NSURL *paired = [self externalPairedURLForItem:item];
+            if (paired &&
+                ![self.selectedIDs containsObject:paired.path]) {
+                NSString *pdest = [[dir
+                    stringByAppendingPathComponent:name]
+                    stringByAppendingPathExtension:paired.pathExtension];
+                [fm copyItemAtURL:paired
+                            toURL:[NSURL fileURLWithPath:pdest]
+                            error:nil];
+            }
+            done++;
+        }
+        if (done) {
+            [LALibraries invalidateExternalSourceID:self.scope[@"sourceId"]];
+            [self finishSelectionAction:@"已复制"];
+        } else {
+            LAShowToast(self.view, @"复制失败，这个文件夹不允许写入");
+        }
+        return;
+    }
+    NSUInteger done = [[LAStore sharedStore] duplicateItemIDs:ids];
+    if (done) [self finishSelectionAction:@"已复制"];
+    else LAShowToast(self.view, @"复制失败");
+}
+- (void)toggleHiddenSelected {
+    NSArray<NSDictionary *> *items = [self selectedItems];
+    NSArray<NSString *> *ids = [self selectedArray];
+    BOOL allHidden = items.count > 0;
+    for (NSDictionary *i in items)
+        if (![i[@"hidden"] boolValue]) allHidden = NO;
+    BOOL target = !allHidden;
+    __weak typeof(self) weakSelf = self;
+    if ([self scopeSystem]) {
+        [LALibraries setSystemAssetIDs:ids hidden:target
+            completion:^(BOOL ok, NSString *err) {
+            if (ok) [weakSelf finishSelectionAction:
+                target ? @"已隐藏" : @"已取消隐藏"];
+            else LAShowToast(weakSelf.view, err ?: @"操作失败");
+        }];
+    } else if ([self scopeExternal]) {
+        [LALibraries setExternalPaths:ids hidden:target];
+        [LALibraries invalidateExternalSourceID:self.scope[@"sourceId"]];
+        [self finishSelectionAction:target ? @"已隐藏" : @"已取消隐藏"];
+    } else {
+        [[LAStore sharedStore] setItemIDs:ids hidden:target];
+        [self finishSelectionAction:target ? @"已隐藏" : @"已取消隐藏"];
+    }
+}
+- (void)toggleFavoriteSelected {
+    NSArray<NSDictionary *> *items = [self selectedItems];
+    NSArray<NSString *> *ids = [self selectedArray];
+    BOOL allFav = items.count > 0;
+    for (NSDictionary *i in items)
+        if (![i[@"favorite"] boolValue]) allFav = NO;
+    BOOL target = !allFav;
+    __weak typeof(self) weakSelf = self;
+    if ([self scopeSystem]) {
+        [LALibraries setSystemAssetIDs:ids favorite:target
+            completion:^(BOOL ok, NSString *err) {
+            if (ok) [weakSelf finishSelectionAction:
+                target ? @"已收藏" : @"已取消收藏"];
+            else LAShowToast(weakSelf.view, err ?: @"收藏失败");
+        }];
+    } else if ([self scopeExternal]) {
+        [LALibraries setExternalPaths:ids favorite:target];
+        [LALibraries invalidateExternalSourceID:self.scope[@"sourceId"]];
+        [self finishSelectionAction:target ? @"已收藏" : @"已取消收藏"];
+    } else {
+        [[LAStore sharedStore] setItemIDs:ids favorite:target];
+        [self finishSelectionAction:target ? @"已收藏" : @"已取消收藏"];
+    }
+}
+// Local destinations honour privacy: private selections only
+// ever list private albums of the same space.
+- (NSArray<NSDictionary *> *)localAlbumDestinations {
+    LAStore *store = [LAStore sharedStore];
+    NSString *space = nil;
+    BOOL anyPrivate = NO, mixed = NO;
+    if (![self scopeExternal]) {
+        for (NSDictionary *item in [self selectedItems]) {
+            NSDictionary *album = [store albumWithID:item[@"albumId"]];
+            if ([album[@"private"] boolValue]) {
+                anyPrivate = YES;
+                if (space && ![space isEqualToString:album[@"space"]])
+                    mixed = YES;
+                space = album[@"space"] ?: @"real";
+            }
+        }
+    }
+    if (mixed) return nil;
+    NSMutableArray *out = [NSMutableArray array];
+    if (!anyPrivate)
+        [out addObject:@{@"id": @"", @"name": @"未分类"}];
+    NSArray *albums = anyPrivate
+        ? [store albumsPrivate:YES space:space ?: @"real"]
+        : [store albumsPrivate:NO space:@"real"];
+    albums = [albums sortedArrayUsingComparator:
+        ^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+            return [a[@"name"] localizedStandardCompare:b[@"name"]];
+        }];
+    for (NSDictionary *a in albums)
+        [out addObject:@{@"id": a[@"id"], @"name": a[@"name"] ?: @"相册"}];
+    return out;
+}
+- (void)addSelectedToLocalAlbumID:(NSString *)albumID name:(NSString *)name {
+    __weak typeof(self) weakSelf = self;
+    if ([self scopeExternal]) {
+        [self selectedFileGroups:^(NSArray<NSDictionary *> *groups) {
+            NSUInteger done = 0;
+            for (NSDictionary *g in groups) {
+                NSString *newID = [[LAStore sharedStore]
+                    importFileAtURL:g[@"url"]
+                    pairedVideoURL:g[@"pairedURL"]
+                           albumID:albumID
+                      originalName:g[@"originalName"]];
+                if (newID) done++;
+            }
+            if (done) [weakSelf finishSelectionAction:
+                [NSString stringWithFormat:@"已添加到「%@」", name]];
+            else LAShowToast(weakSelf.view, @"添加失败");
+        }];
+        return;
+    }
+    [[LAStore sharedStore] moveItemIDs:[self selectedArray]
+                             toAlbumID:albumID];
+    [self finishSelectionAction:
+        [NSString stringWithFormat:@"已移动到「%@」", name]];
+}
+- (void)addSelectedToSystemAlbumID:(NSString *)collectionID
+                              name:(NSString *)name {
+    __weak typeof(self) weakSelf = self;
+    if ([self scopeSystem]) {
+        [LALibraries addSystemAssetIDs:[self selectedArray]
+                      toCollectionID:collectionID
+                          completion:^(BOOL ok, NSString *err) {
+            if (ok) [weakSelf finishSelectionAction:
+                [NSString stringWithFormat:@"已添加到「%@」", name]];
+            else LAShowToast(weakSelf.view, err ?: @"添加失败");
+        }];
+        return;
+    }
+    LAShowToast(self.view, @"正在添加…");
+    [self selectedFileGroups:^(NSArray<NSDictionary *> *groups) {
+        [LALibraries saveMediaGroups:groups toCollectionID:collectionID
+            completion:^(BOOL ok, NSString *err) {
+            if (ok) [weakSelf finishSelectionAction:
+                [NSString stringWithFormat:@"已添加到「%@」", name]];
+            else LAShowToast(weakSelf.view, err ?: @"添加失败");
+        }];
+    }];
+}
+- (NSArray<UIMenuElement *> *)addToMenuChildren {
+    __weak typeof(self) weakSelf = self;
+    NSMutableArray<UIMenuElement *> *visual = [NSMutableArray array];
+    if ([self scopeExternal]) {
+        NSMutableArray<UIMenuElement *> *local = [NSMutableArray array];
+        for (NSDictionary *d in [self localAlbumDestinations]) {
+            NSString *aid = d[@"id"], *name = d[@"name"];
+            [local addObject:LAMenuAction(name, @"folder", nil, NO, NO,
+                ^{ [weakSelf addSelectedToLocalAlbumID:aid name:name]; })];
+        }
+        [visual addObject:LAMenuSubmenu(@"本地相册", @"folder", nil,
+            [[local reverseObjectEnumerator] allObjects])];
+        NSMutableArray<UIMenuElement *> *sys = [NSMutableArray array];
+        NSArray *albums = [[LALibraries cachedSystemAlbums]
+            sortedArrayUsingComparator:
+            ^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+                return [a[@"name"] localizedStandardCompare:b[@"name"]];
+            }];
+        for (NSDictionary *d in albums) {
+            NSString *cid = d[@"id"], *name = d[@"name"];
+            [sys addObject:LAMenuAction(name, @"photo.on.rectangle",
+                nil, NO, NO,
+                ^{ [weakSelf addSelectedToSystemAlbumID:cid name:name]; })];
+        }
+        if (!sys.count)
+            [sys addObject:LAMenuAction(@"新建相册…", @"folder.badge.plus",
+                nil, NO, NO,
+                ^{ [weakSelf presentSystemAlbumPickerForIDs:
+                       [weakSelf selectedArray]]; })];
+        [visual addObject:LAMenuSubmenu(@"系统相册",
+            @"photo.on.rectangle", nil,
+            [[sys reverseObjectEnumerator] allObjects])];
+    } else if ([self scopeSystem]) {
+        NSArray *albums = [[LALibraries cachedSystemAlbums]
+            sortedArrayUsingComparator:
+            ^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+                return [a[@"name"] localizedStandardCompare:b[@"name"]];
+            }];
+        for (NSDictionary *d in albums) {
+            NSString *cid = d[@"id"], *name = d[@"name"];
+            [visual addObject:LAMenuAction(name, @"photo.on.rectangle",
+                nil, NO, NO,
+                ^{ [weakSelf addSelectedToSystemAlbumID:cid name:name]; })];
+        }
+        if (!visual.count)
+            [visual addObject:LAMenuAction(@"新建相册…",
+                @"folder.badge.plus", nil, NO, NO,
+                ^{ [weakSelf presentSystemAlbumPickerForIDs:
+                       [weakSelf selectedArray]]; })];
+    } else {
+        NSArray *dests = [self localAlbumDestinations];
+        if (!dests) {
+            [visual addObject:LAMenuAction(@"无法添加到相册", @"folder",
+                @"所选媒体分属不同私密空间", NO, NO, ^{})];
+        } else {
+            for (NSDictionary *d in dests) {
+                NSString *aid = d[@"id"], *name = d[@"name"];
+                [visual addObject:LAMenuAction(name, @"folder", nil,
+                    NO, NO,
+                    ^{ [weakSelf addSelectedToLocalAlbumID:aid
+                                                       name:name]; })];
+            }
+        }
+    }
+    // Upward menus display children reversed.
+    return [[visual reverseObjectEnumerator] allObjects];
+}
+- (void)refreshSelectionMenu:(UIButton *)button {
+    NSArray<NSDictionary *> *items = [self selectedItems];
+    if (!items.count) return;
+    BOOL allFav = YES, allHidden = YES;
+    for (NSDictionary *i in items) {
+        if (![i[@"favorite"] boolValue]) allFav = NO;
+        if (![i[@"hidden"] boolValue]) allHidden = NO;
+    }
+    __weak typeof(self) weakSelf = self;
+    UIMenu *palette = LAMenuPaletteGroup(@[
+        LAMenuAction(@"拷贝", @"doc.on.doc", nil, NO, NO,
+                     ^{ [weakSelf copySelected]; }),
+        LAMenuAction(@"复制", @"plus.square.on.square", nil, NO, NO,
+                     ^{ [weakSelf duplicateSelected]; }),
+        LAMenuAction(allHidden ? @"取消隐藏" : @"隐藏", @"eye.slash",
+                     nil, NO, NO,
+                     ^{ [weakSelf toggleHiddenSelected]; }),
+    ]);
+    UIMenu *favGroup = LAMenuGroup(@[
+        LAMenuAction(allFav ? @"取消收藏" : @"收藏",
+                     allFav ? @"heart.fill" : @"heart", nil, NO, NO,
+                     ^{ [weakSelf toggleFavoriteSelected]; }),
+    ]);
+    UIMenu *addTo = LAMenuSubmenu(@"添加到", @"photo.stack", nil,
+                                  [self addToMenuChildren]);
+    LAAttachSystemMenu(button, [UIMenu menuWithTitle:@""
+        children:@[addTo, favGroup, palette]]);
+}
 - (void)presentSystemAlbumPickerForIDs:(NSArray<NSString *> *)ids {
     UIAlertController *sheet = [UIAlertController
         alertControllerWithTitle:@"添加到相册" message:nil
@@ -4557,6 +5004,24 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         });
         return;
     }
+    if ([self scopeExternal]) {
+        NSMutableArray *urls = [NSMutableArray array];
+        for (NSDictionary *item in [self selectedItems]) {
+            if (![item[@"externalPath"] length]) continue;
+            [LALibraries ensureExternalAccessForPath:item[@"externalPath"]];
+            [urls addObject:[NSURL fileURLWithPath:item[@"externalPath"]]];
+            NSURL *paired = [self externalPairedURLForItem:item];
+            if (paired && ![self.selectedIDs containsObject:paired.path])
+                [urls addObject:paired];
+        }
+        if (!urls.count) return;
+        UIActivityViewController *share =
+            [[UIActivityViewController alloc]
+                initWithActivityItems:urls applicationActivities:nil];
+        share.popoverPresentationController.sourceView = self.selectBar;
+        [self presentViewController:share animated:YES completion:nil];
+        return;
+    }
     LAStore *store = [LAStore sharedStore];
     NSMutableArray *urls = [NSMutableArray array];
     for (NSString *itemID in self.selectedIDs) {
@@ -4575,6 +5040,28 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 }
 - (void)moveTapped {
     if ([self scopeSystem]) { [self presentSystemBatchMenu]; return; }
+    if ([self scopeExternal]) {
+        // Folder button imports copies into a local album;
+        // originals stay put (read-only external library).
+        LAPickerViewController *picker =
+            [[LAPickerViewController alloc] init];
+        picker.pickerTitle = @"添加到本地相册";
+        picker.includePrivate = NO;
+        picker.allowCreate = YES;
+        picker.showCancel = YES;
+        __weak typeof(self) weakSelf = self;
+        picker.onPickAlbum = ^(NSString *albumID) {
+            NSDictionary *album =
+                [[LAStore sharedStore] albumWithID:albumID];
+            [weakSelf addSelectedToLocalAlbumID:albumID
+                name:album[@"name"] ?: @"未分类"];
+        };
+        UINavigationController *nav = [[UINavigationController alloc]
+            initWithRootViewController:picker];
+        LAConfigureSheet(nav);
+        [self presentViewController:nav animated:YES completion:nil];
+        return;
+    }
     if ([self.scope[@"type"] isEqualToString:@"trash"]) {
         [[LAStore sharedStore] restoreItemIDs:[self selectedArray]];
         [self setSelecting:NO];
@@ -4806,6 +5293,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         completion:^(BOOL done) { [mask removeFromSuperview]; }];
 }
 - (void)deleteTapped {
+    if ([self scopeExternal]) return; // originals read-only
     // v2.52: deleting must not jump to the top. Pin the current
     // offset across the PhotoKit/store change reloads.
     self.pendingScrollBottom = NO;
@@ -5409,7 +5897,9 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
                     [store coverItemForAlbumID:row[@"id"]][@"id"] ?: @""];
             } else if ([row[@"kind"] isEqualToString:@"scope"]) {
                 [sig appendFormat:@"%lu,",
-                    (unsigned long)[store countForScopeType:row[@"scopeType"]]];
+                    (unsigned long)([row[@"scopeType"] isEqualToString:@"hidden"]
+                        ? [store countForHiddenUnlockMode:self.unlockMode]
+                        : [store countForScopeType:row[@"scopeType"]])];
             } else if ([row[@"kind"] isEqualToString:@"folder"] ||
                        [row[@"kind"] isEqualToString:@"systemFolder"]) {
                 [sig appendFormat:@"%d,",
@@ -5772,6 +6262,16 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
                 @"name": sub, @"symbol": @"folder", @"subpath": sub,
                 @"sourceName": src[@"name"], @"count": subCounts[sub]}];
         }
+        // v3.91: 已隐藏 recovery row per source, only while
+        // something from it is hidden.
+        NSUInteger hiddenN =
+            [LALibraries externalHiddenCountForSourceID:src[@"id"]];
+        if (hiddenN > 0) {
+            [rows addObject:@{@"kind": @"externalSource", @"id": src[@"id"],
+                @"name": @"已隐藏", @"symbol": @"eye.slash", @"subpath": @"",
+                @"hiddenOnly": @YES,
+                @"sourceName": src[@"name"], @"count": @(hiddenN)}];
+        }
         [sections addObject:@{@"title": src[@"name"],
             @"key": [@"ext-" stringByAppendingString:src[@"id"]],
             @"sourceId": src[@"id"], @"sourceName": src[@"name"],
@@ -5922,6 +6422,12 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         // trashed data is retained.
         [libraryRows addObject:@{@"kind": @"scope", @"scopeType": @"trash",
                                  @"name": @"最近删除", @"symbol": @"trash"}];
+    }
+    // v3.91: 已隐藏 recovery row, only while something is
+    // hidden (private hidden counts only in its unlocked space).
+    if ([store countForHiddenUnlockMode:self.unlockMode] > 0) {
+        [libraryRows addObject:@{@"kind": @"scope", @"scopeType": @"hidden",
+                                 @"name": @"已隐藏", @"symbol": @"eye.slash"}];
     }
     [sections addObject:@{@"title": @"本地图库", @"key": @"library",
                           @"rows": libraryRows}];
@@ -6284,13 +6790,17 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
             cell.rowSelected =
                 [self.scope[@"type"] isEqualToString:@"external"] &&
                 [self.scope[@"sourceId"] isEqualToString:row[@"id"]] &&
-                [(self.scope[@"subpath"] ?: @"") isEqualToString:(row[@"subpath"] ?: @"")];
+                [(self.scope[@"subpath"] ?: @"") isEqualToString:(row[@"subpath"] ?: @"")] &&
+                [self.scope[@"hiddenOnly"] boolValue] ==
+                    [row[@"hiddenOnly"] boolValue];
         }
     } else if ([kind isEqualToString:@"scope"]) {
         cell.iconView.image = LASymbolImage(row[@"symbol"], 15);
         cell.iconView.tintColor = [UIColor systemBlueColor];
         cell.iconView.contentMode = UIViewContentModeCenter;
-        NSUInteger n = [store countForScopeType:row[@"scopeType"]];
+        NSUInteger n = [row[@"scopeType"] isEqualToString:@"hidden"]
+            ? [store countForHiddenUnlockMode:self.unlockMode]
+            : [store countForScopeType:row[@"scopeType"]];
         LASidebarSetText(cell.countLabel, LAFormatCount(n));
         cell.rowSelected = [self.scope[@"type"] isEqualToString:row[@"scopeType"]];
     } else if ([kind isEqualToString:@"lockedPrivate"]) {
@@ -6364,11 +6874,14 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         [self switchToScope:row[@"scope"]];
         [self closeSidebar];
     } else if ([kind isEqualToString:@"externalSource"]) {
-        [self switchToScope:@{@"type": @"external",
+        NSMutableDictionary *scope = [@{@"type": @"external",
                                @"sourceId": row[@"id"],
                                @"subpath": row[@"subpath"] ?: @"",
                                @"title": row[@"name"],
-                               @"symbol": @"folder"}];
+                               @"symbol": row[@"symbol"] ?: @"folder"}
+                               mutableCopy];
+        if ([row[@"hiddenOnly"] boolValue]) scope[@"hiddenOnly"] = @YES;
+        [self switchToScope:scope];
         [self closeSidebar];
     } else if ([kind isEqualToString:@"systemAuth"]) {
         __weak typeof(self) weakSelf = self;
@@ -6377,7 +6890,11 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
             [weakSelf rebuildSidebar];
         }];
     } else if ([kind isEqualToString:@"scope"]) {
-        [self switchToScope:@{@"type": row[@"scopeType"]}];
+        NSMutableDictionary *scope =
+            [@{@"type": row[@"scopeType"]} mutableCopy];
+        if ([row[@"scopeType"] isEqualToString:@"hidden"])
+            scope[@"unlockMode"] = @(self.unlockMode);
+        [self switchToScope:scope];
         [self closeSidebar];
     } else if ([kind isEqualToString:@"album"]) {
         [[LAStore sharedStore] touchAlbumID:row[@"id"]];

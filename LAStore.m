@@ -308,9 +308,26 @@ static NSDictionary *LAAppGroupDiagnostics(void) {
     for (NSDictionary *a in self.mutableAlbums)
         if ([a[@"private"] boolValue]) [privateIDs addObject:a[@"id"]];
     NSUInteger all = 0, favs = 0, trash = 0;
+    NSUInteger hidden = 0, hiddenReal = 0, hiddenDecoy = 0;
+    NSMutableDictionary *albumByID = [NSMutableDictionary dictionary];
+    for (NSDictionary *a in self.mutableAlbums)
+        if (a[@"id"]) albumByID[a[@"id"]] = a;
     for (NSDictionary *i in self.mutableItems) {
         if ([i[@"deletedAt"] doubleValue] > 0) { trash++; continue; }
         NSString *aid = i[@"albumId"] ?: @"";
+        if ([i[@"hidden"] boolValue]) {
+            // v3.91: hidden items leave every normal count/cover;
+            // the 已隐藏 scope is the recovery path. Private
+            // hidden counts split by space so the sidebar row
+            // never leaks them while locked.
+            NSDictionary *album = albumByID[aid];
+            if ([album[@"private"] boolValue]) {
+                if ([album[@"space"] isEqualToString:@"decoy"])
+                    hiddenDecoy++;
+                else hiddenReal++;
+            } else hidden++;
+            continue;
+        }
         counts[aid] = @([counts[aid] unsignedIntegerValue] + 1);
         NSDictionary *best = covers[aid];
         if (!best || [i[@"importedAt"] doubleValue] >
@@ -328,7 +345,8 @@ static NSDictionary *LAAppGroupDiagnostics(void) {
         for (NSDictionary *i in self.mutableItems) {
             if ([i[@"id"] isEqualToString:chosen] &&
                 [i[@"albumId"] isEqualToString:a[@"id"]] &&
-                ![i[@"deletedAt"] doubleValue]) {
+                ![i[@"deletedAt"] doubleValue] &&
+                ![i[@"hidden"] boolValue]) {
                 covers[a[@"id"]] = i;
                 break;
             }
@@ -336,7 +354,10 @@ static NSDictionary *LAAppGroupDiagnostics(void) {
     }
     self.statsCache = @{@"counts": counts, @"covers": covers,
                         @"all": @(all), @"favorites": @(favs),
-                        @"trash": @(trash), @"privateIDs": privateIDs};
+                        @"trash": @(trash), @"hidden": @(hidden),
+                        @"hiddenReal": @(hiddenReal),
+                        @"hiddenDecoy": @(hiddenDecoy),
+                        @"privateIDs": privateIDs};
     return self.statsCache;
 }
 - (NSUInteger)countForAlbumID:(NSString *)albumID {
@@ -345,8 +366,18 @@ static NSDictionary *LAAppGroupDiagnostics(void) {
 - (NSUInteger)countForScopeType:(NSString *)type {
     NSDictionary *st = [self stats];
     if ([type isEqualToString:@"trash"]) return [st[@"trash"] unsignedIntegerValue];
+    if ([type isEqualToString:@"hidden"]) return [st[@"hidden"] unsignedIntegerValue];
     if ([type isEqualToString:@"favorites"]) return [st[@"favorites"] unsignedIntegerValue];
     return [st[@"all"] unsignedIntegerValue];
+}
+- (NSUInteger)countForHiddenUnlockMode:(LAUnlockMode)mode {
+    NSDictionary *st = [self stats];
+    NSUInteger n = [st[@"hidden"] unsignedIntegerValue];
+    if (mode == LAUnlockReal)
+        n += [st[@"hiddenReal"] unsignedIntegerValue];
+    else if (mode == LAUnlockDecoy)
+        n += [st[@"hiddenDecoy"] unsignedIntegerValue];
+    return n;
 }
 - (NSDictionary *)coverItemForAlbumID:(NSString *)albumID {
     return [self stats][@"covers"][albumID ?: @""];
@@ -369,13 +400,29 @@ static NSDictionary *LAAppGroupDiagnostics(void) {
     NSString *type = scope[@"type"] ?: @"all";
     NSMutableArray *out = [NSMutableArray array];
     NSSet *privateIDs = [self stats][@"privateIDs"];
+    NSMutableDictionary *albumByID = [NSMutableDictionary dictionary];
+    for (NSDictionary *a in self.mutableAlbums)
+        if (a[@"id"]) albumByID[a[@"id"]] = a;
     for (NSDictionary *i in self.mutableItems) {
         BOOL trashed = [i[@"deletedAt"] doubleValue] > 0;
         BOOL priv = [privateIDs containsObject:i[@"albumId"] ?: @""];
         if ([type isEqualToString:@"trash"]) {
             if (!trashed) continue;
+        } else if ([type isEqualToString:@"hidden"]) {
+            // v3.91 recovery scope: hidden only; private hidden
+            // items appear only in their unlocked space.
+            if (trashed || ![i[@"hidden"] boolValue]) continue;
+            if (priv) {
+                LAUnlockMode mode =
+                    (LAUnlockMode)[scope[@"unlockMode"] integerValue];
+                NSString *space = mode == LAUnlockDecoy ? @"decoy"
+                    : (mode == LAUnlockReal ? @"real" : nil);
+                NSDictionary *album = albumByID[i[@"albumId"] ?: @""];
+                if (!space || ![album[@"space"] isEqualToString:space])
+                    continue;
+            }
         } else {
-            if (trashed) continue;
+            if (trashed || [i[@"hidden"] boolValue]) continue;
             if ([type isEqualToString:@"album"]) {
                 if (![i[@"albumId"] isEqualToString:scope[@"albumId"]]) continue;
             } else if ([type isEqualToString:@"uncategorized"]) {
@@ -1198,6 +1245,40 @@ static NSDictionary *LAAppGroupDiagnostics(void) {
         if (i) i[@"favorite"] = @(favorite);
     }
     [self save];
+}
+- (void)setItemIDs:(NSArray<NSString *> *)itemIDs hidden:(BOOL)hidden {
+    for (NSString *itemID in itemIDs) {
+        NSMutableDictionary *i = [self mutableItemWithID:itemID];
+        if (i) i[@"hidden"] = @(hidden);
+    }
+    [self save];
+}
+- (NSUInteger)duplicateItemIDs:(NSArray<NSString *> *)itemIDs {
+    NSUInteger done = 0;
+    // Snapshot records first: import appends to mutableItems.
+    NSMutableArray<NSDictionary *> *srcs = [NSMutableArray array];
+    for (NSString *itemID in itemIDs) {
+        NSDictionary *i = [self itemWithID:itemID];
+        if (i) [srcs addObject:[i copy]];
+    }
+    for (NSDictionary *src in srcs) {
+        NSString *newID = [self importFileAtURL:[self fileURLForItem:src]
+            pairedVideoURL:[self pairedVideoURLForItem:src]
+                   albumID:src[@"albumId"] ?: @""
+              originalName:src[@"originalName"]];
+        if (!newID) continue;
+        NSMutableDictionary *n = [self mutableItemWithID:newID];
+        if (n) {
+            n[@"favorite"] = src[@"favorite"] ?: @NO;
+            n[@"hidden"] = src[@"hidden"] ?: @NO;
+            n[@"note"] = src[@"note"] ?: @"";
+            if ([src[@"createdAt"] doubleValue] > 0)
+                n[@"createdAt"] = src[@"createdAt"];
+        }
+        done++;
+    }
+    if (done) [self save];
+    return done;
 }
 - (void)trashItemIDs:(NSArray<NSString *> *)itemIDs {
     double now = [[NSDate date] timeIntervalSince1970];

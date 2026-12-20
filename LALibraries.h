@@ -34,6 +34,18 @@ extern NSNotificationName const LALibrariesSystemDidChangeNotification;
 // v2.26 system-library editing. Completion on main queue.
 + (void)setSystemAssetIDs:(NSArray<NSString *> *)ids favorite:(BOOL)favorite
                completion:(void (^ _Nullable)(BOOL ok, NSString * _Nullable message))completion;
+// v3.91 selection menu (fig2): hide / duplicate in place.
++ (void)setSystemAssetIDs:(NSArray<NSString *> *)ids hidden:(BOOL)hidden
+               completion:(void (^ _Nullable)(BOOL ok, NSString * _Nullable message))completion;
++ (void)duplicateSystemAssetIDs:(NSArray<NSString *> *)ids
+                 inCollectionID:(NSString * _Nullable)collectionID
+                     completion:(void (^ _Nullable)(BOOL ok, NSString * _Nullable message))completion;
+// Save file groups (@{url, pairedURL?, kind, createdAt?}) into
+// Photos, optionally adding the new assets to an album. Used
+// by external 添加到系统相册.
++ (void)saveMediaGroups:(NSArray<NSDictionary *> *)groups
+         toCollectionID:(NSString * _Nullable)collectionID
+             completion:(void (^ _Nullable)(BOOL ok, NSString * _Nullable message))completion;
 + (void)setSystemAssetID:(NSString *)assetID creationDate:(NSDate *)date
               completion:(void (^ _Nullable)(BOOL ok, NSString * _Nullable message))completion;
 + (void)addSystemAssetIDs:(NSArray<NSString *> *)ids toCollectionID:(NSString *)collectionID
@@ -115,6 +127,11 @@ extern NSNotificationName const LALibrariesSystemDidChangeNotification;
 + (void)removeExternalSourceID:(NSString *)sourceID;
 + (NSArray<NSDictionary *> *)externalItemsForSourceID:(NSString *)sourceID;
 + (NSUInteger)externalCountForSourceID:(NSString *)sourceID;
+// v3.91 external favorite/hidden overlay (originals stay
+// read-only; state persists by path in defaults).
++ (void)setExternalPaths:(NSArray<NSString *> *)paths favorite:(BOOL)favorite;
++ (void)setExternalPaths:(NSArray<NSString *> *)paths hidden:(BOOL)hidden;
++ (NSUInteger)externalHiddenCountForSourceID:(NSString *)sourceID;
 
 @end
 

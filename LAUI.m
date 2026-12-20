@@ -663,6 +663,17 @@ UIMenu *LAMenuGroup(NSArray<UIMenuElement *> *children) {
                          options:UIMenuOptionsDisplayInline
                         children:children];
 }
+UIMenu *LAMenuPaletteGroup(NSArray<UIMenuElement *> *children) {
+    // UIMenuOptionsDisplayAsPalette (iOS 17+, value 1<<7).
+    // Spelled as the bit so the local 16.5 SDK syntax check
+    // passes; older systems ignore it and degrade to a plain
+    // inline section, clear mode still draws columns.
+    UIMenuOptions options = UIMenuOptionsDisplayInline |
+        (UIMenuOptions)(1 << 7);
+    return [UIMenu menuWithTitle:@"" image:nil identifier:nil
+                         options:options
+                        children:children];
+}
 // v3.47 clear-mode menu: system UIMenu material is regular glass
 // fixed by the OS -- it cannot be made clear, and morphing out of
 // a clear-glass button it flips dark over dark thumbnails. User
@@ -696,6 +707,10 @@ static void LAUpdateMenuMode(UIButton *button);
 - (void)dismissThen:(void (^)(void))done;
 @end
 
+static BOOL LAIsPaletteMenu(UIMenu *menu) {
+    return (menu.options & UIMenuOptionsDisplayInline) &&
+           (menu.options & (UIMenuOptions)(1 << 7));
+}
 @implementation LAGlassMenuOverlay
 - (instancetype)initWithMenu:(UIMenu *)menu anchor:(UIButton *)anchor {
     UIWindow *win = anchor.window;
@@ -768,6 +783,14 @@ static void LAUpdateMenuMode(UIButton *button);
         if ([el isKindOfClass:[UIMenu class]] &&
             (((UIMenu *)el).options & UIMenuOptionsDisplayInline)) {
             if (!top || !first) [rows addObject:[NSNull null]];
+            // v3.91: a palette group stays one row marker; its
+            // children render as equal columns (fig2 top row),
+            // not flattened into full-width rows.
+            if (LAIsPaletteMenu((UIMenu *)el)) {
+                [rows addObject:el];
+                first = NO;
+                continue;
+            }
             [self flatten:((UIMenu *)el).children into:rows top:NO];
         } else {
             [rows addObject:el];
@@ -805,6 +828,56 @@ static void LAUpdateMenuMode(UIButton *button);
             continue;
         }
         UIMenuElement *el = item;
+        // v3.91 palette row: icon over label, equal columns,
+        // measured from fig2 (top section ~72pt in a 252pt
+        // panel; glyph ~24pt, label 15pt, centres at sixths).
+        if ([el isKindOfClass:[UIMenu class]] &&
+            LAIsPaletteMenu((UIMenu *)el)) {
+            NSArray<UIMenuElement *> *cols = ((UIMenu *)el).children;
+            CGFloat ph = 76;
+            CGFloat cw = cols.count ? w / cols.count : w;
+            for (NSUInteger ci = 0; ci < cols.count; ci++) {
+                UIMenuElement *cel = cols[ci];
+                UIAction *cact = [cel isKindOfClass:[UIAction class]]
+                    ? (UIAction *)cel : nil;
+                UIButton *col = [self rowButtonHeight:ph];
+                col.frame = CGRectMake(ci * cw, y, cw, ph);
+                BOOL cdis = cact && (cact.attributes &
+                    UIMenuElementAttributesDisabled);
+                BOOL cdes = cact && (cact.attributes &
+                    UIMenuElementAttributesDestructive);
+                UIColor *cfg = cdes ? [UIColor systemRedColor]
+                                    : [UIColor labelColor];
+                if (cel.image) {
+                    UIImageView *iv = [[UIImageView alloc] initWithImage:
+                        [cel.image imageWithRenderingMode:
+                            UIImageRenderingModeAlwaysTemplate]];
+                    iv.tintColor = cfg;
+                    iv.contentMode = UIViewContentModeScaleAspectFit;
+                    iv.frame = CGRectMake((cw - 26) / 2, 12, 26, 26);
+                    iv.userInteractionEnabled = NO;
+                    [col addSubview:iv];
+                }
+                UILabel *t = [[UILabel alloc] initWithFrame:
+                    CGRectMake(2, 44, cw - 4, 20)];
+                t.text = cel.title;
+                t.font = [UIFont systemFontOfSize:15];
+                t.textColor = cfg;
+                t.textAlignment = NSTextAlignmentCenter;
+                t.userInteractionEnabled = NO;
+                [col addSubview:t];
+                col.enabled = !cdis;
+                col.alpha = cdis ? 0.35 : 1.0;
+                col.accessibilityLabel = cel.title;
+                objc_setAssociatedObject(col, @selector(rowTapped:),
+                    cel, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                [col addTarget:self action:@selector(rowTapped:)
+                    forControlEvents:UIControlEventTouchUpInside];
+                [_content addSubview:col];
+            }
+            y += ph;
+            continue;
+        }
         BOOL isMenu = [el isKindOfClass:[UIMenu class]];
         UIAction *act = isMenu ? nil : (UIAction *)el;
         NSString *subtitle = isMenu ? ((UIMenu *)el).subtitle
