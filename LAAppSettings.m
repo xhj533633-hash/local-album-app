@@ -260,6 +260,14 @@ NSString * const LAAppSettingsDidChangeNotification = @"LAAppSettingsDidChange";
 - (void)setDoubleTapHideControls:(BOOL)v { [self setBool:v forKey:@"la_dt_hide_controls"]; }
 - (BOOL)scrollArrows { return [self boolForKey:@"la_scroll_arrows" default:YES]; }
 - (void)setScrollArrows:(BOOL)v { [self setBool:v forKey:@"la_scroll_arrows"]; }
+- (BOOL)albumNamePill { return [self boolForKey:@"la_album_name_pill" default:NO]; }
+- (void)setAlbumNamePill:(BOOL)v { [self setBool:v forKey:@"la_album_name_pill"]; }
+// v3.72 pill position: silent (no changed notification) so
+// saving on drag-end never reloads the grid under the finger.
+- (double)albumPillCenterX { id v=[self.defaults objectForKey:@"la_album_pill_cx"]; return v?[v doubleValue]:-1; }
+- (void)setAlbumPillCenterX:(double)v { [self.defaults setDouble:v forKey:@"la_album_pill_cx"]; }
+- (double)albumPillCenterY { id v=[self.defaults objectForKey:@"la_album_pill_cy"]; return v?[v doubleValue]:-1; }
+- (void)setAlbumPillCenterY:(double)v { [self.defaults setDouble:v forKey:@"la_album_pill_cy"]; }
 - (NSInteger)videoFillDefault { return [self intForKey:@"la_media_fill_default" default:0]; }
 - (void)setVideoFillDefault:(NSInteger)v { [self setInt:MAX(0,MIN(1,v)) forKey:@"la_media_fill_default"]; }
 - (NSInteger)shortVideoPlacement { return [self intForKey:@"la_short_video_placement" default:0]; }

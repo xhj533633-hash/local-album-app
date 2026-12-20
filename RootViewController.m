@@ -1306,6 +1306,12 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 @property (nonatomic, strong) UILabel *emptyLabel;
 @property (nonatomic, weak, nullable) LAGridFooterView *countFooter;
 @property (nonatomic, strong) UIButton *moreButton;
+@property (nonatomic, strong) UIVisualEffectView *albumPill; // v3.72
+@property (nonatomic, strong) UILabel *albumPillLabel;
+@property (nonatomic, assign) CGPoint albumPillDragStart;
+@property (nonatomic, assign) BOOL albumPillSnappedX;
+@property (nonatomic, assign) BOOL albumPillSnappedY;
+@property (nonatomic, assign) BOOL albumPillDragging;
 @property (nonatomic, strong) UIVisualEffectView *scrollTopGlass;
 @property (nonatomic, strong) UIVisualEffectView *scrollBottomGlass;
 @property (nonatomic, strong) UIButton *scrollTopButton;
@@ -1470,6 +1476,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     [self applyTopEdgeEffect];
     [self buildTopBar];
     [self buildBottomControls];
+    [self buildAlbumNamePill]; // v3.72, below sidebar/dim
     [self buildSidebar];
 
     [[NSNotificationCenter defaultCenter] addObserver:self
@@ -1696,6 +1703,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     self.dimView.frame = b;
     [self applySidebarProgress];
     [self layoutSidebar];
+    [self layoutAlbumNamePill]; // v3.72
 }
 
 #pragma mark Top bar
@@ -1915,6 +1923,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         ? [NSString stringWithFormat:@"已选 %lu 项",
            (unsigned long)self.selectedIDs.count]
         : [self scopeTitle];
+    [self refreshAlbumNamePill]; // v3.72 scope may have changed
     [self.selectButton setImage:LASymbolImage(
         self.selecting ? @"xmark.circle" : @"checkmark.circle", 20)
                        forState:UIControlStateNormal];
@@ -3312,6 +3321,112 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     [self reloadGrid];
     [self refreshTopBar];
     [self rebuildSidebar]; // signature-gated reload inside
+}
+
+
+#pragma mark Album name pill (v3.72)
+
+// Opt-in (la_album_name_pill, default off): floating glass
+// capsule on the grid showing the current album/folder name,
+// up to two lines. Glass comes from the factory, so it follows
+// the global clear/regular switch like every other surface.
+// Drag anywhere; near the horizontal/vertical centre it snaps
+// to centre (selection haptic once per snap). Position persists
+// as a bounds fraction, so rotation/resize keeps the spot.
+- (void)buildAlbumNamePill {
+    self.albumPill = LAGlassView(22, YES);
+    self.albumPill.hidden = YES;
+    self.albumPillLabel = [[UILabel alloc] init];
+    self.albumPillLabel.font =
+        [UIFont systemFontOfSize:15 weight:UIFontWeightSemibold];
+    self.albumPillLabel.textColor = [UIColor labelColor];
+    self.albumPillLabel.textAlignment = NSTextAlignmentCenter;
+    self.albumPillLabel.numberOfLines = 2;
+    self.albumPillLabel.lineBreakMode = NSLineBreakByTruncatingTail;
+    [self.albumPill.contentView addSubview:self.albumPillLabel];
+    UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc]
+        initWithTarget:self action:@selector(albumPillPanned:)];
+    [self.albumPill addGestureRecognizer:pan];
+    [self.view addSubview:self.albumPill];
+    [self refreshAlbumNamePill];
+}
+
+- (void)refreshAlbumNamePill {
+    if (!self.albumPill) return;
+    BOOL on = [LAAppSettings sharedSettings].albumNamePill;
+    self.albumPill.hidden = !on || self.selecting;
+    if (!on) return;
+    NSString *name = [self scopeTitle];
+    if (![self.albumPillLabel.text isEqualToString:name])
+        self.albumPillLabel.text = name;
+    self.albumPill.accessibilityLabel = name;
+    [self layoutAlbumNamePill];
+}
+
+- (void)layoutAlbumNamePill {
+    if (!self.albumPill || self.albumPill.hidden ||
+        self.albumPillDragging) return; // drag owns the centre
+    CGRect b = self.view.bounds;
+    if (b.size.width < 10 || b.size.height < 10) return;
+    UIEdgeInsets safe = self.view.safeAreaInsets;
+    CGFloat maxTextW = MIN(280.0, b.size.width - 64);
+    CGSize text = [self.albumPillLabel sizeThatFits:
+        CGSizeMake(maxTextW, CGFLOAT_MAX)];
+    CGFloat w = MAX(72.0, MIN(b.size.width - 16, text.width + 36));
+    CGFloat h = MAX(44.0, text.height + 20);
+    LAAppSettings *s = [LAAppSettings sharedSettings];
+    CGPoint c;
+    if (s.albumPillCenterX >= 0 && s.albumPillCenterY >= 0) {
+        c = CGPointMake(s.albumPillCenterX * b.size.width,
+                        s.albumPillCenterY * b.size.height);
+    } else { // default: top centre, below the island clearance
+        c = CGPointMake(b.size.width / 2, safe.top + 8 + h / 2);
+    }
+    c.x = MAX(8 + w / 2, MIN(b.size.width - 8 - w / 2, c.x));
+    c.y = MAX(safe.top + 4 + h / 2,
+              MIN(b.size.height - safe.bottom - 4 - h / 2, c.y));
+    self.albumPill.bounds = CGRectMake(0, 0, w, h);
+    self.albumPill.center = c;
+    CGFloat r = h / 2; // capsule; two lines grow the radius too
+    self.albumPill.layer.cornerRadius = r;
+    self.albumPill.contentView.layer.cornerRadius = r;
+    self.albumPillLabel.frame = CGRectInset(self.albumPill.bounds, 18, 10);
+}
+
+- (void)albumPillPanned:(UIPanGestureRecognizer *)pan {
+    CGRect b = self.view.bounds;
+    UIEdgeInsets safe = self.view.safeAreaInsets;
+    CGSize sz = self.albumPill.bounds.size;
+    if (pan.state == UIGestureRecognizerStateBegan) {
+        self.albumPillDragStart = self.albumPill.center;
+        self.albumPillSnappedX = NO;
+        self.albumPillSnappedY = NO;
+        self.albumPillDragging = YES;
+    }
+    CGPoint t = [pan translationInView:self.view];
+    CGPoint c = CGPointMake(self.albumPillDragStart.x + t.x,
+                            self.albumPillDragStart.y + t.y);
+    // Snap to centre within 24pt, each axis independently.
+    BOOL snapX = fabs(c.x - b.size.width / 2) < 24;
+    BOOL snapY = fabs(c.y - b.size.height / 2) < 24;
+    if (snapX) c.x = b.size.width / 2;
+    if (snapY) c.y = b.size.height / 2;
+    if ((snapX && !self.albumPillSnappedX) ||
+        (snapY && !self.albumPillSnappedY))
+        LAHapticSelection();
+    self.albumPillSnappedX = snapX;
+    self.albumPillSnappedY = snapY;
+    c.x = MAX(8 + sz.width / 2, MIN(b.size.width - 8 - sz.width / 2, c.x));
+    c.y = MAX(safe.top + 4 + sz.height / 2,
+              MIN(b.size.height - safe.bottom - 4 - sz.height / 2, c.y));
+    self.albumPill.center = c;
+    if (pan.state == UIGestureRecognizerStateEnded ||
+        pan.state == UIGestureRecognizerStateCancelled) {
+        LAAppSettings *s = [LAAppSettings sharedSettings];
+        s.albumPillCenterX = c.x / b.size.width;
+        s.albumPillCenterY = c.y / b.size.height;
+        self.albumPillDragging = NO;
+    }
 }
 
 #pragma mark Bottom bar
