@@ -184,6 +184,13 @@ UIVisualEffectView *LAGlassViewStyled(CGFloat radius, BOOL interactive, NSIntege
 // caller, in sync with panel slide / menu morph.
 static const void *kLABackdropAnimatorKey = &kLABackdropAnimatorKey;
 static const void *kLABackdropFrostedKey = &kLABackdropFrostedKey;
+static const CGFloat kLABackdropBlurFraction = 0.18;
+static NSHashTable *LABackdropViews(void) {
+    static NSHashTable *t;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ t = [NSHashTable weakObjectsHashTable]; });
+    return t;
+}
 static void LAApplyBackdropBlur(UIVisualEffectView *view) {
     UIViewPropertyAnimator *old =
         objc_getAssociatedObject(view, kLABackdropAnimatorKey);
@@ -194,9 +201,36 @@ static void LAApplyBackdropBlur(UIVisualEffectView *view) {
             view.effect = [UIBlurEffect effectWithStyle:
                 UIBlurEffectStyleSystemUltraThinMaterialLight];
         }];
-    anim.fractionComplete = 0.18;
+    anim.fractionComplete = kLABackdropBlurFraction;
     objc_setAssociatedObject(view, kLABackdropAnimatorKey, anim,
                              OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
+// v3.53: a paused scrub animator does not survive the app going
+// to the background / the view leaving the window -- the system
+// finishes it, fraction lands on 1 and the backdrop returns as
+// the v3.49 full fog. The sidebar backdrop is built once, so
+// re-apply the partial blur to every live frosted backdrop on
+// foregrounding; LASetBackdropFrosted also self-heals on show.
+static void LAObserveBackdropLifecycle(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        void (^reapply)(NSNotification *) = ^(NSNotification *n) {
+            if (UIAccessibilityIsReduceTransparencyEnabled()) return;
+            for (UIVisualEffectView *v in [LABackdropViews() allObjects]) {
+                if ([objc_getAssociatedObject(v, kLABackdropFrostedKey)
+                        boolValue])
+                    LAApplyBackdropBlur(v);
+            }
+        };
+        [[NSNotificationCenter defaultCenter]
+            addObserverForName:UIApplicationWillEnterForegroundNotification
+                        object:nil queue:[NSOperationQueue mainQueue]
+                    usingBlock:reapply];
+        [[NSNotificationCenter defaultCenter]
+            addObserverForName:UIApplicationDidBecomeActiveNotification
+                        object:nil queue:[NSOperationQueue mainQueue]
+                    usingBlock:reapply];
+    });
 }
 UIVisualEffectView *LABackdropBlurView(void) {
     UIVisualEffectView *v;
@@ -213,6 +247,8 @@ UIVisualEffectView *LABackdropBlurView(void) {
         LAApplyBackdropBlur(v);
         objc_setAssociatedObject(v, kLABackdropFrostedKey, @YES,
                                  OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        [LABackdropViews() addObject:v];
+        LAObserveBackdropLifecycle();
     }
     v.alpha = 0;
     return v;
@@ -221,7 +257,21 @@ void LASetBackdropFrosted(UIVisualEffectView *view, BOOL frosted) {
     if (!view) return;
     BOOL isFrosted = [objc_getAssociatedObject(view, kLABackdropFrostedKey) boolValue];
     if (frosted == isFrosted &&
-        !UIAccessibilityIsReduceTransparencyEnabled()) return;
+        !UIAccessibilityIsReduceTransparencyEnabled()) {
+        // v3.53 self-heal: already frosted but the paused scrub
+        // animator was finished/reset by the system (background,
+        // window detach) -- fraction drifted off 0.18, rebuild.
+        // Called per sidebar-progress frame; a healthy animator
+        // costs one comparison, no rebuild mid-slide.
+        if (frosted) {
+            UIViewPropertyAnimator *anim =
+                objc_getAssociatedObject(view, kLABackdropAnimatorKey);
+            if (!anim || anim.state == UIViewAnimatingStateStopped ||
+                fabs(anim.fractionComplete - kLABackdropBlurFraction) > 0.01)
+                LAApplyBackdropBlur(view);
+        }
+        return;
+    }
     objc_setAssociatedObject(view, kLABackdropFrostedKey, @(frosted),
                              OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     if (frosted && !UIAccessibilityIsReduceTransparencyEnabled()) {
@@ -803,6 +853,7 @@ static void LAUpdateMenuMode(UIButton *button);
     UIWindow *win = _anchor.window;
     if (!win) return;
     [win addSubview:self];
+    LASetBackdropFrosted(_backdrop, YES); // v3.53: heal scrub fraction
     CGFloat h = [self buildRows];
     CGRect final = [self finalFrameForHeight:h];
     // Morph out of the anchor: start at the button rect (rows
