@@ -184,7 +184,7 @@ UIVisualEffectView *LAGlassViewStyled(CGFloat radius, BOOL interactive, NSIntege
 // caller, in sync with panel slide / menu morph.
 static const void *kLABackdropAnimatorKey = &kLABackdropAnimatorKey;
 static const void *kLABackdropFrostedKey = &kLABackdropFrostedKey;
-static const CGFloat kLABackdropBlurFraction = 0.30;
+static const CGFloat kLABackdropBlurFraction = 0.15;
 static NSHashTable *LABackdropViews(void) {
     static NSHashTable *t;
     static dispatch_once_t once;
@@ -205,6 +205,7 @@ static NSHashTable *LABackdropViews(void) {
 // (menu border/shadow matched to the sidebar panel).
 // v3.65: user asked wash back to 0.04 both ways.
 // v3.87: user asked blur 0.18 -> 0.30, wash 0.04 -> 0.10 both ways.
+// v3.88: user asked blur 0.30 -> 0.15, wash stays 0.10.
 static BOOL LAFrostDark(void) {
     return [LAAppSettings sharedSettings].frostBrightness == 1;
 }
