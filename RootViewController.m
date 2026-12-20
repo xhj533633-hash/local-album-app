@@ -4586,6 +4586,46 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         ? @"私密相册分区已显示" : @"私密相册分区已隐藏（三击侧边栏恢复）");
 }
 
+
+// v3.45: one integrated clear-glass panel (user): no separate
+// frosted layer at the top. Default automatic edge effect
+// resolved to hard on iOS 27: scrolling drew a square frosted
+// block under the segment capsule (and above the bottom row).
+// Hide both edge effects entirely -- rows slide under the
+// capsule on the same clear glass, no layering, no boundary.
+- (void)applySidebarEdgeEffects {
+    Class styleCls = NSClassFromString(@"UIScrollEdgeEffectStyle");
+    if (!styleCls) return;
+    id soft = nil;
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Warc-performSelector-leaks"
+    if ([styleCls respondsToSelector:NSSelectorFromString(@"softStyle")])
+        soft = [styleCls performSelector:NSSelectorFromString(@"softStyle")];
+    if (!soft && [styleCls respondsToSelector:NSSelectorFromString(@"soft")])
+        soft = [styleCls performSelector:NSSelectorFromString(@"soft")];
+    if (!soft) return;
+    for (UITableView *t in self.sidebarTables) {
+        for (NSString *sel in @[@"topEdgeEffect", @"bottomEdgeEffect"]) {
+            if (![t respondsToSelector:NSSelectorFromString(sel)]) continue;
+            @try {
+                id effect = [t performSelector:NSSelectorFromString(sel)];
+                [effect performSelector:NSSelectorFromString(@"setStyle:")
+                             withObject:soft];
+                if ([effect respondsToSelector:NSSelectorFromString(@"setHidden:")]) {
+                    NSMethodSignature *sig = [effect methodSignatureForSelector:
+                        NSSelectorFromString(@"setHidden:")];
+                    NSInvocation *inv = [NSInvocation invocationWithMethodSignature:sig];
+                    [inv setTarget:effect];
+                    [inv setSelector:NSSelectorFromString(@"setHidden:")];
+                    BOOL yes = YES;
+                    [inv setArgument:&yes atIndex:2];
+                    [inv invoke];
+                }
+            } @catch (NSException *e) {}
+        }
+    }
+#pragma clang diagnostic pop
+}
 - (void)layoutSidebar {
     CGRect b = self.sidebar.bounds;
     UIView *panel = self.sidebar.contentView;
@@ -4600,6 +4640,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     for (UITableView *t in self.sidebarTables)
         t.frame = CGRectMake(8, 58, b.size.width - 16,
                              b.size.height - 58 - bottomH);
+    [self applySidebarEdgeEffects]; // v3.45 hidden, re-applied per layout
     UIView *gearFill = [panel viewWithTag:43];
     gearFill.frame = CGRectMake(27, b.size.height - 75, 50, 50); // v3.42
     self.sidebarBottomCapsule.frame =
