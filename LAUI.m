@@ -725,12 +725,14 @@ static BOOL LAIsPaletteMenu(UIMenu *menu) {
     if (!self) return nil;
     _anchor = anchor;
     _stack = [NSMutableArray arrayWithObject:menu];
-    // v3.92: only the selection ... menu (palette group) and
-    // its 添加到 submenu get the benchmark-measured geometry;
-    // every other clear menu keeps the v3.54 geometry.
+    // v3.93: the selection ... menu is vertical rows with the
+    // standard grid-menu geometry; only its 添加到 submenu
+    // keeps the v3.92 benchmark-measured geometry. Detect it
+    // by the 添加到 submenu (no palette group any more).
     for (UIMenuElement *el in menu.children)
         if ([el isKindOfClass:[UIMenu class]] &&
-            LAIsPaletteMenu((UIMenu *)el)) _selectionMenu = YES;
+            [((UIMenu *)el).title isEqualToString:@"添加到"])
+            _selectionMenu = YES;
     _anchorRect = [anchor convertRect:anchor.bounds toView:win];
     _growUp = CGRectGetMidY(_anchorRect) > win.bounds.size.height / 2;
     self.backgroundColor = [UIColor clearColor];
@@ -813,6 +815,10 @@ static BOOL LAIsPaletteMenu(UIMenu *menu) {
         first = NO;
     }
 }
+// v3.93: measured submenu geometry only below the top
+// level; the top level matches the grid ... menu (252 wide).
+- (BOOL)selSub { return _selectionMenu && _stack.count > 1; }
+- (CGFloat)menuWidth { return [self selSub] ? 250 : 252; }
 - (CGFloat)buildRows {
     for (UIView *v in [_content.subviews copy]) [v removeFromSuperview];
     UIMenu *menu = _stack.lastObject;
@@ -847,13 +853,13 @@ static BOOL LAIsPaletteMenu(UIMenu *menu) {
     // submenu header 58, simple rows 38, subtitle rows 54,
     // group padding 11/9 around separators, separator inset
     // 25. Other menus keep w252/y6.
-    CGFloat w = _selectionMenu ? 250 : 252;
-    CGFloat y = _selectionMenu ? 0 : 6;
+    CGFloat w = [self menuWidth];
+    CGFloat y = [self selSub] ? 0 : 6;
     if (_stack.count > 1) {
-        CGFloat bh = _selectionMenu ? 58 : 38;
+        CGFloat bh = [self selSub] ? 58 : 38;
         UIButton *back = [self rowButtonHeight:bh];
         back.frame = CGRectMake(0, y, w, bh);
-        if (_selectionMenu) {
+        if ([self selSub]) {
             // Fig2 header: submenu icon + title + chevron.down
             // at the right (centre ~220pt), tap returns.
             [self fillRow:back title:menu.title ?: @""
@@ -869,13 +875,11 @@ static BOOL LAIsPaletteMenu(UIMenu *menu) {
         [_content addSubview:back];
         y += bh;
         [self addSeparatorAtY:y width:w];
-        y += _selectionMenu ? 11 : 9;
+        y += [self selSub] ? 11 : 9;
     }
     for (id item in rows) {
         if ([item isKindOfClass:[NSNull class]]) {
-            if (_selectionMenu && _stack.count == 1) {
-                [self addSeparatorAtY:y width:w];
-            } else if (_selectionMenu) {
+            if ([self selSub]) {
                 y += 9;
                 [self addSeparatorAtY:y width:w];
                 y += 11;
@@ -909,13 +913,11 @@ static BOOL LAIsPaletteMenu(UIMenu *menu) {
         if ([el isKindOfClass:[UIMenu class]] &&
             LAIsPaletteMenu((UIMenu *)el)) {
             NSArray<UIMenuElement *> *cols = ((UIMenu *)el).children;
-            CGFloat ph = _selectionMenu ? 69 : 76;
+            CGFloat ph = 76;
             // Measured column centres 46/125/203 in a 250
             // panel: 78pt columns with 8pt side margins.
-            CGFloat cw = _selectionMenu && cols.count
-                ? 78 : (cols.count ? w / cols.count : w);
-            CGFloat cx0 = _selectionMenu
-                ? (w - cw * cols.count) / 2 : 0;
+            CGFloat cw = cols.count ? w / cols.count : w;
+            CGFloat cx0 = 0;
             for (NSUInteger ci = 0; ci < cols.count; ci++) {
                 UIMenuElement *cel = cols[ci];
                 UIAction *cact = [cel isKindOfClass:[UIAction class]]
@@ -934,18 +936,16 @@ static BOOL LAIsPaletteMenu(UIMenu *menu) {
                             UIImageRenderingModeAlwaysTemplate]];
                     iv.tintColor = cfg;
                     iv.contentMode = UIViewContentModeScaleAspectFit;
-                    CGFloat isz = _selectionMenu ? 20 : 26;
+                    CGFloat isz = 26;
                     iv.frame = CGRectMake((cw - isz) / 2,
-                        _selectionMenu ? 14 : 12, isz, isz);
+                        12, isz, isz);
                     iv.userInteractionEnabled = NO;
                     [col addSubview:iv];
                 }
                 UILabel *t = [[UILabel alloc] initWithFrame:
-                    CGRectMake(2, _selectionMenu ? 38 : 44,
-                               cw - 4, 20)];
+                    CGRectMake(2, 44, cw - 4, 20)];
                 t.text = cel.title;
-                t.font = [UIFont systemFontOfSize:
-                    _selectionMenu ? 13 : 15];
+                t.font = [UIFont systemFontOfSize:15];
                 t.textColor = cfg;
                 t.textAlignment = NSTextAlignmentCenter;
                 t.userInteractionEnabled = NO;
@@ -966,8 +966,7 @@ static BOOL LAIsPaletteMenu(UIMenu *menu) {
         UIAction *act = isMenu ? nil : (UIAction *)el;
         NSString *subtitle = isMenu ? ((UIMenu *)el).subtitle
                                     : act.subtitle;
-        CGFloat h = subtitle.length ? 54
-            : (_selectionMenu && _stack.count == 1 ? 58 : 38);
+        CGFloat h = subtitle.length ? 54 : 38;
         UIButton *row = [self rowButtonHeight:h];
         row.frame = CGRectMake(0, y, w, h);
         BOOL destructive = act &&
@@ -987,7 +986,7 @@ static BOOL LAIsPaletteMenu(UIMenu *menu) {
         [_content addSubview:row];
         y += h;
     }
-    y += _selectionMenu ? (_stack.count > 1 ? 0 : 0) : 6;
+    y += [self selSub] ? 0 : 6;
     // v3.57: single-row system menu measured 175px = 58pt tall
     // with capsule ends (right-edge trace fits R = h/2 = 29pt
     // semicircle exactly). Pad short menus to 58, rows centred,
@@ -1014,7 +1013,7 @@ static BOOL LAIsPaletteMenu(UIMenu *menu) {
     return b;
 }
 - (void)addSeparatorAtY:(CGFloat)y width:(CGFloat)w {
-    CGFloat inset = _selectionMenu ? 25 : 20;
+    CGFloat inset = [self selSub] ? 25 : 20;
     UIView *sep = [[UIView alloc]
         initWithFrame:CGRectMake(inset, y, w - inset * 2, 0.5)];
     sep.backgroundColor =
@@ -1033,7 +1032,7 @@ static BOOL LAIsPaletteMenu(UIMenu *menu) {
            icon:(UIImage *)icon subtitle:(NSString *)subtitle
         checked:(BOOL)checked destructive:(BOOL)destructive
         chevron:(BOOL)chevron mark:(NSString *)markName {
-    CGFloat w = _selectionMenu ? 250 : 252;
+    CGFloat w = [self menuWidth];
     CGFloat h = row.bounds.size.height;
     UIColor *fg = destructive ? [UIColor systemRedColor]
                               : [UIColor labelColor];
@@ -1078,7 +1077,7 @@ static BOOL LAIsPaletteMenu(UIMenu *menu) {
 }
 - (CGRect)finalFrameForHeight:(CGFloat)h {
     CGSize win = self.bounds.size;
-    CGFloat w = _selectionMenu ? 250 : 252;
+    CGFloat w = [self menuWidth];
     CGFloat maxH = win.height * 0.72;
     h = MIN(h, maxH);
     CGFloat x = MIN(MAX(CGRectGetMinX(_anchorRect) - 5, 12),
@@ -1099,7 +1098,7 @@ static BOOL LAIsPaletteMenu(UIMenu *menu) {
     // radius springs in sync with the frame, both directions.
     CGFloat anchorR = MIN(_anchorRect.size.width,
                           _anchorRect.size.height) / 2;
-    CGFloat span = MAX((_selectionMenu ? 250 : 252) -
+    CGFloat span = MAX([self menuWidth] -
                        _anchorRect.size.width, 1);
     CGFloat t = MIN(MAX((frame.size.width - _anchorRect.size.width)
                         / span, 0), 1);

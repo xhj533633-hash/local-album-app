@@ -4447,11 +4447,11 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 - (NSArray<NSString *> *)selectedArray {
     return [self.selectedIDs allObjects];
 }
-// v3.91 fig2 selection menu. Visual order (top to bottom):
-// palette row 拷贝/复制/隐藏, 收藏, 添加到›. Upward system
+// Selection menu. Visual order (top to bottom, v3.93
+// vertical): 拷贝/复制/隐藏/收藏/添加到›. Upward system
 // menus display children reversed (first child nearest the
-// anchor), so children are built bottom-first: 添加到,
-// 收藏 inline group, palette group. Clear mode mirrors it.
+// anchor), so children are built bottom-first. Clear mode
+// mirrors it; the 添加到 submenu keeps its v3.92 layout.
 - (void)selectMenuTapped {
     // Menu presentation is owned by LAAttachSystemMenu
     // (system UIMenu in regular mode, clear-glass menu in
@@ -4945,26 +4945,26 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         if (![i[@"hidden"] boolValue]) allHidden = NO;
     }
     __weak typeof(self) weakSelf = self;
-    UIMenu *palette = LAMenuPaletteGroup(@[
-        LAMenuAction(@"拷贝", @"doc.on.doc", nil, NO, NO,
-                     ^{ [weakSelf copySelected]; }),
-        LAMenuAction(@"复制", @"plus.square.on.square", nil, NO, NO,
-                     ^{ [weakSelf duplicateSelected]; }),
-        LAMenuAction(allHidden ? @"取消隐藏" : @"隐藏", @"eye.slash",
-                     nil, NO, NO,
-                     ^{ [weakSelf toggleHiddenSelected]; }),
-    ]);
-    UIMenu *favGroup = LAMenuGroup(@[
-        LAMenuAction(allFav ? @"取消收藏" : @"收藏",
-                     allFav ? @"heart.fill" : @"heart", nil, NO, NO,
-                     ^{ [weakSelf toggleFavoriteSelected]; }),
-    ]);
     UIMenu *addTo = LAMenuSubmenu(@"添加到", @"photo.stack", nil,
                                   [self addToMenuChildren]);
-    // v3.92: each section its own inline group (fig1 group
-    // padding makes palette 69 / rows 58 in the system menu).
+    // v3.93: vertical rows like the grid ... menu (fig2):
+    // plain actions, icon left / title aligned, no palette
+    // columns and no section groups. Visual top to bottom
+    // 拷贝/复制/隐藏/收藏/添加到; upward menus display
+    // children reversed, so encode bottom-first.
     LAAttachSystemMenu(button, [UIMenu menuWithTitle:@""
-        children:@[LAMenuGroup(@[addTo]), favGroup, palette]]);
+        children:@[addTo,
+            LAMenuAction(allFav ? @"取消收藏" : @"收藏",
+                         allFav ? @"heart.fill" : @"heart", nil, NO, NO,
+                         ^{ [weakSelf toggleFavoriteSelected]; }),
+            LAMenuAction(allHidden ? @"取消隐藏" : @"隐藏",
+                         @"eye.slash", nil, NO, NO,
+                         ^{ [weakSelf toggleHiddenSelected]; }),
+            LAMenuAction(@"复制", @"plus.square.on.square", nil, NO, NO,
+                         ^{ [weakSelf duplicateSelected]; }),
+            LAMenuAction(@"拷贝", @"doc.on.doc", nil, NO, NO,
+                         ^{ [weakSelf copySelected]; }),
+        ]]);
 }
 - (void)presentSystemAlbumPickerForIDs:(NSArray<NSString *> *)ids {
     UIAlertController *sheet = [UIAlertController
