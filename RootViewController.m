@@ -18,6 +18,29 @@
 #import <os/log.h>
 static os_log_t LASwitchLog(void){static os_log_t l;static dispatch_once_t o;dispatch_once(&o,^{l=os_log_create("app.celery2320.parsnip828","switch");});return l;}
 
+// v3.43 sidebar light stroke + white halo over clear glass
+// (user-confirmed preview): text white stroke ~0.8-1pt
+// (NSStrokeWidth -4 = 4% of font size, negative keeps fill),
+// halo shadowOpacity 0.85 / offset 0 / radius 3; icons radius 2.5.
+static void LAApplySidebarHalo(UIView *v, CGFloat radius) {
+    v.layer.shadowColor = [UIColor whiteColor].CGColor;
+    v.layer.shadowOpacity = 0.85;
+    v.layer.shadowOffset = CGSizeZero;
+    v.layer.shadowRadius = radius;
+    v.layer.masksToBounds = NO;
+}
+static void LASidebarSetText(UILabel *label, NSString *text) {
+    if (!text) { label.attributedText = nil; label.text = nil; return; }
+    label.attributedText = [[NSAttributedString alloc]
+        initWithString:text attributes:@{
+            NSFontAttributeName: label.font,
+            NSForegroundColorAttributeName: label.textColor,
+            NSStrokeColorAttributeName:
+                [UIColor colorWithWhite:1 alpha:0.9],
+            NSStrokeWidthAttributeName: @(-4),
+        }];
+}
+
 #pragma mark - Grid cell
 
 @interface LAGridCell : UICollectionViewCell
@@ -1194,6 +1217,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         self.iconView.layer.cornerRadius = 8;
         self.iconView.layer.cornerCurve = kCACornerCurveContinuous;
         self.iconView.clipsToBounds = YES;
+        LAApplySidebarHalo(self.iconView, 2.5);
         [self.contentView addSubview:self.iconView];
         self.nameLabel = [[UILabel alloc] init];
         self.nameLabel.font = [UIFont systemFontOfSize:15]; // v2.89 benchmark-measured
@@ -1202,6 +1226,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         self.nameLabel.lineBreakMode = NSLineBreakByTruncatingTail;
         self.nameLabel.numberOfLines =
             [LAAppSettings sharedSettings].sidebarNameLines;
+        LAApplySidebarHalo(self.nameLabel, 3);
         [self.contentView addSubview:self.nameLabel];
         self.countLabel = [[UILabel alloc] init];
         // Tabular digits in a fixed-width right-aligned frame:
@@ -1212,10 +1237,12 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         self.countLabel.adjustsFontForContentSizeCategory = YES;
         self.countLabel.textColor = [UIColor secondaryLabelColor];
         self.countLabel.textAlignment = NSTextAlignmentRight;
+        LAApplySidebarHalo(self.countLabel, 3);
         [self.contentView addSubview:self.countLabel];
         self.chevView = [[UIImageView alloc] initWithImage:LASymbolImage(@"chevron.right", 11)];
         self.chevView.tintColor = [UIColor tertiaryLabelColor];
         self.chevView.contentMode = UIViewContentModeCenter;
+        LAApplySidebarHalo(self.chevView, 2.5);
         [self.contentView addSubview:self.chevView];
     }
     return self;
@@ -1227,6 +1254,10 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     // x67, count right 31 from panel edge, capsule inset 15/37/r18.
     CGFloat x = 27 + (self.indentRow ? 20 : 0);
     self.iconView.frame = CGRectMake(x, (b.size.height - 28) / 2, 28, 28);
+    // Symbol icons unclipped so the halo shows; cover photos
+    // (AspectFill) stay clipped to the rounded rect.
+    self.iconView.clipsToBounds =
+        self.iconView.contentMode == UIViewContentModeScaleAspectFill;
     self.chevView.frame = CGRectMake(b.size.width - 40, (b.size.height - 24) / 2, 24, 24);
     self.countLabel.frame = CGRectMake(b.size.width - 98, 0, 76, b.size.height);
     self.nameLabel.frame = CGRectMake(x + 32, 0,
@@ -5458,10 +5489,11 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     UIView *header = [[UIView alloc] init];
     header.backgroundColor = [UIColor clearColor];
     UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(24, 9, 160, 32)]; // v3.42 x32 in panel
-    title.text = sec[@"title"];
     title.font = [UIFont systemFontOfSize:15 weight:UIFontWeightSemibold]; // v2.89
     title.adjustsFontForContentSizeCategory = YES;
     title.textColor = [UIColor secondaryLabelColor];
+    LASidebarSetText(title, sec[@"title"]); // font/color now set
+    LAApplySidebarHalo(title, 3);
     [header addSubview:title];
 
     CGFloat w = tableView.bounds.size.width;
@@ -5484,6 +5516,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         : CGAffineTransformMakeRotation(M_PI_2);
     chev.tag = 1000 + section;
     chev.frame = CGRectMake(w - 54, 3, 44, 44);
+    LAApplySidebarHalo(chev, 2.5);
     [chev addTarget:self action:@selector(sectionCollapseTapped:)
    forControlEvents:UIControlEventTouchUpInside];
     [header addSubview:chev];
@@ -5519,6 +5552,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     ((LAFeedbackButton *)dots).hitSlop = 12;
     dots.tag = 2000 + section;
     dots.hidden = !showDots;
+    LAApplySidebarHalo(dots, 2.5);
     [header addSubview:dots];
     if (showDots) [self attachSectionMenu:dots section:sec mode:tableMode];
 
@@ -5528,6 +5562,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
                                       [UIColor systemRedColor], 15);
         LAIconButtonSetLabel(lock, locked ? @"解锁私密相册" : @"锁定私密相册");
         lock.frame = CGRectMake(w - 140, 3, 44, 44);
+        LAApplySidebarHalo(lock, 2.5);
         [lock addTarget:self action:@selector(lockButtonTapped)
        forControlEvents:UIControlEventTouchUpInside];
         [header addSubview:lock];
@@ -5626,7 +5661,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     cell.chevView.hidden = YES;
     cell.countLabel.hidden = NO;
     cell.iconView.backgroundColor = [UIColor clearColor];
-    cell.nameLabel.text = row[@"name"];
+    LASidebarSetText(cell.nameLabel, row[@"name"]);
     cell.nameLabel.numberOfLines =
         [LAAppSettings sharedSettings].sidebarNameLines;
 
@@ -5639,8 +5674,8 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         if ([kind isEqualToString:@"systemAuth"]) {
             cell.countLabel.hidden = YES;
         } else {
-            cell.countLabel.text =
-                LAFormatCount([row[@"count"] unsignedIntegerValue]);
+            LASidebarSetText(cell.countLabel,
+                LAFormatCount([row[@"count"] unsignedIntegerValue]));
         }
         if ([kind isEqualToString:@"systemScope"]) {
             NSDictionary *sc = row[@"scope"];
@@ -5661,7 +5696,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         cell.iconView.tintColor = [UIColor systemBlueColor];
         cell.iconView.contentMode = UIViewContentModeCenter;
         NSUInteger n = [store countForScopeType:row[@"scopeType"]];
-        cell.countLabel.text = LAFormatCount(n);
+        LASidebarSetText(cell.countLabel, LAFormatCount(n));
         cell.rowSelected = [self.scope[@"type"] isEqualToString:row[@"scopeType"]];
     } else if ([kind isEqualToString:@"lockedPrivate"]) {
         cell.iconView.image = LASymbolImage(@"lock.fill", 13);
@@ -5681,7 +5716,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
             : CGAffineTransformIdentity;
     } else { // album
         BOOL priv = [row[@"private"] boolValue];
-        cell.countLabel.text = LAFormatCount([store countForAlbumID:row[@"id"]]);
+        LASidebarSetText(cell.countLabel, LAFormatCount([store countForAlbumID:row[@"id"]]));
         NSDictionary *cover = [store coverItemForAlbumID:row[@"id"]];
         // Cache-hit only on the cell path: a miss used to sync-
         // read + decode the cover file on the main thread for
