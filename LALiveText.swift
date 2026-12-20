@@ -56,24 +56,26 @@ public final class LALiveTextController: NSObject {
         interaction.analysis = nil
         guard let image = image else { return }
         let before = Set(imageView.subviews.map { ObjectIdentifier($0) })
-        Task { @MainActor [weak self] in
-            var types: ImageAnalyzer.AnalysisTypes =
-                [.text, .machineReadableCode]
-            if #available(iOS 17.0, *) { types.insert(.visualLookUp) }
-            let configuration = ImageAnalyzer.Configuration(types)
+        var types: ImageAnalyzer.AnalysisTypes =
+            [.text, .machineReadableCode]
+        if #available(iOS 17.0, *) { types.insert(.visualLookUp) }
+        let configuration = ImageAnalyzer.Configuration(types)
+        Task { [weak self] in
             let analysis = try? await analyzer.analyze(
                 image, configuration: configuration)
-            guard let self = self, self.generation == gen,
-                  let analysis = analysis else { return }
-            interaction.analysis = analysis
-            interaction.preferredInteractionTypes = .automatic
-            // Remember the overlay subviews the system just added
-            // so bringOverlayToFront can keep them visible above
-            // the Live photo view.
-            self.overlayViews = imageView.subviews
-                .filter { !before.contains(ObjectIdentifier($0)) }
-                .map { WeakView($0) }
-            self.bringOverlayToFront()
+            await MainActor.run {
+                guard let self = self, self.generation == gen,
+                      let analysis = analysis else { return }
+                interaction.analysis = analysis
+                interaction.preferredInteractionTypes = .automatic
+                // Remember the overlay subviews the system just
+                // added so bringOverlayToFront can keep them
+                // visible above the Live photo view.
+                self.overlayViews = imageView.subviews
+                    .filter { !before.contains(ObjectIdentifier($0)) }
+                    .map { WeakView($0) }
+                self.bringOverlayToFront()
+            }
         }
     }
 
