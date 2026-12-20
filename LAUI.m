@@ -68,6 +68,40 @@ static UIVisualEffect *LAGlassEffect(BOOL interactive) {
     return [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemUltraThinMaterial];
 }
 
+
+// v3.47: clear glass resolves its light/dark look from the
+// backdrop (small glass flips dark over dark thumbnails) and a
+// UIMenu morphing out of the button inherits that dark look --
+// the grid "..." menu turned dark grey with white text in clear
+// mode. System menu material itself cannot be made clear (no
+// API; UIMenu is regular glass, fixed by the OS), so pin the
+// menu anchor to light appearance in clear mode: menu stays
+// light frosted, morph and native behaviour untouched. A dark
+// app appearance (setting or a dark ancestor, e.g. viewer black
+// background) is respected and keeps the dark menu.
+static void LAApplyMenuAppearance(UIButton *button) {
+    if (!button) return;
+    BOOL clear = [LAAppSettings sharedSettings].glassStyle == 0;
+    BOOL dark = [LAAppSettings sharedSettings].appearance == 2;
+    if (!dark && button.window &&
+        button.window.traitCollection.userInterfaceStyle ==
+            UIUserInterfaceStyleDark)
+        dark = YES;
+    for (UIView *v = button.superview; v && !dark; v = v.superview) {
+        if (v.overrideUserInterfaceStyle == UIUserInterfaceStyleDark)
+            dark = YES;
+    }
+    button.overrideUserInterfaceStyle =
+        (clear && !dark) ? UIUserInterfaceStyleLight
+                         : UIUserInterfaceStyleUnspecified;
+}
+static NSHashTable *LAMenuButtons(void) {
+    static NSHashTable *t;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ t = [NSHashTable weakObjectsHashTable]; });
+    return t;
+}
+
 static NSInteger LALastGlassStyle = -1;
 static void LARefreshGlassStyle(void) {
     NSInteger style = LAGlassEffectStyle();
@@ -85,6 +119,8 @@ static void LARefreshGlassStyle(void) {
             v.effect = LAGlassEffect(interactive);
         }
     }
+    for (UIButton *b in [LAMenuButtons() allObjects])
+        LAApplyMenuAppearance(b);
     for (UIButton *b in [LAGlassButtons() allObjects]) {
         NSString *symbol = objc_getAssociatedObject(b, kLAGlassSymbolKey);
         CGFloat ps = [objc_getAssociatedObject(b, kLAGlassPointSizeKey)
@@ -395,6 +431,7 @@ BOOL LAApplyNativeGlassButton(UIButton *button, NSString *symbol,
             ((LAFeedbackButton *)button).nativeGlass = YES;
         button.configuration = cfg;
         button.tintColor = [UIColor labelColor];
+        LAApplyMenuAppearance(button);
         // Register for live restyle when the switch flips.
         LAObserveGlassStyle();
         objc_setAssociatedObject(button, kLAGlassSymbolKey, symbol,
@@ -459,6 +496,9 @@ UIMenu *LAMenuGroup(NSArray<UIMenuElement *> *children) {
 }
 void LAAttachSystemMenu(UIButton *button, UIMenu *menu) {
     if (!button || !menu) return;
+    LAObserveGlassStyle();
+    LAApplyMenuAppearance(button);
+    [LAMenuButtons() addObject:button];
     button.menu = menu;
     button.showsMenuAsPrimaryAction = YES;
 }
