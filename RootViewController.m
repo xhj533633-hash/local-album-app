@@ -5531,12 +5531,12 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 
     CGFloat w = tableView.bounds.size.width;
     BOOL collapsed = [self.collapsedSections containsObject:sec[@"key"]];
-    // Whole title row left of the … button toggles collapse
-    // (v2.2: chevron-only was too small a target). Added first
-    // so …/lock/chevron stay on top and independent.
-    BOOL isPrivate = [sec[@"key"] isEqualToString:@"private"];
+    // v3.64: whole header row toggles collapse. Added first so
+    // …/lock/chevron stay on top and intercept their own taps;
+    // the old w-95 width left a dead strip left of the chevron
+    // on groups without a … button.
     UIButton *rowTap = [[UIButton alloc] initWithFrame:
-        CGRectMake(0, 0, w - (isPrivate ? 132 : 95), 50)];
+        CGRectMake(0, 0, w, 50)];
     rowTap.tag = section;
     rowTap.accessibilityLabel = collapsed ? @"展开分区" : @"折叠分区";
     [rowTap addTarget:self action:@selector(sectionCollapseTapped:)
