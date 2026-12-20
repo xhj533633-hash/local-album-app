@@ -4649,15 +4649,17 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     [self applySidebarEdgeEffects]; // v3.45 hidden, re-applied per layout
     UIView *gearFill = [panel viewWithTag:43];
     gearFill.frame = CGRectMake(27, b.size.height - 75, 50, 50); // v3.42
+    // v3.61: only ＋ round button (same as gear), external only.
+    BOOL showPlus = self.libraryMode == 2;
     self.sidebarBottomCapsule.frame =
-        CGRectMake(b.size.width - 29 - 105, b.size.height - 75, 105, 50);
-    self.sidebarBottomCapsule.hidden = NO; // v3.41 system too
+        CGRectMake(b.size.width - 29 - 50, b.size.height - 75, 50, 50);
+    self.sidebarBottomCapsule.hidden = !showPlus;
     CGFloat capX = self.sidebarBottomCapsule.frame.origin.x;
     CGFloat capY = self.sidebarBottomCapsule.frame.origin.y;
-    self.sidebarDotsButton.frame = CGRectMake(capX, capY, 52, 50);
-    self.sidebarPlusButton.frame = CGRectMake(capX + 53, capY, 52, 50);
-    self.sidebarDotsButton.hidden = NO;
-    self.sidebarPlusButton.hidden = NO;
+    self.sidebarDotsButton.frame = CGRectMake(capX, capY, 50, 50);
+    self.sidebarPlusButton.frame = CGRectMake(capX, capY, 50, 50);
+    self.sidebarDotsButton.hidden = YES;
+    self.sidebarPlusButton.hidden = !showPlus;
     BOOL extEmpty = self.libraryMode == 2 && self.externalEmptyCached;
     self.externalEmptyView.hidden = !extEmpty;
     if (extEmpty) {
