@@ -4,6 +4,7 @@
 #import "LAAppSettings.h"
 #import "LALibraries.h"
 #import "LALiveText.h"
+#import "LADiagnostics.h"
 #import <AVFoundation/AVFoundation.h>
 #import <Photos/Photos.h>
 #import <PhotosUI/PhotosUI.h>
@@ -51,8 +52,6 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
 @property (nonatomic, strong) UIActivityIndicatorView *loadingSpinner; // v2.85 streaming
 @property (nonatomic, copy) void (^onTap)(void);
 @property (nonatomic, copy, nullable) void (^onFillModeChanged)(NSInteger fillMode); // v2.79 video fullscreen chrome
-@property (nonatomic, copy, nullable) void (^onLiveText)(void); // v3.35 present selection layer
-@property (nonatomic, strong) UIButton *liveTextButton; // v3.35
 @property (nonatomic, strong, nullable) NSDictionary *item;
 @property (nonatomic, assign) BOOL active;
 @property (nonatomic, strong, nullable) NSUUID *loadToken;
@@ -181,24 +180,6 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
         // imageView so it follows pinch and fill mode).
         self.liveText = [[LALiveTextController alloc]
             initWithImageView:self.imageView];
-        // v3.35: our own bottom-right Live Text button (the
-        // system one only exists inside the selection layer
-        // now); shown when analysis finds text on the active
-        // still, tap presents the native selection layer.
-        self.liveTextButton = LAIconButtonSized(
-            @"text.viewfinder", [UIColor labelColor], 20);
-        self.liveTextButton.backgroundColor =
-            [UIColor colorWithWhite:1 alpha:0.85];
-        self.liveTextButton.layer.cornerRadius = 22;
-        self.liveTextButton.hidden = YES;
-        [self.liveTextButton addTarget:self
-                                action:@selector(liveTextTapped)
-                      forControlEvents:UIControlEventTouchUpInside];
-        [self.contentView addSubview:self.liveTextButton];
-        __weak typeof(self) weakSelf = self;
-        self.liveText.onAnalysisChanged = ^{
-            [weakSelf updateLiveTextButton];
-        };
 
         self.playButton = LAIconButtonSized(@"play.circle.fill",
                                             [UIColor colorWithWhite:1 alpha:0.9], 56);
@@ -285,13 +266,6 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
                                        (self.bounds.size.height - 72) / 2, 72, 72);
     self.loadingSpinner.center = CGPointMake(CGRectGetMidX(self.bounds),
                                              CGRectGetMidY(self.bounds));
-    // v3.35: Live Text button bottom-right, above the bottom
-    // bar (50) + filmstrip stack, clear of the trash button.
-    CGFloat ltSafe = self.safeAreaInsets.bottom;
-    self.liveTextButton.frame = CGRectMake(
-        self.bounds.size.width - 16 - 44,
-        self.bounds.size.height - ltSafe - 50 - 84 - 44,
-        44, 44);
     // First real layout may arrive after configure (cell created
     // at a placeholder size, viewer not yet in the window): the
     // chrome-avoid shrink must land in this same layout pass,
@@ -494,24 +468,7 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     self.liveTextDone = YES;
     [self.liveText setImage:self.imageView.image];
 }
-- (void)updateLiveTextButton {
-    self.liveTextButton.hidden =
-        !(self.active && [self liveTextEligible] &&
-          self.liveText.hasText);
-}
-- (void)liveTextTapped {
-    if (self.onLiveText) self.onLiveText();
-}
 - (void)longPressed:(UILongPressGestureRecognizer *)press {
-    // v3.35: long-press a still with text -> native selection
-    // layer (Live keeps long-press play, video keeps 2x).
-    if (![self isLive] && ![self isVideo] && ![self isGIF]) {
-        if (press.state == UIGestureRecognizerStateBegan &&
-            [self liveTextEligible] && self.liveText.hasText &&
-            self.onLiveText)
-            self.onLiveText();
-        return;
-    }
     if ([self isLive]) {
         if (press.state == UIGestureRecognizerStateBegan) [self playLive];
         return;
@@ -825,7 +782,6 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     // neighbours clear so paging peeks stay clean.
     if (active) [self refreshLiveText];
     else { [self.liveText clear]; self.liveTextDone = NO; }
-    [self updateLiveTextButton]; // v3.35
     if ([self isLive]) {
         if (active) [self playLive]; // auto-play once on open/page-in
         else [self.liveView stopPlayback];
@@ -1217,8 +1173,7 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     // v3.33: long press only acts on Live (play) / video (2x);
     // on stills it was a no-op that still stole the touch from
     // Live Text selection. Disable there entirely.
-    // v3.35: stills long-press opens the Live Text layer.
-    self.longPress.enabled = YES;
+    self.longPress.enabled = [self isLive] || [self isVideo];
     self.loadToken = [NSUUID UUID];
     self.fullResLoaded = NO;
     self.fullResLoading = NO;
@@ -4056,12 +4011,6 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
             return;
         }
         [weakSelf advanceChromeState];
-    };
-    cell.onLiveText = ^{
-        // v3.35: present the native selection layer from the
-        // viewer; the interaction never lives in the cell.
-        if (weakCell && weakSelf)
-            [weakCell.liveText presentSelectionLayerFrom:weakSelf];
     };
     cell.onFillModeChanged = ^(NSInteger fillMode) {
         // v3.24: switch on = every kind hides; switch off =
