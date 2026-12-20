@@ -150,7 +150,33 @@ static NSMutableDictionary *LARefreshWaiters(void) {
     // also live in 媒体类型, where they can be pinned again.
     NSMutableArray *pinned = [NSMutableArray array];
     // 相册： user albums (regular + synced), real counts.
+    // v3.77: system folders (PHCollectionList). Creation worked
+    // since v3.67 but sections never fetched them, so a new
+    // folder never appeared. Map album->folder from top level.
+    NSMutableArray *folderDefs = [NSMutableArray array];
+    NSMutableDictionary *folderOfAlbum = [NSMutableDictionary dictionary];
+    PHFetchResult<PHCollection *> *top =
+        [PHCollectionList fetchTopLevelUserCollectionsWithOptions:nil];
+    [top enumerateObjectsUsingBlock:^(PHCollection *c, NSUInteger i, BOOL *stop) {
+        (void)i; (void)stop;
+        if (![c isKindOfClass:[PHCollectionList class]]) return;
+        PHCollectionList *list = (PHCollectionList *)c;
+        NSMutableArray *childIDs = [NSMutableArray array];
+        PHFetchResult<PHCollection *> *kids =
+            [PHCollection fetchCollectionsInCollectionList:list options:nil];
+        [kids enumerateObjectsUsingBlock:^(PHCollection *k, NSUInteger j, BOOL *s2) {
+            (void)j; (void)s2;
+            if ([k isKindOfClass:[PHAssetCollection class]]) {
+                [childIDs addObject:k.localIdentifier];
+                folderOfAlbum[k.localIdentifier] = list.localIdentifier;
+            }
+        }];
+        [folderDefs addObject:@{@"id": list.localIdentifier,
+            @"name": list.localizedTitle ?: @"文件夹",
+            @"childIDs": childIDs}];
+    }];
     NSMutableArray *albumRows = [NSMutableArray array];
+    NSMutableDictionary *albumRowByID = [NSMutableDictionary dictionary];
     for (NSNumber *typeNum in @[@(PHAssetCollectionTypeAlbum),
                                 @(PHAssetCollectionTypeMoment)]) {
         PHFetchResult<PHAssetCollection *> *cols =
@@ -178,7 +204,11 @@ static NSMutableDictionary *LARefreshWaiters(void) {
                     options:o].firstObject.creationDate;
             }
             row[@"createdAt"] = @(created.timeIntervalSince1970);
-            [albumRows addObject:row];
+            if (folderOfAlbum[c.localIdentifier])
+                row[@"folderID"] = folderOfAlbum[c.localIdentifier];
+            albumRowByID[c.localIdentifier] = row;
+            if (!folderOfAlbum[c.localIdentifier])
+                [albumRows addObject:row];
         }];
         break; // albums only; moments are not user albums
     }
@@ -199,9 +229,29 @@ static NSMutableDictionary *LARefreshWaiters(void) {
             }];
         }
     }
-    if (albumRows.count)
+    // Folder rows first, expanded children flattened after.
+    NSSet *expanded = [NSSet setWithArray:
+        [[NSUserDefaults standardUserDefaults]
+            arrayForKey:@"la_sysfolder_expanded"] ?: @[]];
+    NSMutableArray *sysAlbumRows = [NSMutableArray array];
+    for (NSDictionary *f in folderDefs) {
+        [sysAlbumRows addObject:@{@"kind": @"systemFolder",
+            @"id": f[@"id"], @"name": f[@"name"],
+            @"symbol": @"folder",
+            @"count": @([f[@"childIDs"] count])}];
+        if ([expanded containsObject:f[@"id"]])
+            for (NSString *cid in f[@"childIDs"]) {
+                NSDictionary *r = albumRowByID[cid];
+                if (!r) continue;
+                NSMutableDictionary *child = [r mutableCopy];
+                child[@"indent"] = @YES;
+                [sysAlbumRows addObject:child];
+            }
+    }
+    [sysAlbumRows addObjectsFromArray:albumRows];
+    if (sysAlbumRows.count)
         [sections addObject:@{@"title": @"相册", @"key": @"sysalbums",
-                              @"rows": albumRows}];
+                              @"rows": sysAlbumRows}];
     // 共享相册.
     NSMutableArray *sharedRows = [NSMutableArray array];
     PHFetchResult<PHAssetCollection *> *shared =
@@ -294,7 +344,9 @@ static NSMutableDictionary *LARefreshWaiters(void) {
             NSDictionary *sc = row[@"scope"];
             NSString *k = sc[@"collectionID"]
                 ? [@"col:" stringByAppendingString:sc[@"collectionID"]]
-                : [@"smart:" stringByAppendingString:sc[@"smart"] ?: @""];
+                : ([row[@"kind"] isEqualToString:@"systemFolder"]
+                    ? [@"folder:" stringByAppendingString:row[@"id"] ?: @""]
+                    : [@"smart:" stringByAppendingString:sc[@"smart"] ?: @""]);
             r[@"secKey"] = sec[@"key"];
             r[@"pinKey"] = k;
             r[@"pinned"] = @([pinSet containsObject:k]);
@@ -1473,6 +1525,58 @@ static NSMutableDictionary *LARefreshWaiters(void) {
     }];
 }
 
++ (NSArray<NSDictionary *> *)cachedSystemFolders {
+    NSMutableArray *out = [NSMutableArray array];
+    for (NSDictionary *sec in [self cachedSystemSections]) {
+        if (![sec[@"key"] isEqualToString:@"sysalbums"]) continue;
+        for (NSDictionary *row in sec[@"rows"])
+            if ([row[@"kind"] isEqualToString:@"systemFolder"])
+                [out addObject:@{@"id": row[@"id"],
+                    @"name": row[@"name"] ?: @"文件夹"}];
+    }
+    return out;
+}
++ (void)moveSystemAlbumID:(NSString *)albumID
+               toFolderID:(NSString *)folderID
+             fromFolderID:(NSString *)fromFolderID
+               completion:(void (^)(BOOL, NSString *))completion {
+    PHAssetCollection *album = [self collectionForID:albumID];
+    if (!album) { if (completion) completion(NO, @"找不到相册"); return; }
+    if (folderID && [folderID isEqualToString:fromFolderID]) {
+        if (completion) completion(YES, nil); return;
+    }
+    [self performSystemChange:^{
+        if (fromFolderID) {
+            PHCollectionList *from = [PHCollectionList
+                fetchCollectionListsWithLocalIdentifiers:@[fromFolderID]
+                options:nil].firstObject;
+            if (from) [[PHCollectionListChangeRequest
+                changeRequestForCollectionList:from]
+                removeChildCollections:@[album]];
+        }
+        if (folderID) {
+            PHCollectionList *to = [PHCollectionList
+                fetchCollectionListsWithLocalIdentifiers:@[folderID]
+                options:nil].firstObject;
+            if (to) [[PHCollectionListChangeRequest
+                changeRequestForCollectionList:to]
+                addChildCollections:@[album]];
+        }
+    } completion:completion];
+}
++ (void)renameSystemFolderID:(NSString *)folderID name:(NSString *)name
+                  completion:(void (^)(BOOL, NSString *))completion {
+    PHCollectionList *list = [PHCollectionList
+        fetchCollectionListsWithLocalIdentifiers:@[folderID]
+        options:nil].firstObject;
+    if (!list || !name.length) {
+        if (completion) completion(NO, @"找不到文件夹"); return;
+    }
+    [self performSystemChange:^{
+        [PHCollectionListChangeRequest
+            changeRequestForCollectionList:list].title = name;
+    } completion:completion];
+}
 + (void)createSystemFolderNamed:(NSString *)name
                      completion:(void (^)(NSString *, NSString *))completion {
     if (![self systemAuthorized]) {

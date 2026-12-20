@@ -5141,7 +5141,8 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
             } else if ([row[@"kind"] isEqualToString:@"scope"]) {
                 [sig appendFormat:@"%lu,",
                     (unsigned long)[store countForScopeType:row[@"scopeType"]]];
-            } else if ([row[@"kind"] isEqualToString:@"folder"]) {
+            } else if ([row[@"kind"] isEqualToString:@"folder"] ||
+                       [row[@"kind"] isEqualToString:@"systemFolder"]) {
                 [sig appendFormat:@"%d,",
                     [self.expandedFolders containsObject:row[@"id"]]];
             }
@@ -5971,8 +5972,12 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         cell.iconView.tintColor = [UIColor systemRedColor];
         cell.iconView.contentMode = UIViewContentModeCenter;
         cell.countLabel.hidden = YES;
-    } else if ([kind isEqualToString:@"folder"]) {
-        BOOL expanded = [self.expandedFolders containsObject:row[@"id"]];
+    } else if ([kind isEqualToString:@"folder"] ||
+               [kind isEqualToString:@"systemFolder"]) {
+        BOOL expanded = [kind isEqualToString:@"systemFolder"]
+            ? [[[NSUserDefaults standardUserDefaults]
+                arrayForKey:@"la_sysfolder_expanded"] containsObject:row[@"id"]]
+            : [self.expandedFolders containsObject:row[@"id"]];
         cell.iconView.image = LASymbolImage(expanded ? @"folder.fill" : @"folder", 15);
         cell.iconView.tintColor = [UIColor systemBlueColor];
         cell.iconView.contentMode = UIViewContentModeCenter;
@@ -5982,6 +5987,11 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         cell.chevView.transform = expanded
             ? CGAffineTransformMakeRotation(M_PI_2)
             : CGAffineTransformIdentity;
+        if ([kind isEqualToString:@"systemFolder"]) {
+            cell.countLabel.hidden = NO;
+            LASidebarSetText(cell.countLabel,
+                LAFormatCount([row[@"count"] unsignedIntegerValue]));
+        }
     } else { // album
         BOOL priv = [row[@"private"] boolValue];
         LASidebarSetText(cell.countLabel, LAFormatCount([store countForAlbumID:row[@"id"]]));
@@ -6052,6 +6062,18 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         [[LAStore sharedStore] touchAlbumID:row[@"id"]];
         [self switchToScope:@{@"type": @"album", @"albumId": row[@"id"]}];
         [self closeSidebar];
+    } else if ([kind isEqualToString:@"systemFolder"]) {
+        NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
+        NSMutableArray *exp = [[d arrayForKey:@"la_sysfolder_expanded"]
+            mutableCopy] ?: [NSMutableArray array];
+        if ([exp containsObject:row[@"id"]]) [exp removeObject:row[@"id"]];
+        else [exp addObject:row[@"id"]];
+        [d setObject:exp forKey:@"la_sysfolder_expanded"];
+        __weak typeof(self) weakSelf = self;
+        [LALibraries refreshSystemSections:^(NSArray *sections) {
+            if (weakSelf.libraryMode == 1)
+                [weakSelf applySidebarSections:sections];
+        }];
     } else if ([kind isEqualToString:@"folder"]) {
         BOOL expanding = ![self.expandedFolders containsObject:row[@"id"]];
         if (expanding) [self.expandedFolders addObject:row[@"id"]];
@@ -6109,6 +6131,20 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
                 (void)suggested;
                 return [UIMenu menuWithTitle:row[@"name"] ?: @""
                     children:[weakSelf systemRowMenuItems:row]];
+            }];
+    }
+    if ([kind isEqualToString:@"systemFolder"]) {
+        __weak typeof(self) weakSelf = self;
+        return [UIContextMenuConfiguration configurationWithIdentifier:nil
+            previewProvider:nil
+            actionProvider:^UIMenu *(NSArray<UIMenuElement *> *suggested) {
+                (void)suggested;
+                return [UIMenu menuWithTitle:row[@"name"] ?: @"" children:@[
+                    [UIAction actionWithTitle:@"重命名文件夹"
+                        image:[UIImage systemImageNamed:@"pencil"]
+                        identifier:nil handler:^(UIAction *a) {
+                            [weakSelf renameSystemFolderRow:row];
+                        }]]];
             }];
     }
     if (![kind isEqualToString:@"album"] && ![kind isEqualToString:@"folder"]) return nil;
@@ -6209,6 +6245,25 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         }
         if (targets.count)
             [items addObject:LAMenuSubmenu(@"移至", @"folder", nil, targets)];
+        // v3.77 classify album into a system folder / out.
+        NSMutableArray<UIMenuElement *> *folderTargets =
+            [NSMutableArray array];
+        for (NSDictionary *f in [LALibraries cachedSystemFolders]) {
+            if ([f[@"id"] isEqualToString:row[@"folderID"]]) continue;
+            NSString *fid = f[@"id"];
+            [folderTargets addObject:LAMenuAction(f[@"name"], @"folder",
+                nil, NO, NO, ^{
+                    [weakSelf moveSystemAlbumRow:row toFolderID:fid];
+                })];
+        }
+        if (folderTargets.count)
+            [items addObject:LAMenuSubmenu(@"移到文件夹", @"folder",
+                nil, folderTargets)];
+        if (row[@"folderID"])
+            [items addObject:LAMenuAction(@"移出文件夹", @"folder.badge.minus",
+                nil, NO, NO, ^{
+                    [weakSelf moveSystemAlbumRow:row toFolderID:nil];
+                })];
         [items addObject:LAMenuAction(@"重命名相册", @"pencil", nil, NO, NO, ^{
             [weakSelf renameSystemAlbumRow:row];
         })];
@@ -6296,6 +6351,29 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     }];
 }
 
+- (void)moveSystemAlbumRow:(NSDictionary *)row toFolderID:(NSString *)fid {
+    __weak typeof(self) weakSelf = self;
+    [LALibraries moveSystemAlbumID:row[@"scope"][@"collectionID"]
+        toFolderID:fid fromFolderID:row[@"folderID"]
+        completion:^(BOOL ok, NSString *err) {
+            LAShowToast(weakSelf.view, ok
+                ? (fid ? @"已移到文件夹" : @"已移出文件夹")
+                : (err ?: @"移动失败"));
+            if (ok) [weakSelf rebuildSidebar];
+        }];
+}
+- (void)renameSystemFolderRow:(NSDictionary *)row {
+    __weak typeof(self) weakSelf = self;
+    [self promptNameWithTitle:@"重命名文件夹" placeholder:@"文件夹名称"
+                      initial:row[@"name"]
+                   completion:^(NSString *name) {
+        [LALibraries renameSystemFolderID:row[@"id"] name:name
+            completion:^(BOOL ok, NSString *err) {
+            LAShowToast(weakSelf.view, ok ? @"已重命名" : (err ?: @"重命名失败"));
+            if (ok) [weakSelf rebuildSidebar];
+        }];
+    }];
+}
 - (void)renameSystemAlbumRow:(NSDictionary *)row {
     __weak typeof(self) weakSelf = self;
     [self promptNameWithTitle:@"重命名相册" placeholder:@"相册名称"
