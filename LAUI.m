@@ -547,7 +547,7 @@ static void LAUpdateMenuMode(UIButton *button);
     _panel.layer.shadowRadius = 24;
     _panel.layer.shadowOffset = CGSizeMake(0, 8);
     [self addSubview:_panel];
-    UIVisualEffectView *glass = LAGlassView(28, NO);
+    UIVisualEffectView *glass = LAGlassView(24, NO);
     glass.tag = 77;
     glass.layer.borderWidth = 0.5;
     glass.layer.borderColor =
@@ -585,17 +585,20 @@ static void LAUpdateMenuMode(UIButton *button);
     UIMenu *menu = _stack.lastObject;
     NSMutableArray *rows = [NSMutableArray array];
     [self flatten:menu.children into:rows top:YES];
-    CGFloat w = 258, y = 8;
+    // System UIMenu anchored below the button displays children
+    // reversed (first child nearest the anchor); match it.
+    if (_growUp) rows = [[rows reverseObjectEnumerator] allObjects].mutableCopy;
+    CGFloat w = 252, y = 6;
     if (_stack.count > 1) {
-        UIButton *back = [self rowButtonHeight:50];
-        back.frame = CGRectMake(0, y, w, 50);
+        UIButton *back = [self rowButtonHeight:42];
+        back.frame = CGRectMake(0, y, w, 42);
         [self fillRow:back title:menu.title ?: @""
                  icon:[UIImage systemImageNamed:@"chevron.left"]
              subtitle:nil checked:NO destructive:NO chevron:NO];
         [back addTarget:self action:@selector(backTapped)
             forControlEvents:UIControlEventTouchUpInside];
         [_content addSubview:back];
-        y += 50;
+        y += 42;
         [self addSeparatorAtY:y width:w];
         y += 9;
     }
@@ -611,7 +614,7 @@ static void LAUpdateMenuMode(UIButton *button);
         UIAction *act = isMenu ? nil : (UIAction *)el;
         NSString *subtitle = isMenu ? ((UIMenu *)el).subtitle
                                     : act.subtitle;
-        CGFloat h = subtitle.length ? 66 : 52;
+        CGFloat h = subtitle.length ? 56 : 42;
         UIButton *row = [self rowButtonHeight:h];
         row.frame = CGRectMake(0, y, w, h);
         BOOL destructive = act &&
@@ -631,7 +634,7 @@ static void LAUpdateMenuMode(UIButton *button);
         [_content addSubview:row];
         y += h;
     }
-    y += 8;
+    y += 6;
     _content.frame = CGRectMake(0, 0, w, y);
     _scroll.contentSize = CGSizeMake(w, y);
     return y;
@@ -655,7 +658,7 @@ static void LAUpdateMenuMode(UIButton *button);
            icon:(UIImage *)icon subtitle:(NSString *)subtitle
         checked:(BOOL)checked destructive:(BOOL)destructive
         chevron:(BOOL)chevron {
-    CGFloat w = 258, h = row.bounds.size.height;
+    CGFloat w = 252, h = row.bounds.size.height;
     UIColor *fg = destructive ? [UIColor systemRedColor]
                               : [UIColor labelColor];
     if (icon) {
@@ -663,23 +666,23 @@ static void LAUpdateMenuMode(UIButton *button);
             [icon imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate]];
         iv.tintColor = fg;
         iv.contentMode = UIViewContentModeScaleAspectFit;
-        iv.frame = CGRectMake(20, (h - 24) / 2, 24, 24);
+        iv.frame = CGRectMake(18, (h - 22) / 2, 22, 22);
         iv.userInteractionEnabled = NO;
         [row addSubview:iv];
     }
     UILabel *t = [[UILabel alloc] initWithFrame:
-        CGRectMake(58, subtitle.length ? 10 : (h - 24) / 2,
-                   w - 58 - 44, 24)];
+        CGRectMake(54, subtitle.length ? 6 : (h - 22) / 2,
+                   w - 54 - 40, 22)];
     t.text = title;
-    t.font = [UIFont systemFontOfSize:17 weight:UIFontWeightSemibold];
+    t.font = [UIFont systemFontOfSize:17];
     t.textColor = fg;
     t.userInteractionEnabled = NO;
     [row addSubview:t];
     if (subtitle.length) {
         UILabel *s = [[UILabel alloc] initWithFrame:
-            CGRectMake(58, 36, w - 58 - 44, 20)];
+            CGRectMake(54, 29, w - 54 - 40, 20)];
         s.text = subtitle;
-        s.font = [UIFont systemFontOfSize:14];
+        s.font = [UIFont systemFontOfSize:15];
         s.textColor = [UIColor secondaryLabelColor];
         s.userInteractionEnabled = NO;
         [row addSubview:s];
@@ -692,14 +695,14 @@ static void LAUpdateMenuMode(UIButton *button);
                 imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate]];
         iv.tintColor = [UIColor secondaryLabelColor];
         iv.contentMode = UIViewContentModeScaleAspectFit;
-        iv.frame = CGRectMake(w - 36, (h - 16) / 2, 16, 16);
+        iv.frame = CGRectMake(w - 32, (h - 14) / 2, 14, 14);
         iv.userInteractionEnabled = NO;
         [row addSubview:iv];
     }
 }
 - (CGRect)finalFrameForHeight:(CGFloat)h {
     CGSize win = self.bounds.size;
-    CGFloat w = 258;
+    CGFloat w = 252;
     CGFloat maxH = win.height * 0.72;
     h = MIN(h, maxH);
     CGFloat x = MIN(MAX(CGRectGetMinX(_anchorRect) - 4, 12),
