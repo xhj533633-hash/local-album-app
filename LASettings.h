@@ -6,6 +6,7 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, copy, nullable) NSString *scopeKey; // v3.83 per-album
 @property (nonatomic, copy, nullable) void (^onPreview)(CGFloat spacing, CGFloat corner);
 @property (nonatomic, copy, nullable) void (^onCancel)(void);
+@property (nonatomic, copy, nullable) void (^onDone)(void); // v3.85 clear preview
 @end
 
 @interface LASettingsViewController : UIViewController

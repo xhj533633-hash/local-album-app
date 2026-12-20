@@ -70,9 +70,23 @@ static void LASidebarSetText(UILabel *label, NSString *text) {
     l.lineBreakMode = NSLineBreakByTruncatingTail;
     return l;
 }
+// v3.85: corner must apply the moment the slider moves.
+// Previously cornerRadius was only written in
+// configureWithItem, so dragging the corner slider changed
+// effThumbCorner but nothing on screen until cells were
+// reconfigured (e.g. by a spacing change).
+- (void)setEffThumbCorner:(CGFloat)effThumbCorner {
+    _effThumbCorner = effThumbCorner;
+    if (self.imageView &&
+        self.imageView.layer.cornerRadius != effThumbCorner) {
+        self.imageView.layer.cornerRadius = effThumbCorner;
+        self.selBorder.layer.cornerRadius = effThumbCorner;
+    }
+}
 - (instancetype)initWithFrame:(CGRect)frame {
     self = [super initWithFrame:frame];
     if (self) {
+        _effThumbCorner = 8;
         self.aspect = 1;
         self.backgroundColor = [UIColor clearColor];
         self.contentView.backgroundColor = [UIColor clearColor];
@@ -218,6 +232,8 @@ static void LASidebarSetText(UILabel *label, NSString *text) {
                                      liveSize, liveSize);
     self.favBadge.frame = CGRectMake(
         MAX(r.origin.x, CGRectGetMaxX(r) - 24), r.origin.y + 6, 18, 18);
+    if (self.imageView.layer.cornerRadius != self.effThumbCorner)
+        self.imageView.layer.cornerRadius = self.effThumbCorner;
     self.selBorder.frame = r;
     self.selBorder.layer.cornerRadius = self.imageView.layer.cornerRadius;
     if (self.cellSelected) {
@@ -1967,16 +1983,58 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         thumbCornerValueForScopeKey:[self scopeViewKey]];
 }
 - (void)applySpacingCornerPreview:(NSNumber *)spacing corner:(NSNumber *)corner {
+    // v3.85: spacing changes reflow every row, so keeping the
+    // same contentOffset landed on different photos and the
+    // grid ran up/down under the finger. Anchor the item
+    // nearest the centre of the uncovered area (sheet covers
+    // the bottom third) and keep its centre at the same
+    // screen Y. Corner-only changes skip layout entirely and
+    // just restyle visible cells, so the corner slider is
+    // live on its own.
+    CGFloat oldSpacing = [self effGridSpacing];
     self.previewSpacing = spacing;
     self.previewCorner = corner;
-    [self applyGridSpacing];
-    [self.gridLayout prepareLayout];
-    [self.collection.collectionViewLayout invalidateLayout];
-    for (UICollectionViewCell *c in self.collection.visibleCells) {
-        if ([c respondsToSelector:@selector(setEffThumbCorner:)]) {
-            [(id)c setEffThumbCorner:[self effThumbCornerValue]];
-            [c setNeedsLayout];
+    CGFloat newSpacing = [self effGridSpacing];
+    if (fabs(newSpacing - oldSpacing) > 0.001) {
+        NSInteger anchorItem = -1;
+        CGFloat anchorScreenMidY = 0;
+        if (self.items.count > 0) {
+            CGFloat centreY = self.collection.contentOffset.y +
+                self.collection.bounds.size.height / 3.0;
+            CGFloat best = CGFLOAT_MAX;
+            for (NSIndexPath *ip in
+                 [self.collection indexPathsForVisibleItems]) {
+                if (ip.item >= (NSInteger)self.items.count) continue;
+                CGRect f = [self.gridLayout frameForItem:ip.item];
+                if (f.size.height <= 0) continue;
+                CGFloat d = fabs(CGRectGetMidY(f) - centreY);
+                if (d < best) {
+                    best = d;
+                    anchorItem = ip.item;
+                    anchorScreenMidY = CGRectGetMidY(f) -
+                        self.collection.contentOffset.y;
+                }
+            }
         }
+        [self applyGridSpacing];
+        [self.gridLayout prepareLayout];
+        [self.collection.collectionViewLayout invalidateLayout];
+        if (anchorItem >= 0) {
+            CGRect f = [self.gridLayout frameForItem:anchorItem];
+            if (f.size.height > 0) {
+                CGFloat maxY = MAX(-self.collection.contentInset.top,
+                    self.gridLayout.contentSize.height -
+                    self.collection.bounds.size.height +
+                    self.collection.contentInset.bottom);
+                CGFloat oy = CGRectGetMidY(f) - anchorScreenMidY;
+                oy = MIN(MAX(oy, -self.collection.contentInset.top), maxY);
+                self.collection.contentOffset = CGPointMake(0, oy);
+            }
+        }
+    }
+    for (UICollectionViewCell *c in self.collection.visibleCells) {
+        if ([c respondsToSelector:@selector(setEffThumbCorner:)])
+            [(id)c setEffThumbCorner:[self effThumbCornerValue]];
     }
     [self.collection layoutIfNeeded];
 }
@@ -4195,6 +4253,9 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
             [weakSelf applySpacingCornerPreview:@(sp) corner:@(co)];
         };
         vc.onCancel = ^{
+            [weakSelf applySpacingCornerPreview:nil corner:nil];
+        };
+        vc.onDone = ^{
             [weakSelf applySpacingCornerPreview:nil corner:nil];
         };
         UINavigationController *nav = [[UINavigationController alloc]

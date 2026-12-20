@@ -190,6 +190,10 @@
         s.gridSpacingValue = self.spacingSlider.value;
         s.thumbCornerValue = self.cornerSlider.value;
     }
+    // Saved values equal the preview, so clearing it changes
+    // nothing on screen but stops the stale preview from
+    // overriding other albums' per-album values.
+    if (self.onDone) self.onDone();
     [self dismissViewControllerAnimated:YES completion:nil];
 }
 @end
