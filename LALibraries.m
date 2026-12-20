@@ -6,6 +6,20 @@
 #import <ImageIO/ImageIO.h>
 
 static NSString * const LAExternalSourcesKey = @"la_external_sources_v1";
+// v3.96: last external scan diagnostic per source, shown in the
+// external empty state so a zero count is self-explaining on
+// device (bookmark resolve / scope / enumeration / filtering).
+static NSMutableDictionary *LAExtDiag(void) {
+    static NSMutableDictionary *d; static dispatch_once_t once;
+    dispatch_once(&once, ^{ d = [NSMutableDictionary dictionary]; });
+    return d;
+}
+static void LASetExtDiag(NSString *sid, NSString *text) {
+    if (!sid.length || !text.length) return;
+    @synchronized (LAExtDiag()) { LAExtDiag()[sid] = text; }
+    [[NSUserDefaults standardUserDefaults]
+        setObject:text forKey:[@"la_ext_scan_diag_" stringByAppendingString:sid]];
+}
 NSNotificationName const LALibrariesSystemDidChangeNotification =
     @"LALibrariesSystemDidChangeNotification";
 
@@ -759,6 +773,21 @@ static NSMutableDictionary *LARefreshWaiters(void) {
     return [lines componentsJoinedByString:@"\n"];
 }
 
+
+// v3.96: bookmark creation chain. Security-scope bit first
+// (raw value; the named constant is macOS-only in headers),
+// then plain, then minimal -- first success wins, so a scoped
+// grant is preserved whichever form this OS accepts.
+static NSData *LAMakeBookmark(NSURL *url) {
+    for (NSNumber *opt in @[@(1 << 11), @0,
+                            @(NSURLBookmarkCreationMinimalBookmark)]) {
+        NSData *bm = [url bookmarkDataWithOptions:opt.unsignedIntegerValue
+                      includingResourceValuesForKeys:nil
+                                       relativeToURL:nil error:nil];
+        if (bm.length) return bm;
+    }
+    return nil;
+}
 + (NSString *)addExternalSourceAtURL:(NSURL *)url {
     return [self addExternalSourceAtURL:url error:nil];
 }
@@ -780,17 +809,7 @@ static NSMutableDictionary *LARefreshWaiters(void) {
     // resolve after relaunch without carrying the security
     // scope grant, leaving the folder listed but unreadable
     // (count zero). Minimal stays as the fallback.
-    NSError *bmErr = nil;
-    NSData *bm = [url bookmarkDataWithOptions:0
-                  includingResourceValuesForKeys:nil
-                                   relativeToURL:nil error:&bmErr];
-    if (!bm) {
-        bmErr = nil;
-        bm = [url bookmarkDataWithOptions:
-                  NSURLBookmarkCreationMinimalBookmark
-              includingResourceValuesForKeys:nil
-                                   relativeToURL:nil error:&bmErr];
-    }
+    NSData *bm = LAMakeBookmark(url);
     NSMutableArray *raw = [[self rawSources] mutableCopy];
     // v3.95: re-adding an already-listed folder must refresh its
     // bookmark and drop the cached scan. The old early return
@@ -884,13 +903,7 @@ static NSMutableDictionary *LARefreshWaiters(void) {
                               atURL:(NSURL *)url {
     if (!url) return NO;
     BOOL scoped = [url startAccessingSecurityScopedResource];
-    NSData *bm = [url bookmarkDataWithOptions:0
-                  includingResourceValuesForKeys:nil
-                                   relativeToURL:nil error:nil];
-    if (!bm) bm = [url bookmarkDataWithOptions:
-                      NSURLBookmarkCreationMinimalBookmark
-                  includingResourceValuesForKeys:nil
-                                   relativeToURL:nil error:nil];
+    NSData *bm = LAMakeBookmark(url);
     NSMutableArray *raw = [[self rawSources] mutableCopy];
     BOOL found = NO;
     for (NSUInteger i = 0; i < raw.count; i++) {
@@ -957,19 +970,28 @@ static NSMutableDictionary *LARefreshWaiters(void) {
         }
         BOOL stale = NO;
         NSError *err = nil;
-        NSURL *url = s[@"bookmark"] ?
-            [NSURL URLByResolvingBookmarkData:s[@"bookmark"]
-                options:0
-                relativeToURL:nil bookmarkDataIsStale:&stale error:&err] : nil;
+        NSURL *url = nil;
+        if (s[@"bookmark"]) {
+            // v3.96: security-scope resolution bit first (raw
+            // value), plain as fallback.
+            url = [NSURL URLByResolvingBookmarkData:s[@"bookmark"]
+                options:(1 << 10)
+                relativeToURL:nil bookmarkDataIsStale:&stale error:&err];
+            if (!url) {
+                err = nil;
+                url = [NSURL URLByResolvingBookmarkData:s[@"bookmark"]
+                    options:0
+                    relativeToURL:nil bookmarkDataIsStale:&stale error:&err];
+            }
+            if (!url)
+                LASetExtDiag(sourceID, [NSString stringWithFormat:
+                    @"书签解析失败 %@/%ld %@",
+                    err.domain ?: @"?", (long)err.code,
+                    err.localizedDescription ?: @""]);
+        }
         if (url && stale) {
             [url startAccessingSecurityScopedResource];
-            NSData *fresh = [url bookmarkDataWithOptions:0
-                includingResourceValuesForKeys:nil
-                relativeToURL:nil error:nil];
-            if (!fresh) fresh = [url bookmarkDataWithOptions:
-                NSURLBookmarkCreationMinimalBookmark
-                includingResourceValuesForKeys:nil
-                relativeToURL:nil error:nil];
+            NSData *fresh = LAMakeBookmark(url);
             if (fresh) {
                 NSMutableArray *raw = [[self rawSources] mutableCopy];
                 for (NSUInteger i = 0; i < raw.count; i++) {
@@ -1034,13 +1056,14 @@ static NSMutableDictionary *LARefreshWaiters(void) {
         if (accessed[sourceID] &&
             ![[(NSURL *)accessed[sourceID] path] isEqualToString:url.path])
             [accessed removeObjectForKey:sourceID];
-        if (!accessed[sourceID]) {
-            // v2.25: NO here does not mean inaccessible (plain
-            // bookmarks / already-accessed URLs); failing made
-            // external folders read as empty and unplayable.
-            [url startAccessingSecurityScopedResource];
-            accessed[sourceID] = url;
-        }
+        if (!accessed[sourceID]) accessed[sourceID] = url;
+        // v3.96: re-assert the scope on every resolve. The old
+        // start-once cache could hand back a URL whose grant
+        // had been balanced away by a scan's stopAccessing,
+        // after which enumeration silently yields nothing.
+        // Session-long grant is the design intent (thumbnails
+        // and viewer read by path), so never stop here.
+        [accessed[sourceID] startAccessingSecurityScopedResource];
         return accessed[sourceID];
     }
     return nil;
@@ -1051,8 +1074,9 @@ static NSMutableDictionary *LARefreshWaiters(void) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         exts = [NSSet setWithArray:@[@"jpg", @"jpeg", @"png", @"heic",
-            @"heif", @"gif", @"webp", @"bmp", @"tiff", @"mov", @"mp4",
-            @"m4v", @"avi", @"mkv"]];
+            @"heif", @"heics", @"gif", @"webp", @"bmp", @"tiff", @"tif",
+            @"dng", @"avif", @"jfif", @"mov", @"mp4", @"m4v", @"avi",
+            @"mkv", @"webm", @"mts", @"m2ts", @"ts", @"3gp"]];
     });
     return [exts containsObject:path.pathExtension.lowercaseString];
 }
@@ -1060,7 +1084,8 @@ static NSMutableDictionary *LARefreshWaiters(void) {
     static NSSet *exts;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
-        exts = [NSSet setWithArray:@[@"mov", @"mp4", @"m4v", @"avi", @"mkv"]];
+        exts = [NSSet setWithArray:@[@"mov", @"mp4", @"m4v", @"avi",
+            @"mkv", @"webm", @"mts", @"m2ts", @"ts", @"3gp"]];
     });
     return [exts containsObject:path.pathExtension.lowercaseString];
 }
@@ -1247,6 +1272,12 @@ static NSMutableDictionary *LARefreshWaiters(void) {
     NSMutableArray *items = [NSMutableArray array];
     NSSet *favPaths = [self externalPathSetForKey:@"la_external_favorites"];
     NSSet *hiddenPaths = [self externalPathSetForKey:@"la_external_hidden"];
+    // v3.96 diagnostic counters (full scan only).
+    __block NSUInteger diagTotal = 0, diagDirs = 0, diagMedia = 0,
+        diagHidden = 0, diagErrors = 0;
+    __block NSString *diagFirstError = nil;
+    NSMutableDictionary<NSString *, NSNumber *> *diagExts =
+        [NSMutableDictionary dictionary];
     NSDirectoryEnumerator<NSURL *> *en =
         [[NSFileManager defaultManager]
             enumeratorAtURL:root
@@ -1255,13 +1286,28 @@ static NSMutableDictionary *LARefreshWaiters(void) {
                                          NSURLIsDirectoryKey,
                                          NSURLUbiquitousItemDownloadingStatusKey]
             options:NSDirectoryEnumerationSkipsHiddenFiles
-            errorHandler:nil];
+            errorHandler:^BOOL(NSURL *u, NSError *e) {
+                diagErrors++;
+                if (!diagFirstError)
+                    diagFirstError = [NSString stringWithFormat:
+                        @"%@/%ld %@", e.domain ?: @"?", (long)e.code,
+                        e.localizedDescription ?: @""];
+                return YES;
+            }];
     for (NSURL *url in en) {
+        diagTotal++;
         NSNumber *isDir = nil;
         [url getResourceValue:&isDir forKey:NSURLIsDirectoryKey error:nil];
-        if (isDir.boolValue) continue;
-        if (![self isMediaPath:url.path]) continue;
+        if (isDir.boolValue) { diagDirs++; continue; }
+        if (![self isMediaPath:url.path]) {
+            NSString *ext = url.pathExtension.lowercaseString;
+            if (ext.length && diagExts.count < 8)
+                diagExts[ext] = @(diagExts[ext].unsignedIntegerValue + 1);
+            continue;
+        }
+        diagMedia++;
         BOOL isHidden = [hiddenPaths containsObject:url.path];
+        if (isHidden) diagHidden++;
         if (hiddenOnly != isHidden) continue;
         // iCloud placeholder: not downloaded yet -> kick download,
         // item still listed so grid shows it and refresh fills in.
@@ -1312,8 +1358,41 @@ static NSMutableDictionary *LARefreshWaiters(void) {
         return ta < tb ? NSOrderedAscending
              : ta > tb ? NSOrderedDescending : NSOrderedSame;
     }];
+    if (!subpath.length && !hiddenOnly) {
+        BOOL exists = NO, isDir = NO;
+        exists = [[NSFileManager defaultManager]
+            fileExistsAtPath:scopedRoot.path isDirectory:&isDir];
+        NSError *listErr = nil;
+        NSArray *top = [[NSFileManager defaultManager]
+            contentsOfDirectoryAtPath:scopedRoot.path error:&listErr];
+        NSMutableArray *extParts = [NSMutableArray array];
+        for (NSString *ext in diagExts)
+            [extParts addObject:[NSString stringWithFormat:@"%@×%@",
+                ext, diagExts[ext]]];
+        LASetExtDiag(sourceID, [NSString stringWithFormat:
+            @"作用域%@ 存在%@ 目录%@ 顶层%lu 枚举%lu 文件夹%lu 媒体%lu 隐藏%lu 显示%lu 错误%lu%@%@%@",
+            scoped ? @"开" : @"关", exists ? @"是" : @"否",
+            isDir ? @"是" : @"否", (unsigned long)top.count,
+            (unsigned long)diagTotal, (unsigned long)diagDirs,
+            (unsigned long)diagMedia, (unsigned long)diagHidden,
+            (unsigned long)items.count, (unsigned long)diagErrors,
+            diagFirstError ? [@" 首错:" stringByAppendingString:diagFirstError] : @"",
+            listErr ? [NSString stringWithFormat:@" 列表错:%@/%ld",
+                listErr.domain ?: @"?", (long)listErr.code] : @"",
+            extParts.count ? [@" 非媒体:" stringByAppendingString:
+                [extParts componentsJoinedByString:@","]] : @""]);
+    }
     if (scoped) [scopedRoot stopAccessingSecurityScopedResource];
     return items;
+}
++ (NSString *)externalScanDiagnosticForSourceID:(NSString *)sourceID {
+    @synchronized (LAExtDiag()) {
+        NSString *d = LAExtDiag()[sourceID];
+        if (d) return d;
+    }
+    return [[NSUserDefaults standardUserDefaults]
+        stringForKey:[@"la_ext_scan_diag_" stringByAppendingString:
+            sourceID ?: @""]] ?: @"尚未扫描";
 }
 + (NSUInteger)externalCountForSourceID:(NSString *)sourceID {
     @synchronized (LACache()) {

@@ -3576,6 +3576,12 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
             self.emptyLabel.text = @"还没有收藏的照片\n打开照片点底部爱心即可收藏";
         } else if (search.length) {
             self.emptyLabel.text = @"没有找到匹配的照片或视频";
+        } else if ([type isEqualToString:@"external"]) {
+            // v3.96: zero-count external folder explains itself.
+            self.emptyLabel.text = [NSString stringWithFormat:
+                @"这里还没有内容\n诊断：%@",
+                [LALibraries externalScanDiagnosticForSourceID:
+                    self.scope[@"sourceId"]]];
         } else if ([self scopeReadOnly]) {
             self.emptyLabel.text = @"这里还没有内容";
         } else {
@@ -6538,8 +6544,9 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
                 @{@"type": @"external", @"sourceId": sourceID}].count;
             UIAlertController *alert = [UIAlertController
                 alertControllerWithTitle:name
-                message:[NSString stringWithFormat:@"%lu 项图片/视频",
-                         (unsigned long)n]
+                message:[NSString stringWithFormat:@"%lu 项图片/视频\n诊断：%@",
+                         (unsigned long)n,
+                         [LALibraries externalScanDiagnosticForSourceID:sourceID]]
                 preferredStyle:UIAlertControllerStyleAlert];
             [alert addAction:[UIAlertAction actionWithTitle:@"好"
                 style:UIAlertActionStyleDefault handler:nil]];

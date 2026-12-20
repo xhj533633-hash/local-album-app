@@ -139,6 +139,8 @@ extern NSNotificationName const LALibrariesSystemDidChangeNotification;
 + (void)setExternalPaths:(NSArray<NSString *> *)paths favorite:(BOOL)favorite;
 + (void)setExternalPaths:(NSArray<NSString *> *)paths hidden:(BOOL)hidden;
 + (NSUInteger)externalHiddenCountForSourceID:(NSString *)sourceID;
+// v3.96 last scan diagnostic, shown in external empty state.
++ (NSString *)externalScanDiagnosticForSourceID:(NSString *)sourceID;
 
 @end
 
