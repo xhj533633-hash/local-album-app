@@ -3278,13 +3278,20 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
                 playSettings.liveThumbAutoPlay &&
                 [item[@"externalPath"] length] &&
                 [item[@"kind"] isEqualToString:@"image"]) {
-                NSString *base = [item[@"externalPath"]
-                    stringByDeletingPathExtension];
-                NSFileManager *fm = [NSFileManager defaultManager];
-                playable = [fm fileExistsAtPath:
-                                [base stringByAppendingPathExtension:@"mov"]] ||
-                           [fm fileExistsAtPath:
-                                [base stringByAppendingPathExtension:@"MOV"]];
+                // v3.99: scan records liveSibling from the
+                // enumerated set; stat-ing the provider per
+                // visible cell on main stalled scroll updates.
+                if (item[@"liveSibling"])
+                    playable = [item[@"liveSibling"] boolValue];
+                else {
+                    NSString *base = [item[@"externalPath"]
+                        stringByDeletingPathExtension];
+                    NSFileManager *fm = [NSFileManager defaultManager];
+                    playable = [fm fileExistsAtPath:
+                                    [base stringByAppendingPathExtension:@"mov"]] ||
+                               [fm fileExistsAtPath:
+                                    [base stringByAppendingPathExtension:@"MOV"]];
+                }
             }
             if (!playable) continue;
             UICollectionViewCell *c =
@@ -6511,22 +6518,50 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     for (NSDictionary *src in [LALibraries externalSources]) {
         NSArray *items = [LALibraries cachedItemsForScope:
             @{@"type": @"external", @"sourceId": src[@"id"]}];
-        NSString *root = [LALibraries canonicalExternalPath:
-            [LALibraries externalRootPathForSourceID:src[@"id"]]];
+        NSString *root = [LALibraries externalRootPathForSourceID:src[@"id"]];
+        while (root.length > 1 && [root hasSuffix:@"/"])
+            root = [root substringToIndex:root.length - 1];
         // v3.98: every ancestor folder at every nesting depth
         // gets a row (subpath = full relative path, count =
         // recursive media under it), so any level can be
-        // tapped into. Canonical paths keep /var vs
-        // /private/var spellings from inventing bogus rows.
+        // tapped into.
+        // v3.99: plain prefix strip (both /var spellings) --
+        // canonicalizing every item path resolved symlinks
+        // per item on the main thread and stalled the sidebar
+        // at thousands of items. Canonical stays as fallback.
+        NSMutableArray<NSString *> *prefixes = [NSMutableArray array];
+        if (root.length) {
+            [prefixes addObject:[root stringByAppendingString:@"/"]];
+            if ([root hasPrefix:@"/private/"])
+                [prefixes addObject:[[root substringFromIndex:8]
+                    stringByAppendingString:@"/"]];
+            else
+                [prefixes addObject:[@"/private" stringByAppendingString:
+                    [root stringByAppendingString:@"/"]]];
+        }
+        NSString *canonRoot = nil;
         NSMutableDictionary<NSString *, NSNumber *> *subCounts =
             [NSMutableDictionary dictionary];
         for (NSDictionary *item in items) {
-            NSString *path = [LALibraries canonicalExternalPath:
-                item[@"externalPath"] ?: @""];
-            NSString *rootPrefix = [root stringByAppendingString:@"/"];
-            if (!root.length || ![path hasPrefix:rootPrefix]) continue;
-            NSArray *comps = [[path substringFromIndex:
-                rootPrefix.length] pathComponents];
+            NSString *path = item[@"externalPath"] ?: @"";
+            NSString *rel = nil;
+            for (NSString *prefix in prefixes)
+                if ([path hasPrefix:prefix]) {
+                    rel = [path substringFromIndex:prefix.length];
+                    break;
+                }
+            if (!rel) {
+                if (!canonRoot)
+                    canonRoot = [LALibraries canonicalExternalPath:root];
+                NSString *canon =
+                    [LALibraries canonicalExternalPath:path];
+                NSString *prefix =
+                    [canonRoot stringByAppendingString:@"/"];
+                if (!canonRoot.length || ![canon hasPrefix:prefix])
+                    continue;
+                rel = [canon substringFromIndex:prefix.length];
+            }
+            NSArray *comps = rel.pathComponents;
             NSMutableString *acc = [NSMutableString string];
             for (NSUInteger i = 0; i + 1 < comps.count; i++) {
                 if (i) [acc appendString:@"/"];

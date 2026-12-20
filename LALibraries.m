@@ -86,6 +86,92 @@ static NSMutableDictionary *LARefreshWaiters(void) {
     return d;
 }
 
+// v3.99 external performance. A large source (device: 5188
+// entries / 4377 media, many nested folders) used to sit at
+// 尚未扫描 for a long time and stutter afterwards:
+//  - the scan probed every file's dimensions/duration
+//    (ImageIO / AVURLAsset per file, serially) BEFORE anything
+//    was shown, and the probe cache was memory-only, so every
+//    relaunch paid it again;
+//  - every sidebar rebuild / grid reload queued another full
+//    rescan (coalescing only covered in-flight scans);
+//  - directory listing was a serial depth-first walk;
+//  - sidebar section building resolved symlinks for every
+//    item on the main thread.
+// Now: enumeration alone produces displayable items (shown
+// immediately), dimensions seed from a persistent per-source
+// index and missing ones probe in parallel afterwards, the
+// index makes relaunch/re-entry instant (stale-while-
+// revalidate), directory listing is parallel, and a short
+// scan TTL stops rebuild-triggered rescans. Manual 刷新
+// invalidates first, so it always rescans.
+static NSMutableDictionary *LAExtLastScan(void) {
+    static NSMutableDictionary *d; static dispatch_once_t once;
+    dispatch_once(&once, ^{ d = [NSMutableDictionary dictionary]; });
+    return d;
+}
+static NSMutableDictionary *LAExtResolvedURLs(void) {
+    static NSMutableDictionary *d; static dispatch_once_t once;
+    dispatch_once(&once, ^{ d = [NSMutableDictionary dictionary]; });
+    return d;
+}
+static NSURL *LAExtIndexURL(NSString *sid) {
+    if (!sid.length) return nil;
+    NSMutableString *safe = [NSMutableString string];
+    for (NSUInteger i = 0; i < sid.length; i++) {
+        unichar c = [sid characterAtIndex:i];
+        BOOL ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                  (c >= '0' && c <= '9') || c == '-' || c == '_';
+        unichar out = ok ? c : (unichar)'_';
+        [safe appendString:[NSString stringWithCharacters:&out length:1]];
+    }
+    NSString *caches = NSSearchPathForDirectoriesInDomains(
+        NSCachesDirectory, NSUserDomainMask, YES).firstObject;
+    NSString *dir = [caches stringByAppendingPathComponent:@"ExternalIndex"];
+    return [NSURL fileURLWithPath:
+        [[dir stringByAppendingPathComponent:safe]
+            stringByAppendingPathExtension:@"plist"]];
+}
+static dispatch_queue_t LAExtIndexQueue(void) {
+    static dispatch_queue_t q; static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        q = dispatch_queue_create("la.ext.index", DISPATCH_QUEUE_SERIAL);
+    });
+    return q;
+}
+// Index payload: @{v, root, items:[item...]} (all items,
+// hidden included; overlay flags re-applied on load).
+static void LAExtSaveIndex(NSString *sid, NSString *rootPath,
+                           NSArray<NSDictionary *> *items) {
+    NSURL *url = LAExtIndexURL(sid);
+    if (!url || !items) return;
+    NSDictionary *payload = @{@"v": @1, @"root": rootPath ?: @"",
+                              @"items": items};
+    dispatch_async(LAExtIndexQueue(), ^{
+        NSData *data = [NSPropertyListSerialization
+            dataWithPropertyList:payload
+                          format:NSPropertyListBinaryFormat_v1_0
+                         options:0 error:nil];
+        if (!data.length) return;
+        [[NSFileManager defaultManager]
+            createDirectoryAtURL:[url URLByDeletingLastPathComponent]
+            withIntermediateDirectories:YES attributes:nil error:nil];
+        [data writeToURL:url options:NSDataWritingAtomic error:nil];
+    });
+}
+static NSDictionary *LAExtLoadIndex(NSString *sid) {
+    NSURL *url = LAExtIndexURL(sid);
+    if (!url) return nil;
+    NSData *data = [NSData dataWithContentsOfURL:url];
+    if (!data.length) return nil;
+    id obj = [NSPropertyListSerialization
+        propertyListWithData:data options:0 format:nil error:nil];
+    if (![obj isKindOfClass:[NSDictionary class]] ||
+        ![obj[@"items"] isKindOfClass:[NSArray class]])
+        return nil;
+    return obj;
+}
+
 @implementation LALibraries
 
 #pragma mark System library
@@ -648,6 +734,9 @@ static NSMutableDictionary *LARefreshWaiters(void) {
     else [raw addObject:source];
     [self saveRawSources:raw];
     if (![old[@"bookmark"] isEqual:bookmark]) [self closeSharedBookmark:old[@"bookmark"]];
+    @synchronized (LAExtResolvedURLs()) {
+        [LAExtResolvedURLs() removeObjectForKey:sid ?: @""];
+    }
     [self invalidateExternalSourceID:sid];
     return nil;
 }
@@ -830,6 +919,9 @@ static NSData *LAMakeBookmark(NSURL *url) {
         e[@"path"] = url.path ?: ep;
         raw[i] = e;
         [self saveRawSources:raw];
+        @synchronized (LAExtResolvedURLs()) {
+            [LAExtResolvedURLs() removeObjectForKey:existing[@"id"] ?: @""];
+        }
         [self invalidateExternalSourceID:existing[@"id"]];
         [self resolveSourceID:existing[@"id"]]; // reopen scope
         (void)scoped; // keep picker scope open for the session
@@ -916,6 +1008,9 @@ static NSData *LAMakeBookmark(NSURL *url) {
     }
     if (found) {
         [self saveRawSources:raw];
+        @synchronized (LAExtResolvedURLs()) {
+            [LAExtResolvedURLs() removeObjectForKey:sourceID ?: @""];
+        }
         [self invalidateExternalSourceID:sourceID];
         [self resolveSourceID:sourceID]; // keep scope open
     } else if (scoped) [url stopAccessingSecurityScopedResource];
@@ -940,6 +1035,16 @@ static NSData *LAMakeBookmark(NSURL *url) {
             if ([k hasPrefix:prefix]) [LACache() removeObjectForKey:k];
         [LACache() removeObjectForKey:
             [@"extcount:" stringByAppendingString:sourceID ?: @""]];
+        [LACache() removeObjectForKey:
+            [@"extall:" stringByAppendingString:sourceID ?: @""]];
+    }
+    // v3.99: clearing the scan stamp forces the next refresh
+    // to really rescan (manual 刷新 / add / reauthorize /
+    // mutation paths all come through here). The disk index
+    // stays: it seeds dimensions and instant display while
+    // the rescan runs, and a root mismatch ignores it.
+    @synchronized (LAExtLastScan()) {
+        [LAExtLastScan() removeObjectForKey:sourceID ?: @""];
     }
 }
 + (NSString *)externalRootPathForSourceID:(NSString *)sourceID {
@@ -947,6 +1052,15 @@ static NSData *LAMakeBookmark(NSURL *url) {
 }
 + (void)removeExternalSourceID:(NSString *)sourceID {
     [self invalidateExternalSourceID:sourceID];
+    @synchronized (LAExtResolvedURLs()) {
+        [LAExtResolvedURLs() removeObjectForKey:sourceID ?: @""];
+    }
+    NSURL *indexURL = LAExtIndexURL(sourceID);
+    if (indexURL)
+        dispatch_async(LAExtIndexQueue(), ^{
+            [[NSFileManager defaultManager] removeItemAtURL:indexURL
+                                                      error:nil];
+        });
     NSMutableArray *raw = [NSMutableArray array];
     for (NSDictionary *s in [self rawSources])
         if (![s[@"id"] isEqualToString:sourceID]) [raw addObject:s];
@@ -956,6 +1070,26 @@ static NSData *LAMakeBookmark(NSURL *url) {
 // Resolves the bookmark; caller must stopAccessing when done.
 // Returns nil when the folder is gone/inaccessible.
 + (NSURL *)resolveSourceID:(NSString *)sourceID {
+    // v3.99: bookmark resolution + raw-source parsing ran on
+    // every call, including main-thread sidebar rebuilds.
+    // Session cache (non-shared sources only; dropped when
+    // the bookmark is replaced or the source removed).
+    if (sourceID.length) {
+        NSURL *hit = nil;
+        @synchronized (LAExtResolvedURLs()) {
+            hit = LAExtResolvedURLs()[sourceID];
+        }
+        if (hit) {
+            if ([[NSFileManager defaultManager]
+                    fileExistsAtPath:hit.path]) {
+                [hit startAccessingSecurityScopedResource];
+                return hit;
+            }
+            @synchronized (LAExtResolvedURLs()) {
+                [LAExtResolvedURLs() removeObjectForKey:sourceID];
+            }
+        }
+    }
     for (NSDictionary *s in [self rawSources]) {
         if (![s[@"id"] isEqualToString:sourceID]) continue;
         if ([s[@"sharedFolder"] boolValue]) {
@@ -1064,6 +1198,9 @@ static NSData *LAMakeBookmark(NSURL *url) {
         // Session-long grant is the design intent (thumbnails
         // and viewer read by path), so never stop here.
         [accessed[sourceID] startAccessingSecurityScopedResource];
+        @synchronized (LAExtResolvedURLs()) {
+            LAExtResolvedURLs()[sourceID] = accessed[sourceID];
+        }
         return accessed[sourceID];
     }
     return nil;
@@ -1238,12 +1375,17 @@ static NSData *LAMakeBookmark(NSURL *url) {
     [self setExternalPaths:paths key:@"la_external_hidden" on:hidden];
 }
 + (NSUInteger)externalHiddenCountForSourceID:(NSString *)sourceID {
+    // v3.99: sidebar rebuild calls this per source on the
+    // main thread; with nothing hidden (the common case) it
+    // must not resolve bookmarks or stat anything.
+    NSSet *hidden = [self externalPathSetForKey:@"la_external_hidden"];
+    if (!hidden.count) return 0;
     NSString *root = [[self resolveSourceID:sourceID].path
         stringByResolvingSymlinksInPath];
     if (!root.length) return 0;
     NSUInteger n = 0;
     NSFileManager *fm = [NSFileManager defaultManager];
-    for (NSString *p in [self externalPathSetForKey:@"la_external_hidden"]) {
+    for (NSString *p in hidden) {
         NSString *norm = [p stringByResolvingSymlinksInPath];
         if ([norm hasPrefix:root] && [fm fileExistsAtPath:p]) n++;
     }
@@ -1262,50 +1404,96 @@ static NSData *LAMakeBookmark(NSURL *url) {
 + (NSArray<NSURL *> *)collectExternalFileURLsAtRoot:(NSURL *)root
     total:(NSUInteger *)outTotal dirs:(NSUInteger *)outDirs
     errors:(NSUInteger *)outErrors firstError:(NSString **)outFirst {
+    // v3.99: parallel explicit descent. Many nested folders
+    // through a file provider are latency-bound per directory;
+    // listing up to 8 at once is the difference between
+    // seconds and the benchmark's instant. Visited resolved
+    // paths still stop symlink loops; per-directory errors
+    // are counted, not fatal. Result order is unspecified --
+    // callers sort by date then path.
     NSMutableArray<NSURL *> *files = [NSMutableArray array];
-    NSMutableArray<NSURL *> *stack = [NSMutableArray arrayWithObject:root];
     NSMutableSet<NSString *> *visited = [NSMutableSet set];
-    NSUInteger total = 0, dirs = 0, errors = 0;
-    NSString *first = nil;
-    NSFileManager *fm = [NSFileManager defaultManager];
+    NSLock *lock = [[NSLock alloc] init];
+    __block NSUInteger total = 0, dirs = 0, errors = 0;
+    __block NSString *first = nil;
+    NSOperationQueue *queue = [[NSOperationQueue alloc] init];
+    queue.maxConcurrentOperationCount = 8;
+    queue.qualityOfService = NSQualityOfServiceUserInitiated;
     NSArray *keys = @[NSURLFileSizeKey,
                       NSURLContentModificationDateKey,
                       NSURLIsDirectoryKey, NSURLIsSymbolicLinkKey,
                       NSURLUbiquitousItemDownloadingStatusKey];
-    while (stack.count) {
-        NSURL *dir = stack.lastObject;
-        [stack removeLastObject];
-        NSString *resolved = [dir.path stringByResolvingSymlinksInPath];
-        if ([visited containsObject:resolved]) continue;
-        [visited addObject:resolved];
-        NSError *err = nil;
-        NSArray<NSURL *> *entries =
-            [fm contentsOfDirectoryAtURL:dir
-              includingPropertiesForKeys:keys
-                                 options:NSDirectoryEnumerationSkipsHiddenFiles
-                                   error:&err];
-        if (!entries) {
-            errors++;
-            if (!first && err)
-                first = [NSString stringWithFormat:@"%@/%ld %@",
-                    err.domain ?: @"?", (long)err.code,
-                    err.localizedDescription ?: @""];
-            continue;
-        }
-        for (NSURL *url in entries) {
-            total++;
-            NSNumber *isDir = nil, *isLink = nil;
-            [url getResourceValue:&isDir forKey:NSURLIsDirectoryKey error:nil];
-            [url getResourceValue:&isLink forKey:NSURLIsSymbolicLinkKey error:nil];
-            BOOL dirEntry = isDir.boolValue;
-            if (!dirEntry && isLink.boolValue) {
-                BOOL d = NO;
-                if ([fm fileExistsAtPath:url.path isDirectory:&d]) dirEntry = d;
+    NSCondition *done = [[NSCondition alloc] init];
+    __block NSInteger pending = 0;
+    __block void (^enqueueDir)(NSURL *);
+    enqueueDir = ^(NSURL *dir) {
+        [done lock]; pending++; [done unlock];
+        [queue addOperationWithBlock:^{
+            NSString *resolved = [dir.path stringByResolvingSymlinksInPath];
+            BOOL fresh = NO;
+            [lock lock];
+            if (![visited containsObject:resolved]) {
+                [visited addObject:resolved];
+                fresh = YES;
             }
-            if (dirEntry) { dirs++; [stack addObject:url]; }
-            else [files addObject:url];
-        }
-    }
+            [lock unlock];
+            if (fresh) {
+                NSError *err = nil;
+                NSArray<NSURL *> *entries =
+                    [[NSFileManager defaultManager]
+                        contentsOfDirectoryAtURL:dir
+                      includingPropertiesForKeys:keys
+                                         options:NSDirectoryEnumerationSkipsHiddenFiles
+                                           error:&err];
+                if (!entries) {
+                    [lock lock];
+                    errors++;
+                    if (!first && err)
+                        first = [NSString stringWithFormat:@"%@/%ld %@",
+                            err.domain ?: @"?", (long)err.code,
+                            err.localizedDescription ?: @""];
+                    [lock unlock];
+                } else {
+                    NSMutableArray<NSURL *> *foundFiles =
+                        [NSMutableArray array];
+                    NSMutableArray<NSURL *> *foundDirs =
+                        [NSMutableArray array];
+                    for (NSURL *url in entries) {
+                        NSNumber *isDir = nil, *isLink = nil;
+                        [url getResourceValue:&isDir
+                            forKey:NSURLIsDirectoryKey error:nil];
+                        BOOL dirEntry = isDir.boolValue;
+                        if (!dirEntry) {
+                            [url getResourceValue:&isLink
+                                forKey:NSURLIsSymbolicLinkKey error:nil];
+                            if (isLink.boolValue) {
+                                BOOL d = NO;
+                                if ([[NSFileManager defaultManager]
+                                        fileExistsAtPath:url.path
+                                             isDirectory:&d])
+                                    dirEntry = d;
+                            }
+                        }
+                        if (dirEntry) [foundDirs addObject:url];
+                        else [foundFiles addObject:url];
+                    }
+                    [lock lock];
+                    total += entries.count;
+                    dirs += foundDirs.count;
+                    [files addObjectsFromArray:foundFiles];
+                    [lock unlock];
+                    for (NSURL *sub in foundDirs) enqueueDir(sub);
+                }
+            }
+            [done lock];
+            if (--pending == 0) [done signal];
+            [done unlock];
+        }];
+    };
+    enqueueDir(root);
+    [done lock];
+    while (pending > 0) [done wait];
+    [done unlock];
     if (outTotal) *outTotal = total;
     if (outDirs) *outDirs = dirs;
     if (outErrors) *outErrors = errors;
@@ -1334,25 +1522,295 @@ static NSData *LAMakeBookmark(NSURL *url) {
                                         rootPath:(NSString *)rootPath
                                          subpath:(NSString *)subpath {
     if (!subpath.length) return items;
-    NSString *root = [self canonicalExternalPath:rootPath];
+    // v3.99: item paths come from enumerating under rootPath,
+    // so a plain prefix strip matches nearly always. The old
+    // per-item stringByResolvingSymlinksInPath (a filesystem
+    // walk per item, on the main thread via cachedItems) was
+    // a visible stall at thousands of items. Canonical
+    // comparison stays as the rare fallback for /var vs
+    // /private/var spellings.
+    NSString *root = rootPath ?: @"";
+    while (root.length > 1 && [root hasSuffix:@"/"])
+        root = [root substringToIndex:root.length - 1];
+    NSMutableArray<NSString *> *prefixes = [NSMutableArray array];
+    if (root.length) {
+        [prefixes addObject:[root stringByAppendingString:@"/"]];
+        if ([root hasPrefix:@"/private/"])
+            [prefixes addObject:[[root substringFromIndex:8]
+                stringByAppendingString:@"/"]];
+        else
+            [prefixes addObject:[@"/private" stringByAppendingString:
+                [root stringByAppendingString:@"/"]]];
+    }
+    NSString *canonRoot = nil;
     NSArray<NSString *> *subComps = subpath.pathComponents;
     NSMutableArray *out = [NSMutableArray array];
     for (NSDictionary *item in items) {
-        NSString *path = [self canonicalExternalPath:
-            item[@"externalPath"] ?: @""];
-        NSString *prefix = [root stringByAppendingString:@"/"];
-        if (!root.length || ![path hasPrefix:prefix]) continue;
-        NSArray<NSString *> *rel =
-            [[path substringFromIndex:prefix.length] pathComponents];
-        if (rel.count <= subComps.count) continue;
+        NSString *path = item[@"externalPath"] ?: @"";
+        NSString *rel = nil;
+        for (NSString *prefix in prefixes)
+            if ([path hasPrefix:prefix]) {
+                rel = [path substringFromIndex:prefix.length];
+                break;
+            }
+        if (!rel) {
+            if (!canonRoot)
+                canonRoot = [self canonicalExternalPath:rootPath];
+            NSString *canon = [self canonicalExternalPath:path];
+            NSString *prefix = [canonRoot stringByAppendingString:@"/"];
+            if (!canonRoot.length || ![canon hasPrefix:prefix])
+                continue;
+            rel = [canon substringFromIndex:prefix.length];
+        }
+        NSArray<NSString *> *relComps = rel.pathComponents;
+        if (relComps.count <= subComps.count) continue;
         BOOL match = YES;
         for (NSUInteger i = 0; i < subComps.count; i++)
-            if (![rel[i] isEqualToString:subComps[i]]) {
+            if (![relComps[i] isEqualToString:subComps[i]]) {
                 match = NO; break;
             }
         if (match) [out addObject:item];
     }
     return out;
+}
+// v3.99: all items for a source from the persistent index,
+// overlay flags re-applied. nil when no usable index (absent,
+// or written for a different root after reauthorize).
++ (NSArray<NSDictionary *> *)externalAllItemsFromIndexForSourceID:(NSString *)sourceID
+                                                         rootPath:(NSString *)rootPath {
+    NSDictionary *index = LAExtLoadIndex(sourceID);
+    if (!index) return nil;
+    NSString *indexRoot = index[@"root"];
+    if (rootPath.length && indexRoot.length &&
+        ![[self canonicalExternalPath:indexRoot]
+            isEqualToString:[self canonicalExternalPath:rootPath]])
+        return nil;
+    NSSet *favPaths = [self externalPathSetForKey:@"la_external_favorites"];
+    NSSet *hiddenPaths = [self externalPathSetForKey:@"la_external_hidden"];
+    NSMutableArray *out = [NSMutableArray arrayWithCapacity:
+        [index[@"items"] count]];
+    for (NSDictionary *item in index[@"items"]) {
+        if (![item isKindOfClass:[NSDictionary class]] ||
+            ![item[@"externalPath"] length]) continue;
+        BOOL fav = [favPaths containsObject:item[@"externalPath"]];
+        BOOL hid = [hiddenPaths containsObject:item[@"externalPath"]];
+        if (fav == [item[@"favorite"] boolValue] &&
+            hid == [item[@"hidden"] boolValue]) {
+            [out addObject:item];
+        } else {
+            NSMutableDictionary *m = [item mutableCopy];
+            m[@"favorite"] = @(fav);
+            m[@"hidden"] = @(hid);
+            [out addObject:m];
+        }
+    }
+    return out;
+}
++ (NSArray<NSDictionary *> *)externalVisibleItems:(NSArray<NSDictionary *> *)all {
+    NSMutableArray *out = [NSMutableArray arrayWithCapacity:all.count];
+    for (NSDictionary *item in all)
+        if (![item[@"hidden"] boolValue]) [out addObject:item];
+    return out;
+}
++ (void)cacheExternalAllItems:(NSArray<NSDictionary *> *)all
+                    sourceID:(NSString *)sourceID {
+    NSArray *visible = [self externalVisibleItems:all];
+    @synchronized (LACache()) {
+        LACache()[[@"extall:" stringByAppendingString:sourceID ?: @""]] = all;
+        LACache()[[@"ext:" stringByAppendingString:sourceID ?: @""]] = visible;
+        LACache()[[@"extcount:" stringByAppendingString:sourceID ?: @""]] =
+            @(visible.count);
+    }
+}
+
+// v3.99 two-phase scan. Phase 1 is enumeration only (parallel
+// directory listing, dimensions seeded from the index) and
+// is handed to `early` for immediate display; phase 2 probes
+// missing dimensions/durations in parallel and the returned
+// array carries them. When nothing needs probing the early
+// array IS the returned array (same object), so callers can
+// skip a duplicate delivery. Returns ALL items (hidden
+// included); filtering is the caller's job.
++ (NSArray<NSDictionary *> *)scanExternalSourceID:(NSString *)sourceID
+    early:(void (^)(NSArray<NSDictionary *> *allItems))early {
+    NSURL *root = [self resolveSourceID:sourceID];
+    if (!root) {
+        // v3.98: never leave the empty state at 尚未扫描 when
+        // the scan did run but the bookmark would not resolve.
+        LASetExtDiag(sourceID, @"书签无法解析（来源不存在或授权失效）");
+        return @[];
+    }
+    NSURL *scopedRoot = root;
+    BOOL scoped = [scopedRoot startAccessingSecurityScopedResource];
+    NSSet *favPaths = [self externalPathSetForKey:@"la_external_favorites"];
+    NSSet *hiddenPaths = [self externalPathSetForKey:@"la_external_hidden"];
+    // Dimension seed from the persistent index (path + size +
+    // mtime must match), so a relaunch never reprobes.
+    NSMutableDictionary<NSString *, NSDictionary *> *seed =
+        [NSMutableDictionary dictionary];
+    for (NSDictionary *item in
+         [self externalAllItemsFromIndexForSourceID:sourceID
+                                         rootPath:scopedRoot.path] ?: @[])
+        if (item[@"externalPath"]) seed[item[@"externalPath"]] = item;
+    __block NSUInteger diagTotal = 0, diagDirs = 0, diagMedia = 0,
+        diagHidden = 0, diagErrors = 0;
+    __block NSString *diagFirstError = nil;
+    NSMutableDictionary<NSString *, NSNumber *> *diagExts =
+        [NSMutableDictionary dictionary];
+    NSArray<NSURL *> *fileURLs =
+        [self collectExternalFileURLsAtRoot:root total:&diagTotal
+            dirs:&diagDirs errors:&diagErrors firstError:&diagFirstError];
+    // Live sibling (.mov beside a still) from the enumerated
+    // set -- the grid used to stat the provider per visible
+    // cell on the main thread during scroll updates.
+    NSMutableSet<NSString *> *lowerPaths =
+        [NSMutableSet setWithCapacity:fileURLs.count];
+    for (NSURL *url in fileURLs)
+        [lowerPaths addObject:url.path.lowercaseString];
+    NSMutableArray *items = [NSMutableArray array];
+    NSMutableArray<NSDictionary *> *probeJobs = [NSMutableArray array];
+    for (NSURL *url in fileURLs) {
+        if (![self isMediaPath:url.path]) {
+            NSString *ext = url.pathExtension.lowercaseString;
+            if (ext.length && diagExts.count < 8)
+                diagExts[ext] = @(diagExts[ext].unsignedIntegerValue + 1);
+            continue;
+        }
+        diagMedia++;
+        BOOL isHidden = [hiddenPaths containsObject:url.path];
+        if (isHidden) diagHidden++;
+        NSString *dlStatus = nil;
+        [url getResourceValue:&dlStatus
+            forKey:NSURLUbiquitousItemDownloadingStatusKey error:nil];
+        BOOL downloaded = !dlStatus || [dlStatus isEqualToString:
+            NSURLUbiquitousItemDownloadingStatusCurrent];
+        if (!downloaded)
+            [[NSFileManager defaultManager]
+                startDownloadingUbiquitousItemAtURL:url error:nil];
+        NSNumber *size = nil;
+        NSDate *date = nil;
+        [url getResourceValue:&size forKey:NSURLFileSizeKey error:nil];
+        [url getResourceValue:&date
+                       forKey:NSURLContentModificationDateKey error:nil];
+        BOOL video = [self isVideoPath:url.path];
+        NSString *kind = video ? @"video"
+            : ([url.pathExtension.lowercaseString isEqualToString:@"gif"]
+                   ? @"gif" : @"image");
+        CGFloat w = 0, h = 0;
+        double duration = 0;
+        NSDictionary *seeded = seed[url.path];
+        if (seeded &&
+            [seeded[@"fileSize"] longLongValue] == size.longLongValue &&
+            fabs([seeded[@"createdAt"] doubleValue] -
+                 date.timeIntervalSince1970) < 1.0) {
+            w = [seeded[@"width"] doubleValue];
+            h = [seeded[@"height"] doubleValue];
+            duration = [seeded[@"duration"] doubleValue];
+        }
+        NSMutableDictionary *item = [@{
+            @"id": url.path, @"externalPath": url.path,
+            @"source": @"external", @"kind": kind,
+            @"width": @(w), @"height": @(h),
+            @"duration": @(isfinite(duration) ? duration : 0),
+            @"fileSize": size ?: @0,
+            @"originalName": url.lastPathComponent,
+            @"favorite": @([favPaths containsObject:url.path]),
+            @"hidden": @(isHidden),
+            @"createdAt": @(date.timeIntervalSince1970),
+        } mutableCopy];
+        if ([kind isEqualToString:@"image"]) {
+            NSString *base = [url.path stringByDeletingPathExtension]
+                .lowercaseString;
+            item[@"liveSibling"] = @([lowerPaths containsObject:
+                [base stringByAppendingPathExtension:@"mov"]]);
+        }
+        [items addObject:item];
+        // iCloud placeholders are not probed (no forced
+        // download); they fill in on a later scan.
+        if (downloaded && (w <= 0 || h <= 0))
+            [probeJobs addObject:@{@"url": url, @"video": @(video),
+                @"size": size ?: @0, @"date": date ?: [NSDate date],
+                @"item": item}];
+    }
+    [items sortUsingComparator:^NSComparisonResult(NSDictionary *a,
+                                                   NSDictionary *b) {
+        double ta = [a[@"createdAt"] doubleValue];
+        double tb = [b[@"createdAt"] doubleValue];
+        if (ta != tb)
+            return ta < tb ? NSOrderedAscending : NSOrderedDescending;
+        return [a[@"externalPath"] compare:b[@"externalPath"]];
+    }];
+    NSUInteger visibleCount = diagMedia - diagHidden;
+    {
+        BOOL exists = NO, isDir = NO;
+        exists = [[NSFileManager defaultManager]
+            fileExistsAtPath:scopedRoot.path isDirectory:&isDir];
+        NSMutableArray *extParts = [NSMutableArray array];
+        for (NSString *ext in diagExts)
+            [extParts addObject:[NSString stringWithFormat:@"%@×%@",
+                ext, diagExts[ext]]];
+        LASetExtDiag(sourceID, [NSString stringWithFormat:
+            @"作用域%@ 存在%@ 目录%@ 顶层%lu 枚举%lu 文件夹%lu 媒体%lu 隐藏%lu 显示%lu 错误%lu%@%@",
+            scoped ? @"开" : @"关", exists ? @"是" : @"否",
+            isDir ? @"是" : @"否",
+            (unsigned long)[[NSFileManager defaultManager]
+                contentsOfDirectoryAtPath:scopedRoot.path
+                                    error:nil].count,
+            (unsigned long)diagTotal, (unsigned long)diagDirs,
+            (unsigned long)diagMedia, (unsigned long)diagHidden,
+            (unsigned long)visibleCount, (unsigned long)diagErrors,
+            diagFirstError ? [@" 首错:" stringByAppendingString:diagFirstError] : @"",
+            extParts.count ? [@" 非媒体:" stringByAppendingString:
+                [extParts componentsJoinedByString:@","]] : @""]);
+    }
+    @synchronized (LAExtLastScan()) {
+        LAExtLastScan()[sourceID ?: @""] = [NSDate date];
+    }
+    // Dict copies: phase 2 mutates the working dicts, and the
+    // phase-1 array is already on screen being read on main.
+    NSMutableArray *phase1Mut =
+        [NSMutableArray arrayWithCapacity:items.count];
+    for (NSDictionary *item in items) [phase1Mut addObject:[item copy]];
+    NSArray *phase1 = [phase1Mut copy];
+    LAExtSaveIndex(sourceID, scopedRoot.path, phase1);
+    if (early) early(phase1);
+    if (!probeJobs.count) {
+        if (scoped) [scopedRoot stopAccessingSecurityScopedResource];
+        return phase1;
+    }
+    // Phase 2: probe missing dimensions in parallel. This was
+    // the long wait -- thousands of serial ImageIO/AVURLAsset
+    // opens before first display.
+    NSOperationQueue *queue = [[NSOperationQueue alloc] init];
+    queue.maxConcurrentOperationCount = 8;
+    queue.qualityOfService = NSQualityOfServiceUserInitiated;
+    for (NSDictionary *job in probeJobs) {
+        [queue addOperationWithBlock:^{
+            CGFloat w = 0, h = 0;
+            double duration = 0;
+            [self probeExternalURL:job[@"url"]
+                             video:[job[@"video"] boolValue]
+                              size:job[@"size"] date:job[@"date"]
+                             width:&w height:&h duration:&duration];
+            if (w > 0 && h > 0) {
+                NSMutableDictionary *item = job[@"item"];
+                @synchronized (item) {
+                    item[@"width"] = @(w);
+                    item[@"height"] = @(h);
+                    item[@"duration"] =
+                        @(isfinite(duration) ? duration : 0);
+                }
+            }
+        }];
+    }
+    [queue waitUntilAllOperationsAreFinished];
+    if (scoped) [scopedRoot stopAccessingSecurityScopedResource];
+    // Fresh dict copies so the phase-1 array already on screen
+    // is not mutated under the grid.
+    NSMutableArray *final = [NSMutableArray arrayWithCapacity:items.count];
+    for (NSDictionary *item in items) [final addObject:[item copy]];
+    LAExtSaveIndex(sourceID, scopedRoot.path, final);
+    return final;
 }
 + (NSArray<NSDictionary *> *)externalItemsForSourceID:(NSString *)sourceID {
     return [self externalItemsForSourceID:sourceID subpath:nil];
@@ -1365,129 +1823,16 @@ static NSData *LAMakeBookmark(NSURL *url) {
 + (NSArray<NSDictionary *> *)externalItemsForSourceID:(NSString *)sourceID
                                               subpath:(NSString *)subpath
                                            hiddenOnly:(BOOL)hiddenOnly {
-    NSURL *root = [self resolveSourceID:sourceID];
-    if (!root) {
-        // v3.98: never leave the empty state at 尚未扫描 when
-        // the scan did run but the bookmark would not resolve.
-        if (!hiddenOnly)
-            LASetExtDiag(sourceID, @"书签无法解析（来源不存在或授权失效）");
-        return @[];
-    }
-    // v3.95: hold the security scope for the whole scan
-    // (balanced start/stop; the cached session grant in
-    // resolveSourceID stays open underneath).
-    NSURL *scopedRoot = root;
-    BOOL scoped = [scopedRoot startAccessingSecurityScopedResource];
-    // v3.98: always scan the source root; subpath filters the
-    // result below (see filterExternalItems).
-    NSMutableArray *items = [NSMutableArray array];
-    NSSet *favPaths = [self externalPathSetForKey:@"la_external_favorites"];
-    NSSet *hiddenPaths = [self externalPathSetForKey:@"la_external_hidden"];
-    // v3.96 diagnostic counters (full scan only).
-    __block NSUInteger diagTotal = 0, diagDirs = 0, diagMedia = 0,
-        diagHidden = 0, diagErrors = 0;
-    __block NSString *diagFirstError = nil;
-    NSMutableDictionary<NSString *, NSNumber *> *diagExts =
-        [NSMutableDictionary dictionary];
-    // v3.97: explicit recursive descent (see collector above);
-    // the enumerator never reached media inside subfolders.
-    NSArray<NSURL *> *fileURLs =
-        [self collectExternalFileURLsAtRoot:root total:&diagTotal
-            dirs:&diagDirs errors:&diagErrors firstError:&diagFirstError];
-    for (NSURL *url in fileURLs) {
-        if (![self isMediaPath:url.path]) {
-            NSString *ext = url.pathExtension.lowercaseString;
-            if (ext.length && diagExts.count < 8)
-                diagExts[ext] = @(diagExts[ext].unsignedIntegerValue + 1);
-            continue;
-        }
-        diagMedia++;
-        BOOL isHidden = [hiddenPaths containsObject:url.path];
-        if (isHidden) diagHidden++;
-        if (hiddenOnly != isHidden) continue;
-        // iCloud placeholder: not downloaded yet -> kick download,
-        // item still listed so grid shows it and refresh fills in.
-        NSString *dlStatus = nil;
-        [url getResourceValue:&dlStatus
-            forKey:NSURLUbiquitousItemDownloadingStatusKey error:nil];
-        if (dlStatus && ![dlStatus isEqualToString:
-                NSURLUbiquitousItemDownloadingStatusCurrent])
-            [[NSFileManager defaultManager]
-                startDownloadingUbiquitousItemAtURL:url error:nil];
-        NSNumber *size = nil;
-        NSDate *date = nil;
-        [url getResourceValue:&size forKey:NSURLFileSizeKey error:nil];
-        [url getResourceValue:&date
-                       forKey:NSURLContentModificationDateKey error:nil];
-        BOOL video = [self isVideoPath:url.path];
-        NSString *kind = video ? @"video"
-            : ([url.pathExtension.lowercaseString isEqualToString:@"gif"]
-                   ? @"gif" : @"image");
-        // v3.69: probe dimensions (cached, header-only). Scan
-        // runs on the background queue and cached items show
-        // instantly, so this no longer stalls switching; the
-        // old 0/0 made every layout square. iCloud placeholders
-        // not yet downloaded are skipped (no forced download).
-        CGFloat w = 0, h = 0;
-        double duration = 0;
-        if (!dlStatus || [dlStatus isEqualToString:
-                NSURLUbiquitousItemDownloadingStatusCurrent])
-            [self probeExternalURL:url video:video size:size
-                              date:date width:&w height:&h
-                          duration:&duration];
-        [items addObject:@{
-            @"id": url.path, @"externalPath": url.path,
-            @"source": @"external", @"kind": kind,
-            @"width": @(w), @"height": @(h),
-            @"duration": @(isfinite(duration) ? duration : 0),
-            @"fileSize": size ?: @0,
-            @"originalName": url.lastPathComponent,
-            @"favorite": @([favPaths containsObject:url.path]),
-            @"hidden": @(isHidden),
-            @"createdAt": @(date.timeIntervalSince1970),
-        }];
-    }
-    [items sortUsingComparator:^NSComparisonResult(NSDictionary *a,
-                                                   NSDictionary *b) {
-        double ta = [a[@"createdAt"] doubleValue];
-        double tb = [b[@"createdAt"] doubleValue];
-        return ta < tb ? NSOrderedAscending
-             : ta > tb ? NSOrderedDescending : NSOrderedSame;
-    }];
-    if (subpath.length) {
-        NSArray *filtered = [self filterExternalItems:items
-            rootPath:scopedRoot.path subpath:subpath];
-        items = [filtered mutableCopy];
-    }
-    // v3.98: subfolder scans write the diagnostic too; entering
-    // a subfolder row used to leave it at 尚未扫描 forever
-    // because only root scans recorded one.
-    if (!hiddenOnly) {
-        BOOL exists = NO, isDir = NO;
-        exists = [[NSFileManager defaultManager]
-            fileExistsAtPath:scopedRoot.path isDirectory:&isDir];
-        NSError *listErr = nil;
-        NSArray *top = [[NSFileManager defaultManager]
-            contentsOfDirectoryAtPath:scopedRoot.path error:&listErr];
-        NSMutableArray *extParts = [NSMutableArray array];
-        for (NSString *ext in diagExts)
-            [extParts addObject:[NSString stringWithFormat:@"%@×%@",
-                ext, diagExts[ext]]];
-        LASetExtDiag(sourceID, [NSString stringWithFormat:
-            @"作用域%@ 存在%@ 目录%@ 顶层%lu 枚举%lu 文件夹%lu 媒体%lu 隐藏%lu 显示%lu 错误%lu%@%@%@",
-            scoped ? @"开" : @"关", exists ? @"是" : @"否",
-            isDir ? @"是" : @"否", (unsigned long)top.count,
-            (unsigned long)diagTotal, (unsigned long)diagDirs,
-            (unsigned long)diagMedia, (unsigned long)diagHidden,
-            (unsigned long)items.count, (unsigned long)diagErrors,
-            diagFirstError ? [@" 首错:" stringByAppendingString:diagFirstError] : @"",
-            listErr ? [NSString stringWithFormat:@" 列表错:%@/%ld",
-                listErr.domain ?: @"?", (long)listErr.code] : @"",
-            extParts.count ? [@" 非媒体:" stringByAppendingString:
-                [extParts componentsJoinedByString:@","]] : @""]);
-    }
-    if (scoped) [scopedRoot stopAccessingSecurityScopedResource];
-    return items;
+    NSArray *all = [self scanExternalSourceID:sourceID early:nil];
+    NSMutableArray *out = [NSMutableArray array];
+    for (NSDictionary *item in all)
+        if ([item[@"hidden"] boolValue] == hiddenOnly)
+            [out addObject:item];
+    if (subpath.length)
+        return [self filterExternalItems:out
+            rootPath:[self externalRootPathForSourceID:sourceID]
+             subpath:subpath];
+    return out;
 }
 + (NSString *)externalScanDiagnosticForSourceID:(NSString *)sourceID {
     @synchronized (LAExtDiag()) {
@@ -1504,19 +1849,23 @@ static NSData *LAMakeBookmark(NSURL *url) {
                                  sourceID ?: @""]];
         if (n) return n.unsignedIntegerValue;
     }
+    // v3.99: index count before any enumeration.
+    NSArray *indexed = [self externalAllItemsFromIndexForSourceID:sourceID
+        rootPath:[self externalRootPathForSourceID:sourceID]];
+    if (indexed) {
+        [self cacheExternalAllItems:indexed sourceID:sourceID];
+        return [self externalVisibleItems:indexed].count;
+    }
     NSURL *root = [self resolveSourceID:sourceID];
     if (!root) return 0;
     BOOL scoped = [root startAccessingSecurityScopedResource];
     NSUInteger n = 0;
-    // v3.97: same explicit recursion as the item scan, so the
-    // sidebar count includes media nested in subfolders.
     for (NSURL *url in [self collectExternalFileURLsAtRoot:root
             total:nil dirs:nil errors:nil firstError:nil])
         if ([self isMediaPath:url.path]) n++;
     if (scoped) [root stopAccessingSecurityScopedResource];
     return n;
 }
-
 
 #pragma mark Cached async API (v2.25, coalesced v2.26)
 
@@ -1554,32 +1903,148 @@ static NSData *LAMakeBookmark(NSURL *url) {
         });
     });
 }
+// v3.99: derive any external scope (root / subpath / hidden)
+// from one all-items array -- one scan serves every scope.
++ (NSArray<NSDictionary *> *)itemsForExternalScope:(NSDictionary *)scope
+                                          allItems:(NSArray *)all {
+    if ([scope[@"hiddenOnly"] boolValue]) {
+        NSMutableArray *out = [NSMutableArray array];
+        for (NSDictionary *item in all)
+            if ([item[@"hidden"] boolValue]) [out addObject:item];
+        return out;
+    }
+    NSArray *visible = [self externalVisibleItems:all];
+    if ([scope[@"subpath"] length])
+        return [self filterExternalItems:visible
+            rootPath:[self externalRootPathForSourceID:scope[@"sourceId"]]
+             subpath:scope[@"subpath"]];
+    return visible;
+}
++ (NSArray<NSDictionary *> *)cachedExternalAllItemsForSourceID:(NSString *)sourceID {
+    @synchronized (LACache()) {
+        NSArray *hit = LACache()[[@"extall:" stringByAppendingString:
+            sourceID ?: @""]];
+        if (hit) return hit;
+    }
+    // Persistent index: relaunch / re-entry shows everything
+    // immediately while the background scan revalidates.
+    NSArray *indexed = [self externalAllItemsFromIndexForSourceID:sourceID
+        rootPath:[self externalRootPathForSourceID:sourceID]];
+    if (indexed) [self cacheExternalAllItems:indexed sourceID:sourceID];
+    return indexed;
+}
 + (NSArray<NSDictionary *> *)cachedItemsForScope:(NSDictionary *)scope {
     @synchronized (LACache()) {
         NSArray *hit = LACache()[LAScopeKey(scope)];
         if (hit) return hit;
     }
-    // v3.98: subfolder scope with no own cache yet derives
-    // instantly from the root scan cache (any nesting depth).
-    if ([scope[@"type"] isEqualToString:@"external"] &&
-        [scope[@"subpath"] length] &&
-        ![scope[@"hiddenOnly"] boolValue]) {
-        NSArray *rootItems = nil;
-        @synchronized (LACache()) {
-            rootItems = LACache()[[@"ext:" stringByAppendingString:
-                scope[@"sourceId"] ?: @""]];
-        }
-        if (rootItems)
-            return [self filterExternalItems:rootItems
-                rootPath:[self externalRootPathForSourceID:
-                    scope[@"sourceId"]]
-                subpath:scope[@"subpath"]];
+    if ([scope[@"type"] isEqualToString:@"external"]) {
+        NSArray *all = [self cachedExternalAllItemsForSourceID:
+            scope[@"sourceId"]];
+        if (all) return [self itemsForExternalScope:scope allItems:all];
     }
     return @[];
 }
 + (void)refreshItemsForScope:(NSDictionary *)scope
                   completion:(void (^)(NSArray<NSDictionary *> *))completion {
     NSDictionary *scopeCopy = [scope copy];
+    if ([scopeCopy[@"type"] isEqualToString:@"external"]) {
+        NSString *sid = scopeCopy[@"sourceId"] ?: @"";
+        NSString *rootKey = [@"ext:" stringByAppendingString:sid];
+        NSArray *cachedAll = nil;
+        @synchronized (LACache()) {
+            cachedAll = LACache()[[@"extall:" stringByAppendingString:sid]];
+        }
+        NSDate *lastScan = nil;
+        @synchronized (LAExtLastScan()) { lastScan = LAExtLastScan()[sid]; }
+        BOOL fresh = lastScan &&
+            [[NSDate date] timeIntervalSinceDate:lastScan] < 30;
+        BOOL inFlight = NO;
+        @synchronized (LARefreshInFlight()) {
+            inFlight = [LARefreshInFlight() containsObject:rootKey];
+        }
+        // v3.99: sidebar rebuilds and grid reloads used to
+        // queue a full rescan every time. Within the TTL (or
+        // while a scan is already running) the cache answers;
+        // manual 刷新 invalidates first and always rescans.
+        if (cachedAll && (fresh || inFlight) && completion) {
+            NSArray *derived = [self itemsForExternalScope:scopeCopy
+                                                  allItems:cachedAll];
+            dispatch_async(dispatch_get_main_queue(), ^{
+                completion(derived);
+            });
+            if (!inFlight) return;
+            // Still queue for the phase-2 (dimensions) delivery.
+            @synchronized (LARefreshInFlight()) {
+                NSMutableArray *w = LARefreshWaiters()[rootKey];
+                if (!w) { w = [NSMutableArray array];
+                          LARefreshWaiters()[rootKey] = w; }
+                [w addObject:@{@"scope": scopeCopy,
+                               @"completion": [completion copy]}];
+            }
+            return;
+        }
+        if (inFlight) {
+            if (completion) {
+                @synchronized (LARefreshInFlight()) {
+                    NSMutableArray *w = LARefreshWaiters()[rootKey];
+                    if (!w) { w = [NSMutableArray array];
+                              LARefreshWaiters()[rootKey] = w; }
+                    [w addObject:@{@"scope": scopeCopy,
+                                   @"completion": [completion copy]}];
+                }
+            }
+            return;
+        }
+        @synchronized (LARefreshInFlight()) {
+            [LARefreshInFlight() addObject:rootKey];
+        }
+        dispatch_async(dispatch_get_global_queue(
+                           QOS_CLASS_USER_INITIATED, 0), ^{
+            __block NSArray *earlyAll = nil;
+            void (^deliver)(NSArray *, NSArray *) =
+                ^(NSArray *all, NSArray *waiters) {
+                NSMutableArray *calls = [NSMutableArray array];
+                if (completion)
+                    [calls addObject:@{@"scope": scopeCopy,
+                                       @"completion": completion}];
+                [calls addObjectsFromArray:waiters ?: @[]];
+                // Derive off-main; completions run on main.
+                NSMutableArray *derived = [NSMutableArray array];
+                for (NSDictionary *call in calls)
+                    [derived addObject:
+                        [self itemsForExternalScope:call[@"scope"]
+                                           allItems:all]];
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    for (NSUInteger i = 0; i < calls.count; i++) {
+                        void (^cb)(NSArray *) = calls[i][@"completion"];
+                        if (cb) cb(derived[i]);
+                    }
+                });
+            };
+            NSArray *all = [self scanExternalSourceID:sid
+                early:^(NSArray<NSDictionary *> *phase1) {
+                    earlyAll = phase1;
+                    [self cacheExternalAllItems:phase1 sourceID:sid];
+                    NSArray *waiters;
+                    @synchronized (LARefreshInFlight()) {
+                        waiters = [LARefreshWaiters()[rootKey] copy];
+                    }
+                    deliver(phase1, waiters); // 先显示
+                }];
+            [self cacheExternalAllItems:all sourceID:sid];
+            NSArray *waiters;
+            @synchronized (LARefreshInFlight()) {
+                [LARefreshInFlight() removeObject:rootKey];
+                waiters = [LARefreshWaiters()[rootKey] copy];
+                [LARefreshWaiters() removeObjectForKey:rootKey];
+            }
+            // 后补: only when probing changed something (or
+            // the scan failed before any early delivery).
+            if (all != earlyAll) deliver(all, waiters);
+        });
+        return;
+    }
     NSString *key = LAScopeKey(scopeCopy);
     @synchronized (LARefreshInFlight()) {
         if ([LARefreshInFlight() containsObject:key]) {
@@ -1593,56 +2058,9 @@ static NSData *LAMakeBookmark(NSURL *url) {
         }
         [LARefreshInFlight() addObject:key];
     }
-    // v3.98: external scans run off the serial work queue.
-    // Entering an external source queued its scan behind
-    // system-library section fetches on LAWorkQueue, so the
-    // grid sat empty at 尚未扫描; coalescing above still
-    // prevents duplicate scans of the same scope.
-    dispatch_queue_t queue =
-        [scopeCopy[@"type"] isEqualToString:@"external"]
-        ? dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0)
-        : LAWorkQueue();
-    dispatch_async(queue, ^{
-        NSArray *items = nil;
-        if ([scopeCopy[@"type"] isEqualToString:@"external"] &&
-            [scopeCopy[@"subpath"] length] &&
-            ![scopeCopy[@"hiddenOnly"] boolValue]) {
-            // v3.98: filter the root scan (cached if present,
-            // otherwise scan root once and cache it) instead
-            // of rescanning the subfolder path.
-            NSString *rootKey = [@"ext:" stringByAppendingString:
-                scopeCopy[@"sourceId"] ?: @""];
-            NSArray *rootItems = nil;
-            @synchronized (LACache()) { rootItems = LACache()[rootKey]; }
-            if (!rootItems) {
-                rootItems = [self externalItemsForSourceID:
-                    scopeCopy[@"sourceId"] subpath:nil hiddenOnly:NO];
-                @synchronized (LACache()) {
-                    LACache()[rootKey] = rootItems;
-                    LACache()[[@"extcount:" stringByAppendingString:
-                        scopeCopy[@"sourceId"] ?: @""]] =
-                        @(rootItems.count);
-                }
-            }
-            items = [self filterExternalItems:rootItems
-                rootPath:[self externalRootPathForSourceID:
-                    scopeCopy[@"sourceId"]]
-                subpath:scopeCopy[@"subpath"]];
-        } else {
-            items = [scopeCopy[@"type"] isEqualToString:@"external"]
-                ? [self externalItemsForSourceID:scopeCopy[@"sourceId"]
-                                         subpath:scopeCopy[@"subpath"]
-                                      hiddenOnly:[scopeCopy[@"hiddenOnly"] boolValue]]
-                : [self systemItemsForScope:scopeCopy];
-        }
-        @synchronized (LACache()) {
-            LACache()[key] = items;
-            if ([scopeCopy[@"type"] isEqualToString:@"external"] &&
-                ![scopeCopy[@"subpath"] length] &&
-                ![scopeCopy[@"hiddenOnly"] boolValue])
-                LACache()[[@"extcount:" stringByAppendingString:
-                    scopeCopy[@"sourceId"] ?: @""]] = @(items.count);
-        }
+    dispatch_async(LAWorkQueue(), ^{
+        NSArray *items = [self systemItemsForScope:scopeCopy];
+        @synchronized (LACache()) { LACache()[key] = items; }
         NSArray *waiters;
         @synchronized (LARefreshInFlight()) {
             [LARefreshInFlight() removeObject:key];
