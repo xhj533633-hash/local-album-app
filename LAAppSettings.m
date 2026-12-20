@@ -221,6 +221,18 @@ NSString * const LAAppSettingsDidChangeNotification = @"LAAppSettingsDidChange";
                       forKey:@"la_album_view_overrides"];
     [self changed];
 }
+- (void)clearSpacingCornerOverrideForScopeKey:(NSString *)key {
+    if (!key.length) return;
+    NSMutableDictionary *all = [[self albumViewOverrides] mutableCopy];
+    NSMutableDictionary *o = [all[key] isKindOfClass:[NSDictionary class]]
+        ? [all[key] mutableCopy] : [NSMutableDictionary dictionary];
+    [o removeObjectForKey:@"gridSpacingValue"];
+    [o removeObjectForKey:@"thumbCornerValue"];
+    if (o.count) all[key] = [o copy]; else [all removeObjectForKey:key];
+    [self.defaults setObject:[all copy]
+                      forKey:@"la_album_view_overrides"];
+    [self changed];
+}
 - (void)setBadgeDuration:(BOOL)v forScopeKey:(NSString *)key {
     [self setOverrideValue:@(v) field:@"badgeDuration" forScopeKey:key];
 }

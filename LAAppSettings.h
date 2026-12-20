@@ -102,6 +102,7 @@ extern NSString * const LAAppSettingsDidChangeNotification;
 - (CGFloat)gridSpacingValueForScopeKey:(nullable NSString *)key;
 - (CGFloat)thumbCornerValueForScopeKey:(nullable NSString *)key;
 - (void)setGridSpacingValue:(CGFloat)spacing thumbCornerValue:(CGFloat)corner forScopeKey:(NSString *)key;
+- (void)clearSpacingCornerOverrideForScopeKey:(NSString *)key;
 - (NSString *)sortKeyForScopeKey:(nullable NSString *)key;
 - (void)setLayoutStyle:(NSInteger)v forScopeKey:(NSString *)key;
 - (void)setSquareView:(BOOL)v forScopeKey:(NSString *)key;

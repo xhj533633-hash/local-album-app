@@ -68,6 +68,7 @@
 @property (nonatomic, strong) UISlider *cornerSlider;
 @property (nonatomic, strong) UILabel *spacingValue;
 @property (nonatomic, strong) UILabel *cornerValue;
+@property (nonatomic, assign) BOOL pendingRestoreDefault;
 @end
 @implementation LASpacingCornerViewController
 - (void)viewDidLoad {
@@ -118,12 +119,19 @@
     self.cornerSlider.value = [s thumbCornerValueForScopeKey:self.scopeKey];
     for (UISlider *slider in @[self.spacingSlider, self.cornerSlider]) {
         slider.continuous = YES;
-        [slider addTarget:self action:@selector(sliderChanged)
+        [slider addTarget:self action:@selector(sliderDragged)
          forControlEvents:UIControlEventValueChanged];
         [self.view addSubview:slider];
     }
     for (UIView *v in @[sl, cl, self.spacingValue, self.cornerValue])
         [self.view addSubview:v];
+    UIButton *restore = [UIButton buttonWithType:UIButtonTypeSystem];
+    [restore setTitle:@"恢复默认" forState:UIControlStateNormal];
+    restore.titleLabel.font = LAFont(UIFontTextStyleBody);
+    [restore addTarget:self action:@selector(restoreDefaultTapped)
+      forControlEvents:UIControlEventTouchUpInside];
+    restore.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.view addSubview:restore];
     self.preview.translatesAutoresizingMaskIntoConstraints = NO;
     sl.translatesAutoresizingMaskIntoConstraints = NO;
     cl.translatesAutoresizingMaskIntoConstraints = NO;
@@ -151,6 +159,9 @@
         [self.cornerSlider.topAnchor constraintEqualToAnchor:cl.bottomAnchor constant:8],
         [self.cornerSlider.leadingAnchor constraintEqualToAnchor:g.leadingAnchor constant:20],
         [self.cornerSlider.trailingAnchor constraintEqualToAnchor:g.trailingAnchor constant:-20],
+        [restore.topAnchor constraintEqualToAnchor:self.cornerSlider.bottomAnchor constant:32],
+        [restore.centerXAnchor constraintEqualToAnchor:g.centerXAnchor],
+        [restore.heightAnchor constraintGreaterThanOrEqualToConstant:44],
     ]];
     [self sliderChanged];
 }
@@ -161,6 +172,10 @@
     l.adjustsFontForContentSizeCategory = YES;
     l.textColor = [UIColor labelColor];
     return l;
+}
+- (void)sliderDragged {
+    self.pendingRestoreDefault = NO;
+    [self sliderChanged];
 }
 - (void)sliderChanged {
     self.spacingValue.text = [NSString stringWithFormat:@"%.1f pt",
@@ -188,12 +203,23 @@
         self.tiles[i].layer.cornerRadius = corner;
     }
 }
+- (void)restoreDefaultTapped {
+    // Preview the global values; 确定 clears this album's
+    // spacing/corner override, 取消 discards.
+    LAAppSettings *s = [LAAppSettings sharedSettings];
+    self.pendingRestoreDefault = YES;
+    self.spacingSlider.value = s.gridSpacingValue;
+    self.cornerSlider.value = s.thumbCornerValue;
+    [self sliderChanged];
+}
 - (void)cancelTapped {
     [self dismissViewControllerAnimated:YES completion:nil];
 }
 - (void)doneTapped {
     LAAppSettings *s = [LAAppSettings sharedSettings];
-    if (self.scopeKey.length) {
+    if (self.scopeKey.length && self.pendingRestoreDefault) {
+        [s clearSpacingCornerOverrideForScopeKey:self.scopeKey];
+    } else if (self.scopeKey.length) {
         [s setGridSpacingValue:self.spacingSlider.value
               thumbCornerValue:self.cornerSlider.value
                    forScopeKey:self.scopeKey];
