@@ -910,13 +910,18 @@ static BOOL LAIsPaletteMenu(UIMenu *menu) {
             LAIsPaletteMenu((UIMenu *)el)) {
             NSArray<UIMenuElement *> *cols = ((UIMenu *)el).children;
             CGFloat ph = _selectionMenu ? 69 : 76;
-            CGFloat cw = cols.count ? w / cols.count : w;
+            // Measured column centres 46/125/203 in a 250
+            // panel: 78pt columns with 8pt side margins.
+            CGFloat cw = _selectionMenu && cols.count
+                ? 78 : (cols.count ? w / cols.count : w);
+            CGFloat cx0 = _selectionMenu
+                ? (w - cw * cols.count) / 2 : 0;
             for (NSUInteger ci = 0; ci < cols.count; ci++) {
                 UIMenuElement *cel = cols[ci];
                 UIAction *cact = [cel isKindOfClass:[UIAction class]]
                     ? (UIAction *)cel : nil;
                 UIButton *col = [self rowButtonHeight:ph];
-                col.frame = CGRectMake(ci * cw, y, cw, ph);
+                col.frame = CGRectMake(cx0 + ci * cw, y, cw, ph);
                 BOOL cdis = cact && (cact.attributes &
                     UIMenuElementAttributesDisabled);
                 BOOL cdes = cact && (cact.attributes &
