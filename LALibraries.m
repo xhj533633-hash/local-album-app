@@ -776,23 +776,45 @@ static NSMutableDictionary *LARefreshWaiters(void) {
     BOOL scoped = [url startAccessingSecurityScopedResource];
     NSNumber *isDir = nil;
     [url getResourceValue:&isDir forKey:NSURLIsDirectoryKey error:nil];
+    // v3.95: full bookmark first -- a minimal bookmark can
+    // resolve after relaunch without carrying the security
+    // scope grant, leaving the folder listed but unreadable
+    // (count zero). Minimal stays as the fallback.
     NSError *bmErr = nil;
-    NSData *bm = [url bookmarkDataWithOptions:
-                      NSURLBookmarkCreationMinimalBookmark
+    NSData *bm = [url bookmarkDataWithOptions:0
                   includingResourceValuesForKeys:nil
                                    relativeToURL:nil error:&bmErr];
     if (!bm) {
         bmErr = nil;
-        bm = [url bookmarkDataWithOptions:0
+        bm = [url bookmarkDataWithOptions:
+                  NSURLBookmarkCreationMinimalBookmark
               includingResourceValuesForKeys:nil
-                               relativeToURL:nil error:&bmErr];
+                                   relativeToURL:nil error:&bmErr];
     }
     NSMutableArray *raw = [[self rawSources] mutableCopy];
-    for (NSDictionary *existing in raw) {
-        if ([existing[@"path"] isEqualToString:url.path]) {
-            if (scoped) [url stopAccessingSecurityScopedResource];
-            return existing[@"id"];
-        }
+    // v3.95: re-adding an already-listed folder must refresh its
+    // bookmark and drop the cached scan. The old early return
+    // kept a stale bookmark / cached 0-count forever, so the
+    // folder showed in the sidebar with count zero and
+    // re-adding it (the natural fix attempt) changed nothing.
+    // Compare symlink-normalized paths too (/var vs
+    // /private/var spellings of the same folder).
+    NSString *normPicked = [url.path stringByResolvingSymlinksInPath];
+    for (NSUInteger i = 0; i < raw.count; i++) {
+        NSDictionary *existing = raw[i];
+        NSString *ep = existing[@"path"];
+        if (![ep isEqualToString:url.path] &&
+            ![[ep stringByResolvingSymlinksInPath]
+                isEqualToString:normPicked]) continue;
+        NSMutableDictionary *e = [existing mutableCopy];
+        if (bm) e[@"bookmark"] = bm;
+        e[@"path"] = url.path ?: ep;
+        raw[i] = e;
+        [self saveRawSources:raw];
+        [self invalidateExternalSourceID:existing[@"id"]];
+        [self resolveSourceID:existing[@"id"]]; // reopen scope
+        (void)scoped; // keep picker scope open for the session
+        return existing[@"id"];
     }
     NSString *sid = [NSUUID UUID].UUIDString;
     NSMutableDictionary *entry = [@{
@@ -862,7 +884,10 @@ static NSMutableDictionary *LARefreshWaiters(void) {
                               atURL:(NSURL *)url {
     if (!url) return NO;
     BOOL scoped = [url startAccessingSecurityScopedResource];
-    NSData *bm = [url bookmarkDataWithOptions:
+    NSData *bm = [url bookmarkDataWithOptions:0
+                  includingResourceValuesForKeys:nil
+                                   relativeToURL:nil error:nil];
+    if (!bm) bm = [url bookmarkDataWithOptions:
                       NSURLBookmarkCreationMinimalBookmark
                   includingResourceValuesForKeys:nil
                                    relativeToURL:nil error:nil];
@@ -938,7 +963,10 @@ static NSMutableDictionary *LARefreshWaiters(void) {
                 relativeToURL:nil bookmarkDataIsStale:&stale error:&err] : nil;
         if (url && stale) {
             [url startAccessingSecurityScopedResource];
-            NSData *fresh = [url bookmarkDataWithOptions:
+            NSData *fresh = [url bookmarkDataWithOptions:0
+                includingResourceValuesForKeys:nil
+                relativeToURL:nil error:nil];
+            if (!fresh) fresh = [url bookmarkDataWithOptions:
                 NSURLBookmarkCreationMinimalBookmark
                 includingResourceValuesForKeys:nil
                 relativeToURL:nil error:nil];
@@ -971,10 +999,16 @@ static NSMutableDictionary *LARefreshWaiters(void) {
                 url = [NSURL fileURLWithPath:rebuilt isDirectory:YES];
         }
         if (!url) return nil;
-        // v3.07 (retrigger after runner queue cancel): /var vs /private/var mismatch made sidebar treat
-        // "private" as a subfolder and grid scan a nonexistent
-        // root/private. Normalize symlinks; ExternalFiles sources
-        // rebuild from current container, no bookmark required.
+        // v3.07: /var vs /private/var mismatch made sidebar treat
+        // "private" as a subfolder. ExternalFiles sources rebuild
+        // from the current container (own sandbox, plain URL fine).
+        // v3.95: for real external folders do NOT swap the
+        // bookmark-resolved URL for a symlink-normalized plain
+        // file URL -- the security scope lives on the bookmark
+        // URL object, startAccessing on the plain copy returns
+        // NO, and the scan enumerates nothing (folder adds fine,
+        // count stays zero). Path comparisons elsewhere already
+        // normalize both sides as strings.
         {
             NSString *docs = NSSearchPathForDirectoriesInDomains(
                 NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
@@ -990,8 +1024,6 @@ static NSMutableDictionary *LARefreshWaiters(void) {
                     url = [NSURL fileURLWithPath:rebuilt isDirectory:YES];
                 else if ([norm hasSuffix:@"/Documents/ExternalFiles"])
                     url = [NSURL fileURLWithPath:efRoot isDirectory:YES];
-            } else if (norm.length && ![norm isEqualToString:url.path]) {
-                url = [NSURL fileURLWithPath:norm isDirectory:YES];
             }
         }
         // Keep the security scope open for the app session so grid
@@ -1205,6 +1237,11 @@ static NSMutableDictionary *LARefreshWaiters(void) {
                                            hiddenOnly:(BOOL)hiddenOnly {
     NSURL *root = [self resolveSourceID:sourceID];
     if (!root) return @[];
+    // v3.95: hold the security scope for the whole scan
+    // (balanced start/stop; the cached session grant in
+    // resolveSourceID stays open underneath).
+    NSURL *scopedRoot = root;
+    BOOL scoped = [scopedRoot startAccessingSecurityScopedResource];
     if (subpath.length)
         root = [root URLByAppendingPathComponent:subpath isDirectory:YES];
     NSMutableArray *items = [NSMutableArray array];
@@ -1275,6 +1312,7 @@ static NSMutableDictionary *LARefreshWaiters(void) {
         return ta < tb ? NSOrderedAscending
              : ta > tb ? NSOrderedDescending : NSOrderedSame;
     }];
+    if (scoped) [scopedRoot stopAccessingSecurityScopedResource];
     return items;
 }
 + (NSUInteger)externalCountForSourceID:(NSString *)sourceID {
@@ -1285,6 +1323,7 @@ static NSMutableDictionary *LARefreshWaiters(void) {
     }
     NSURL *root = [self resolveSourceID:sourceID];
     if (!root) return 0;
+    BOOL scoped = [root startAccessingSecurityScopedResource];
     NSUInteger n = 0;
     NSDirectoryEnumerator<NSURL *> *en =
         [[NSFileManager defaultManager]
@@ -1297,6 +1336,7 @@ static NSMutableDictionary *LARefreshWaiters(void) {
         [url getResourceValue:&isDir forKey:NSURLIsDirectoryKey error:nil];
         if (!isDir.boolValue && [self isMediaPath:url.path]) n++;
     }
+    if (scoped) [root stopAccessingSecurityScopedResource];
     return n;
 }
 
