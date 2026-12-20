@@ -3370,6 +3370,53 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
                     [visible addObject:weakSelf.items[i]];
         }
         [[LAStore sharedStore] preloadViewerImagesForItems:visible];
+        // v4.00: dimensions/durations probe for the visible
+        // external window only (scan no longer probes the
+        // whole tree). Merge results and relayout in place.
+        if ([weakSelf.scope[@"type"] isEqualToString:@"external"]) {
+            NSMutableArray *need = [NSMutableArray array];
+            for (NSDictionary *item in visible)
+                if ([item[@"externalPath"] length] &&
+                    ([item[@"width"] doubleValue] <= 0 ||
+                     [item[@"height"] doubleValue] <= 0 ||
+                     ([item[@"kind"] isEqualToString:@"video"] &&
+                      [item[@"duration"] doubleValue] <= 0)))
+                    [need addObject:item];
+            if (need.count) {
+                NSString *sid = weakSelf.scope[@"sourceId"];
+                [LALibraries probeExternalVisibleItems:need
+                    sourceID:sid
+                  completion:^(NSDictionary *updates) {
+                    if (!updates.count || !weakSelf) return;
+                    NSMutableArray *merged =
+                        [NSMutableArray arrayWithCapacity:
+                            weakSelf.items.count];
+                    BOOL changed = NO;
+                    for (NSDictionary *item in weakSelf.items) {
+                        NSDictionary *u =
+                            updates[item[@"externalPath"] ?: @""];
+                        if (!u) { [merged addObject:item]; continue; }
+                        NSMutableDictionary *m = [item mutableCopy];
+                        m[@"width"] = u[@"width"];
+                        m[@"height"] = u[@"height"];
+                        if ([u[@"duration"] doubleValue] > 0)
+                            m[@"duration"] = u[@"duration"];
+                        [merged addObject:m];
+                        changed = YES;
+                    }
+                    if (!changed) return;
+                    CGPoint offset = weakSelf.collection.contentOffset;
+                    weakSelf.items = merged;
+                    [weakSelf syncLayoutAspects];
+                    [weakSelf.collection.collectionViewLayout
+                        invalidateLayout];
+                    [weakSelf.collection layoutIfNeeded];
+                    weakSelf.collection.contentOffset = offset;
+                    [weakSelf.collection reloadData];
+                    weakSelf.collection.contentOffset = offset;
+                }];
+            }
+        }
     });
 }
 - (void)scrollToTopTapped {

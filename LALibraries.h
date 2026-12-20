@@ -145,6 +145,13 @@ extern NSNotificationName const LALibrariesSystemDidChangeNotification;
 + (NSUInteger)externalHiddenCountForSourceID:(NSString *)sourceID;
 // v3.96 last scan diagnostic, shown in external empty state.
 + (NSString *)externalScanDiagnosticForSourceID:(NSString *)sourceID;
+// v4.00: probe dimensions/duration for visible external items
+// only; main-queue completion gets path -> @{width,height,
+// duration} for changed items. Cached all-items + disk index
+// are updated in place.
++ (void)probeExternalVisibleItems:(NSArray<NSDictionary *> *)visible
+                         sourceID:(NSString *)sourceID
+                       completion:(void (^)(NSDictionary *updates))completion;
 
 @end
 

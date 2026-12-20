@@ -3,6 +3,7 @@
 #import <zlib.h>
 #import <AVFoundation/AVFoundation.h>
 #import <CommonCrypto/CommonDigest.h>
+#import <libkern/OSAtomic.h>
 #import <ImageIO/ImageIO.h>
 #import <Photos/Photos.h>
 
@@ -48,6 +49,77 @@ static CGFloat LAImageMaxPixel(NSURL *url) {
     CGFloat w = [props[(id)kCGImagePropertyPixelWidth] doubleValue];
     CGFloat h = [props[(id)kCGImagePropertyPixelHeight] doubleValue];
     return MAX(w, h);
+}
+
+
+// v4.00 external thumbnail disk cache (benchmark route).
+// External thumbs used to decode the 1200px original through
+// the file provider on every grid entry -- no disk cache at
+// all. Now: 600px JPEG in Caches/ExternalThumbs keyed by
+// path+size+mtime, capped ~256MB with oldest-first pruning.
+static const CGFloat LAExtThumbMaxPixel = 600;
+static NSURL *LAExtThumbCacheURL(NSDictionary *item) {
+    NSString *path = item[@"externalPath"];
+    if (!path.length) return nil;
+    NSString *key = [NSString stringWithFormat:@"%@|%lld|%.0f", path,
+        [item[@"fileSize"] longLongValue],
+        [item[@"createdAt"] doubleValue]];
+    NSData *d = [key dataUsingEncoding:NSUTF8StringEncoding];
+    unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256(d.bytes, (CC_LONG)d.length, digest);
+    NSMutableString *hex = [NSMutableString string];
+    for (int i = 0; i < CC_SHA256_DIGEST_LENGTH; i++)
+        [hex appendFormat:@"%02x", digest[i]];
+    NSString *caches = NSSearchPathForDirectoriesInDomains(
+        NSCachesDirectory, NSUserDomainMask, YES).firstObject;
+    NSString *dir = [caches stringByAppendingPathComponent:
+        @"ExternalThumbs"];
+    return [NSURL fileURLWithPath:
+        [[dir stringByAppendingPathComponent:hex]
+            stringByAppendingPathExtension:@"jpg"]];
+}
+static void LAExtThumbCacheWrite(NSURL *url, UIImage *img) {
+    if (!url || !img) return;
+    NSData *jpeg = UIImageJPEGRepresentation(img, 0.8);
+    if (!jpeg.length) return;
+    [[NSFileManager defaultManager]
+        createDirectoryAtURL:[url URLByDeletingLastPathComponent]
+        withIntermediateDirectories:YES attributes:nil error:nil];
+    [jpeg writeToURL:url options:NSDataWritingAtomic error:nil];
+    // Occasional prune to ~256MB, oldest first.
+    static volatile int32_t writes;
+    if (OSAtomicIncrement32(&writes) % 64 != 0) return;
+    dispatch_async(dispatch_get_global_queue(
+                       QOS_CLASS_BACKGROUND, 0), ^{
+        NSURL *dir = [url URLByDeletingLastPathComponent];
+        NSArray<NSURL *> *files = [[NSFileManager defaultManager]
+            contentsOfDirectoryAtURL:dir
+          includingPropertiesForKeys:@[NSURLFileSizeKey,
+                                       NSURLContentModificationDateKey]
+                             options:0 error:nil];
+        long long total = 0;
+        NSMutableArray *rows = [NSMutableArray array];
+        for (NSURL *f in files) {
+            NSNumber *size = nil; NSDate *date = nil;
+            [f getResourceValue:&size forKey:NSURLFileSizeKey error:nil];
+            [f getResourceValue:&date
+                forKey:NSURLContentModificationDateKey error:nil];
+            total += size.longLongValue;
+            [rows addObject:@{@"url": f, @"size": size ?: @0,
+                              @"date": date ?: [NSDate distantPast]}];
+        }
+        if (total <= 256LL * 1024 * 1024) return;
+        [rows sortUsingComparator:^NSComparisonResult(
+                NSDictionary *a, NSDictionary *b) {
+            return [a[@"date"] compare:b[@"date"]];
+        }];
+        for (NSDictionary *row in rows) {
+            if (total <= 224LL * 1024 * 1024) break;
+            if ([[NSFileManager defaultManager]
+                    removeItemAtURL:row[@"url"] error:nil])
+                total -= [row[@"size"] longLongValue];
+        }
+    });
 }
 
 @interface LAStore ()
@@ -961,8 +1033,14 @@ static NSDictionary *LAAppGroupDiagnostics(void) {
     if ([item[@"phAssetID"] length]) return nil; // async only
     if ([item[@"externalPath"] length] &&
         ![item[@"kind"] isEqualToString:@"video"]) {
-        UIImage *img = LADownsampledImage([self fileURLForItem:item],
-                                          LAThumbMaxPixel);
+        NSURL *cacheURL = LAExtThumbCacheURL(item);
+        UIImage *img = cacheURL
+            ? LADownsampledImage(cacheURL, LAExtThumbMaxPixel) : nil;
+        if (!img) {
+            img = LADownsampledImage([self fileURLForItem:item],
+                                     LAExtThumbMaxPixel);
+            LAExtThumbCacheWrite(cacheURL, img);
+        }
         if (img && item[@"id"])
             [[LAStore thumbCache] setObject:img forKey:item[@"id"]
                                        cost:[LAStore thumbCost:img]];
@@ -1098,15 +1176,21 @@ static NSDictionary *LAAppGroupDiagnostics(void) {
     }
     if ([item[@"externalPath"] length] && isVideo) {
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-            UIImage *thumb = nil;
-            AVURLAsset *asset = [AVURLAsset URLAssetWithURL:fileURL options:nil];
-            AVAssetImageGenerator *gen =
-                [AVAssetImageGenerator assetImageGeneratorWithAsset:asset];
-            gen.appliesPreferredTrackTransform = YES;
-            gen.maximumSize = CGSizeMake(LAThumbMaxPixel, LAThumbMaxPixel);
-            CGImageRef cg = [gen copyCGImageAtTime:CMTimeMakeWithSeconds(0.1, 600)
-                                        actualTime:nil error:nil];
-            if (cg) { thumb = [UIImage imageWithCGImage:cg]; CGImageRelease(cg); }
+            NSURL *cacheURL = LAExtThumbCacheURL(item);
+            UIImage *thumb = cacheURL
+                ? LADownsampledImage(cacheURL, LAExtThumbMaxPixel) : nil;
+            if (!thumb) {
+                AVURLAsset *asset = [AVURLAsset URLAssetWithURL:fileURL options:nil];
+                AVAssetImageGenerator *gen =
+                    [AVAssetImageGenerator assetImageGeneratorWithAsset:asset];
+                gen.appliesPreferredTrackTransform = YES;
+                gen.maximumSize = CGSizeMake(LAExtThumbMaxPixel,
+                                             LAExtThumbMaxPixel);
+                CGImageRef cg = [gen copyCGImageAtTime:CMTimeMakeWithSeconds(0.1, 600)
+                                            actualTime:nil error:nil];
+                if (cg) { thumb = [UIImage imageWithCGImage:cg]; CGImageRelease(cg); }
+                LAExtThumbCacheWrite(cacheURL, thumb);
+            }
             if (thumb && key)
                 [[LAStore thumbCache] setObject:thumb forKey:key
                                            cost:[LAStore thumbCost:thumb]];
@@ -1117,6 +1201,33 @@ static NSDictionary *LAAppGroupDiagnostics(void) {
             }
             if (!cancelled)
                 dispatch_async(dispatch_get_main_queue(), ^{ completion(thumb); });
+        });
+        return token;
+    }
+    if ([item[@"externalPath"] length]) {
+        // v4.00: external stills via the disk thumb cache --
+        // 600px, provider original decoded once ever per file.
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            NSURL *cacheURL = LAExtThumbCacheURL(item);
+            UIImage *thumb = cacheURL
+                ? LADownsampledImage(cacheURL, LAExtThumbMaxPixel) : nil;
+            if (!thumb) {
+                thumb = LADownsampledImage(fileURL, LAExtThumbMaxPixel);
+                LAExtThumbCacheWrite(cacheURL, thumb);
+            }
+            BOOL cancelled;
+            @synchronized ([LAStore cancelledThumbLoads]) {
+                cancelled = [[LAStore cancelledThumbLoads]
+                    containsObject:token];
+                [[LAStore cancelledThumbLoads] removeObject:token];
+            }
+            if (thumb && key)
+                [[LAStore thumbCache] setObject:thumb forKey:key
+                                           cost:[LAStore thumbCost:thumb]];
+            if (!cancelled)
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    completion(thumb);
+                });
         });
         return token;
     }
