@@ -282,16 +282,16 @@ BOOL LAApplyNativeGlassButton(UIButton *button, NSString *symbol,
         UIButtonConfiguration *cfg =
             [UIButtonConfiguration performSelector:sel];
         if (!cfg) return NO;
-        // … must stay thick black large dots (user rule): bold
-        // weight + large scale, foreground pinned to labelColor
-        // so the glass layer never greys it into small grey dots.
+        // v3.31: benchmark dots measured 3.3pt each, 17pt total
+        // (51px/3 in 1320px screenshot): regular weight, default
+        // scale at 17pt. Foreground pinned to labelColor so the
+        // glass layer never greys it.
         BOOL dots = [symbol isEqualToString:@"ellipsis"];
         UIImageSymbolConfiguration *symCfg = [UIImageSymbolConfiguration
             configurationWithPointSize:pointSize
-                                weight:dots ? UIImageSymbolWeightBold
+                                weight:dots ? UIImageSymbolWeightRegular
                                             : UIImageSymbolWeightMedium
-                                 scale:dots ? UIImageSymbolScaleLarge
-                                            : UIImageSymbolScaleDefault];
+                                 scale:UIImageSymbolScaleDefault];
         cfg.image = [UIImage systemImageNamed:symbol
                             withConfiguration:symCfg]
             ?: LASymbolImage(symbol, pointSize);

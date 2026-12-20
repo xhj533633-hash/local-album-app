@@ -3211,7 +3211,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     // bottom-right. Multi-select swaps in a floating glass capsule.
     self.moreGlass = LAGlassView(25, YES); // v3.29: 50pt, same as viewer share circle
     [self.view addSubview:self.moreGlass];
-    UIButton *more = LAIconButtonSized(@"ellipsis", [UIColor labelColor], 20);
+    UIButton *more = LAIconButtonSized(@"ellipsis", [UIColor labelColor], 17); // v3.31 benchmark dot size
     LAIconButtonSetLabel(more, @"更多操作");
     // Frame == the 50pt glass circle, sibling above the glass (not
     // inside its contentView) so the system UIMenu morphs from the
@@ -3223,7 +3223,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     // menu morphs out of the circle itself like the benchmark;
     // the separate glass sibling stayed put behind the menu.
     // Frame/position unchanged (50pt, x=20, safe-area bottom).
-    if (LAApplyNativeGlassButton(more, @"ellipsis", 20))
+    if (LAApplyNativeGlassButton(more, @"ellipsis", 17))
         [self.moreGlass removeFromSuperview];
     // v2.52: sustained-scroll jump arrows (glass circles matching
     // the bottom-left ... circle; bottom one mirrors it).
