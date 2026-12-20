@@ -2186,7 +2186,35 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     double mh = [item[@"height"] doubleValue];
     if (mw <= 0 || mh <= 0) return b;
     BOOL isVideo = [item[@"kind"] isEqualToString:@"video"];
-    return LAMediaFitRect(b, [self chromeAvailRect], mw, mh, isVideo);
+    CGRect r = LAMediaFitRect(b, [self chromeAvailRect], mw, mh, isVideo);
+    // v3.23: the flyer must land on the cell's ACTUAL display
+    // rect (applyFillModeAnimated), not the shrunk fit rect.
+    // Super-long media shrink in mediaRect (432pt wide, side
+    // blanks) then width-fill zoom to 440pt on landing: the
+    // open showed white margins, then jumped to full width.
+    // Mirror the fill formulas so flight ends exactly where
+    // the cell sits -- no intermediate blank, no jump. Same
+    // for height-fill video (full height, sides cropped).
+    CGFloat W = b.size.width, H = b.size.height;
+    NSInteger fillMode = isVideo
+        ? [LAAppSettings sharedSettings].videoFillDefault : 0;
+    if (fillMode == 1) { // 上下铺满
+        CGFloat scale = H / r.size.height;
+        CGFloat w = r.size.width * scale;
+        return CGRectMake((W - w) / 2, 0, w, H);
+    }
+    CGFloat scale = W / r.size.width; // 左右铺满
+    CGFloat h = r.size.height * scale;
+    CGFloat offsetY;
+    if (mh / mw >= 16.0 / 9.0) offsetY = 0;
+    else if (!isVideo) offsetY = (h - H) / 2;
+    else {
+        NSInteger place = [LAAppSettings sharedSettings].shortVideoPlacement;
+        offsetY = place == 2 ? 0
+                : place == 1 ? h / 2 - H * 0.42
+                             : (h - H) / 2;
+    }
+    return CGRectMake(0, -offsetY, W, h);
 }
 - (void)setContentHiddenForTransition:(BOOL)hidden {
     // Chrome (filename/size + bottom controls) is visible from
