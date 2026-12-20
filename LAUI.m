@@ -679,7 +679,13 @@ static void LAUpdateMenuMode(UIButton *button);
     _panel.layer.shadowRadius = 24;
     _panel.layer.shadowOffset = CGSizeMake(0, 8);
     [self addSubview:_panel];
-    UIVisualEffectView *glass = LAGlassView(24, NO);
+    // v3.55 corner radius re-measured against the system menu
+    // (fig1): bottom-right border trace (right edge x798 flat to
+    // y2680, insets 4/9/17/30/52px at 73/58/43/28/13px above
+    // the y2768 bottom) fits a ~114px = 38pt continuous corner,
+    // not 24pt. Fig2's own trace fits its 24pt. Curve type is
+    // continuous (kCACornerCurveContinuous, set by the factory).
+    UIVisualEffectView *glass = LAGlassView(38, NO);
     glass.tag = 77;
     glass.layer.borderWidth = 0.5;
     glass.layer.borderColor =
@@ -846,7 +852,26 @@ static void LAUpdateMenuMode(UIButton *button);
 }
 - (void)layoutPanel:(CGRect)frame {
     _panel.frame = frame;
-    [_panel viewWithTag:77].frame = _panel.bounds;
+    UIVisualEffectView *glass = [_panel viewWithTag:77];
+    glass.frame = _panel.bounds;
+    // v3.55: corner radius morphs with the panel -- anchor
+    // button radius (half its short side) at the button frame,
+    // 38pt continuous at the menu frame, interpolated by width
+    // progress. Set inside the caller's animation block so the
+    // radius springs in sync with the frame, both directions.
+    CGFloat anchorR = MIN(_anchorRect.size.width,
+                          _anchorRect.size.height) / 2;
+    CGFloat span = MAX(252 - _anchorRect.size.width, 1);
+    CGFloat t = MIN(MAX((frame.size.width - _anchorRect.size.width)
+                        / span, 0), 1);
+    CGFloat radius = anchorR + (38 - anchorR) * t;
+    glass.layer.cornerRadius = radius;
+    glass.layer.cornerCurve = kCACornerCurveContinuous;
+    glass.contentView.layer.cornerRadius = radius;
+    glass.contentView.layer.cornerCurve = kCACornerCurveContinuous;
+    _panel.layer.shadowPath =
+        [UIBezierPath bezierPathWithRoundedRect:_panel.bounds
+                                   cornerRadius:radius].CGPath;
     _scroll.frame = _panel.bounds;
 }
 - (void)show {
