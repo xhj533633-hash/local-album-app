@@ -5448,16 +5448,16 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         return rows;
     }
     for (NSDictionary *folder in folders) {
+        NSMutableArray *children = [NSMutableArray array];
+        for (NSDictionary *album in albums)
+            if ([album[@"folderId"] isEqualToString:folder[@"id"]])
+                [children addObject:[self rowForAlbum:album indent:YES]];
         [rows addObject:@{@"kind": @"folder", @"id": folder[@"id"],
                           @"name": folder[@"name"],
-                          @"private": folder[@"private"] ?: @NO}];
-        if ([self.expandedFolders containsObject:folder[@"id"]]) {
-            for (NSDictionary *album in albums) {
-                if ([album[@"folderId"] isEqualToString:folder[@"id"]]) {
-                    [rows addObject:[self rowForAlbum:album indent:YES]];
-                }
-            }
-        }
+                          @"private": folder[@"private"] ?: @NO,
+                          @"children": children}];
+        if ([self.expandedFolders containsObject:folder[@"id"]])
+            [rows addObjectsFromArray:children];
     }
     for (NSDictionary *album in albums) {
         if (!album[@"folderId"]) [rows addObject:[self rowForAlbum:album indent:NO]];
@@ -5987,11 +5987,6 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         cell.chevView.transform = expanded
             ? CGAffineTransformMakeRotation(M_PI_2)
             : CGAffineTransformIdentity;
-        if ([kind isEqualToString:@"systemFolder"]) {
-            cell.countLabel.hidden = NO;
-            LASidebarSetText(cell.countLabel,
-                LAFormatCount([row[@"count"] unsignedIntegerValue]));
-        }
     } else { // album
         BOOL priv = [row[@"private"] boolValue];
         LASidebarSetText(cell.countLabel, LAFormatCount([store countForAlbumID:row[@"id"]]));
@@ -6062,39 +6057,95 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         [[LAStore sharedStore] touchAlbumID:row[@"id"]];
         [self switchToScope:@{@"type": @"album", @"albumId": row[@"id"]}];
         [self closeSidebar];
-    } else if ([kind isEqualToString:@"systemFolder"]) {
+    } else if ([kind isEqualToString:@"systemFolder"] ||
+               [kind isEqualToString:@"folder"]) {
+        // v3.78: folder expand/collapse uses the same incremental
+        // insert/delete row animation as group collapse; the old
+        // full reload had no animation at all.
+        BOOL system = [kind isEqualToString:@"systemFolder"];
         NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
-        NSMutableArray *exp = [[d arrayForKey:@"la_sysfolder_expanded"]
-            mutableCopy] ?: [NSMutableArray array];
-        if ([exp containsObject:row[@"id"]]) [exp removeObject:row[@"id"]];
-        else [exp addObject:row[@"id"]];
-        [d setObject:exp forKey:@"la_sysfolder_expanded"];
-        __weak typeof(self) weakSelf = self;
-        [LALibraries refreshSystemSections:^(NSArray *sections) {
-            if (weakSelf.libraryMode == 1)
-                [weakSelf applySidebarSections:sections];
-        }];
-    } else if ([kind isEqualToString:@"folder"]) {
-        BOOL expanding = ![self.expandedFolders containsObject:row[@"id"]];
-        if (expanding) [self.expandedFolders addObject:row[@"id"]];
-        else [self.expandedFolders removeObject:row[@"id"]];
+        NSMutableArray *exp = system
+            ? ([[d arrayForKey:@"la_sysfolder_expanded"] mutableCopy]
+               ?: [NSMutableArray array]) : nil;
+        BOOL expanding = system ? ![exp containsObject:row[@"id"]]
+            : ![self.expandedFolders containsObject:row[@"id"]];
+        if (system) {
+            if (expanding) [exp addObject:row[@"id"]];
+            else [exp removeObject:row[@"id"]];
+            [d setObject:exp forKey:@"la_sysfolder_expanded"];
+        } else {
+            if (expanding) [self.expandedFolders addObject:row[@"id"]];
+            else [self.expandedFolders removeObject:row[@"id"]];
+        }
         LASidebarCell *cell = (LASidebarCell *)
             [tableView cellForRowAtIndexPath:indexPath];
-        if ([cell isKindOfClass:[LASidebarCell class]] &&
-            !UIAccessibilityIsReduceMotionEnabled()) {
+        if ([cell isKindOfClass:[LASidebarCell class]])
             LAAnimateSpring(0.32, 0.9, 0, ^{
                 cell.chevView.transform = expanding
                     ? CGAffineTransformMakeRotation(M_PI_2)
                     : CGAffineTransformIdentity;
             }, nil);
-            __weak typeof(self) weakSelf = self;
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
-                (int64_t)(0.16 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                [weakSelf rebuildSidebar];
-            });
+        // Splice child rows into the cached sections so the table
+        // counts match the insert/delete below.
+        NSInteger mode = tableView.tag - 700;
+        if (mode < 0 || mode > 2) mode = self.libraryMode;
+        NSMutableArray *sections =
+            [[self sectionsForTable:tableView] mutableCopy];
+        if (indexPath.section >= (NSInteger)sections.count) return;
+        NSMutableDictionary *sec =
+            [sections[indexPath.section] mutableCopy];
+        NSMutableArray *rows = [sec[@"rows"] mutableCopy];
+        NSMutableArray<NSIndexPath *> *paths = [NSMutableArray array];
+        if (expanding) {
+            NSArray *children = [row[@"children"]
+                isKindOfClass:[NSArray class]] ? row[@"children"] : @[];
+            NSUInteger at = indexPath.row + 1;
+            for (NSDictionary *child in children) {
+                [rows insertObject:child atIndex:at];
+                [paths addObject:[NSIndexPath indexPathForRow:at
+                    inSection:indexPath.section]];
+                at++;
+            }
         } else {
-            [self rebuildSidebar];
+            NSUInteger at = indexPath.row + 1;
+            while (at < rows.count &&
+                   [rows[at][@"indent"] boolValue]) {
+                [paths addObject:[NSIndexPath indexPathForRow:at
+                    inSection:indexPath.section]];
+                at++;
+            }
+            if (paths.count)
+                [rows removeObjectsInRange:
+                    NSMakeRange(indexPath.row + 1, paths.count)];
         }
+        sec[@"rows"] = rows;
+        sections[indexPath.section] = sec;
+        if (!self.sidebarCacheByMode) [self showCachedSidebarSections];
+        self.sidebarCacheByMode[mode] = sections;
+        self.sidebarLoadedByMode[mode] = sections;
+        if (mode == self.libraryMode) self.sidebarSections = sections;
+        // Pre-set the signature so the next background refresh
+        // (same rows) does not reloadData over the animation.
+        self.sidebarSigByMode[mode] =
+            [self sidebarSignatureForSections:sections];
+        if (!paths.count) return;
+        NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
+        BOOL rapid = (now - self.lastCollapseToggle) < 0.38;
+        self.lastCollapseToggle = now;
+        void (^apply)(void) = ^{
+            [tableView beginUpdates];
+            if (expanding)
+                [tableView insertRowsAtIndexPaths:paths
+                    withRowAnimation:UITableViewRowAnimationAutomatic];
+            else
+                [tableView deleteRowsAtIndexPaths:paths
+                    withRowAnimation:UITableViewRowAnimationAutomatic];
+            [tableView endUpdates];
+        };
+        if (rapid || UIAccessibilityIsReduceMotionEnabled())
+            [UIView performWithoutAnimation:apply];
+        else
+            apply();
     } else if ([kind isEqualToString:@"lockedPrivate"]) {
         __weak typeof(self) weakSelf = self;
         [self unlockWithCompletion:^(LAUnlockMode mode) {

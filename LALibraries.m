@@ -235,18 +235,22 @@ static NSMutableDictionary *LARefreshWaiters(void) {
             arrayForKey:@"la_sysfolder_expanded"] ?: @[]];
     NSMutableArray *sysAlbumRows = [NSMutableArray array];
     for (NSDictionary *f in folderDefs) {
+        // v3.78: children ride on the folder row so the sidebar
+        // can insert/delete them with the group row animation
+        // instead of a full reload; no count shown on the row.
+        NSMutableArray *children = [NSMutableArray array];
+        for (NSString *cid in f[@"childIDs"]) {
+            NSDictionary *r = albumRowByID[cid];
+            if (!r) continue;
+            NSMutableDictionary *child = [r mutableCopy];
+            child[@"indent"] = @YES;
+            [children addObject:child];
+        }
         [sysAlbumRows addObject:@{@"kind": @"systemFolder",
             @"id": f[@"id"], @"name": f[@"name"],
-            @"symbol": @"folder",
-            @"count": @([f[@"childIDs"] count])}];
+            @"symbol": @"folder", @"children": children}];
         if ([expanded containsObject:f[@"id"]])
-            for (NSString *cid in f[@"childIDs"]) {
-                NSDictionary *r = albumRowByID[cid];
-                if (!r) continue;
-                NSMutableDictionary *child = [r mutableCopy];
-                child[@"indent"] = @YES;
-                [sysAlbumRows addObject:child];
-            }
+            [sysAlbumRows addObjectsFromArray:children];
     }
     [sysAlbumRows addObjectsFromArray:albumRows];
     if (sysAlbumRows.count)
@@ -350,6 +354,21 @@ static NSMutableDictionary *LARefreshWaiters(void) {
             r[@"secKey"] = sec[@"key"];
             r[@"pinKey"] = k;
             r[@"pinned"] = @([pinSet containsObject:k]);
+            if ([row[@"children"] isKindOfClass:[NSArray class]]) {
+                NSMutableArray *kids = [NSMutableArray array];
+                for (NSDictionary *ch in row[@"children"]) {
+                    NSMutableDictionary *c = [ch mutableCopy];
+                    NSDictionary *csc = ch[@"scope"];
+                    NSString *ck = csc[@"collectionID"]
+                        ? [@"col:" stringByAppendingString:csc[@"collectionID"]]
+                        : [@"smart:" stringByAppendingString:csc[@"smart"] ?: @""];
+                    c[@"secKey"] = sec[@"key"];
+                    c[@"pinKey"] = ck;
+                    c[@"pinned"] = @([pinSet containsObject:ck]);
+                    [kids addObject:c];
+                }
+                r[@"children"] = kids;
+            }
             [rows addObject:r];
         }
         NSMutableDictionary *s = [sec mutableCopy];
