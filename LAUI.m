@@ -95,7 +95,11 @@ UIView *LAFillView(CGFloat radius) {
         self.layer.cornerCurve = kCACornerCurveContinuous;
         self.clipsToBounds = YES;
         self.backgroundColor = [UIColor clearColor];
-        if (@available(iOS 15.0, *)) self.configuration = nil;
+        // v3.30: a native-glass button keeps its configuration --
+        // nil-ing it would strip the glass back off the button.
+        if (!self.nativeGlass) {
+            if (@available(iOS 15.0, *)) self.configuration = nil;
+        }
     }
 }
 - (void)setHighlighted:(BOOL)highlighted {
@@ -261,6 +265,35 @@ UIButton *LAIconButton(NSString *symbol, UIColor *tint) {
 }
 void LAIconButtonSetLabel(UIButton *button, NSString *label) {
     button.accessibilityLabel = label;
+}
+
+BOOL LAApplyNativeGlassButton(UIButton *button, NSString *symbol,
+                              CGFloat pointSize) {
+    if (!button || UIAccessibilityIsReduceTransparencyEnabled())
+        return NO;
+    // iOS 26 glass button configuration, by reflection (the
+    // local/old SDK has no symbol; cloud SDK 26 compiles this
+    // file unchanged). Bare selector spelling verified against
+    // the ObjC name, not the Swift .glass() spelling -- the
+    // v2.14 UIGlassEffect lesson.
+    SEL sel = NSSelectorFromString(@"glassButtonConfiguration");
+    if (![UIButtonConfiguration respondsToSelector:sel]) return NO;
+    @try {
+        UIButtonConfiguration *cfg =
+            [UIButtonConfiguration performSelector:sel];
+        if (!cfg) return NO;
+        cfg.image = LASymbolImage(symbol, pointSize);
+        cfg.baseForegroundColor = [UIColor labelColor];
+        cfg.cornerStyle = UIButtonConfigurationCornerStyleCapsule;
+        cfg.contentInsets = NSDirectionalEdgeInsetsZero;
+        if ([button isKindOfClass:[LAFeedbackButton class]])
+            ((LAFeedbackButton *)button).nativeGlass = YES;
+        button.configuration = cfg;
+        button.tintColor = [UIColor labelColor];
+        return YES;
+    } @catch (NSException *e) {
+        return NO;
+    }
 }
 
 UIFont *LAFont(UIFontTextStyle style) {

@@ -1665,6 +1665,11 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     // the system menu morphs from the button frame itself.
     [self.view addSubview:add];
     self.importButton = add;
+    // v3.30 sibling sweep: same standalone glass circle + system
+    // menu as the grid ... button -- glass on the button so its
+    // menu morphs from the circle too.
+    if (LAApplyNativeGlassButton(add, @"tray", 20))
+        [self.importGlass removeFromSuperview];
     [self refreshImportMenu];
 
     self.selectGlass = [self glassCircleButton:@"checkmark.circle"
@@ -3214,6 +3219,12 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     more.frame = CGRectMake(20, 0, 50, 50);
     [self.view addSubview:more];
     self.moreButton = more;
+    // v3.30: glass ON the button (system configuration), so the
+    // menu morphs out of the circle itself like the benchmark;
+    // the separate glass sibling stayed put behind the menu.
+    // Frame/position unchanged (50pt, x=20, safe-area bottom).
+    if (LAApplyNativeGlassButton(more, @"ellipsis", 20))
+        [self.moreGlass removeFromSuperview];
     // v2.52: sustained-scroll jump arrows (glass circles matching
     // the bottom-left ... circle; bottom one mirrors it).
     self.scrollTopGlass = LAGlassView(25, YES);

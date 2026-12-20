@@ -27,7 +27,18 @@ UIImage * _Nullable LASymbolImage(NSString *symbol, CGFloat pointSize);
 // Menu/list rows: native highlight background, no scale (HIG:
 // rows highlight, buttons shrink).
 @property (nonatomic) BOOL highlightOnly;
+// YES when the button carries the system glass configuration
+// itself (v3.30): the glass is part of the button, so a system
+// menu morphs out of the visible circle instead of leaving a
+// separate glass sibling sitting still behind the menu.
+@property (nonatomic) BOOL nativeGlass;
 @end
+// Put the system glass material ON the button (iOS 26
+// UIButtonConfiguration glass via reflection; old SDK has no
+// symbol). Returns NO below iOS 26 / on failure -- caller keeps
+// its separate glass sibling as the fallback appearance.
+BOOL LAApplyNativeGlassButton(UIButton *button, NSString *symbol,
+                              CGFloat pointSize);
 void LAHapticLight(void);
 void LAHapticSelection(void);
 UIButton *LAIconButton(NSString *symbol, UIColor *tint);
