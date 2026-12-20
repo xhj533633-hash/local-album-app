@@ -1537,6 +1537,20 @@ static NSMutableDictionary *LARefreshWaiters(void) {
     return out;
 }
 
++ (NSArray<NSDictionary *> *)cachedSystemSharedAlbums {
+    NSMutableArray *out = [NSMutableArray array];
+    for (NSDictionary *sec in [self cachedSystemSections]) {
+        if (![sec[@"key"] isEqualToString:@"sysshared"]) continue;
+        for (NSDictionary *row in sec[@"rows"]) {
+            NSString *cid = row[@"scope"][@"collectionID"];
+            if (cid) [out addObject:@{@"id": cid,
+                @"name": row[@"name"] ?: @"共享相册",
+                @"count": row[@"count"] ?: @0}];
+        }
+    }
+    return out;
+}
+
 #pragma mark System editing (v2.26)
 
 + (NSArray<PHAsset *> *)assetsForIDs:(NSArray<NSString *> *)ids {

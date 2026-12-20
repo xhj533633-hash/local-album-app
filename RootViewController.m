@@ -4777,71 +4777,164 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     }];
 }
 - (NSArray<UIMenuElement *> *)addToMenuChildren {
+    // v3.92 fig2 structure (visual top to bottom): group of
+    // album-kind submenus, group of new-album actions, then a
+    // 最近项目 titled group with clock-icon subtitle rows.
+    // Upward menus display children reversed, so groups and
+    // their children are encoded bottom-first at the end.
     __weak typeof(self) weakSelf = self;
-    NSMutableArray<UIMenuElement *> *visual = [NSMutableArray array];
-    if ([self scopeExternal]) {
-        NSMutableArray<UIMenuElement *> *local = [NSMutableArray array];
-        for (NSDictionary *d in [self localAlbumDestinations]) {
-            NSString *aid = d[@"id"], *name = d[@"name"];
-            [local addObject:LAMenuAction(name, @"folder", nil, NO, NO,
-                ^{ [weakSelf addSelectedToLocalAlbumID:aid name:name]; })];
-        }
-        [visual addObject:LAMenuSubmenu(@"本地相册", @"folder", nil,
-            [[local reverseObjectEnumerator] allObjects])];
-        NSMutableArray<UIMenuElement *> *sys = [NSMutableArray array];
-        NSArray *albums = [[LALibraries cachedSystemAlbums]
-            sortedArrayUsingComparator:
-            ^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
-                return [a[@"name"] localizedStandardCompare:b[@"name"]];
+    NSMutableArray<UIMenu *> *visualGroups = [NSMutableArray array];
+    NSArray * (^sorted)(NSArray *) = ^NSArray *(NSArray *a) {
+        return [a sortedArrayUsingComparator:
+            ^NSComparisonResult(NSDictionary *x, NSDictionary *y) {
+                return [x[@"name"] localizedStandardCompare:y[@"name"]];
             }];
+    };
+    if ([self scopeSystem]) {
+        NSArray *albums = sorted([LALibraries cachedSystemAlbums]);
+        NSArray *shared = sorted([LALibraries cachedSystemSharedAlbums]);
+        NSMutableArray<UIMenuElement *> *albumRows =
+            [NSMutableArray array];
         for (NSDictionary *d in albums) {
             NSString *cid = d[@"id"], *name = d[@"name"];
-            [sys addObject:LAMenuAction(name, @"photo.on.rectangle",
-                nil, NO, NO,
-                ^{ [weakSelf addSelectedToSystemAlbumID:cid name:name]; })];
+            [albumRows addObject:LAMenuAction(name,
+                @"photo.on.rectangle", nil, NO, NO,
+                ^{ [weakSelf addSelectedToSystemAlbumID:cid
+                                                    name:name]; })];
         }
-        if (!sys.count)
-            [sys addObject:LAMenuAction(@"新建相册…", @"folder.badge.plus",
-                nil, NO, NO,
-                ^{ [weakSelf presentSystemAlbumPickerForIDs:
-                       [weakSelf selectedArray]]; })];
-        [visual addObject:LAMenuSubmenu(@"系统相册",
-            @"photo.on.rectangle", nil,
-            [[sys reverseObjectEnumerator] allObjects])];
-    } else if ([self scopeSystem]) {
-        NSArray *albums = [[LALibraries cachedSystemAlbums]
-            sortedArrayUsingComparator:
-            ^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
-                return [a[@"name"] localizedStandardCompare:b[@"name"]];
-            }];
-        for (NSDictionary *d in albums) {
+        if (!albumRows.count)
+            [albumRows addObject:LAMenuAction(@"无相簿", @"folder",
+                nil, NO, NO, ^{})];
+        NSMutableArray<UIMenuElement *> *sharedRows =
+            [NSMutableArray array];
+        for (NSDictionary *d in shared) {
             NSString *cid = d[@"id"], *name = d[@"name"];
-            [visual addObject:LAMenuAction(name, @"photo.on.rectangle",
+            [sharedRows addObject:LAMenuAction(name, @"person.2",
                 nil, NO, NO,
-                ^{ [weakSelf addSelectedToSystemAlbumID:cid name:name]; })];
+                ^{ [weakSelf addSelectedToSystemAlbumID:cid
+                                                    name:name]; })];
         }
-        if (!visual.count)
-            [visual addObject:LAMenuAction(@"新建相册…",
-                @"folder.badge.plus", nil, NO, NO,
-                ^{ [weakSelf presentSystemAlbumPickerForIDs:
-                       [weakSelf selectedArray]]; })];
+        if (!sharedRows.count)
+            [sharedRows addObject:LAMenuAction(@"无共享相簿",
+                @"person.2", nil, NO, NO, ^{})];
+        [visualGroups addObject:LAMenuGroup(@[
+            LAMenuSubmenu(@"相簿", @"rectangle.stack", nil,
+                [[albumRows reverseObjectEnumerator] allObjects]),
+            LAMenuSubmenu(@"共享相簿", @"person.2", nil,
+                [[sharedRows reverseObjectEnumerator] allObjects]),
+        ])];
+        [visualGroups addObject:LAMenuGroup(@[
+            LAMenuAction(@"新建相簿", @"rectangle.stack", nil,
+                NO, NO, ^{
+                [weakSelf promptNameWithTitle:@"新建相册"
+                    placeholder:@"相册名称" initial:nil
+                    completion:^(NSString *name) {
+                    [LALibraries createSystemAlbumNamed:name
+                        completion:^(NSString *cid, NSString *err) {
+                        if (cid) [weakSelf
+                            addSelectedToSystemAlbumID:cid name:name];
+                        else LAShowToast(weakSelf.view,
+                            err ?: @"新建相册失败");
+                    }];
+                }];
+            }),
+        ])];
+        NSMutableArray<UIMenuElement *> *recent =
+            [NSMutableArray array];
+        for (NSDictionary *d in albums) {
+            if (recent.count >= 2) break;
+            NSString *cid = d[@"id"], *name = d[@"name"];
+            [recent addObject:LAMenuAction(name, @"clock", @"相簿",
+                NO, NO,
+                ^{ [weakSelf addSelectedToSystemAlbumID:cid
+                                                    name:name]; })];
+        }
+        if (recent.count)
+            [visualGroups addObject:
+                LAMenuTitledGroup(@"最近项目", recent)];
     } else {
         NSArray *dests = [self localAlbumDestinations];
         if (!dests) {
-            [visual addObject:LAMenuAction(@"无法添加到相册", @"folder",
-                @"所选媒体分属不同私密空间", NO, NO, ^{})];
+            [visualGroups addObject:LAMenuGroup(@[
+                LAMenuAction(@"无法添加到相册", @"folder",
+                    @"所选媒体分属不同私密空间", NO, NO, ^{})])];
         } else {
+            NSMutableArray<UIMenuElement *> *localRows =
+                [NSMutableArray array];
             for (NSDictionary *d in dests) {
                 NSString *aid = d[@"id"], *name = d[@"name"];
-                [visual addObject:LAMenuAction(name, @"folder", nil,
+                [localRows addObject:LAMenuAction(name, @"folder",
+                    nil, NO, NO,
+                    ^{ [weakSelf addSelectedToLocalAlbumID:aid
+                                                       name:name]; })];
+            }
+            NSMutableArray<UIMenuElement *> *kinds =
+                [NSMutableArray arrayWithObject:
+                LAMenuSubmenu([self scopeExternal] ? @"本地相册"
+                                                   : @"相册",
+                    @"rectangle.stack", nil,
+                    [[localRows reverseObjectEnumerator]
+                        allObjects])];
+            if ([self scopeExternal]) {
+                NSArray *albums =
+                    sorted([LALibraries cachedSystemAlbums]);
+                NSMutableArray<UIMenuElement *> *sysRows =
+                    [NSMutableArray array];
+                for (NSDictionary *d in albums) {
+                    NSString *cid = d[@"id"], *name = d[@"name"];
+                    [sysRows addObject:LAMenuAction(name,
+                        @"photo.on.rectangle", nil, NO, NO,
+                        ^{ [weakSelf addSelectedToSystemAlbumID:cid
+                                                            name:name]; })];
+                }
+                if (!sysRows.count)
+                    [sysRows addObject:LAMenuAction(@"无相册",
+                        @"folder", nil, NO, NO, ^{})];
+                [kinds addObject:LAMenuSubmenu(@"系统相册",
+                    @"person.2", nil,
+                    [[sysRows reverseObjectEnumerator] allObjects])];
+            }
+            [visualGroups addObject:LAMenuGroup(kinds)];
+            [visualGroups addObject:LAMenuGroup(@[
+                LAMenuAction(@"新建相册", @"rectangle.stack", nil,
+                    NO, NO, ^{
+                    [weakSelf promptNameWithTitle:@"新建相册"
+                        placeholder:@"相册名称" initial:nil
+                        completion:^(NSString *name) {
+                        NSString *aid = [[LAStore sharedStore]
+                            createAlbumWithName:name private:NO
+                            space:@"real" folderID:nil];
+                        if (aid) [weakSelf
+                            addSelectedToLocalAlbumID:aid name:name];
+                    }];
+                }),
+            ])];
+            NSMutableArray<UIMenuElement *> *recent =
+                [NSMutableArray array];
+            for (NSDictionary *d in dests) {
+                if (recent.count >= 2) break;
+                NSString *aid = d[@"id"], *name = d[@"name"];
+                [recent addObject:LAMenuAction(name, @"clock",
+                    [self scopeExternal] ? @"本地相册" : @"相册",
                     NO, NO,
                     ^{ [weakSelf addSelectedToLocalAlbumID:aid
                                                        name:name]; })];
             }
+            if (recent.count)
+                [visualGroups addObject:
+                    LAMenuTitledGroup(@"最近项目", recent)];
         }
     }
-    // Upward menus display children reversed.
-    return [[visual reverseObjectEnumerator] allObjects];
+    // Encode bottom-first for upward presentation.
+    NSMutableArray<UIMenuElement *> *out = [NSMutableArray array];
+    for (UIMenu *g in [visualGroups reverseObjectEnumerator]) {
+        NSArray *kids = [[g.children reverseObjectEnumerator]
+            allObjects];
+        [out addObject:g.title.length
+            ? LAMenuTitledGroup(g.title, kids)
+            : LAMenuGroup(kids)];
+    }
+    return out;
 }
 - (void)refreshSelectionMenu:(UIButton *)button {
     NSArray<NSDictionary *> *items = [self selectedItems];
@@ -4868,8 +4961,10 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     ]);
     UIMenu *addTo = LAMenuSubmenu(@"添加到", @"photo.stack", nil,
                                   [self addToMenuChildren]);
+    // v3.92: each section its own inline group (fig1 group
+    // padding makes palette 69 / rows 58 in the system menu).
     LAAttachSystemMenu(button, [UIMenu menuWithTitle:@""
-        children:@[addTo, favGroup, palette]]);
+        children:@[LAMenuGroup(@[addTo]), favGroup, palette]]);
 }
 - (void)presentSystemAlbumPickerForIDs:(NSArray<NSString *> *)ids {
     UIAlertController *sheet = [UIAlertController

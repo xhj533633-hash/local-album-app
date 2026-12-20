@@ -100,6 +100,9 @@ UIMenu *LAMenuSubmenu(NSString *title, NSString * _Nullable icon,
                       NSArray<UIMenuElement *> *children);
 // Inline group (separator-delimited section inside a menu).
 UIMenu *LAMenuGroup(NSArray<UIMenuElement *> *children);
+// Inline group with a section header (v3.92 最近项目).
+UIMenu *LAMenuTitledGroup(NSString *title,
+                          NSArray<UIMenuElement *> *children);
 // v3.91 palette group: system Photos-style top row (icon over
 // label, equal columns) via UIMenuOptionsDisplayAsPalette in
 // regular mode; the clear-glass menu renders the same columns.

@@ -82,6 +82,8 @@ extern NSNotificationName const LALibrariesSystemDidChangeNotification;
                 completion:(void (^ _Nullable)(BOOL ok, NSString * _Nullable message))completion;
 // Editable user albums from cache: @{id,name,count}; refreshes async if empty.
 + (NSArray<NSDictionary *> *)cachedSystemAlbums;
+// v3.92 shared albums from cache: @{id,name,count}.
++ (NSArray<NSDictionary *> *)cachedSystemSharedAlbums;
 // v3.75 export one system asset (incl. iCloud-shared / not-downloaded)
 // to a temp file for sharing; network download + PHImageManager fallback.
 + (void)exportSystemAssetID:(NSString *)assetID
