@@ -2066,6 +2066,8 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
 @property (nonatomic, assign) CGFloat dismissBaseTX;
 @property (nonatomic, assign) CGFloat dismissBaseTY;
 @property (nonatomic, assign) CGFloat dismissBaseScale;
+@property (nonatomic, assign) BOOL deleteAnimating; // v3.26
+@property (nonatomic, assign) BOOL suppressDeleteAnim; // v3.26 fly-out path
 @end
 
 @implementation LAViewerViewController
@@ -2581,6 +2583,7 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
             self.view.backgroundColor = [self backdropColor];
             for (UIView *v in [self chromeViews])
                 v.alpha = self.chromeHidden ? 0 : 1;
+            self.suppressDeleteAnim = YES; // already flown out
             [self deleteCurrentDirect];
         });
         return;
@@ -2633,23 +2636,77 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
         }
     }];
 }
+// v3.26 benchmark delete animation, frame-measured (30fps):
+// deleted media shrinks toward its centre to ~0.35 scale and
+// fades out over ~0.22s (ease-in), brief blank, then the
+// neighbour slides in from the left over ~0.28s (strong
+// ease-out). Chrome stays put throughout. The removal block
+// performs the existing mutation/reload/advance unchanged.
+- (void)advanceAfterRemoval:(void (^)(void))removal {
+    BOOL suppress = self.suppressDeleteAnim;
+    self.suppressDeleteAnim = NO;
+    UIImage *img = suppress ? nil : [self currentImage];
+    CGRect rect = [self currentMediaDisplayRect];
+    BOOL animate = img && !self.deleteAnimating &&
+        self.items.count > 1 && rect.size.width > 0;
+    if (!animate) { removal(); return; }
+    self.deleteAnimating = YES;
+    [self pauseAllCells];
+    UIImageView *snap = [[UIImageView alloc] initWithImage:img];
+    snap.frame = rect;
+    snap.contentMode = UIViewContentModeScaleToFill;
+    snap.clipsToBounds = YES;
+    [self.view insertSubview:snap aboveSubview:self.collection];
+    removal();
+    if (!self.items.count) { // closed by removal; drop snapshot
+        [snap removeFromSuperview];
+        self.deleteAnimating = NO;
+        return;
+    }
+    self.collection.alpha = 0;
+    __weak typeof(self) weakSelf = self;
+    [UIView animateWithDuration:0.22 delay:0
+        options:UIViewAnimationOptionCurveEaseIn
+        animations:^{
+            snap.transform = CGAffineTransformMakeScale(0.35, 0.35);
+            snap.alpha = 0;
+        } completion:^(BOOL done) {
+            [snap removeFromSuperview];
+            CGFloat w = weakSelf.view.bounds.size.width;
+            weakSelf.collection.transform =
+                CGAffineTransformMakeTranslation(-w, 0);
+            weakSelf.collection.alpha = 1;
+            [UIView animateWithDuration:0.28 delay:0
+                options:UIViewAnimationOptionCurveEaseOut
+                animations:^{
+                    weakSelf.collection.transform =
+                        CGAffineTransformIdentity;
+                } completion:^(BOOL d2) {
+                    weakSelf.deleteAnimating = NO;
+                }];
+        }];
+}
 - (void)deleteCurrentDirect {
     NSDictionary *item = self.currentItem;
     if (!item) return;
     if (self.systemLibrary) { [self deleteSystemCurrent]; return; }
-    [[LAStore sharedStore] trashItemIDs:@[item[@"id"]]];
-    [self.items removeObjectAtIndex:self.index];
-    if (self.onChange) self.onChange();
-    if (!self.items.count) { [self closeTapped]; return; }
-    self.index = MIN(self.index, (NSInteger)self.items.count - 1);
-    [self.collection reloadData];
-    [self.collection layoutIfNeeded];
-    [self.collection setContentOffset:
-        CGPointMake(self.index * self.view.bounds.size.width, 0)
-                             animated:NO];
-    [self refreshChrome];
-    [self activateCurrentCell];
-    LAShowToast(self.view, @"已移到最近删除");
+    __weak typeof(self) weakSelf = self;
+    [self advanceAfterRemoval:^{
+        [[LAStore sharedStore] trashItemIDs:@[item[@"id"]]];
+        [weakSelf.items removeObjectAtIndex:weakSelf.index];
+        if (weakSelf.onChange) weakSelf.onChange();
+        if (!weakSelf.items.count) { [weakSelf closeTapped]; return; }
+        weakSelf.index = MIN(weakSelf.index,
+                             (NSInteger)weakSelf.items.count - 1);
+        [weakSelf.collection reloadData];
+        [weakSelf.collection layoutIfNeeded];
+        [weakSelf.collection setContentOffset:
+            CGPointMake(weakSelf.index * weakSelf.view.bounds.size.width, 0)
+                                 animated:NO];
+        [weakSelf refreshChrome];
+        [weakSelf activateCurrentCell];
+        LAShowToast(weakSelf.view, @"已移到最近删除");
+    }];
 }
 // Aspect-fit image rect after the drag transform, in window coords.
 - (CGRect)draggedImageRectWithTranslation:(CGPoint)t progress:(CGFloat)progress {
@@ -3031,17 +3088,21 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
 }
 - (void)removeCurrentItemAndAdvance {
     if (!self.items.count) return;
-    [self.items removeObjectAtIndex:self.index];
-    if (self.onChange) self.onChange();
-    if (!self.items.count) { [self closeTapped]; return; }
-    self.index = MIN(self.index, (NSInteger)self.items.count - 1);
-    [self.collection reloadData];
-    [self.collection layoutIfNeeded];
-    [self.collection setContentOffset:
-        CGPointMake(self.index * self.view.bounds.size.width, 0)
-                             animated:NO];
-    [self refreshChrome];
-    [self activateCurrentCell];
+    __weak typeof(self) weakSelf = self;
+    [self advanceAfterRemoval:^{
+        [weakSelf.items removeObjectAtIndex:weakSelf.index];
+        if (weakSelf.onChange) weakSelf.onChange();
+        if (!weakSelf.items.count) { [weakSelf closeTapped]; return; }
+        weakSelf.index = MIN(weakSelf.index,
+                             (NSInteger)weakSelf.items.count - 1);
+        [weakSelf.collection reloadData];
+        [weakSelf.collection layoutIfNeeded];
+        [weakSelf.collection setContentOffset:
+            CGPointMake(weakSelf.index * weakSelf.view.bounds.size.width, 0)
+                                 animated:NO];
+        [weakSelf refreshChrome];
+        [weakSelf activateCurrentCell];
+    }];
 }
 - (void)buildAlbumBar {
     self.albumBar = LAGlassView(20, NO);
@@ -3755,22 +3816,26 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     BOOL trashed = [item[@"deletedAt"] doubleValue] > 0;
     __weak typeof(self) weakSelf = self;
     void (^doDelete)(void) = ^{
-        LAStore *store = [LAStore sharedStore];
-        if (trashed) [store purgeItemIDs:@[item[@"id"]]];
-        else [store trashItemIDs:@[item[@"id"]]];
-        if (!weakSelf.items.count) return;
-        [weakSelf.items removeObjectAtIndex:weakSelf.index];
-        if (weakSelf.onChange) weakSelf.onChange();
-        if (!weakSelf.items.count) { [weakSelf closeTapped]; return; }
-        weakSelf.index = MIN(weakSelf.index, (NSInteger)weakSelf.items.count - 1);
-        [weakSelf.collection reloadData];
-        [weakSelf.collection layoutIfNeeded];
-        [weakSelf.collection setContentOffset:
-            CGPointMake(weakSelf.index * weakSelf.view.bounds.size.width, 0)
-                                     animated:NO];
-        [weakSelf refreshChrome];
-        [weakSelf activateCurrentCell];
-        if (!trashed) LAShowToast(weakSelf.view, @"已移到最近删除");
+        [weakSelf advanceAfterRemoval:^{
+            LAStore *store = [LAStore sharedStore];
+            if (trashed) [store purgeItemIDs:@[item[@"id"]]];
+            else [store trashItemIDs:@[item[@"id"]]];
+            if (!weakSelf.items.count) return;
+            [weakSelf.items removeObjectAtIndex:weakSelf.index];
+            if (weakSelf.onChange) weakSelf.onChange();
+            if (!weakSelf.items.count) { [weakSelf closeTapped]; return; }
+            weakSelf.index = MIN(weakSelf.index,
+                                 (NSInteger)weakSelf.items.count - 1);
+            [weakSelf.collection reloadData];
+            [weakSelf.collection layoutIfNeeded];
+            [weakSelf.collection setContentOffset:
+                CGPointMake(weakSelf.index *
+                            weakSelf.view.bounds.size.width, 0)
+                                         animated:NO];
+            [weakSelf refreshChrome];
+            [weakSelf activateCurrentCell];
+            if (!trashed) LAShowToast(weakSelf.view, @"已移到最近删除");
+        }];
     };
     NSString *title = trashed ? @"永久删除这项？" : @"移到最近删除？";
     NSString *message = trashed ? @"文件将被永久删除，无法恢复。"
