@@ -46,6 +46,8 @@ extern NSNotificationName const LALibrariesSystemDidChangeNotification;
                       completion:(void (^ _Nullable)(BOOL ok, NSString * _Nullable message))completion;
 + (void)deleteSystemCollectionID:(NSString *)collectionID
                       completion:(void (^ _Nullable)(BOOL ok, NSString * _Nullable message))completion;
++ (void)createSystemFolderNamed:(NSString *)name
+                    completion:(void (^ _Nullable)(NSString * _Nullable collectionID, NSString * _Nullable message))completion;
 + (void)createSystemAlbumNamed:(NSString *)name
                     completion:(void (^ _Nullable)(NSString * _Nullable collectionID, NSString * _Nullable message))completion;
 // Editable user albums from cache: @{id,name,count}; refreshes async if empty.

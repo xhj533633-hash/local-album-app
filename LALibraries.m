@@ -135,9 +135,10 @@ static NSMutableDictionary *LARefreshWaiters(void) {
     [lib addObject:[self systemRow:@"个人收藏" symbol:@"heart"
         count:[self countForSmart:PHAssetCollectionSubtypeSmartAlbumFavorites]
         scope:@{@"smart": @"favorites"}]];
+    // v3.67: 最近项目 = all system media by addedDate (smart
+    // RecentlyAdded caps at ~100+, hiding the rest of library).
     [lib addObject:[self systemRow:@"最近项目" symbol:@"clock"
-        count:[self countForSmart:PHAssetCollectionSubtypeSmartAlbumRecentlyAdded]
-        scope:@{@"smart": @"recent"}]];
+        count:all scope:@{@"smart": @"recent"}]];
     [lib addObject:[self systemRow:@"已隐藏" symbol:@"eye.slash"
         count:0 scope:@{@"smart": @"hidden"}]];
     [sections addObject:@{@"title": @"系统图库", @"key": @"syslib",
@@ -159,13 +160,44 @@ static NSMutableDictionary *LARefreshWaiters(void) {
         [cols enumerateObjectsUsingBlock:^(PHAssetCollection *c, NSUInteger i, BOOL *stop) {
             (void)i; (void)stop;
             if (c.assetCollectionType == PHAssetCollectionTypeMoment) return;
-            NSUInteger n = [PHAsset fetchAssetsInAssetCollection:c
-                                                          options:nil].count;
-            [albumRows addObject:[self systemRow:c.localizedTitle ?: @"相册"
+            PHFetchResult<PHAsset *> *assets =
+                [PHAsset fetchAssetsInAssetCollection:c options:nil];
+            NSUInteger n = assets.count;
+            NSMutableDictionary *row = [[self systemRow:c.localizedTitle ?: @"相册"
                 symbol:@"rectangle.stack" count:n
-                scope:@{@"collectionID": c.localIdentifier}]];
+                scope:@{@"collectionID": c.localIdentifier}] mutableCopy];
+            NSDate *created = c.startDate;
+            if (!created && assets.count) {
+                // User albums have no startDate; earliest asset
+                // creation stands in for album creation date.
+                PHFetchOptions *o = [[PHFetchOptions alloc] init];
+                o.sortDescriptors = @[[NSSortDescriptor
+                    sortDescriptorWithKey:@"creationDate" ascending:YES]];
+                o.fetchLimit = 1;
+                created = [PHAsset fetchAssetsInAssetCollection:c
+                    options:o].firstObject.creationDate;
+            }
+            row[@"createdAt"] = @(created.timeIntervalSince1970);
+            [albumRows addObject:row];
         }];
         break; // albums only; moments are not user albums
+    }
+    // v3.67 album sort: la_sysalbum_sort name/date, asc flag;
+    // first select = new-to-old (descending), re-tap toggles.
+    {
+        NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
+        NSString *sort = [d stringForKey:@"la_sysalbum_sort"];
+        BOOL asc = [d boolForKey:@"la_sysalbum_sort_asc"];
+        if ([sort isEqualToString:@"name"] || [sort isEqualToString:@"date"]) {
+            [albumRows sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+                NSComparisonResult r = [sort isEqualToString:@"name"]
+                    ? [a[@"name"] localizedStandardCompare:b[@"name"]]
+                    : [a[@"createdAt"] compare:b[@"createdAt"]];
+                if (r == NSOrderedSame)
+                    r = [a[@"name"] localizedStandardCompare:b[@"name"]];
+                return asc ? r : (NSComparisonResult)(-r);
+            }];
+        }
     }
     if (albumRows.count)
         [sections addObject:@{@"title": @"相册", @"key": @"sysalbums",
@@ -335,6 +367,13 @@ static NSMutableDictionary *LARefreshWaiters(void) {
                                                 options:[self fetchOptions]];
     } else if ([scope[@"smart"] isEqualToString:@"all"]) {
         result = [PHAsset fetchAssetsWithOptions:[self fetchOptions]];
+    } else if ([scope[@"smart"] isEqualToString:@"recent"]) {
+        // v3.67 full library by addedDate, not capped smart album.
+        @try {
+            result = [PHAsset fetchAssetsWithOptions:[self recentFetchOptions]];
+        } @catch (__unused NSException *e) { result = nil; }
+        if (!result)
+            result = [PHAsset fetchAssetsWithOptions:[self fetchOptions]];
     } else {
         PHAssetCollectionSubtype sub = [self subtypeForSmart:scope[@"smart"]];
         PHFetchResult<PHAssetCollection *> *cols =
@@ -1264,6 +1303,27 @@ static NSMutableDictionary *LARefreshWaiters(void) {
         dispatch_async(dispatch_get_main_queue(), ^{
             if (completion) completion(ok ? cid : nil, ok ? nil :
                 (error.localizedDescription ?: @"新建相册失败"));
+        });
+    }];
+}
+
++ (void)createSystemFolderNamed:(NSString *)name
+                     completion:(void (^)(NSString *, NSString *))completion {
+    if (![self systemAuthorized]) {
+        if (completion) completion(nil, @"没有系统相册权限"); return;
+    }
+    __block NSString *cid = nil;
+    [[PHPhotoLibrary sharedPhotoLibrary] performChanges:^{
+        PHCollectionListChangeRequest *req =
+            [PHCollectionListChangeRequest
+                creationRequestForCollectionListWithTitle:
+                    name.length ? name : @"未命名文件夹"];
+        cid = req.placeholderForCreatedCollectionList.localIdentifier;
+    } completionHandler:^(BOOL ok, NSError *error) {
+        if (ok) [self invalidateSystemCaches];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (completion) completion(ok ? cid : nil, ok ? nil :
+                (error.localizedDescription ?: @"新建文件夹失败"));
         });
     }];
 }

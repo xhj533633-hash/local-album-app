@@ -5675,10 +5675,46 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     }
     if (mode == 1) {
         __weak typeof(self) weakSelf = self;
+        if (![key isEqualToString:@"sysalbums"]) {
+            LAAttachSystemMenu(dots, [UIMenu menuWithTitle:@"" children:@[
+                LAMenuAction(@"新建相册", @"folder.badge.plus", nil, NO, NO, ^{
+                    [weakSelf createSystemAlbumFlow];
+                })]]);
+            return;
+        }
+        // v3.67 相册 group: create album/folder + sort by name or
+        // creation date. First select new-to-old, re-tap toggles.
+        NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
+        NSString *sort = [d stringForKey:@"la_sysalbum_sort"];
+        BOOL asc = [d boolForKey:@"la_sysalbum_sort_asc"];
+        void (^pickSort)(NSString *) = ^(NSString *which) {
+            NSUserDefaults *dd = [NSUserDefaults standardUserDefaults];
+            if ([[dd stringForKey:@"la_sysalbum_sort"] isEqualToString:which]) {
+                [dd setBool:![dd boolForKey:@"la_sysalbum_sort_asc"]
+                     forKey:@"la_sysalbum_sort_asc"];
+            } else {
+                [dd setObject:which forKey:@"la_sysalbum_sort"];
+                [dd setBool:NO forKey:@"la_sysalbum_sort_asc"]; // new->old
+            }
+            [LALibraries invalidateSystemCaches];
+            [weakSelf rebuildSidebar];
+        };
+        BOOL nameOn = [sort isEqualToString:@"name"];
+        BOOL dateOn = [sort isEqualToString:@"date"];
         LAAttachSystemMenu(dots, [UIMenu menuWithTitle:@"" children:@[
             LAMenuAction(@"新建相册", @"folder.badge.plus", nil, NO, NO, ^{
                 [weakSelf createSystemAlbumFlow];
-            })]]);
+            }),
+            LAMenuAction(@"新建文件夹", @"folder", nil, NO, NO, ^{
+                [weakSelf createSystemFolderFlow];
+            }),
+            LAMenuAction(@"按文件夹名排序", @"textformat",
+                nameOn ? (asc ? @"旧到新" : @"新到旧") : nil,
+                nameOn, NO, ^{ pickSort(@"name"); }),
+            LAMenuAction(@"按创建日期排序", @"calendar",
+                dateOn ? (asc ? @"旧到新" : @"新到旧") : nil,
+                dateOn, NO, ^{ pickSort(@"date"); }),
+        ]]);
         return;
     }
     __weak typeof(self) weakSelf = self;
@@ -5949,6 +5985,22 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
                 [weakSelf rebuildSidebar];
             } else {
                 LAShowToast(weakSelf.view, err ?: @"新建相册失败");
+            }
+        }];
+    }];
+}
+
+- (void)createSystemFolderFlow {
+    __weak typeof(self) weakSelf = self;
+    [self promptNameWithTitle:@"新建文件夹" placeholder:@"文件夹名称" initial:nil
+                   completion:^(NSString *name) {
+        [LALibraries createSystemFolderNamed:name
+            completion:^(NSString *cid, NSString *err) {
+            if (cid) {
+                LAShowToast(weakSelf.view, @"已新建文件夹");
+                [weakSelf rebuildSidebar];
+            } else {
+                LAShowToast(weakSelf.view, err ?: @"新建文件夹失败");
             }
         }];
     }];
