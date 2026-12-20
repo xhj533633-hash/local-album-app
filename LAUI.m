@@ -722,15 +722,15 @@ static void LAUpdateMenuMode(UIButton *button);
     if (_growUp) rows = [[rows reverseObjectEnumerator] allObjects].mutableCopy;
     CGFloat w = 252, y = 6;
     if (_stack.count > 1) {
-        UIButton *back = [self rowButtonHeight:42];
-        back.frame = CGRectMake(0, y, w, 42);
+        UIButton *back = [self rowButtonHeight:38];
+        back.frame = CGRectMake(0, y, w, 38);
         [self fillRow:back title:menu.title ?: @""
                  icon:[UIImage systemImageNamed:@"chevron.left"]
              subtitle:nil checked:NO destructive:NO chevron:NO];
         [back addTarget:self action:@selector(backTapped)
             forControlEvents:UIControlEventTouchUpInside];
         [_content addSubview:back];
-        y += 42;
+        y += 38;
         [self addSeparatorAtY:y width:w];
         y += 9;
     }
@@ -746,7 +746,7 @@ static void LAUpdateMenuMode(UIButton *button);
         UIAction *act = isMenu ? nil : (UIAction *)el;
         NSString *subtitle = isMenu ? ((UIMenu *)el).subtitle
                                     : act.subtitle;
-        CGFloat h = subtitle.length ? 56 : 42;
+        CGFloat h = subtitle.length ? 54 : 38;
         UIButton *row = [self rowButtonHeight:h];
         row.frame = CGRectMake(0, y, w, h);
         BOOL destructive = act &&
@@ -798,23 +798,23 @@ static void LAUpdateMenuMode(UIButton *button);
             [icon imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate]];
         iv.tintColor = fg;
         iv.contentMode = UIViewContentModeScaleAspectFit;
-        iv.frame = CGRectMake(18, (h - 22) / 2, 22, 22);
+        iv.frame = CGRectMake(28, (h - 20) / 2, 20, 20);
         iv.userInteractionEnabled = NO;
         [row addSubview:iv];
     }
     UILabel *t = [[UILabel alloc] initWithFrame:
-        CGRectMake(54, subtitle.length ? 6 : (h - 22) / 2,
-                   w - 54 - 40, 22)];
+        CGRectMake(61, subtitle.length ? 8 : (h - 20) / 2,
+                   w - 61 - 40, 20)];
     t.text = title;
-    t.font = [UIFont systemFontOfSize:17];
+    t.font = [UIFont systemFontOfSize:15];
     t.textColor = fg;
     t.userInteractionEnabled = NO;
     [row addSubview:t];
     if (subtitle.length) {
         UILabel *s = [[UILabel alloc] initWithFrame:
-            CGRectMake(54, 29, w - 54 - 40, 20)];
+            CGRectMake(61, 30, w - 61 - 40, 18)];
         s.text = subtitle;
-        s.font = [UIFont systemFontOfSize:15];
+        s.font = [UIFont systemFontOfSize:13];
         s.textColor = [UIColor secondaryLabelColor];
         s.userInteractionEnabled = NO;
         [row addSubview:s];
@@ -827,7 +827,7 @@ static void LAUpdateMenuMode(UIButton *button);
                 imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate]];
         iv.tintColor = [UIColor secondaryLabelColor];
         iv.contentMode = UIViewContentModeScaleAspectFit;
-        iv.frame = CGRectMake(w - 32, (h - 14) / 2, 14, 14);
+        iv.frame = CGRectMake(w - 38, (h - 14) / 2, 14, 14);
         iv.userInteractionEnabled = NO;
         [row addSubview:iv];
     }
@@ -837,10 +837,10 @@ static void LAUpdateMenuMode(UIButton *button);
     CGFloat w = 252;
     CGFloat maxH = win.height * 0.72;
     h = MIN(h, maxH);
-    CGFloat x = MIN(MAX(CGRectGetMinX(_anchorRect) - 4, 12),
+    CGFloat x = MIN(MAX(CGRectGetMinX(_anchorRect) - 5, 12),
                     win.width - w - 12);
-    CGFloat y = _growUp ? CGRectGetMinY(_anchorRect) - 10 - h
-                        : CGRectGetMaxY(_anchorRect) + 10;
+    CGFloat y = _growUp ? CGRectGetMaxY(_anchorRect) - 4 - h
+                        : CGRectGetMinY(_anchorRect) + 4;
     y = MIN(MAX(y, 12), win.height - h - 12);
     return CGRectMake(x, y, w, h);
 }
@@ -853,6 +853,7 @@ static void LAUpdateMenuMode(UIButton *button);
     UIWindow *win = _anchor.window;
     if (!win) return;
     [win addSubview:self];
+    _anchor.hidden = YES; // morph: button becomes the menu
     LASetBackdropFrosted(_backdrop, YES); // v3.53: heal scrub fraction
     CGFloat h = [self buildRows];
     CGRect final = [self finalFrameForHeight:h];
@@ -917,6 +918,7 @@ static void LAUpdateMenuMode(UIButton *button);
         options:UIViewAnimationOptionAllowUserInteraction
         animations:^{ [self layoutPanel:start]; }
         completion:^(BOOL finished) {
+            self->_anchor.hidden = NO;
             [self removeFromSuperview];
             if (done) done();
         }];
