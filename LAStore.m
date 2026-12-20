@@ -321,6 +321,19 @@ static NSDictionary *LAAppGroupDiagnostics(void) {
             if ([i[@"favorite"] boolValue]) favs++;
         }
     }
+    // v3.79: chosen cover wins over newest when still in album.
+    for (NSDictionary *a in self.mutableAlbums) {
+        NSString *chosen = a[@"coverItemId"];
+        if (!chosen.length) continue;
+        for (NSDictionary *i in self.mutableItems) {
+            if ([i[@"id"] isEqualToString:chosen] &&
+                [i[@"albumId"] isEqualToString:a[@"id"]] &&
+                ![i[@"deletedAt"] doubleValue]) {
+                covers[a[@"id"]] = i;
+                break;
+            }
+        }
+    }
     self.statsCache = @{@"counts": counts, @"covers": covers,
                         @"all": @(all), @"favorites": @(favs),
                         @"trash": @(trash), @"privateIDs": privateIDs};
@@ -337,6 +350,13 @@ static NSDictionary *LAAppGroupDiagnostics(void) {
 }
 - (NSDictionary *)coverItemForAlbumID:(NSString *)albumID {
     return [self stats][@"covers"][albumID ?: @""];
+}
+- (void)setCoverItemID:(NSString *)itemID forAlbumID:(NSString *)albumID {
+    NSMutableDictionary *a = [self mutableAlbumWithID:albumID];
+    if (!a) return;
+    if (itemID.length) a[@"coverItemId"] = itemID;
+    else [a removeObjectForKey:@"coverItemId"];
+    [self save];
 }
 - (void)touchAlbumID:(NSString *)albumID {
     NSMutableDictionary *a = [self mutableAlbumWithID:albumID];

@@ -57,6 +57,17 @@ extern NSNotificationName const LALibrariesSystemDidChangeNotification;
                     completion:(void (^ _Nullable)(NSString * _Nullable collectionID, NSString * _Nullable message))completion;
 + (void)createSystemAlbumNamed:(NSString *)name
                     completion:(void (^ _Nullable)(NSString * _Nullable collectionID, NSString * _Nullable message))completion;
+// v3.79 folder long-press menu (fig1).
++ (void)deleteSystemFolderID:(NSString *)folderID
+                  completion:(void (^ _Nullable)(BOOL ok, NSString * _Nullable message))completion;
++ (void)createSystemAlbumNamed:(NSString *)name inFolderID:(NSString * _Nullable)folderID
+                    completion:(void (^)(NSString * _Nullable collectionID, NSString * _Nullable message))completion;
++ (void)createSystemFolderNamed:(NSString *)name inFolderID:(NSString * _Nullable)folderID
+                     completion:(void (^)(NSString * _Nullable collectionID, NSString * _Nullable message))completion;
++ (void)moveSystemFolderID:(NSString *)folderID
+                toFolderID:(NSString * _Nullable)toFolderID
+              fromFolderID:(NSString * _Nullable)fromFolderID
+                completion:(void (^ _Nullable)(BOOL ok, NSString * _Nullable message))completion;
 // Editable user albums from cache: @{id,name,count}; refreshes async if empty.
 + (NSArray<NSDictionary *> *)cachedSystemAlbums;
 // v3.75 export one system asset (incl. iCloud-shared / not-downloaded)

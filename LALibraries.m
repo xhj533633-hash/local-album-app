@@ -152,46 +152,79 @@ static NSMutableDictionary *LARefreshWaiters(void) {
     // 相册： user albums (regular + synced), real counts.
     // v3.77: system folders (PHCollectionList). Creation worked
     // since v3.67 but sections never fetched them, so a new
-    // folder never appeared. Map album->folder from top level.
-    NSMutableArray *folderDefs = [NSMutableArray array];
+    // folder never appeared. v3.79: folders nest (移至 another
+    // folder), so walk the tree recursively; album rows carry
+    // coverAssetID (chosen cover la_album_covers, else the
+    // newest asset) for the sidebar cover thumbnail (fig2).
+    NSDictionary *chosenCovers = [[NSUserDefaults standardUserDefaults]
+        dictionaryForKey:@"la_album_covers"] ?: @{};
     NSMutableDictionary *folderOfAlbum = [NSMutableDictionary dictionary];
-    PHFetchResult<PHCollection *> *top =
-        [PHCollectionList fetchTopLevelUserCollectionsWithOptions:nil];
-    [top enumerateObjectsUsingBlock:^(PHCollection *c, NSUInteger i, BOOL *stop) {
-        (void)i; (void)stop;
-        if (![c isKindOfClass:[PHCollectionList class]]) return;
-        PHCollectionList *list = (PHCollectionList *)c;
-        NSMutableArray *childIDs = [NSMutableArray array];
+    NSMutableArray *folderTree = [NSMutableArray array]; // top level
+    __block void (^walkFolder)(PHCollectionList *, NSMutableArray *, NSString *);
+    walkFolder = ^(PHCollectionList *list, NSMutableArray *into,
+                   NSString *parentID) {
+        NSMutableDictionary *def = [@{@"id": list.localIdentifier,
+            @"name": list.localizedTitle ?: @"文件夹",
+            @"childIDs": [NSMutableArray array],
+            @"subfolders": [NSMutableArray array]} mutableCopy];
+        if (parentID) def[@"parentID"] = parentID;
+        [into addObject:def];
         PHFetchResult<PHCollection *> *kids =
             [PHCollection fetchCollectionsInCollectionList:list options:nil];
         [kids enumerateObjectsUsingBlock:^(PHCollection *k, NSUInteger j, BOOL *s2) {
             (void)j; (void)s2;
-            if ([k isKindOfClass:[PHAssetCollection class]]) {
-                [childIDs addObject:k.localIdentifier];
+            if ([k isKindOfClass:[PHCollectionList class]]) {
+                walkFolder((PHCollectionList *)k, def[@"subfolders"],
+                           list.localIdentifier);
+            } else if ([k isKindOfClass:[PHAssetCollection class]]) {
+                [def[@"childIDs"] addObject:k.localIdentifier];
                 folderOfAlbum[k.localIdentifier] = list.localIdentifier;
             }
         }];
-        [folderDefs addObject:@{@"id": list.localIdentifier,
-            @"name": list.localizedTitle ?: @"文件夹",
-            @"childIDs": childIDs}];
+    };
+    PHFetchResult<PHCollection *> *top =
+        [PHCollectionList fetchTopLevelUserCollectionsWithOptions:nil];
+    [top enumerateObjectsUsingBlock:^(PHCollection *c, NSUInteger i, BOOL *stop) {
+        (void)i; (void)stop;
+        if ([c isKindOfClass:[PHCollectionList class]])
+            walkFolder((PHCollectionList *)c, folderTree, nil);
     }];
     NSMutableArray *albumRows = [NSMutableArray array];
     NSMutableDictionary *albumRowByID = [NSMutableDictionary dictionary];
-    for (NSNumber *typeNum in @[@(PHAssetCollectionTypeAlbum),
-                                @(PHAssetCollectionTypeMoment)]) {
+    {
         PHFetchResult<PHAssetCollection *> *cols =
-            [PHAssetCollection fetchAssetCollectionsWithType:[typeNum integerValue]
+            [PHAssetCollection fetchAssetCollectionsWithType:PHAssetCollectionTypeAlbum
                                                      subtype:PHAssetCollectionSubtypeAny
                                                      options:nil];
         [cols enumerateObjectsUsingBlock:^(PHAssetCollection *c, NSUInteger i, BOOL *stop) {
             (void)i; (void)stop;
-            if (c.assetCollectionType == PHAssetCollectionTypeMoment) return;
+            if (c.assetCollectionSubtype ==
+                    PHAssetCollectionSubtypeAlbumCloudShared) return;
             PHFetchResult<PHAsset *> *assets =
                 [PHAsset fetchAssetsInAssetCollection:c options:nil];
             NSUInteger n = assets.count;
             NSMutableDictionary *row = [[self systemRow:c.localizedTitle ?: @"相册"
                 symbol:@"rectangle.stack" count:n
                 scope:@{@"collectionID": c.localIdentifier}] mutableCopy];
+            NSString *coverID = chosenCovers[c.localIdentifier];
+            if (coverID.length) {
+                PHFetchOptions *co = [[PHFetchOptions alloc] init];
+                co.predicate = [NSPredicate predicateWithFormat:
+                    @"localIdentifier == %@", coverID];
+                co.fetchLimit = 1;
+                if (![PHAsset fetchAssetsInAssetCollection:c
+                                                   options:co].count)
+                    coverID = nil; // chosen cover left the album
+            }
+            if (!coverID.length && n) {
+                PHFetchOptions *o = [[PHFetchOptions alloc] init];
+                o.sortDescriptors = @[[NSSortDescriptor
+                    sortDescriptorWithKey:@"creationDate" ascending:NO]];
+                o.fetchLimit = 1;
+                coverID = [PHAsset fetchAssetsInAssetCollection:c
+                    options:o].firstObject.localIdentifier;
+            }
+            if (coverID.length) row[@"coverAssetID"] = coverID;
             NSDate *created = c.startDate;
             if (!created && assets.count) {
                 // User albums have no startDate; earliest asset
@@ -210,7 +243,6 @@ static NSMutableDictionary *LARefreshWaiters(void) {
             if (!folderOfAlbum[c.localIdentifier])
                 [albumRows addObject:row];
         }];
-        break; // albums only; moments are not user albums
     }
     // v3.67 album sort: la_sysalbum_sort name/date, asc flag;
     // first select = new-to-old (descending), re-tap toggles.
@@ -229,12 +261,14 @@ static NSMutableDictionary *LARefreshWaiters(void) {
             }];
         }
     }
-    // Folder rows first, expanded children flattened after.
+    // Folder rows first, expanded children flattened after
+    // (recursively, so nested expanded folders show too).
     NSSet *expanded = [NSSet setWithArray:
         [[NSUserDefaults standardUserDefaults]
             arrayForKey:@"la_sysfolder_expanded"] ?: @[]];
     NSMutableArray *sysAlbumRows = [NSMutableArray array];
-    for (NSDictionary *f in folderDefs) {
+    __block NSDictionary * (^folderRowForDef)(NSDictionary *);
+    folderRowForDef = ^NSDictionary *(NSDictionary *f) {
         // v3.78: children ride on the folder row so the sidebar
         // can insert/delete them with the group row animation
         // instead of a full reload; no count shown on the row.
@@ -246,12 +280,31 @@ static NSMutableDictionary *LARefreshWaiters(void) {
             child[@"indent"] = @YES;
             [children addObject:child];
         }
-        [sysAlbumRows addObject:@{@"kind": @"systemFolder",
+        for (NSDictionary *sub in f[@"subfolders"]) {
+            NSMutableDictionary *subRow =
+                [folderRowForDef(sub) mutableCopy];
+            subRow[@"indent"] = @YES;
+            [children addObject:subRow];
+        }
+        NSMutableDictionary *row = [@{@"kind": @"systemFolder",
             @"id": f[@"id"], @"name": f[@"name"],
-            @"symbol": @"folder", @"children": children}];
-        if ([expanded containsObject:f[@"id"]])
-            [sysAlbumRows addObjectsFromArray:children];
-    }
+            @"symbol": @"folder", @"children": children} mutableCopy];
+        if (f[@"parentID"]) row[@"parentID"] = f[@"parentID"];
+        return row;
+    };
+    __block void (^appendFolderRow)(NSDictionary *, NSMutableArray *);
+    appendFolderRow = ^(NSDictionary *row, NSMutableArray *into) {
+        [into addObject:row];
+        if (![expanded containsObject:row[@"id"]]) return;
+        for (NSDictionary *child in row[@"children"]) {
+            if ([child[@"kind"] isEqualToString:@"systemFolder"])
+                appendFolderRow(child, into);
+            else
+                [into addObject:child];
+        }
+    };
+    for (NSDictionary *f in folderTree)
+        appendFolderRow(folderRowForDef(f), sysAlbumRows);
     [sysAlbumRows addObjectsFromArray:albumRows];
     if (sysAlbumRows.count)
         [sections addObject:@{@"title": @"相册", @"key": @"sysalbums",
@@ -265,9 +318,20 @@ static NSMutableDictionary *LARefreshWaiters(void) {
     [shared enumerateObjectsUsingBlock:^(PHAssetCollection *c, NSUInteger i, BOOL *stop) {
         (void)i; (void)stop;
         NSUInteger n = [PHAsset fetchAssetsInAssetCollection:c options:nil].count;
-        [sharedRows addObject:[self systemRow:c.localizedTitle ?: @"共享相册"
+        NSMutableDictionary *row = [[self systemRow:c.localizedTitle ?: @"共享相册"
             symbol:@"person.2" count:n
-            scope:@{@"collectionID": c.localIdentifier}]];
+            scope:@{@"collectionID": c.localIdentifier}] mutableCopy];
+        NSString *coverID = chosenCovers[c.localIdentifier];
+        if (!coverID.length && n) {
+            PHFetchOptions *o = [[PHFetchOptions alloc] init];
+            o.sortDescriptors = @[[NSSortDescriptor
+                sortDescriptorWithKey:@"creationDate" ascending:NO]];
+            o.fetchLimit = 1;
+            coverID = [PHAsset fetchAssetsInAssetCollection:c
+                options:o].firstObject.localIdentifier;
+        }
+        if (coverID.length) row[@"coverAssetID"] = coverID;
+        [sharedRows addObject:row];
     }];
     if (sharedRows.count)
         [sections addObject:@{@"title": @"共享相册", @"key": @"sysshared",
@@ -355,19 +419,28 @@ static NSMutableDictionary *LARefreshWaiters(void) {
             r[@"pinKey"] = k;
             r[@"pinned"] = @([pinSet containsObject:k]);
             if ([row[@"children"] isKindOfClass:[NSArray class]]) {
-                NSMutableArray *kids = [NSMutableArray array];
-                for (NSDictionary *ch in row[@"children"]) {
-                    NSMutableDictionary *c = [ch mutableCopy];
-                    NSDictionary *csc = ch[@"scope"];
-                    NSString *ck = csc[@"collectionID"]
-                        ? [@"col:" stringByAppendingString:csc[@"collectionID"]]
-                        : [@"smart:" stringByAppendingString:csc[@"smart"] ?: @""];
-                    c[@"secKey"] = sec[@"key"];
-                    c[@"pinKey"] = ck;
-                    c[@"pinned"] = @([pinSet containsObject:ck]);
-                    [kids addObject:c];
-                }
-                r[@"children"] = kids;
+                // v3.79 recursive: nested folder children too.
+                __block NSArray * (^annotateKids)(NSArray *);
+                annotateKids = ^NSArray *(NSArray *kidsIn) {
+                    NSMutableArray *kids = [NSMutableArray array];
+                    for (NSDictionary *ch in kidsIn) {
+                        NSMutableDictionary *c = [ch mutableCopy];
+                        NSDictionary *csc = ch[@"scope"];
+                        NSString *ck = csc[@"collectionID"]
+                            ? [@"col:" stringByAppendingString:csc[@"collectionID"]]
+                            : ([ch[@"kind"] isEqualToString:@"systemFolder"]
+                                ? [@"folder:" stringByAppendingString:ch[@"id"] ?: @""]
+                                : [@"smart:" stringByAppendingString:csc[@"smart"] ?: @""]);
+                        c[@"secKey"] = sec[@"key"];
+                        c[@"pinKey"] = ck;
+                        c[@"pinned"] = @([pinSet containsObject:ck]);
+                        if ([ch[@"children"] isKindOfClass:[NSArray class]])
+                            c[@"children"] = annotateKids(ch[@"children"]);
+                        [kids addObject:c];
+                    }
+                    return kids;
+                };
+                r[@"children"] = annotateKids(row[@"children"]);
             }
             [rows addObject:r];
         }
@@ -1386,15 +1459,27 @@ static NSMutableDictionary *LARefreshWaiters(void) {
 }
 
 + (NSArray<NSDictionary *> *)cachedSystemAlbums {
+    // v3.79: albums inside folders ride on folder children,
+    // so collect recursively (移至 targets missed them before).
     NSMutableArray *out = [NSMutableArray array];
+    NSMutableSet *seen = [NSMutableSet set];
+    __block void (^collect)(NSArray *);
+    collect = ^(NSArray *rows) {
+        for (NSDictionary *row in rows) {
+            NSString *cid = row[@"scope"][@"collectionID"];
+            if (cid && ![seen containsObject:cid]) {
+                [seen addObject:cid];
+                [out addObject:@{@"id": cid,
+                    @"name": row[@"name"] ?: @"相册",
+                    @"count": row[@"count"] ?: @0}];
+            }
+            if ([row[@"children"] isKindOfClass:[NSArray class]])
+                collect(row[@"children"]);
+        }
+    };
     for (NSDictionary *sec in [self cachedSystemSections]) {
         if (![sec[@"key"] isEqualToString:@"sysalbums"]) continue;
-        for (NSDictionary *row in sec[@"rows"]) {
-            NSString *cid = row[@"scope"][@"collectionID"];
-            if (cid) [out addObject:@{@"id": cid,
-                @"name": row[@"name"] ?: @"相册",
-                @"count": row[@"count"] ?: @0}];
-        }
+        collect(sec[@"rows"]);
     }
     return out;
 }
@@ -1525,6 +1610,10 @@ static NSMutableDictionary *LARefreshWaiters(void) {
 }
 + (void)createSystemAlbumNamed:(NSString *)name
                     completion:(void (^)(NSString *, NSString *))completion {
+    [self createSystemAlbumNamed:name inFolderID:nil completion:completion];
+}
++ (void)createSystemAlbumNamed:(NSString *)name inFolderID:(NSString *)folderID
+                    completion:(void (^)(NSString *, NSString *))completion {
     if (![self systemAuthorized]) {
         if (completion) completion(nil, @"没有系统相册权限"); return;
     }
@@ -1535,6 +1624,16 @@ static NSMutableDictionary *LARefreshWaiters(void) {
                 creationRequestForAssetCollectionWithTitle:
                     name.length ? name : @"未命名相册"];
         cid = req.placeholderForCreatedAssetCollection.localIdentifier;
+        if (folderID.length) {
+            PHCollectionList *parent = [PHCollectionList
+                fetchCollectionListsWithLocalIdentifiers:@[folderID]
+                options:nil].firstObject;
+            if (parent && req.placeholderForCreatedAssetCollection)
+                [[PHCollectionListChangeRequest
+                    changeRequestForCollectionList:parent]
+                    addChildCollections:
+                        @[req.placeholderForCreatedAssetCollection]];
+        }
     } completionHandler:^(BOOL ok, NSError *error) {
         if (ok) [self invalidateSystemCaches];
         dispatch_async(dispatch_get_main_queue(), ^{
@@ -1546,12 +1645,25 @@ static NSMutableDictionary *LARefreshWaiters(void) {
 
 + (NSArray<NSDictionary *> *)cachedSystemFolders {
     NSMutableArray *out = [NSMutableArray array];
+    NSMutableSet *seen = [NSMutableSet set];
+    __block void (^collect)(NSArray *);
+    collect = ^(NSArray *rows) {
+        for (NSDictionary *row in rows) {
+            if ([row[@"kind"] isEqualToString:@"systemFolder"] &&
+                row[@"id"] && ![seen containsObject:row[@"id"]]) {
+                [seen addObject:row[@"id"]];
+                NSMutableDictionary *f = [@{@"id": row[@"id"],
+                    @"name": row[@"name"] ?: @"文件夹"} mutableCopy];
+                if (row[@"parentID"]) f[@"parentID"] = row[@"parentID"];
+                [out addObject:f];
+            }
+            if ([row[@"children"] isKindOfClass:[NSArray class]])
+                collect(row[@"children"]);
+        }
+    };
     for (NSDictionary *sec in [self cachedSystemSections]) {
         if (![sec[@"key"] isEqualToString:@"sysalbums"]) continue;
-        for (NSDictionary *row in sec[@"rows"])
-            if ([row[@"kind"] isEqualToString:@"systemFolder"])
-                [out addObject:@{@"id": row[@"id"],
-                    @"name": row[@"name"] ?: @"文件夹"}];
+        collect(sec[@"rows"]);
     }
     return out;
 }
@@ -1598,6 +1710,10 @@ static NSMutableDictionary *LARefreshWaiters(void) {
 }
 + (void)createSystemFolderNamed:(NSString *)name
                      completion:(void (^)(NSString *, NSString *))completion {
+    [self createSystemFolderNamed:name inFolderID:nil completion:completion];
+}
++ (void)createSystemFolderNamed:(NSString *)name inFolderID:(NSString *)folderID
+                     completion:(void (^)(NSString *, NSString *))completion {
     if (![self systemAuthorized]) {
         if (completion) completion(nil, @"没有系统相册权限"); return;
     }
@@ -1608,6 +1724,16 @@ static NSMutableDictionary *LARefreshWaiters(void) {
                 creationRequestForCollectionListWithTitle:
                     name.length ? name : @"未命名文件夹"];
         cid = req.placeholderForCreatedCollectionList.localIdentifier;
+        if (folderID.length) {
+            PHCollectionList *parent = [PHCollectionList
+                fetchCollectionListsWithLocalIdentifiers:@[folderID]
+                options:nil].firstObject;
+            if (parent && req.placeholderForCreatedCollectionList)
+                [[PHCollectionListChangeRequest
+                    changeRequestForCollectionList:parent]
+                    addChildCollections:
+                        @[req.placeholderForCreatedCollectionList]];
+        }
     } completionHandler:^(BOOL ok, NSError *error) {
         if (ok) [self invalidateSystemCaches];
         dispatch_async(dispatch_get_main_queue(), ^{
@@ -1615,6 +1741,47 @@ static NSMutableDictionary *LARefreshWaiters(void) {
                 (error.localizedDescription ?: @"新建文件夹失败"));
         });
     }];
+}
+
++ (PHCollectionList *)folderForID:(NSString *)fid {
+    if (!fid.length) return nil;
+    return [PHCollectionList fetchCollectionListsWithLocalIdentifiers:@[fid]
+        options:nil].firstObject;
+}
++ (void)deleteSystemFolderID:(NSString *)folderID
+                  completion:(void (^)(BOOL, NSString *))completion {
+    PHCollectionList *list = [self folderForID:folderID];
+    if (!list) { if (completion) completion(NO, @"找不到文件夹"); return; }
+    if (![list canPerformEditOperation:PHCollectionEditOperationDelete]) {
+        if (completion) completion(NO, @"这个文件夹不能删除"); return;
+    }
+    [self performSystemChange:^{
+        [PHCollectionListChangeRequest deleteCollectionLists:@[list]];
+    } completion:completion];
+}
++ (void)moveSystemFolderID:(NSString *)folderID
+                toFolderID:(NSString *)toFolderID
+              fromFolderID:(NSString *)fromFolderID
+                completion:(void (^)(BOOL, NSString *))completion {
+    PHCollectionList *list = [self folderForID:folderID];
+    if (!list) { if (completion) completion(NO, @"找不到文件夹"); return; }
+    if ([toFolderID isEqualToString:folderID]) {
+        if (completion) completion(NO, @"不能移到自己里面"); return;
+    }
+    [self performSystemChange:^{
+        if (fromFolderID.length) {
+            PHCollectionList *from = [self folderForID:fromFolderID];
+            if (from) [[PHCollectionListChangeRequest
+                changeRequestForCollectionList:from]
+                removeChildCollections:@[list]];
+        }
+        if (toFolderID.length) {
+            PHCollectionList *to = [self folderForID:toFolderID];
+            if (to) [[PHCollectionListChangeRequest
+                changeRequestForCollectionList:to]
+                addChildCollections:@[list]];
+        }
+    } completion:completion];
 }
 
 @end

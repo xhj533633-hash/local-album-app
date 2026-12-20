@@ -66,6 +66,8 @@ extern NSString * const LAUncategorizedAlbumID; // legacy v1 pseudo-id, migratio
 - (NSUInteger)countForAlbumID:(NSString *)albumID;
 - (NSUInteger)countForScopeType:(NSString *)type; // fast, no sort
 - (nullable NSDictionary *)coverItemForAlbumID:(NSString *)albumID;
+// v3.79 chosen cover (nil itemID = back to newest).
+- (void)setCoverItemID:(nullable NSString *)itemID forAlbumID:(NSString *)albumID;
 - (void)touchAlbumID:(NSString *)albumID;
 
 // scope: @{@"type": @"all"|@"favorites"|@"trash"|@"album", @"albumId": ...}

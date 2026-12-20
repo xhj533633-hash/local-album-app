@@ -1254,6 +1254,103 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 }
 @end
 
+#pragma mark - Cover picker (v3.79)
+
+// Choose a cover from the album itself: grid of its media,
+// tap one = set cover + dismiss. System items load via
+// PHImageManager, local items via the store thumbnail.
+@interface LACoverPickerViewController : UICollectionViewController
+@property (nonatomic, strong) NSArray<NSDictionary *> *items;
+@property (nonatomic, copy) void (^onPick)(NSDictionary *item);
+@end
+@implementation LACoverPickerViewController
+- (instancetype)init {
+    UICollectionViewFlowLayout *layout =
+        [[UICollectionViewFlowLayout alloc] init];
+    layout.minimumInteritemSpacing = 2;
+    layout.minimumLineSpacing = 2;
+    return [super initWithCollectionViewLayout:layout];
+}
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.title = @"选择封面图";
+    self.collectionView.backgroundColor =
+        [UIColor systemBackgroundColor];
+    [self.collectionView registerClass:[UICollectionViewCell class]
+        forCellWithReuseIdentifier:@"cover"];
+    self.navigationItem.leftBarButtonItem = [[UIBarButtonItem alloc]
+        initWithBarButtonSystemItem:UIBarButtonSystemItemCancel
+        target:self action:@selector(cancelTapped)];
+}
+- (void)cancelTapped {
+    [self dismissViewControllerAnimated:YES completion:nil];
+}
+- (NSInteger)collectionView:(UICollectionView *)cv
+    numberOfItemsInSection:(NSInteger)section {
+    return (NSInteger)self.items.count;
+}
+- (CGSize)collectionView:(UICollectionView *)cv
+    layout:(UICollectionViewLayout *)layout
+    sizeForItemAtIndexPath:(NSIndexPath *)indexPath {
+    CGFloat w = (cv.bounds.size.width - 6) / 4;
+    return CGSizeMake(w, w);
+}
+- (UICollectionViewCell *)collectionView:(UICollectionView *)cv
+    cellForItemAtIndexPath:(NSIndexPath *)indexPath {
+    UICollectionViewCell *cell = [cv
+        dequeueReusableCellWithReuseIdentifier:@"cover"
+        forIndexPath:indexPath];
+    UIImageView *iv = [cell.contentView viewWithTag:7];
+    if (!iv) {
+        iv = [[UIImageView alloc] init];
+        iv.tag = 7;
+        iv.contentMode = UIViewContentModeScaleAspectFill;
+        iv.clipsToBounds = YES;
+        [cell.contentView addSubview:iv];
+    }
+    iv.frame = cell.contentView.bounds;
+    iv.image = nil;
+    NSDictionary *item = self.items[indexPath.row];
+    cell.contentView.backgroundColor =
+        [UIColor secondarySystemBackgroundColor];
+    if ([item[@"phAssetID"] length]) {
+        PHAsset *asset = [PHAsset fetchAssetsWithLocalIdentifiers:
+            @[item[@"phAssetID"]] options:nil].firstObject;
+        if (!asset) return cell;
+        PHImageRequestOptions *o = [[PHImageRequestOptions alloc] init];
+        o.networkAccessAllowed = NO;
+        o.deliveryMode =
+            PHImageRequestOptionsDeliveryModeOpportunistic;
+        NSInteger row = indexPath.row;
+        __weak typeof(self) weakSelf = self;
+        [[PHImageManager defaultManager] requestImageForAsset:asset
+            targetSize:CGSizeMake(240, 240)
+            contentMode:PHImageContentModeAspectFill options:o
+            resultHandler:^(UIImage *img, NSDictionary *info) {
+                if (!img) return;
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    UICollectionViewCell *c = [weakSelf.collectionView
+                        cellForItemAtIndexPath:
+                            [NSIndexPath indexPathForRow:row inSection:0]];
+                    UIImageView *v = [c.contentView viewWithTag:7];
+                    if (v) v.image = img;
+                });
+            }];
+    } else {
+        iv.image = [[LAStore sharedStore] thumbnailForItem:item];
+    }
+    return cell;
+}
+- (void)collectionView:(UICollectionView *)cv
+    didSelectItemAtIndexPath:(NSIndexPath *)indexPath {
+    NSDictionary *item = self.items[indexPath.row];
+    void (^pick)(NSDictionary *) = self.onPick;
+    [self dismissViewControllerAnimated:YES completion:^{
+        if (pick) pick(item);
+    }];
+}
+@end
+
 #pragma mark - Root
 
 @interface LAEdgeContainerView : UIView
@@ -1372,6 +1469,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 @property (nonatomic, assign) BOOL pickingExternalFiles;
 @property (nonatomic, copy, nullable) NSString *reauthorizingSourceID;
 @property (nonatomic, copy, nullable) NSString *pendingImportCollectionID;
+@property (nonatomic, copy, nullable) NSString *pendingImportFolderID; // v3.79
 @property (nonatomic, strong) UITableView *sidebarTable;
 @property (nonatomic, strong) NSArray<UITableView *> *sidebarTables;
 @property (nonatomic, strong) NSMutableArray *sidebarLoadedByMode;
@@ -5940,6 +6038,63 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         cell.iconView.image = LASymbolImage(row[@"symbol"], 15);
         cell.iconView.tintColor = [UIColor systemBlueColor];
         cell.iconView.contentMode = UIViewContentModeCenter;
+        // v3.79 album cover (fig2): newest/chosen asset thumb
+        // replaces the symbol icon on album rows.
+        NSString *coverID = row[@"coverAssetID"];
+        if (coverID.length) {
+            NSString *key = [@"syscover|" stringByAppendingString:coverID];
+            UIImage *thumb = [[RootViewController resizedThumbCache]
+                objectForKey:key];
+            if (thumb) {
+                cell.iconView.image = thumb;
+                cell.iconView.contentMode =
+                    UIViewContentModeScaleAspectFill;
+            } else if (![self.coverLoadInFlight containsObject:key]) {
+                [self.coverLoadInFlight addObject:key];
+                __weak typeof(self) weakSelf = self;
+                NSIndexPath *path = indexPath;
+                dispatch_async(dispatch_get_global_queue(
+                    QOS_CLASS_USER_INITIATED, 0), ^{
+                    PHAsset *asset = [PHAsset
+                        fetchAssetsWithLocalIdentifiers:@[coverID]
+                        options:nil].firstObject;
+                    if (!asset) {
+                        dispatch_async(dispatch_get_main_queue(), ^{
+                            [weakSelf.coverLoadInFlight
+                                removeObject:key];
+                        });
+                        return;
+                    }
+                    PHImageRequestOptions *o =
+                        [[PHImageRequestOptions alloc] init];
+                    o.networkAccessAllowed = NO;
+                    o.deliveryMode =
+                        PHImageRequestOptionsDeliveryModeHighQualityFormat;
+                    o.synchronous = YES;
+                    [[PHImageManager defaultManager]
+                        requestImageForAsset:asset
+                        targetSize:CGSizeMake(84, 84)
+                        contentMode:PHImageContentModeAspectFill
+                        options:o
+                        resultHandler:^(UIImage *img,
+                                        NSDictionary *info) {
+                            if (img)
+                                [[RootViewController
+                                    resizedThumbCache]
+                                    setObject:img forKey:key];
+                        }];
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        [weakSelf.coverLoadInFlight removeObject:key];
+                        UITableView *t = weakSelf.libraryMode == 1
+                            ? weakSelf.sidebarTable : nil;
+                        if (t && [t cellForRowAtIndexPath:path])
+                            [t reloadRowsAtIndexPaths:@[path]
+                                withRowAnimation:
+                                    UITableViewRowAnimationNone];
+                    });
+                });
+            }
+        }
         if ([kind isEqualToString:@"systemAuth"]) {
             cell.countLabel.hidden = YES;
         } else {
@@ -6190,12 +6345,8 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
             previewProvider:nil
             actionProvider:^UIMenu *(NSArray<UIMenuElement *> *suggested) {
                 (void)suggested;
-                return [UIMenu menuWithTitle:row[@"name"] ?: @"" children:@[
-                    [UIAction actionWithTitle:@"重命名文件夹"
-                        image:[UIImage systemImageNamed:@"pencil"]
-                        identifier:nil handler:^(UIAction *a) {
-                            [weakSelf renameSystemFolderRow:row];
-                        }]]];
+                return [UIMenu menuWithTitle:row[@"name"] ?: @""
+                    children:[weakSelf systemFolderMenuItems:row]];
             }];
     }
     if (![kind isEqualToString:@"album"] && ![kind isEqualToString:@"folder"]) return nil;
@@ -6219,6 +6370,11 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
                 [actions addObject:[UIAction actionWithTitle:@"移到文件夹"
                     image:[UIImage systemImageNamed:@"folder"] identifier:nil
                     handler:^(UIAction *a) { [weakSelf moveAlbumToFolder:row]; }]];
+                [actions addObject:[UIAction actionWithTitle:@"选择封面图"
+                    image:[UIImage systemImageNamed:@"photo"] identifier:nil
+                    handler:^(UIAction *a) {
+                        [weakSelf chooseCoverForLocalAlbumRow:row];
+                    }]];
                 {
                     UIAction *del = [UIAction actionWithTitle:@"删除相册"
                         image:[UIImage systemImageNamed:@"trash"] identifier:nil
@@ -6321,6 +6477,13 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         [items addObject:LAMenuAction(@"删除相册", @"trash", nil, NO, YES, ^{
             [weakSelf deleteSystemAlbumRow:row];
         })];
+    }
+    if (row[@"scope"][@"collectionID"]) {
+        // v3.79 选择封面图 from this album (user + shared).
+        [items addObject:LAMenuAction(@"选择封面图", @"photo",
+            nil, NO, NO, ^{
+                [weakSelf chooseCoverForSystemRow:row];
+            })];
     }
     [items addObject:LAMenuSubmenu(@"导出", @"square.and.arrow.up", nil, @[
         LAMenuAction(@"分享 / 导出到文件", @"square.and.arrow.up", nil, NO, NO, ^{
@@ -6425,6 +6588,395 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         }];
     }];
 }
+
+#pragma mark System folder menu (v3.79, fig1)
+
+// 移至 / 重命名文件夹 / 删除文件夹 / 新文件夹 / 新相册 /
+// 导出 / 导入文件夹… (no 概览/幻灯片/附加功能 per user).
+- (NSArray<UIMenuElement *> *)systemFolderMenuItems:(NSDictionary *)row {
+    __weak typeof(self) weakSelf = self;
+    NSMutableArray<UIMenuElement *> *moveTargets =
+        [NSMutableArray array];
+    for (NSDictionary *f in [LALibraries cachedSystemFolders]) {
+        if ([f[@"id"] isEqualToString:row[@"id"]] ||
+            [f[@"id"] isEqualToString:row[@"parentID"]]) continue;
+        NSString *fid = f[@"id"];
+        [moveTargets addObject:LAMenuAction(f[@"name"], @"folder",
+            nil, NO, NO, ^{
+                [weakSelf moveSystemFolderRow:row toFolderID:fid];
+            })];
+    }
+    if (row[@"parentID"])
+        [moveTargets addObject:LAMenuAction(@"移到顶层",
+            @"arrow.up.to.line", nil, NO, NO, ^{
+                [weakSelf moveSystemFolderRow:row toFolderID:nil];
+            })];
+    NSMutableArray<UIMenuElement *> *items = [NSMutableArray array];
+    NSMutableArray<UIMenuElement *> *g1 = [NSMutableArray array];
+    if (moveTargets.count)
+        [g1 addObject:LAMenuSubmenu(@"移至",
+            @"arrow.up.arrow.down.circle", nil, moveTargets)];
+    [g1 addObject:LAMenuAction(@"重命名文件夹", @"pencil",
+        nil, NO, NO, ^{ [weakSelf renameSystemFolderRow:row]; })];
+    [g1 addObject:LAMenuAction(@"删除文件夹", @"trash",
+        nil, NO, YES, ^{ [weakSelf deleteSystemFolderRow:row]; })];
+    [items addObject:[UIMenu menuWithTitle:@""
+        image:nil identifier:nil
+        options:UIMenuOptionsDisplayInline children:g1]];
+    [items addObject:[UIMenu menuWithTitle:@""
+        image:nil identifier:nil
+        options:UIMenuOptionsDisplayInline children:@[
+            LAMenuAction(@"新文件夹", @"folder.badge.plus",
+                nil, NO, NO, ^{
+                    [weakSelf createInSystemFolderRow:row album:NO];
+                }),
+            LAMenuAction(@"新相册", @"rectangle.stack.badge.plus",
+                nil, NO, NO, ^{
+                    [weakSelf createInSystemFolderRow:row album:YES];
+                }),
+        ]]];
+    [items addObject:[UIMenu menuWithTitle:@""
+        image:nil identifier:nil
+        options:UIMenuOptionsDisplayInline children:@[
+            LAMenuSubmenu(@"导出", @"square.and.arrow.up", nil, @[
+                LAMenuAction(@"分享 / 导出到文件",
+                    @"square.and.arrow.up", nil, NO, NO, ^{
+                        [weakSelf exportSystemFolderRow:row
+                                                toLocal:NO];
+                    }),
+                LAMenuAction(@"导出到本地图库",
+                    @"arrow.down.to.line", nil, NO, NO, ^{
+                        [weakSelf exportSystemFolderRow:row
+                                                toLocal:YES];
+                    }),
+            ]),
+            LAMenuAction(@"导入文件夹…", @"square.and.arrow.down",
+                nil, NO, NO, ^{
+                    [weakSelf importFolderIntoSystemFolderRow:row];
+                }),
+        ]]];
+    return items;
+}
+- (void)moveSystemFolderRow:(NSDictionary *)row
+                 toFolderID:(NSString *)fid {
+    __weak typeof(self) weakSelf = self;
+    [LALibraries moveSystemFolderID:row[@"id"] toFolderID:fid
+        fromFolderID:row[@"parentID"]
+        completion:^(BOOL ok, NSString *err) {
+            LAShowToast(weakSelf.view, ok ? @"已移至"
+                : (err ?: @"移动失败"));
+            if (ok) [weakSelf rebuildSidebar];
+        }];
+}
+- (void)deleteSystemFolderRow:(NSDictionary *)row {
+    __weak typeof(self) weakSelf = self;
+    UIAlertController *alert = [UIAlertController
+        alertControllerWithTitle:[NSString stringWithFormat:
+            @"删除文件夹「%@」？", row[@"name"] ?: @"文件夹"]
+        message:@"文件夹里的相册会被删除，照片和视频不会被删除。"
+        preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:@"取消"
+        style:UIAlertActionStyleCancel handler:nil]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"删除文件夹"
+        style:UIAlertActionStyleDestructive
+        handler:^(UIAlertAction *a) {
+            [LALibraries deleteSystemFolderID:row[@"id"]
+                completion:^(BOOL ok, NSString *err) {
+                    LAShowToast(weakSelf.view, ok ? @"已删除文件夹"
+                        : (err ?: @"删除失败"));
+                    if (ok) [weakSelf rebuildSidebar];
+                }];
+        }]];
+    [self presentViewController:alert animated:YES completion:nil];
+}
+- (void)createInSystemFolderRow:(NSDictionary *)row album:(BOOL)album {
+    __weak typeof(self) weakSelf = self;
+    [self promptNameWithTitle:album ? @"新相册" : @"新文件夹"
+        placeholder:album ? @"相册名称" : @"文件夹名称" initial:nil
+        completion:^(NSString *name) {
+            void (^done)(NSString *, NSString *) =
+                ^(NSString *cid, NSString *err) {
+                    LAShowToast(weakSelf.view, cid
+                        ? (album ? @"已新建相册" : @"已新建文件夹")
+                        : (err ?: @"新建失败"));
+                    if (cid) [weakSelf rebuildSidebar];
+                };
+            if (album)
+                [LALibraries createSystemAlbumNamed:name
+                    inFolderID:row[@"id"] completion:done];
+            else
+                [LALibraries createSystemFolderNamed:name
+                    inFolderID:row[@"id"] completion:done];
+        }];
+}
+// All album rows under a folder, recursively.
+- (void)collectAlbumRows:(NSArray *)rows
+                    into:(NSMutableArray *)into {
+    for (NSDictionary *r in rows ?: @[]) {
+        if ([r[@"kind"] isEqualToString:@"systemFolder"])
+            [self collectAlbumRows:r[@"children"] into:into];
+        else if (r[@"scope"][@"collectionID"])
+            [into addObject:r];
+    }
+}
+- (void)exportSystemFolderRow:(NSDictionary *)row
+                      toLocal:(BOOL)toLocal {
+    NSMutableArray *albums = [NSMutableArray array];
+    [self collectAlbumRows:row[@"children"] into:albums];
+    if (!albums.count) {
+        LAShowToast(self.view, @"文件夹里没有相册"); return;
+    }
+    __weak typeof(self) weakSelf = self;
+    LAShowToast(self.view, @"正在导出…");
+    dispatch_async(dispatch_get_global_queue(
+        QOS_CLASS_USER_INITIATED, 0), ^{
+        NSMutableArray *allURLs = [NSMutableArray array];
+        NSMutableDictionary *urlsByAlbum = [NSMutableDictionary dictionary];
+        for (NSDictionary *album in albums) {
+            NSString *cid = album[@"scope"][@"collectionID"];
+            PHAssetCollection *col = [PHAssetCollection
+                fetchAssetCollectionsWithLocalIdentifiers:@[cid]
+                options:nil].firstObject;
+            if (!col) continue;
+            PHFetchResult<PHAsset *> *assets =
+                [PHAsset fetchAssetsInAssetCollection:col options:nil];
+            NSMutableArray *urls = [NSMutableArray array];
+            dispatch_group_t group = dispatch_group_create();
+            [assets enumerateObjectsUsingBlock:
+                ^(PHAsset *asset, NSUInteger i, BOOL *stop) {
+                PHAssetResource *res = [PHAssetResource
+                    assetResourcesForAsset:asset].firstObject;
+                if (!res) return;
+                NSString *dir = [NSTemporaryDirectory()
+                    stringByAppendingPathComponent:
+                        [NSUUID UUID].UUIDString];
+                [[NSFileManager defaultManager]
+                    createDirectoryAtPath:dir
+                    withIntermediateDirectories:YES
+                    attributes:nil error:nil];
+                NSURL *tmp = [NSURL fileURLWithPath:[dir
+                    stringByAppendingPathComponent:
+                        res.originalFilename ?: @"media"]];
+                PHAssetResourceRequestOptions *o =
+                    [[PHAssetResourceRequestOptions alloc] init];
+                o.networkAccessAllowed = YES;
+                dispatch_group_enter(group);
+                [[PHAssetResourceManager defaultManager]
+                    writeDataForAssetResource:res toFile:tmp options:o
+                    completionHandler:^(NSError *err) {
+                        if (!err) @synchronized (urls) {
+                            [urls addObject:tmp];
+                        }
+                        dispatch_group_leave(group);
+                    }];
+            }];
+            dispatch_group_wait(group, DISPATCH_TIME_FOREVER);
+            urlsByAlbum[cid] = urls;
+            [allURLs addObjectsFromArray:urls];
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (!allURLs.count) {
+                LAShowToast(weakSelf.view, @"没有可导出的内容");
+                return;
+            }
+            if (toLocal) {
+                NSInteger n = 0;
+                for (NSDictionary *album in albums) {
+                    NSArray *urls =
+                        urlsByAlbum[album[@"scope"][@"collectionID"]];
+                    if (!urls.count) continue;
+                    NSString *albumID = [[LAStore sharedStore]
+                        createAlbumWithName:album[@"name"] ?: @"导出"
+                        private:NO space:@"real" folderID:nil];
+                    for (NSURL *u in urls)
+                        if ([[LAStore sharedStore]
+                                importFileAtURL:u albumID:albumID
+                                originalName:u.lastPathComponent]) n++;
+                }
+                LAShowToast(weakSelf.view, [NSString
+                    stringWithFormat:@"已导出 %ld 项到本地图库",
+                    (long)n]);
+                [weakSelf reloadAll];
+            } else {
+                UIActivityViewController *share =
+                    [[UIActivityViewController alloc]
+                        initWithActivityItems:allURLs
+                        applicationActivities:nil];
+                share.popoverPresentationController.sourceView =
+                    weakSelf.sidebar;
+                [weakSelf presentViewController:share animated:YES
+                                     completion:nil];
+            }
+        });
+    });
+}
+- (void)importFolderIntoSystemFolderRow:(NSDictionary *)row {
+    // Pick a folder in Files; its media becomes a new system
+    // album (named after the folder) inside this folder.
+    self.pendingImportFolderID = row[@"id"];
+    [self closeSidebar];
+    UIDocumentPickerViewController *picker =
+        [[UIDocumentPickerViewController alloc]
+            initForOpeningContentTypes:@[UTTypeFolder] asCopy:NO];
+    picker.allowsMultipleSelection = NO;
+    picker.delegate = self;
+    [self presentViewController:picker animated:YES completion:nil];
+}
+- (void)finishImportFolderAtURL:(NSURL *)folderURL
+                     intoFolder:(NSString *)folderID {
+    __weak typeof(self) weakSelf = self;
+    LAShowToast(self.view, @"正在导入文件夹…");
+    dispatch_async(dispatch_get_global_queue(
+        QOS_CLASS_USER_INITIATED, 0), ^{
+        BOOL scoped = [folderURL
+            startAccessingSecurityScopedResource];
+        NSMutableArray<NSURL *> *media = [NSMutableArray array];
+        NSDirectoryEnumerator *en = [[NSFileManager defaultManager]
+            enumeratorAtURL:folderURL
+            includingPropertiesForKeys:@[NSURLIsRegularFileKey]
+            options:NSDirectoryEnumerationSkipsHiddenFiles
+            errorHandler:nil];
+        NSSet *exts = [NSSet setWithArray:@[@"jpg", @"jpeg", @"png",
+            @"heic", @"heif", @"gif", @"webp", @"tiff", @"bmp",
+            @"mov", @"mp4", @"m4v", @"avi", @"mkv"]];
+        for (NSURL *u in en)
+            if ([exts containsObject:
+                    u.pathExtension.lowercaseString])
+                [media addObject:u];
+        if (!media.count) {
+            if (scoped) [folderURL
+                stopAccessingSecurityScopedResource];
+            dispatch_async(dispatch_get_main_queue(), ^{
+                LAShowToast(weakSelf.view,
+                    @"这个文件夹里没有图片或视频");
+            });
+            return;
+        }
+        NSString *albumName = folderURL.lastPathComponent;
+        [LALibraries createSystemAlbumNamed:albumName
+            inFolderID:folderID
+            completion:^(NSString *cid, NSString *err) {
+            if (!cid) {
+                if (scoped) [folderURL
+                    stopAccessingSecurityScopedResource];
+                LAShowToast(weakSelf.view, err ?: @"导入失败");
+                return;
+            }
+            dispatch_async(dispatch_get_global_queue(
+                QOS_CLASS_USER_INITIATED, 0), ^{
+                __block NSInteger added = 0;
+                dispatch_semaphore_t sem =
+                    dispatch_semaphore_create(0);
+                [[PHPhotoLibrary sharedPhotoLibrary]
+                    performChanges:^{
+                    PHAssetCollection *col = [PHAssetCollection
+                        fetchAssetCollectionsWithLocalIdentifiers:
+                            @[cid] options:nil].firstObject;
+                    if (!col) return;
+                    PHAssetCollectionChangeRequest *colReq =
+                        [PHAssetCollectionChangeRequest
+                            changeRequestForAssetCollection:col];
+                    NSSet *videoExts = [NSSet setWithArray:
+                        @[@"mov", @"mp4", @"m4v", @"avi", @"mkv"]];
+                    for (NSURL *u in media) {
+                        PHAssetCreationRequest *req =
+                            [PHAssetCreationRequest
+                                creationRequestForAsset];
+                        [req addResourceWithType:
+                            [videoExts containsObject:
+                                u.pathExtension.lowercaseString]
+                                ? PHAssetResourceTypeVideo
+                                : PHAssetResourceTypePhoto
+                            fileURL:u options:nil];
+                        if (req.placeholderForCreatedAsset)
+                            [colReq addAssets:
+                                @[req.placeholderForCreatedAsset]];
+                        added++;
+                    }
+                } completionHandler:^(BOOL ok, NSError *e2) {
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        LAShowToast(weakSelf.view, ok
+                            ? [NSString stringWithFormat:
+                                @"已导入 %ld 项", (long)added]
+                            : (e2.localizedDescription
+                                ?: @"导入失败"));
+                        if (ok) {
+                            [LALibraries invalidateSystemCaches];
+                            [weakSelf rebuildSidebar];
+                        }
+                    });
+                    dispatch_semaphore_signal(sem);
+                }];
+                dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
+                if (scoped) [folderURL
+                    stopAccessingSecurityScopedResource];
+            });
+        }];
+    });
+}
+
+#pragma mark Choose cover (v3.79)
+
+- (void)presentCoverPickerWithItems:(NSArray *)items
+                             onPick:(void (^)(NSDictionary *))onPick {
+    if (!items.count) {
+        LAShowToast(self.view, @"相册是空的，没有可作封面的图");
+        return;
+    }
+    LACoverPickerViewController *picker =
+        [[LACoverPickerViewController alloc] init];
+    picker.items = items;
+    picker.onPick = onPick;
+    UINavigationController *nav = [[UINavigationController alloc]
+        initWithRootViewController:picker];
+    nav.modalPresentationStyle = UIModalPresentationPageSheet;
+    [self presentViewController:nav animated:YES completion:nil];
+}
+- (void)chooseCoverForSystemRow:(NSDictionary *)row {
+    __weak typeof(self) weakSelf = self;
+    NSString *cid = row[@"scope"][@"collectionID"];
+    [LALibraries refreshItemsForScope:row[@"scope"]
+        completion:^(NSArray *items) {
+        // Newest first in the picker.
+        NSArray *sorted = [items sortedArrayUsingComparator:
+            ^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+                return [b[@"createdAt"] compare:a[@"createdAt"]];
+            }];
+        [weakSelf presentCoverPickerWithItems:sorted
+            onPick:^(NSDictionary *item) {
+                NSUserDefaults *d =
+                    [NSUserDefaults standardUserDefaults];
+                NSMutableDictionary *covers = [[d
+                    dictionaryForKey:@"la_album_covers"] mutableCopy]
+                    ?: [NSMutableDictionary dictionary];
+                if (item[@"phAssetID"])
+                    covers[cid] = item[@"phAssetID"];
+                [d setObject:covers forKey:@"la_album_covers"];
+                // Drop the cached thumb so the new cover loads.
+                [[RootViewController resizedThumbCache]
+                    removeObjectForKey:[@"syscover|"
+                        stringByAppendingString:
+                            item[@"phAssetID"] ?: @""]];
+                [LALibraries invalidateSystemCaches];
+                LAShowToast(weakSelf.view, @"已设为封面图");
+                [weakSelf rebuildSidebar];
+            }];
+    }];
+}
+- (void)chooseCoverForLocalAlbumRow:(NSDictionary *)row {
+    __weak typeof(self) weakSelf = self;
+    NSArray *items = [[LAStore sharedStore]
+        itemsForScope:@{@"type": @"album", @"albumId": row[@"id"]}
+        search:nil sort:@"dateAsc"];
+    [self presentCoverPickerWithItems:items
+        onPick:^(NSDictionary *item) {
+            [[LAStore sharedStore] setCoverItemID:item[@"id"]
+                forAlbumID:row[@"id"]];
+            LAShowToast(weakSelf.view, @"已设为封面图");
+            [weakSelf rebuildSidebar];
+        }];
+}
+
 - (void)renameSystemAlbumRow:(NSDictionary *)row {
     __weak typeof(self) weakSelf = self;
     [self promptNameWithTitle:@"重命名相册" placeholder:@"相册名称"
@@ -7169,6 +7721,14 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 }
 - (void)documentPicker:(UIDocumentPickerViewController *)controller
     didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
+    if (self.pendingImportFolderID) {
+        NSString *fid = self.pendingImportFolderID;
+        self.pendingImportFolderID = nil;
+        if (urls.firstObject)
+            [self finishImportFolderAtURL:urls.firstObject
+                               intoFolder:fid];
+        return;
+    }
     if (self.pendingImportCollectionID) {
         NSString *cid = self.pendingImportCollectionID;
         self.pendingImportCollectionID = nil;
