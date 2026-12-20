@@ -1241,8 +1241,10 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         self.iconView.contentMode == UIViewContentModeScaleAspectFill;
     self.chevView.frame = CGRectMake(b.size.width - 40, (b.size.height - 24) / 2, 24, 24);
     self.countLabel.frame = CGRectMake(b.size.width - 98, 0, 76, b.size.height);
-    self.nameLabel.frame = CGRectMake(x + 32, 0,
-                                      b.size.width - (x + 32) - 104, b.size.height);
+    // v3.80 benchmark fig2: cover right edge to name gap
+    // ~35px/3 = 12pt (was 4pt, name too close to cover).
+    self.nameLabel.frame = CGRectMake(x + 40, 0,
+                                      b.size.width - (x + 40) - 104, b.size.height);
     self.selCapsule.frame = CGRectMake(7, (b.size.height - 37) / 2,
                                        b.size.width - 14, 37);
     self.selCapsule.backgroundColor = self.rowSelected
