@@ -36,6 +36,9 @@ static os_log_t LASwitchLog(void){static os_log_t l;static dispatch_once_t o;dis
 @property (nonatomic, strong, nullable) NSUUID *thumbToken;
 @property (nonatomic, copy, nullable) NSString *itemID;
 @property (nonatomic, assign) CGFloat aspect; // height / width
+@property (nonatomic, assign) NSInteger effLayoutStyle; // v3.25 per-album
+@property (nonatomic, assign) BOOL effSquareView;
+@property (nonatomic, assign) NSInteger effThumbInfo;
 @property (nonatomic, strong, nullable) AVPlayer *thumbPlayer;
 @property (nonatomic, strong, nullable) AVPlayerLayer *thumbPlayerLayer;
 @property (nonatomic, copy, nullable) NSString *thumbPlayingID;
@@ -142,8 +145,7 @@ static os_log_t LASwitchLog(void){static os_log_t l;static dispatch_once_t o;dis
 // mosaic fill the box and crop.
 - (CGRect)imageRect {
     CGRect b = self.bounds;
-    LAAppSettings *settings = [LAAppSettings sharedSettings];
-    if (settings.squareView || settings.layoutStyle == 1) return b;
+    if (self.effSquareView || self.effLayoutStyle == 1) return b;
     CGFloat aspect = self.aspect > 0 ? self.aspect : 1;
     CGFloat h = MIN(b.size.height, b.size.width * aspect);
     CGFloat w = h / aspect;
@@ -255,7 +257,7 @@ static os_log_t LASwitchLog(void){static os_log_t l;static dispatch_once_t o;dis
     BOOL isVideo = [item[@"kind"] isEqualToString:@"video"];
     LAAppSettings *settings = [LAAppSettings sharedSettings];
     // 缩略图信息： 文件大小 / 无 / 日期 / 文件名.
-    switch (settings.thumbInfo) {
+    switch (self.effThumbInfo) {
         case 1: self.sizeLabel.hidden = YES; break;
         case 2: {
             self.sizeLabel.hidden = NO;
@@ -323,10 +325,9 @@ static os_log_t LASwitchLog(void){static os_log_t l;static dispatch_once_t o;dis
     __weak typeof(self) weakSelf = self;
     void (^apply)(NSString *, long long) = ^(NSString *name, long long size) {
         if (![weakSelf.itemID isEqualToString:itemID]) return;
-        LAAppSettings *st = [LAAppSettings sharedSettings];
-        if (st.thumbInfo == 3 && name.length)
+        if (weakSelf.effThumbInfo == 3 && name.length)
             weakSelf.sizeLabel.text = name;
-        else if (st.thumbInfo == 0 && size > 0)
+        else if (weakSelf.effThumbInfo == 0 && size > 0)
             weakSelf.sizeLabel.text = LAFormatBytes(size);
         [weakSelf setNeedsLayout];
     };
@@ -1371,7 +1372,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         [[NSUserDefaults standardUserDefaults] setBool:YES
                                                 forKey:@"la_sort_v225"];
     }
-    self.sortKey = settings.sortKey;
+    [self syncEffectiveSortKey];
 
     [[LAStore sharedStore] backfillMissingDimensions];
     [self buildGrid]; // grid first: top bar must sit above it
@@ -1482,7 +1483,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         }
     }
     self.columns = settings.columns;
-    self.sortKey = settings.sortKey;
+    [self syncEffectiveSortKey];
     [settings applyAppearanceToWindow:self.view.window];
     [self setNeedsStatusBarAppearanceUpdate];
     [self applyGridSpacing];
@@ -1696,6 +1697,40 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 }
 - (BOOL)scopeExternal {
     return [self.scope[@"type"] isEqualToString:@"external"];
+}
+// v3.25: stable per-album key for view overrides, all three
+// libraries. Local albums by id, system by collection/smart,
+// external by source+subpath, built-in scopes by type.
+- (NSString *)scopeViewKey {
+    NSDictionary *sc = self.scope;
+    NSString *type = sc[@"type"] ?: @"all";
+    if ([type isEqualToString:@"album"])
+        return [@"local:album:" stringByAppendingString:sc[@"albumId"] ?: @""];
+    if ([type isEqualToString:@"system"]) {
+        if (sc[@"collectionID"])
+            return [@"system:col:" stringByAppendingString:sc[@"collectionID"]];
+        return [@"system:smart:" stringByAppendingString:sc[@"smart"] ?: @"all"];
+    }
+    if ([type isEqualToString:@"external"])
+        return [NSString stringWithFormat:@"external:%@:%@",
+                sc[@"sourceId"] ?: @"", sc[@"subpath"] ?: @""];
+    return [@"local:" stringByAppendingString:type];
+}
+- (NSInteger)effLayoutStyle {
+    return [[LAAppSettings sharedSettings]
+        layoutStyleForScopeKey:[self scopeViewKey]];
+}
+- (BOOL)effSquareView {
+    return [[LAAppSettings sharedSettings]
+        squareViewForScopeKey:[self scopeViewKey]];
+}
+- (NSInteger)effThumbInfo {
+    return [[LAAppSettings sharedSettings]
+        thumbInfoForScopeKey:[self scopeViewKey]];
+}
+- (void)syncEffectiveSortKey {
+    self.sortKey = [[LAAppSettings sharedSettings]
+        sortKeyForScopeKey:[self scopeViewKey]];
 }
 - (NSString *)scopeTitle {
     NSString *type = self.scope[@"type"];
@@ -1918,8 +1953,8 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 - (void)applyGridSpacing {
     LAAppSettings *settings = [LAAppSettings sharedSettings];
     self.gridLayout.columns = self.columns;
-    self.gridLayout.style = settings.layoutStyle;
-    self.gridLayout.square = settings.squareView;
+    self.gridLayout.style = [self effLayoutStyle];
+    self.gridLayout.square = [self effSquareView];
     self.gridLayout.landscapeSpan2 = settings.landscapeSpan2; // v3.08
     self.gridLayout.spacing = settings.gridSpacingPoints;
     self.gridLayout.inset = settings.gridInsetPoints;
@@ -2350,6 +2385,9 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     LAGridCell *cell = [collectionView dequeueReusableCellWithReuseIdentifier:@"cell"
                                                                  forIndexPath:indexPath];
     NSDictionary *item = self.items[indexPath.item];
+    cell.effLayoutStyle = [self effLayoutStyle];
+    cell.effSquareView = [self effSquareView];
+    cell.effThumbInfo = [self effThumbInfo];
     [cell configureWithItem:item
                   selecting:self.selecting
                    selected:[self.selectedIDs containsObject:item[@"id"]]];
@@ -2579,6 +2617,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
             ? [[LAStore sharedStore] albumWithID:scope[@"albumId"]] : nil;
         if ([from[@"private"] boolValue] && ![to[@"private"] boolValue]) {
             _scope = scope;
+            [self syncEffectiveSortKey];
             [self lockNow]; // also reloads; scope is non-private now
             if (self.selecting) [self setSelecting:NO];
             [self refreshTopBar];
@@ -2599,6 +2638,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         }
     }
     _scope = scope;
+    [self syncEffectiveSortKey];
     if ([scope[@"type"] isEqualToString:@"album"]) {
         [LAAppSettings sharedSettings].lastAlbumID = scope[@"albumId"];
     }
@@ -2975,6 +3015,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
                                 animated:NO];
 }
 - (void)reloadGrid {
+    [self syncEffectiveSortKey]; // v3.25 per-album sort
     // v2.31: reloadData + layout invalidation used to drop the
     // grid back to the top (tap ... / pick a view option, return
     // from viewer/settings, store change). Capture and restore
@@ -3333,7 +3374,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 
 - (NSString *)layoutStyleName {
     return @[@"网格", @"马赛克", @"自然", @"瀑布流"][
-        MAX(0, MIN(3, [LAAppSettings sharedSettings].layoutStyle))];
+        MAX(0, MIN(3, [self effLayoutStyle]))];
 }
 - (NSString *)thumbSizeName {
     NSInteger v = [LAAppSettings sharedSettings].thumbSize;
@@ -3343,7 +3384,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 }
 - (NSString *)thumbInfoName {
     return @[@"文件大小", @"无", @"日期", @"文件名"][
-        MAX(0, MIN(3, [LAAppSettings sharedSettings].thumbInfo))];
+        MAX(0, MIN(3, [self effThumbInfo]))];
 }
 - (NSString *)sortName {
     // v2.31: label semantics per user -- "新到旧" puts the
@@ -3371,7 +3412,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         // v1.9: 缩略图尺寸 row removed from this menu (settings
         // centre + pinch-to-change-columns still cover it).
         [items addObject:[self menuItem:@"正方形视图" icon:@"square.dashed"
-            key:@"squareView" subtitle:nil check:settings.squareView
+            key:@"squareView" subtitle:nil check:[self effSquareView]
             chevron:NO separator:NO]];
         [items addObject:[self menuItem:@"排序方式" icon:@"arrow.up.arrow.down"
             key:@"sort" subtitle:[self sortName]
@@ -3379,6 +3420,11 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         [items addObject:[self menuItem:@"缩略图信息" icon:@"info.circle"
             key:@"thumbInfo" subtitle:[self thumbInfoName]
             check:NO chevron:YES separator:NO]];
+        if ([settings hasViewOverrideForScopeKey:[self scopeViewKey]]) {
+            [items addObject:[self menuItem:@"恢复全局设置" icon:@"arrow.uturn.backward"
+                key:@"resetAlbumView" subtitle:nil check:NO
+                chevron:NO separator:NO]];
+        }
         if (![self scopeExternal]) {
             [items addObject:[self menuItem:@"收藏" icon:@"heart"
                 key:@"favFilter" subtitle:nil check:self.favFilter
@@ -3402,7 +3448,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         for (NSInteger i = 0; i < 4; i++) {
             [items addObject:[self menuItem:names[i] icon:icons[i]
                 key:[NSString stringWithFormat:@"layout:%ld", (long)i]
-                subtitle:nil check:settings.layoutStyle == i
+                subtitle:nil check:[self effLayoutStyle] == i
                 chevron:NO separator:NO]];
         }
     } else if ([level isEqualToString:@"thumbSize"]) {
@@ -3419,7 +3465,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         for (NSInteger i = 0; i < 4; i++) {
             [items addObject:[self menuItem:names[i] icon:nil
                 key:[NSString stringWithFormat:@"info:%ld", (long)i]
-                subtitle:nil check:settings.thumbInfo == i
+                subtitle:nil check:[self effThumbInfo] == i
                 chevron:NO separator:NO]];
         }
     } else if ([level isEqualToString:@"sort"]) {
@@ -3485,9 +3531,10 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 - (void)refreshMoreMenu {
     if (!self.moreButton) return;
     LAAppSettings *st = [LAAppSettings sharedSettings];
-    NSString *sig = [NSString stringWithFormat:@"%ld|%d|%@|%ld|%d|%@",
-        (long)st.layoutStyle, st.squareView, self.sortKey,
-        (long)st.thumbInfo, self.favFilter, self.scope[@"type"]];
+    NSString *sig = [NSString stringWithFormat:@"%ld|%d|%@|%ld|%d|%@|%d",
+        (long)[self effLayoutStyle], [self effSquareView], self.sortKey,
+        (long)[self effThumbInfo], self.favFilter, [self scopeViewKey],
+        [st hasViewOverrideForScopeKey:[self scopeViewKey]]];
     if ([sig isEqualToString:self.moreMenuSignature]) return;
     self.moreMenuSignature = sig;
     LAAttachSystemMenu(self.moreButton,
@@ -3497,7 +3544,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 - (void)applyViewSettingChange {
     LAAppSettings *settings = [LAAppSettings sharedSettings];
     self.columns = settings.columns;
-    self.sortKey = settings.sortKey;
+    [self syncEffectiveSortKey];
     [self applyGridSpacing];
     [self syncLayoutAspects];
     // No second reloadData here: reloadGrid already reloaded,
@@ -3539,7 +3586,10 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         }
     }
     if ([key hasPrefix:@"layout:"]) {
-        settings.layoutStyle = [[key substringFromIndex:7] integerValue];
+        self.applyingLocalChange = YES;
+        [settings setLayoutStyle:[[key substringFromIndex:7] integerValue]
+                     forScopeKey:[self scopeViewKey]];
+        self.applyingLocalChange = NO;
         viewChange = YES;
     } else if ([key hasPrefix:@"size:"]) {
         NSInteger size = [[key substringFromIndex:5] integerValue];
@@ -3563,16 +3613,28 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         self.applyingLocalChange = NO;
         viewChange = YES;
     } else if ([key hasPrefix:@"info:"]) {
-        settings.thumbInfo = [[key substringFromIndex:5] integerValue];
+        self.applyingLocalChange = YES;
+        [settings setThumbInfo:[[key substringFromIndex:5] integerValue]
+                   forScopeKey:[self scopeViewKey]];
+        self.applyingLocalChange = NO;
         viewChange = YES;
     } else if ([key hasPrefix:@"sort:"]) {
         self.sortKey = [key substringFromIndex:5];
         self.applyingLocalChange = YES;
-        settings.sortKey = self.sortKey;
+        [settings setSortKey:self.sortKey forScopeKey:[self scopeViewKey]];
         self.applyingLocalChange = NO;
         viewChange = YES;
     } else if ([key isEqualToString:@"squareView"]) {
-        settings.squareView = !settings.squareView;
+        self.applyingLocalChange = YES;
+        [settings setSquareView:![self effSquareView]
+                    forScopeKey:[self scopeViewKey]];
+        self.applyingLocalChange = NO;
+        viewChange = YES;
+    } else if ([key isEqualToString:@"resetAlbumView"]) {
+        self.applyingLocalChange = YES;
+        [settings clearViewOverrideForScopeKey:[self scopeViewKey]];
+        self.applyingLocalChange = NO;
+        [self syncEffectiveSortKey];
         viewChange = YES;
     } else if ([key isEqualToString:@"favFilter"]) {
         self.favFilter = !self.favFilter;
@@ -4372,6 +4434,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
             scope = @{@"type": @"all"};
     }
     _scope = scope;
+    [self syncEffectiveSortKey];
     self.favFilter = [s[@"favFilter"] boolValue];
     BOOL visited = [s[@"visited"] boolValue];
     self.pendingScrollBottom = !visited;

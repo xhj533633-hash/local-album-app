@@ -82,6 +82,21 @@ extern NSString * const LAAppSettingsDidChangeNotification;
 @property (nonatomic, assign) NSInteger autoLock;       // 0 立即(default) 1 一分钟 2 五分钟 3 不自动锁
 @property (nonatomic, assign) BOOL lockOnLeavePrivate;  // default NO
 
+// v3.25 per-album view overrides （布局/正方形/缩略图信息/排序）:
+// settings centre edits the globals above; the in-album … menu
+// writes an override for that scope key only. Unset keys follow
+// the global value.
+- (NSInteger)layoutStyleForScopeKey:(nullable NSString *)key;
+- (BOOL)squareViewForScopeKey:(nullable NSString *)key;
+- (NSInteger)thumbInfoForScopeKey:(nullable NSString *)key;
+- (NSString *)sortKeyForScopeKey:(nullable NSString *)key;
+- (void)setLayoutStyle:(NSInteger)v forScopeKey:(NSString *)key;
+- (void)setSquareView:(BOOL)v forScopeKey:(NSString *)key;
+- (void)setThumbInfo:(NSInteger)v forScopeKey:(NSString *)key;
+- (void)setSortKey:(NSString *)v forScopeKey:(NSString *)key;
+- (BOOL)hasViewOverrideForScopeKey:(nullable NSString *)key;
+- (void)clearViewOverrideForScopeKey:(NSString *)key;
+
 // Derived values
 - (CGFloat)gridSpacingPoints;   // inter-item spacing for the档位
 - (CGFloat)gridInsetPoints;     // section side inset for the档位

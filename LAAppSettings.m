@@ -144,6 +144,73 @@ NSString * const LAAppSettingsDidChangeNotification = @"LAAppSettingsDidChange";
     [self.defaults setObject:sortKey ?: @"dateDesc" forKey:@"la_sort"];
     [self changed];
 }
+// v3.25 per-album overrides: one dict in defaults,
+// {scopeKey: {layoutStyle/squareView/thumbInfo/sortKey}}.
+- (NSDictionary *)albumViewOverrides {
+    id v = [self.defaults objectForKey:@"la_album_view_overrides"];
+    return [v isKindOfClass:[NSDictionary class]] ? v : @{};
+}
+- (id)overrideValue:(NSString *)field forScopeKey:(NSString *)key {
+    if (!key.length) return nil;
+    id o = [self albumViewOverrides][key];
+    return [o isKindOfClass:[NSDictionary class]] ? o[field] : nil;
+}
+- (void)setOverrideValue:(id)value field:(NSString *)field
+             forScopeKey:(NSString *)key {
+    if (!key.length) return;
+    NSMutableDictionary *all = [[self albumViewOverrides] mutableCopy];
+    NSMutableDictionary *o = [all[key] isKindOfClass:[NSDictionary class]]
+        ? [all[key] mutableCopy] : [NSMutableDictionary dictionary];
+    if (value) o[field] = value; else [o removeObjectForKey:field];
+    if (o.count) all[key] = [o copy]; else [all removeObjectForKey:key];
+    [self.defaults setObject:[all copy]
+                      forKey:@"la_album_view_overrides"];
+    [self changed];
+}
+- (NSInteger)layoutStyleForScopeKey:(NSString *)key {
+    id v = [self overrideValue:@"layoutStyle" forScopeKey:key];
+    return v ? MAX(0, MIN(3, [v integerValue])) : self.layoutStyle;
+}
+- (BOOL)squareViewForScopeKey:(NSString *)key {
+    id v = [self overrideValue:@"squareView" forScopeKey:key];
+    return v ? [v boolValue] : self.squareView;
+}
+- (NSInteger)thumbInfoForScopeKey:(NSString *)key {
+    id v = [self overrideValue:@"thumbInfo" forScopeKey:key];
+    return v ? MAX(0, MIN(3, [v integerValue])) : self.thumbInfo;
+}
+- (NSString *)sortKeyForScopeKey:(NSString *)key {
+    id v = [self overrideValue:@"sortKey" forScopeKey:key];
+    return [v isKindOfClass:[NSString class]] && [v length]
+        ? v : self.sortKey;
+}
+- (void)setLayoutStyle:(NSInteger)v forScopeKey:(NSString *)key {
+    [self setOverrideValue:@(MAX(0, MIN(3, v)))
+                     field:@"layoutStyle" forScopeKey:key];
+}
+- (void)setSquareView:(BOOL)v forScopeKey:(NSString *)key {
+    [self setOverrideValue:@(v) field:@"squareView" forScopeKey:key];
+}
+- (void)setThumbInfo:(NSInteger)v forScopeKey:(NSString *)key {
+    [self setOverrideValue:@(MAX(0, MIN(3, v)))
+                     field:@"thumbInfo" forScopeKey:key];
+}
+- (void)setSortKey:(NSString *)v forScopeKey:(NSString *)key {
+    [self setOverrideValue:v ?: @"dateAsc"
+                     field:@"sortKey" forScopeKey:key];
+}
+- (BOOL)hasViewOverrideForScopeKey:(NSString *)key {
+    id o = key.length ? [self albumViewOverrides][key] : nil;
+    return [o isKindOfClass:[NSDictionary class]] && [o count] > 0;
+}
+- (void)clearViewOverrideForScopeKey:(NSString *)key {
+    if (!key.length) return;
+    NSMutableDictionary *all = [[self albumViewOverrides] mutableCopy];
+    [all removeObjectForKey:key];
+    [self.defaults setObject:[all copy]
+                      forKey:@"la_album_view_overrides"];
+    [self changed];
+}
 - (NSInteger)gridSpacing { return [self intForKey:@"la_grid_spacing" default:1]; }
 - (void)setGridSpacing:(NSInteger)v { [self setInt:v forKey:@"la_grid_spacing"]; }
 - (BOOL)badgeFileSize { return [self boolForKey:@"la_badge_size" default:YES]; }
