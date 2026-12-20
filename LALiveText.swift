@@ -1,119 +1,187 @@
 import UIKit
 import VisionKit
 
-// v3.32: native Live Text (VisionKit ImageAnalysisInteraction,
-// iOS 16+) for the viewer, matching the system Photos behaviour
-// in the benchmark recording: a Live Text button appears at the
-// image's lower-right when text is found, tapping it highlights
-// selectable text, long-press selects directly, and the system
-// menu offers copy / translate / look up. Everything (button,
-// highlight, selection handles, menu) is system-drawn; this shim
-// only feeds the displayed still image to ImageAnalyzer and
-// hands the analysis to the interaction on the cell's imageView.
-// The interaction overlay rides inside imageView (the zooming
-// view), so it follows pinch zoom / fill mode automatically.
-// Below iOS 16 every entry point is a no-op.
+// v3.35: Live Text, re-implemented as a dedicated selection
+// layer. v3.32-3.34 attached ImageAnalysisInteraction directly
+// to the viewer cell's imageView -- inside a zooming scroll
+// view, in a reused collection cell, under chrome transforms.
+// On device, long-pressing text gave the selection haptic and
+// then the app vanished to a white screen (crash), twice,
+// even after dropping data detectors. The interaction's
+// overlay and its menu presentation clearly do not tolerate
+// that environment.
+//
+// New design: the viewer NEVER hosts the interaction. It only
+// runs ImageAnalyzer on the displayed still to learn whether
+// text exists (drives our bottom-right Live Text button).
+// Long-pressing the still, or tapping that button, presents a
+// plain full-screen view controller -- black background, one
+// centred aspect-fit UIImageView, no scroll view, no zoom, no
+// cell reuse -- and the system interaction lives there, where
+// long-press selection / button highlight / copy menu are all
+// native and stable. Close button dismisses back to the
+// viewer untouched.
 @MainActor
 @objc(LALiveTextController)
 public final class LALiveTextController: NSObject {
-    private weak var imageView: UIImageView?
-    // ImageAnalysisInteraction / ImageAnalyzer are iOS 16+; kept
-    // as AnyObject so the class itself stays iOS 15-loadable.
-    private var interactionBox: AnyObject?
+    // ImageAnalyzer / ImageAnalysis are iOS 16+; kept as
+    // AnyObject so the class itself stays iOS 15-loadable.
     private var analyzerBox: AnyObject?
+    private var analysisBox: AnyObject?
+    private var image: UIImage?
     private var generation = 0
-    // Subviews the system added for its overlay, remembered so
-    // they can be brought back above the Live photo view (which
-    // is added over the still ~0.48s after open).
-    private var overlayViews: [WeakView] = []
 
-    private final class WeakView {
-        weak var view: UIView?
-        init(_ view: UIView) { self.view = view }
-    }
+    @objc public var hasText = false
+    // Fired on the main thread when analysis lands (hasText
+    // may have changed); the cell shows/hides its button.
+    @objc public var onAnalysisChanged: (() -> Void)?
 
-    @objc public init(imageView: UIImageView) {
-        self.imageView = imageView
+    @objc public override init() {
         super.init()
         guard #available(iOS 16.0, *) else { return }
-        let interaction = ImageAnalysisInteraction()
-        interaction.preferredInteractionTypes = []
-        imageView.isUserInteractionEnabled = true
-        imageView.addInteraction(interaction)
-        interactionBox = interaction
         analyzerBox = ImageAnalyzer()
     }
 
-    // Analyse `image` (the still currently displayed) and show
-    // the system Live Text affordance. A nil image clears.
+    // Kept for source compatibility; the imageView is no
+    // longer used -- nothing is attached to the viewer.
+    @objc public convenience init(imageView: UIImageView) {
+        self.init()
+    }
+
+    // Analyse `image` (the still currently displayed) for
+    // text presence only. A nil image clears.
     @objc public func setImage(_ image: UIImage?) {
         generation += 1
         let gen = generation
+        analysisBox = nil
+        self.image = image
+        if hasText {
+            hasText = false
+            onAnalysisChanged?()
+        }
         guard #available(iOS 16.0, *),
-              let interaction = interactionBox as? ImageAnalysisInteraction,
               let analyzer = analyzerBox as? ImageAnalyzer,
-              let imageView = imageView else { return }
-        interaction.preferredInteractionTypes = []
-        interaction.analysis = nil
-        guard let image = image else { return }
-        let before = Set(imageView.subviews.map { ObjectIdentifier($0) })
-        // v3.34: text only. v3.33 added .dataDetectors (and the
-        // analysis carried machine-readable codes / visual look
-        // up); long-pressing text that looks like a phone number
-        // or address then makes the system touch Contacts, and
-        // without NSContactsUsageDescription that is a privacy
-        // SIGABRT -- haptic, then the app vanished to a white
-        // screen on device. Pure text analysis never computes
-        // data detectors, so selection/copy/translate stay
-        // stable; the usage description is also in Info.plist
-        // as a guard so no system path can abort the app.
+              let image = image else { return }
+        // Text only (v3.34): data detectors / visual look up
+        // stay off; NSContactsUsageDescription in Info.plist
+        // remains as a guard.
         let configuration = ImageAnalyzer.Configuration([.text])
-        // @MainActor class: the task inherits the main actor,
-        // analyze suspends off-thread and resumes here.
         Task { [weak self] in
             let analysis = try? await analyzer.analyze(
                 image, configuration: configuration)
             guard let self = self, self.generation == gen,
                   let analysis = analysis else { return }
-            interaction.analysis = analysis
-            // v3.33: name text selection explicitly (long-press
-            // select) instead of relying on .automatic.
-            // v3.34: text selection ONLY -- .dataDetectors /
-            // .visualLookUp here re-armed the Contacts privacy
-            // crash above on long-press.
-            interaction.allowLongPressForDataDetectorsInTextMode = false
-            interaction.preferredInteractionTypes = [.textSelection]
-            // Remember the overlay subviews the system just
-            // added so bringOverlayToFront can keep them
-            // visible above the Live photo view.
-            self.overlayViews = imageView.subviews
-                .filter { !before.contains(ObjectIdentifier($0)) }
-                .map { WeakView($0) }
-            self.bringOverlayToFront()
+            self.analysisBox = analysis
+            let found = analysis.hasResults(for: .text)
+            if found != self.hasText {
+                self.hasText = found
+                self.onAnalysisChanged?()
+            }
         }
     }
 
     @objc public func clear() { setImage(nil) }
 
-    @objc public func bringOverlayToFront() {
-        guard let imageView = imageView else { return }
-        for box in overlayViews {
-            if let view = box.view, view.superview === imageView {
-                imageView.bringSubviewToFront(view)
-            }
-        }
+    // No-op now: no overlay lives in the viewer (v3.35).
+    @objc public func bringOverlayToFront() {}
+
+    // The viewer hosts no selection any more (v3.35).
+    @objc public var hasActiveSelection: Bool { false }
+
+    // Present the full-screen native selection layer.
+    @objc public func presentSelectionLayer(
+        from presenter: UIViewController) {
+        guard #available(iOS 16.0, *), let image = image,
+              presenter.presentedViewController == nil else { return }
+        let layer = LALiveTextLayerViewController(
+            image: image,
+            analysis: analysisBox as? ImageAnalysis)
+        layer.modalPresentationStyle = .fullScreen
+        presenter.present(layer, animated: true)
+    }
+}
+
+// Plain full-screen selection layer: the only place
+// ImageAnalysisInteraction is hosted (v3.35). No scroll view,
+// no zoom transform, no reuse -- the environment the system
+// interaction expects.
+@available(iOS 16.0, *)
+@MainActor
+private final class LALiveTextLayerViewController: UIViewController {
+    private let image: UIImage
+    private var analysis: ImageAnalysis?
+    private let imageView = UIImageView()
+    private let interaction = ImageAnalysisInteraction()
+
+    init(image: UIImage, analysis: ImageAnalysis?) {
+        self.image = image
+        self.analysis = analysis
+        super.init(nibName: nil, bundle: nil)
     }
 
-    // True while the user has text selected; the viewer uses it
-    // to keep tap / double-tap chrome gestures from fighting
-    // the selection.
-    @objc public var hasActiveSelection: Bool {
-        guard #available(iOS 16.0, *),
-              let interaction = interactionBox as? ImageAnalysisInteraction
-        else { return false }
-        if #available(iOS 17.0, *) {
-            return !(interaction.selectedText ?? "").isEmpty
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        view.backgroundColor = .black
+        imageView.image = image
+        imageView.contentMode = .scaleAspectFit
+        imageView.isUserInteractionEnabled = true
+        imageView.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(imageView)
+        NSLayoutConstraint.activate([
+            imageView.leadingAnchor.constraint(
+                equalTo: view.leadingAnchor),
+            imageView.trailingAnchor.constraint(
+                equalTo: view.trailingAnchor),
+            imageView.topAnchor.constraint(
+                equalTo: view.topAnchor),
+            imageView.bottomAnchor.constraint(
+                equalTo: view.bottomAnchor),
+        ])
+        interaction.preferredInteractionTypes = [.textSelection]
+        interaction.allowLongPressForDataDetectorsInTextMode = false
+        imageView.addInteraction(interaction)
+        if let analysis = analysis {
+            interaction.analysis = analysis
+        } else {
+            // Analysis had not landed when the layer opened;
+            // run it here so selection still works.
+            let analyzer = ImageAnalyzer()
+            let configuration = ImageAnalyzer.Configuration([.text])
+            let image = self.image
+            Task { [weak self] in
+                let result = try? await analyzer.analyze(
+                    image, configuration: configuration)
+                guard let self = self, let result = result
+                else { return }
+                self.analysis = result
+                self.interaction.analysis = result
+            }
         }
-        return false
+        let close = UIButton(type: .system)
+        close.setImage(
+            UIImage(systemName: "xmark.circle.fill"),
+            for: .normal)
+        close.tintColor = .white
+        close.translatesAutoresizingMaskIntoConstraints = false
+        close.addTarget(self, action: #selector(closeTapped),
+                        for: .touchUpInside)
+        view.addSubview(close)
+        NSLayoutConstraint.activate([
+            close.topAnchor.constraint(
+                equalTo: view.safeAreaLayoutGuide.topAnchor,
+                constant: 8),
+            close.trailingAnchor.constraint(
+                equalTo: view.safeAreaLayoutGuide.trailingAnchor,
+                constant: -16),
+            close.widthAnchor.constraint(equalToConstant: 44),
+            close.heightAnchor.constraint(equalToConstant: 44),
+        ])
+    }
+
+    @objc private func closeTapped() {
+        dismiss(animated: true)
     }
 }

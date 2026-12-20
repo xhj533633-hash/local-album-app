@@ -4,16 +4,22 @@
 // Declared by hand so the ObjC compile does not depend on a
 // build-generated -Swift.h header; the runtime class name is
 // pinned by the @objc attribute on the Swift side.
-// v3.32: native Live Text (VisionKit, iOS 16+; no-op below).
+// v3.35: the viewer only analyses for text presence; the
+// system ImageAnalysisInteraction lives in a dedicated
+// full-screen selection layer presented on long-press /
+// Live Text button tap (hosting it in the zooming, reused
+// viewer cell crashed on long-press selection, v3.32-3.34).
 NS_ASSUME_NONNULL_BEGIN
 @interface LALiveTextController : NSObject
 - (instancetype)initWithImageView:(UIImageView *)imageView;
-// Analyse the displayed still and show the system Live Text
-// button / selection; nil clears.
+// Analyse the displayed still for text presence; nil clears.
 - (void)setImage:(UIImage * _Nullable)image;
 - (void)clear;
-// Keep the system overlay above the Live photo view.
 - (void)bringOverlayToFront;
 @property (nonatomic, readonly) BOOL hasActiveSelection;
+@property (nonatomic, readonly) BOOL hasText;
+@property (nonatomic, copy, nullable) void (^onAnalysisChanged)(void);
+// Present the full-screen native selection layer.
+- (void)presentSelectionLayerFrom:(UIViewController *)presenter;
 @end
 NS_ASSUME_NONNULL_END
