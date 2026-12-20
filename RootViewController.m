@@ -3342,7 +3342,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     self.albumPillLabel.textColor = [UIColor labelColor];
     self.albumPillLabel.textAlignment = NSTextAlignmentCenter;
     self.albumPillLabel.numberOfLines = 2;
-    self.albumPillLabel.lineBreakMode = NSLineBreakByTruncatingTail;
+    self.albumPillLabel.lineBreakMode = NSLineBreakByWordWrapping; // v3.73 explicit \n = second line
     [self.albumPill.contentView addSubview:self.albumPillLabel];
     UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc]
         initWithTarget:self action:@selector(albumPillPanned:)];
@@ -3372,8 +3372,8 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     CGFloat maxTextW = MIN(280.0, b.size.width - 64);
     CGSize text = [self.albumPillLabel sizeThatFits:
         CGSizeMake(maxTextW, CGFLOAT_MAX)];
-    CGFloat w = MAX(72.0, MIN(b.size.width - 16, text.width + 36));
-    CGFloat h = MAX(44.0, text.height + 20);
+    CGFloat w = MAX(80.0, MIN(b.size.width - 16, text.width + 44));
+    CGFloat h = MAX(56.0, text.height + 28); // v3.73 taller, two lines fit
     LAAppSettings *s = [LAAppSettings sharedSettings];
     CGPoint c;
     if (s.albumPillCenterX >= 0 && s.albumPillCenterY >= 0) {
@@ -3390,7 +3390,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     CGFloat r = h / 2; // capsule; two lines grow the radius too
     self.albumPill.layer.cornerRadius = r;
     self.albumPill.contentView.layer.cornerRadius = r;
-    self.albumPillLabel.frame = CGRectInset(self.albumPill.bounds, 18, 10);
+    self.albumPillLabel.frame = CGRectInset(self.albumPill.bounds, 22, 14);
 }
 
 - (void)albumPillPanned:(UIPanGestureRecognizer *)pan {
@@ -6525,23 +6525,72 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
                 placeholder:(NSString *)placeholder
                     initial:(NSString *)initial
                  completion:(void (^)(NSString *name))completion {
-    UIAlertController *alert = [UIAlertController alertControllerWithTitle:title
-                                                                   message:nil
-                                                            preferredStyle:UIAlertControllerStyleAlert];
-    [alert addTextFieldWithConfigurationHandler:^(UITextField *tf) {
-        tf.placeholder = placeholder;
-        tf.text = initial;
-        tf.returnKeyType = UIReturnKeyDone;
+    // v3.73: multiline name input (return = newline, pill shows
+    // line 2). A single-line text field cannot do this, so use a
+    // native sheet with a text view.
+    UIViewController *vc = [[UIViewController alloc] init];
+    vc.title = title;
+    vc.view.backgroundColor = [UIColor systemBackgroundColor];
+    UITextView *tv = [[UITextView alloc] init];
+    tv.font = [UIFont systemFontOfSize:17];
+    tv.text = initial ?: @"";
+    tv.returnKeyType = UIReturnKeyDefault;
+    tv.backgroundColor = [UIColor secondarySystemBackgroundColor];
+    tv.layer.cornerRadius = 12;
+    tv.textContainerInset = UIEdgeInsetsMake(12, 12, 12, 12);
+    tv.translatesAutoresizingMaskIntoConstraints = NO;
+    [vc.view addSubview:tv];
+    UILabel *ph = [[UILabel alloc] init];
+    ph.text = placeholder;
+    ph.font = tv.font;
+    ph.textColor = [UIColor placeholderTextColor];
+    ph.hidden = tv.text.length > 0;
+    ph.translatesAutoresizingMaskIntoConstraints = NO;
+    [vc.view addSubview:ph];
+    [NSLayoutConstraint activateConstraints:@[
+        [tv.topAnchor constraintEqualToAnchor:vc.view.safeAreaLayoutGuide.topAnchor constant:16],
+        [tv.leadingAnchor constraintEqualToAnchor:vc.view.leadingAnchor constant:16],
+        [tv.trailingAnchor constraintEqualToAnchor:vc.view.trailingAnchor constant:-16],
+        [tv.heightAnchor constraintEqualToConstant:96],
+        [ph.topAnchor constraintEqualToAnchor:tv.topAnchor constant:12],
+        [ph.leadingAnchor constraintEqualToAnchor:tv.leadingAnchor constant:17],
+    ]];
+    __weak UITextView *weakTV = tv;
+    __weak UILabel *weakPH = ph;
+    [[NSNotificationCenter defaultCenter] addObserverForName:UITextViewTextDidChangeNotification
+        object:tv queue:nil usingBlock:^(NSNotification *n) {
+            weakPH.hidden = weakTV.text.length > 0;
+        }];
+    UINavigationController *nav = [[UINavigationController alloc]
+        initWithRootViewController:vc];
+    __weak UIViewController *weakVC = vc;
+    vc.navigationItem.leftBarButtonItem = [[UIBarButtonItem alloc]
+        initWithTitle:@"取消" style:UIBarButtonItemStylePlain
+        target:nil action:nil];
+    vc.navigationItem.leftBarButtonItem.primaryAction =
+        [UIAction actionWithHandler:^(__kindof UIAction *a) {
+            [weakVC dismissViewControllerAnimated:YES completion:nil];
+        }];
+    vc.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc]
+        initWithTitle:@"好" style:UIBarButtonItemStyleDone
+        target:nil action:nil];
+    vc.navigationItem.rightBarButtonItem.primaryAction =
+        [UIAction actionWithHandler:^(__kindof UIAction *a) {
+            NSString *name = [weakTV.text stringByTrimmingCharactersInSet:
+                [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+            [weakVC dismissViewControllerAnimated:YES completion:^{
+                if (name.length && completion) completion(name);
+            }];
+        }];
+    nav.modalPresentationStyle = UIModalPresentationPageSheet;
+    if (@available(iOS 15.0, *)) {
+        nav.sheetPresentationController.detents =
+            @[UISheetPresentationControllerDetent.mediumDetent];
+        nav.sheetPresentationController.prefersGrabberVisible = YES;
+    }
+    [self presentViewController:nav animated:YES completion:^{
+        [tv becomeFirstResponder];
     }];
-    [alert addAction:[UIAlertAction actionWithTitle:@"取消"
-                                              style:UIAlertActionStyleCancel handler:nil]];
-    [alert addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault
-                                            handler:^(UIAlertAction *a) {
-        NSString *name = [alert.textFields.firstObject.text
-            stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
-        if (name.length && completion) completion(name);
-    }]];
-    [self presentViewController:alert animated:YES completion:nil];
 }
 
 // Direct create flows: a menu item that already names the type
