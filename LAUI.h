@@ -9,7 +9,8 @@ NS_ASSUME_NONNULL_BEGIN
 // at alpha 0.06 so refraction/highlight edge carries the material
 // (user preference: glass must stay clear, not milky).
 UIVisualEffectView *LAGlassView(CGFloat radius, BOOL interactive);
-// style: 0 regular, 1 clear (sidebar panel, v3.42).
+// style arg is legacy; v3.46 the global la_glass_style switch
+// (0 clear default / 1 regular) drives every glass surface.
 UIVisualEffectView *LAGlassViewStyled(CGFloat radius, BOOL interactive, NSInteger style);
 
 // Fill surface for controls that sit ON glass (segment capsule,

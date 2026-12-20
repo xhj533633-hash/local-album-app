@@ -69,6 +69,7 @@ extern NSString * const LAAppSettingsDidChangeNotification;
 
 // 一般
 @property (nonatomic, assign) NSInteger appearance;     // 0 跟随系统 1 浅色 2 深色
+@property (nonatomic, assign) NSInteger glassStyle;     // 0 纯透明玻璃(default, v3.46) 1 常规液态玻璃, global
 @property (nonatomic, assign) NSInteger launchDestination; // 0 所有照片 1 上次相册
 @property (nonatomic, assign) NSInteger newAlbumPosition;  // 0 末尾(default) 1 顶部
 @property (nonatomic, assign) BOOL confirmDelete;       // default YES

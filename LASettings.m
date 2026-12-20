@@ -278,6 +278,8 @@
         @{@"title": @"一般", @"rows": @[
             [self menuRow:@"外观" key:@"appearance" options:@[
                 @[@0, @"跟随系统"], @[@1, @"浅色"], @[@2, @"深色"]]],
+            [self menuRow:@"玻璃样式" key:@"glassStyle" options:@[
+                @[@0, @"纯透明玻璃"], @[@1, @"常规液态玻璃"]]],
             [self menuRow:@"启动目的地" key:@"launchDestination" options:@[
                 @[@0, @"所有照片"], @[@1, @"上次打开的相册"]]],
             [self menuRow:@"新建相册位置" key:@"newAlbumPosition" options:@[
@@ -286,7 +288,7 @@
                      detail:@"关则直接移到最近删除；永久删除始终确认"],
             [self switchRow:@"隐藏状态栏" key:@"hideStatusBar"
                      detail:@"主界面与大图非沉浸时隐藏顶部状态栏"],
-        ]},
+        ], @"footer": @"玻璃样式全 App 生效（侧边栏、按钮、底栏等），切换立即生效；系统菜单的材质由系统固定，不随此设置变化。"},
         @{@"title": @"资料库", @"rows": @[
             [self switchRow:@"显示最近删除" key:@"showTrash"
                      detail:@"关则侧边栏不显示入口，数据仍保留"],

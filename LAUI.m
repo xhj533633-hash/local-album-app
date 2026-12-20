@@ -1,19 +1,38 @@
 #import "LAUI.h"
+#import "LAAppSettings.h"
+#import <objc/runtime.h>
 
-UIVisualEffectView *LAGlassView(CGFloat radius, BOOL interactive) {
-    return LAGlassViewStyled(radius, interactive, 0);
+// v3.46 global glass style: one switch (la_glass_style) drives
+// every glass surface in the app. 0 = clear (pure transparent,
+// default -- the sidebar look since v3.42), 1 = regular liquid
+// glass (frosted, like the system menu). The factory registers
+// every live glass view / native-glass button weakly and, on the
+// settings-change notification, rebuilds their effects in place
+// so toggling applies immediately with no restart and no layout
+// change. System UIMenu / UIToolbar material is fixed by the OS
+// and cannot follow this switch.
+static NSInteger LAGlassEffectStyle(void) {
+    // UIGlassEffect style values: 0 regular, 1 clear.
+    return [LAAppSettings sharedSettings].glassStyle == 1 ? 0 : 1;
 }
-UIVisualEffectView *LAGlassViewStyled(CGFloat radius, BOOL interactive, NSInteger style) {
-    if (UIAccessibilityIsReduceTransparencyEnabled()) {
-        UIVisualEffectView *v = [[UIVisualEffectView alloc] initWithEffect:nil];
-        v.backgroundColor = [UIColor secondarySystemBackgroundColor];
-        v.layer.cornerRadius = radius;
-        v.layer.cornerCurve = kCACornerCurveContinuous;
-        v.layer.borderWidth = 0.5;
-        v.layer.borderColor = [UIColor separatorColor].CGColor;
-        v.clipsToBounds = YES;
-        return v;
-    }
+static NSHashTable *LAGlassViews(void) {
+    static NSHashTable *t;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ t = [NSHashTable weakObjectsHashTable]; });
+    return t;
+}
+static NSHashTable *LAGlassButtons(void) {
+    static NSHashTable *t;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ t = [NSHashTable weakObjectsHashTable]; });
+    return t;
+}
+static const void *kLAGlassInteractiveKey = &kLAGlassInteractiveKey;
+static const void *kLAGlassSymbolKey = &kLAGlassSymbolKey;
+static const void *kLAGlassPointSizeKey = &kLAGlassPointSizeKey;
+
+static UIVisualEffect *LAGlassEffect(BOOL interactive) {
+    NSInteger style = LAGlassEffectStyle();
     // Device-proven path (TextMark + LocalAlbum v2.10, both verified
     // liquid glass on iOS 27): bare alloc/init of UIGlassEffect,
     // style/interactive/tint via KVC, layer cornerRadius on the
@@ -23,7 +42,6 @@ UIVisualEffectView *LAGlassViewStyled(CGFloat radius, BOOL interactive, NSIntege
     // silently fell through to the UltraThin blur fallback and the
     // bars rendered solid white. cornerConfiguration reflection is
     // likewise dropped (unproven, v2.15).
-    UIVisualEffect *effect = nil;
     Class glassCls = NSClassFromString(@"UIGlassEffect");
     if (glassCls) {
         @try {
@@ -36,28 +54,85 @@ UIVisualEffectView *LAGlassViewStyled(CGFloat radius, BOOL interactive, NSIntege
                     [glass setValue:@(interactive) forKey:@"interactive"];
                 }
                 if ([glass respondsToSelector:NSSelectorFromString(@"setTintColor:")]) {
-                    [glass setValue:[UIColor colorWithWhite:1.0 alpha:(style == 1 ? 0.0 : 0.03)]
+                    [glass setValue:[UIColor colorWithWhite:1.0
+                                                      alpha:(style == 1 ? 0.0 : 0.03)]
                              forKey:@"tintColor"];
                 }
-                if ([glass isKindOfClass:[UIVisualEffect class]]) {
-                    effect = glass;
-                }
+                if ([glass isKindOfClass:[UIVisualEffect class]]) return glass;
             }
         } @catch (NSException *e) {
-            effect = nil;
         }
     }
-    if (!effect) {
-        effect = [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemUltraThinMaterial];
+    // Below iOS 26 there is no clear/regular distinction to honour:
+    // ultra-thin material for both.
+    return [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemUltraThinMaterial];
+}
+
+static NSInteger LALastGlassStyle = -1;
+static void LARefreshGlassStyle(void) {
+    NSInteger style = LAGlassEffectStyle();
+    if (style == LALastGlassStyle) return;
+    LALastGlassStyle = style;
+    BOOL reduce = UIAccessibilityIsReduceTransparencyEnabled();
+    for (UIVisualEffectView *v in [LAGlassViews() allObjects]) {
+        if (reduce) {
+            v.effect = nil;
+            v.backgroundColor = [UIColor secondarySystemBackgroundColor];
+        } else {
+            BOOL interactive = [objc_getAssociatedObject(
+                v, kLAGlassInteractiveKey) boolValue];
+            v.backgroundColor = [UIColor clearColor];
+            v.effect = LAGlassEffect(interactive);
+        }
     }
-    UIVisualEffectView *v = [[UIVisualEffectView alloc] initWithEffect:effect];
-    v.backgroundColor = [UIColor clearColor];
+    for (UIButton *b in [LAGlassButtons() allObjects]) {
+        NSString *symbol = objc_getAssociatedObject(b, kLAGlassSymbolKey);
+        CGFloat ps = [objc_getAssociatedObject(b, kLAGlassPointSizeKey)
+                      doubleValue];
+        if (symbol.length) LAApplyNativeGlassButton(b, symbol, ps);
+    }
+}
+static void LAObserveGlassStyle(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        LALastGlassStyle = LAGlassEffectStyle();
+        [[NSNotificationCenter defaultCenter]
+            addObserverForName:LAAppSettingsDidChangeNotification
+                        object:nil queue:[NSOperationQueue mainQueue]
+                    usingBlock:^(NSNotification *n) {
+                        LARefreshGlassStyle();
+                    }];
+    });
+}
+
+UIVisualEffectView *LAGlassView(CGFloat radius, BOOL interactive) {
+    return LAGlassViewStyled(radius, interactive, 0);
+}
+// The style argument is legacy (sidebar used to force clear);
+// v3.46 the global switch wins for every surface, whichever the
+// caller asked for, so the app never mixes clear and regular.
+UIVisualEffectView *LAGlassViewStyled(CGFloat radius, BOOL interactive, NSInteger style) {
+    (void)style;
+    LAObserveGlassStyle();
+    UIVisualEffectView *v;
+    if (UIAccessibilityIsReduceTransparencyEnabled()) {
+        v = [[UIVisualEffectView alloc] initWithEffect:nil];
+        v.backgroundColor = [UIColor secondarySystemBackgroundColor];
+        v.layer.borderWidth = 0.5;
+        v.layer.borderColor = [UIColor separatorColor].CGColor;
+    } else {
+        v = [[UIVisualEffectView alloc] initWithEffect:LAGlassEffect(interactive)];
+        v.backgroundColor = [UIColor clearColor];
+    }
     v.layer.cornerRadius = radius;
     v.layer.cornerCurve = kCACornerCurveContinuous;
     v.clipsToBounds = YES;
     v.contentView.layer.cornerRadius = radius;
     v.contentView.layer.cornerCurve = kCACornerCurveContinuous;
     v.contentView.clipsToBounds = YES;
+    objc_setAssociatedObject(v, kLAGlassInteractiveKey, @(interactive),
+                             OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    [LAGlassViews() addObject:v];
     return v;
 }
 
@@ -279,7 +354,12 @@ BOOL LAApplyNativeGlassButton(UIButton *button, NSString *symbol,
     // file unchanged). Bare selector spelling verified against
     // the ObjC name, not the Swift .glass() spelling -- the
     // v2.14 UIGlassEffect lesson.
-    SEL sel = NSSelectorFromString(@"glassButtonConfiguration");
+    // v3.46: follow the global glass switch -- clearGlass for
+    // pure transparent, glass for regular (both iOS 26 selectors
+    // verified against the ObjC names, not Swift spellings).
+    SEL sel = NSSelectorFromString(LAGlassEffectStyle() == 1
+        ? @"clearGlassButtonConfiguration"
+        : @"glassButtonConfiguration");
     if (![UIButtonConfiguration respondsToSelector:sel]) return NO;
     @try {
         UIButtonConfiguration *cfg =
@@ -315,6 +395,14 @@ BOOL LAApplyNativeGlassButton(UIButton *button, NSString *symbol,
             ((LAFeedbackButton *)button).nativeGlass = YES;
         button.configuration = cfg;
         button.tintColor = [UIColor labelColor];
+        // Register for live restyle when the switch flips.
+        LAObserveGlassStyle();
+        objc_setAssociatedObject(button, kLAGlassSymbolKey, symbol,
+                                 OBJC_ASSOCIATION_COPY_NONATOMIC);
+        objc_setAssociatedObject(button, kLAGlassPointSizeKey,
+                                 @(pointSize),
+                                 OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        [LAGlassButtons() addObject:button];
         return YES;
     } @catch (NSException *e) {
         return NO;

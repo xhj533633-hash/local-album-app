@@ -305,6 +305,13 @@ NSString * const LAAppSettingsDidChangeNotification = @"LAAppSettingsDidChange";
     // share extension, which also compiles this file).
     [self setInt:v forKey:@"la_appearance"];
 }
+// v3.46: global glass material. 0 clear (default, the sidebar's
+// pure-transparent look), 1 regular liquid glass. LAUI's factory
+// reads this for every glass view/button and refreshes live ones
+// on the change notification, so the switch applies app-wide
+// with no restart. System UIMenu material is fixed by the OS.
+- (NSInteger)glassStyle { return [self intForKey:@"la_glass_style" default:0]; }
+- (void)setGlassStyle:(NSInteger)v { [self setInt:MAX(0, MIN(1, v)) forKey:@"la_glass_style"]; }
 - (NSInteger)launchDestination { return [self intForKey:@"la_launch_dest" default:0]; }
 - (void)setLaunchDestination:(NSInteger)v { [self setInt:v forKey:@"la_launch_dest"]; }
 - (NSInteger)newAlbumPosition { return [self intForKey:@"la_new_album_pos" default:0]; }
