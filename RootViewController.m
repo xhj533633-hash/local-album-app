@@ -4642,10 +4642,15 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     self.segmentPill.frame = CGRectMake(sel * segW + 3, 3, segW - 6, 38);
     for (NSInteger i = 0; i < 3; i++)
         self.segmentButtons[i].frame = CGRectMake(i * segW, 0, segW, 44);
-    CGFloat bottomH = 84;
-    for (UITableView *t in self.sidebarTables)
+    // v3.62: list fills the whole panel (under the capsule to
+    // the panel bottom); rows slide under the floating gear/＋
+    // buttons. Bottom inset keeps the last row scrollable clear
+    // of the gear zone at rest.
+    for (UITableView *t in self.sidebarTables) {
         t.frame = CGRectMake(8, 58, b.size.width - 16,
-                             b.size.height - 58 - bottomH);
+                             b.size.height - 58);
+        t.contentInset = UIEdgeInsetsMake(0, 0, 84, 0);
+    }
     [self applySidebarEdgeEffects]; // v3.45 hidden, re-applied per layout
     UIView *gearFill = [panel viewWithTag:43];
     gearFill.frame = CGRectMake(27, b.size.height - 75, 50, 50); // v3.42
