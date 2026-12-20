@@ -3964,11 +3964,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
             subtitle:[NSString stringWithFormat:@"间距 %.1f · 圆角 %.1f",
                 [self effGridSpacing], [self effThumbCornerValue]]
             check:NO chevron:NO separator:NO]];
-        if ([settings hasViewOverrideForScopeKey:[self scopeViewKey]]) {
-            [items addObject:[self menuItem:@"恢复全局设置" icon:@"arrow.uturn.backward"
-                key:@"resetAlbumView" subtitle:nil check:NO
-                chevron:NO separator:NO]];
-        }
+        // v3.86: 恢复全局设置 row removed per user.
         if (![self scopeExternal]) {
             [items addObject:[self menuItem:@"收藏" icon:@"heart"
                 key:@"favFilter" subtitle:nil check:self.favFilter
