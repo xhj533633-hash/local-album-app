@@ -184,7 +184,7 @@ UIVisualEffectView *LAGlassViewStyled(CGFloat radius, BOOL interactive, NSIntege
 // caller, in sync with panel slide / menu morph.
 static const void *kLABackdropAnimatorKey = &kLABackdropAnimatorKey;
 static const void *kLABackdropFrostedKey = &kLABackdropFrostedKey;
-static const CGFloat kLABackdropBlurFraction = 0.18;
+static const CGFloat kLABackdropBlurFraction = 0.30;
 static NSHashTable *LABackdropViews(void) {
     static NSHashTable *t;
     static dispatch_once_t once;
@@ -204,12 +204,13 @@ static NSHashTable *LABackdropViews(void) {
 // the dark material variant. Panel stacks also unified below
 // (menu border/shadow matched to the sidebar panel).
 // v3.65: user asked wash back to 0.04 both ways.
+// v3.87: user asked blur 0.18 -> 0.30, wash 0.04 -> 0.10 both ways.
 static BOOL LAFrostDark(void) {
     return [LAAppSettings sharedSettings].frostBrightness == 1;
 }
 static UIColor *LAFrostWashColor(void) {
-    return LAFrostDark() ? [UIColor colorWithWhite:0 alpha:0.04]
-                         : [UIColor colorWithWhite:1 alpha:0.04];
+    return LAFrostDark() ? [UIColor colorWithWhite:0 alpha:0.10]
+                         : [UIColor colorWithWhite:1 alpha:0.10];
 }
 static void LAApplyBackdropBlur(UIVisualEffectView *view) {
     UIViewPropertyAnimator *old =
@@ -299,7 +300,7 @@ void LASetBackdropFrosted(UIVisualEffectView *view, BOOL frosted) {
         !UIAccessibilityIsReduceTransparencyEnabled()) {
         // v3.53 self-heal: already frosted but the paused scrub
         // animator was finished/reset by the system (background,
-        // window detach) -- fraction drifted off 0.18, rebuild.
+        // window detach) -- fraction drifted off target, rebuild.
         // Called per sidebar-progress frame; a healthy animator
         // costs one comparison, no rebuild mid-slide.
         if (frosted) {
