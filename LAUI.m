@@ -739,6 +739,18 @@ static void LAUpdateMenuMode(UIButton *button);
     [_scroll addSubview:_content];
     return self;
 }
+// v3.60: menu backdrop must cover the whole screen with the
+// exact sidebar parameters. It already used the shared factory,
+// but the wash subview was created at zero frame and only
+// autoresized; if that delta never landed, the menu got blur
+// without the white wash and read darker than the sidebar.
+// Pin backdrop + wash to full bounds on every layout pass.
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    _backdrop.frame = self.bounds;
+    for (UIView *sub in _backdrop.contentView.subviews)
+        if (sub.tag == 58) sub.frame = _backdrop.bounds;
+}
 - (void)backgroundTapped:(UITapGestureRecognizer *)g {
     if (!CGRectContainsPoint(_panel.frame, [g locationInView:self]))
         [self dismissThen:nil];
@@ -937,7 +949,15 @@ static void LAUpdateMenuMode(UIButton *button);
     if (!win) return;
     [win addSubview:self];
     _anchor.hidden = YES; // morph: button becomes the menu
+    // v3.60: full-screen frost, same as sidebar -- force frame,
+    // wash pin and blur re-apply at final bounds before fading
+    // in, so material/wash/fraction/brightness match exactly.
+    self.frame = win.bounds;
+    [self layoutSubviews];
+    if (!UIAccessibilityIsReduceTransparencyEnabled())
+        LAApplyBackdropBlur(_backdrop);
     LASetBackdropFrosted(_backdrop, YES); // v3.53: heal scrub fraction
+    [self layoutSubviews];
     CGFloat h = [self buildRows];
     CGRect final = [self finalFrameForHeight:h];
     // Morph out of the anchor: start at the button rect (rows
