@@ -199,6 +199,28 @@ NSString * const LAAppSettingsDidChangeNotification = @"LAAppSettingsDidChange";
     [self setOverrideValue:@(MAX(0, MIN(3, v)))
                      field:@"thumbInfo" forScopeKey:key];
 }
+- (CGFloat)gridSpacingValueForScopeKey:(NSString *)key {
+    id v = [self overrideValue:@"gridSpacingValue" forScopeKey:key];
+    return v ? MIN(24, MAX(0, [v doubleValue])) : self.gridSpacingValue;
+}
+- (CGFloat)thumbCornerValueForScopeKey:(NSString *)key {
+    id v = [self overrideValue:@"thumbCornerValue" forScopeKey:key];
+    return v ? MIN(32, MAX(0, [v doubleValue])) : self.thumbCornerValue;
+}
+- (void)setGridSpacingValue:(CGFloat)spacing
+           thumbCornerValue:(CGFloat)corner
+                forScopeKey:(NSString *)key {
+    if (!key.length) return;
+    NSMutableDictionary *all = [[self albumViewOverrides] mutableCopy];
+    NSMutableDictionary *o = [all[key] isKindOfClass:[NSDictionary class]]
+        ? [all[key] mutableCopy] : [NSMutableDictionary dictionary];
+    o[@"gridSpacingValue"] = @(MIN(24, MAX(0, spacing)));
+    o[@"thumbCornerValue"] = @(MIN(32, MAX(0, corner)));
+    all[key] = [o copy];
+    [self.defaults setObject:[all copy]
+                      forKey:@"la_album_view_overrides"];
+    [self changed];
+}
 - (void)setBadgeDuration:(BOOL)v forScopeKey:(NSString *)key {
     [self setOverrideValue:@(v) field:@"badgeDuration" forScopeKey:key];
 }

@@ -59,8 +59,9 @@
 
 
 // v3.82: spacing/corner stepless sliders with live preview;
+// v3.83: entry moved to grid … menu (3rd from top).
 // nothing is saved until 确定, 取消 restores original values.
-@interface LASpacingCornerViewController : UIViewController
+@interface LASpacingCornerViewController ()
 @property (nonatomic, strong) NSMutableArray<UIView *> *tiles;
 @property (nonatomic, strong) UIView *preview;
 @property (nonatomic, strong) UISlider *spacingSlider;
@@ -110,11 +111,11 @@
     self.spacingSlider = [[UISlider alloc] init];
     self.spacingSlider.minimumValue = 0;
     self.spacingSlider.maximumValue = 24;
-    self.spacingSlider.value = s.gridSpacingValue;
+    self.spacingSlider.value = [s gridSpacingValueForScopeKey:self.scopeKey];
     self.cornerSlider = [[UISlider alloc] init];
     self.cornerSlider.minimumValue = 0;
     self.cornerSlider.maximumValue = 32;
-    self.cornerSlider.value = s.thumbCornerValue;
+    self.cornerSlider.value = [s thumbCornerValueForScopeKey:self.scopeKey];
     for (UISlider *slider in @[self.spacingSlider, self.cornerSlider]) {
         slider.continuous = YES;
         [slider addTarget:self action:@selector(sliderChanged)
@@ -192,8 +193,14 @@
 }
 - (void)doneTapped {
     LAAppSettings *s = [LAAppSettings sharedSettings];
-    s.gridSpacingValue = self.spacingSlider.value;
-    s.thumbCornerValue = self.cornerSlider.value;
+    if (self.scopeKey.length) {
+        [s setGridSpacingValue:self.spacingSlider.value
+              thumbCornerValue:self.cornerSlider.value
+                   forScopeKey:self.scopeKey];
+    } else {
+        s.gridSpacingValue = self.spacingSlider.value;
+        s.thumbCornerValue = self.cornerSlider.value;
+    }
     [self dismissViewControllerAnimated:YES completion:nil];
 }
 @end
@@ -362,11 +369,6 @@
             [self menuRow:@"缩略图信息" key:@"thumbInfo" options:@[
                 @[@0, @"文件大小"], @[@1, @"无"], @[@2, @"日期"], @[@3, @"文件名"]]],
             [self switchRow:@"显示收藏标记" key:@"badgeFavorite" detail:nil],
-            [self actionRow:@"间距和圆角"
-                     detail:[NSString stringWithFormat:@"间距 %.1f pt · 圆角 %.1f pt",
-                         [LAAppSettings sharedSettings].gridSpacingValue,
-                         [LAAppSettings sharedSettings].thumbCornerValue]
-                     action:@"spacingCorner"],
             [self switchRow:@"上滑下滑出现到顶部到底部按钮" key:@"scrollArrows"
                      detail:@"关则滚动时不出现到顶部/到底部按钮"],
             [self switchRow:@"显示相册名药丸" key:@"albumNamePill"
@@ -717,12 +719,6 @@
             });
         }]];
         [self presentViewController:alert animated:YES completion:nil];
-    } else if ([action isEqualToString:@"spacingCorner"]) {
-        LASpacingCornerViewController *vc =
-            [[LASpacingCornerViewController alloc] init];
-        UINavigationController *nav = [[UINavigationController alloc]
-            initWithRootViewController:vc];
-        [self presentViewController:nav animated:YES completion:nil];
     } else if ([action isEqualToString:@"backup"]) {
         [self backupTapped];
     } else if ([action isEqualToString:@"restore"]) {

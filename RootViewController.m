@@ -47,6 +47,7 @@ static void LASidebarSetText(UILabel *label, NSString *text) {
 @property (nonatomic, assign) BOOL effSquareView;
 @property (nonatomic, assign) NSInteger effThumbInfo;
 @property (nonatomic, assign) BOOL effBadgeDuration; // v3.76 per-album
+@property (nonatomic, assign) CGFloat effThumbCorner; // v3.83 per-album
 @property (nonatomic, strong, nullable) AVPlayer *thumbPlayer;
 @property (nonatomic, strong, nullable) AVPlayerLayer *thumbPlayerLayer;
 @property (nonatomic, copy, nullable) NSString *thumbPlayingID;
@@ -229,7 +230,7 @@ static void LASidebarSetText(UILabel *label, NSString *text) {
     }
 }
 - (void)configureWithItem:(NSDictionary *)item selecting:(BOOL)selecting selected:(BOOL)selected {
-    self.imageView.layer.cornerRadius = [LAAppSettings sharedSettings].thumbCornerValue;
+    self.imageView.layer.cornerRadius = self.effThumbCorner;
     LAStore *store = [LAStore sharedStore];
     // v2.38 flash fix: reconfiguring the SAME item (pinch layout
     // churn recycles/reconfigures cells) must not cancel the
@@ -1953,6 +1954,14 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     return [[LAAppSettings sharedSettings]
         badgeDurationForScopeKey:[self scopeViewKey]];
 }
+- (CGFloat)effGridSpacing {
+    return [[LAAppSettings sharedSettings]
+        gridSpacingValueForScopeKey:[self scopeViewKey]];
+}
+- (CGFloat)effThumbCornerValue {
+    return [[LAAppSettings sharedSettings]
+        thumbCornerValueForScopeKey:[self scopeViewKey]];
+}
 - (void)syncEffectiveSortKey {
     self.sortKey = [[LAAppSettings sharedSettings]
         sortKeyForScopeKey:[self scopeViewKey]];
@@ -2244,8 +2253,8 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     self.gridLayout.style = [self effLayoutStyle];
     self.gridLayout.square = [self effSquareView];
     self.gridLayout.landscapeSpan2 = settings.landscapeSpan2; // v3.08
-    self.gridLayout.spacing = settings.gridSpacingPoints;
-    self.gridLayout.inset = settings.gridInsetPoints;
+    self.gridLayout.spacing = [self effGridSpacing];
+    self.gridLayout.inset = MIN(16, MAX(2, [self effGridSpacing] + 4));
 }
 - (void)syncLayoutAspects {
     // Single pass: aspects + photo/video counts (countText used
@@ -2677,6 +2686,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     cell.effSquareView = [self effSquareView];
     cell.effThumbInfo = [self effThumbInfo];
     cell.effBadgeDuration = [self effBadgeDuration];
+    cell.effThumbCorner = [self effThumbCornerValue];
     [cell configureWithItem:item
                   selecting:self.selecting
                    selected:[self.selectedIDs containsObject:item[@"id"]]];
@@ -3871,6 +3881,13 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         [items addObject:[self menuItem:@"视频时长角标" icon:@"clock"
             key:@"badgeDuration" subtitle:nil check:[self effBadgeDuration]
             chevron:NO separator:NO]];
+        // v3.83: third from top in the upward menu
+        // （添加/收藏/间距和圆角/视频时长角标/…).
+        [items addObject:[self menuItem:@"间距和圆角" icon:@"square.grid.3x3"
+            key:@"spacingCorner"
+            subtitle:[NSString stringWithFormat:@"间距 %.1f · 圆角 %.1f",
+                [self effGridSpacing], [self effThumbCornerValue]]
+            check:NO chevron:NO separator:NO]];
         if ([settings hasViewOverrideForScopeKey:[self scopeViewKey]]) {
             [items addObject:[self menuItem:@"恢复全局设置" icon:@"arrow.uturn.backward"
                 key:@"resetAlbumView" subtitle:nil check:NO
@@ -3982,11 +3999,11 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 - (void)refreshMoreMenu {
     if (!self.moreButton) return;
     LAAppSettings *st = [LAAppSettings sharedSettings];
-    NSString *sig = [NSString stringWithFormat:@"%ld|%d|%@|%ld|%d|%@|%d|%d",
+    NSString *sig = [NSString stringWithFormat:@"%ld|%d|%@|%ld|%d|%@|%d|%d|%.2f|%.2f",
         (long)[self effLayoutStyle], [self effSquareView], self.sortKey,
         (long)[self effThumbInfo], self.favFilter, [self scopeViewKey],
         [st hasViewOverrideForScopeKey:[self scopeViewKey]],
-        [self effBadgeDuration]];
+        [self effBadgeDuration], [self effGridSpacing], [self effThumbCornerValue]];
     if ([sig isEqualToString:self.moreMenuSignature]) return;
     self.moreMenuSignature = sig;
     LAAttachSystemMenu(self.moreButton,
@@ -4151,6 +4168,13 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         [self importFromClipboard];
     } else if ([key isEqualToString:@"newAlbum"]) {
         [self createAlbumFlow];
+    } else if ([key isEqualToString:@"spacingCorner"]) {
+        LASpacingCornerViewController *vc =
+            [[LASpacingCornerViewController alloc] init];
+        vc.scopeKey = [self scopeViewKey];
+        UINavigationController *nav = [[UINavigationController alloc]
+            initWithRootViewController:vc];
+        [self presentViewController:nav animated:YES completion:nil];
     } else if ([key isEqualToString:@"settings"]) {
         [self settingsTapped];
     } else if ([key hasPrefix:@"album"]) {
@@ -4596,6 +4620,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         cell.effSquareView = [self effSquareView];
         cell.effThumbInfo = [self effThumbInfo];
         cell.effBadgeDuration = [self effBadgeDuration];
+    cell.effThumbCorner = [self effThumbCornerValue];
         [cell configureWithItem:item selecting:NO selected:NO];
         [self.collection addSubview:cell];
         [finalAnims addObject:@{@"cell": cell, @"id": item[@"id"],
