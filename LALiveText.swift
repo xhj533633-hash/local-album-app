@@ -1,20 +1,24 @@
 import UIKit
 import VisionKit
 
-// v3.37: long-pressing text made the photo go blank (app
-// alive, no crash -- the v3.36 diagnostic popup never fired).
-// The interaction used to sit directly on the viewer cell's
-// zooming imageView; when selection formed, the system took
-// over that view's rendering and the picture vanished (white
-// backdrop). Fix: the interaction now lives on a separate
-// transparent plain-UIView host that exactly covers the
-// displayed image rect (cell keeps its frame synced through
-// zoom/layout). The host has no image of its own, so the
-// system overlay can only draw highlights/handles/menu over
-// the untouched imageView underneath. contentsRect is the
-// unit rect because the host IS the image content rect.
-// Analysis stays text-only; NSContactsUsageDescription
-// remains in Info.plist as a guard.
+// v3.38: long-pressing text blanked the whole screen; with
+// a black viewer background the screen went fully black, so
+// the picture was being moved/cleared, not covered by an
+// opaque overlay. Suspect: selection/menu presentation
+// triggers layout, and the cell's fill re-assert rewrote
+// zoom/offset before hasActiveTextSelection flipped true,
+// pushing the picture out of the visible area. Two fixes
+// stacked: (1) layoutFrozen is set in shouldSelectTextAt --
+// earlier than hasActiveTextSelection -- and the cell skips
+// every fill/layout rewrite until selection ends; (2) back
+// to Apple's stock combination, never yet device-tested
+// here: interaction directly on the imageView, no
+// contentsRect delegate (UIImageView computes it from
+// contentMode), .automaticTextOnly on iOS 17+ (.automatic
+// below), allowLongPressForDataDetectorsInTextMode left at
+// its default. v3.37's transparent host is gone. Analysis
+// stays text-only; NSContactsUsageDescription remains in
+// Info.plist as a guard.
 @MainActor
 @objc(LALiveTextController)
 public final class LALiveTextController: NSObject {
@@ -31,6 +35,9 @@ public final class LALiveTextController: NSObject {
     // Cell enables the host only when text exists, so video /
     // GIF / text-less stills keep their old touch path.
     @objc public var onHasTextChanged: ((Bool) -> Void)?
+    // v3.38: true from shouldSelectTextAt until selection
+    // ends; the cell freezes fill/layout rewrites meanwhile.
+    @objc public private(set) var layoutFrozen = false
 
     // Breadcrumb into LADiagnostics (ObjC, runtime lookup --
     // this file compiles standalone without a bridging header).
@@ -46,18 +53,22 @@ public final class LALiveTextController: NSObject {
         guard #available(iOS 16.0, *) else { return }
         analyzerBox = ImageAnalyzer()
         let interaction = ImageAnalysisInteraction()
-        interaction.preferredInteractionTypes = [.textSelection]
-        interaction.allowLongPressForDataDetectorsInTextMode = false
+        if #available(iOS 17.0, *) {
+            interaction.preferredInteractionTypes = .automaticTextOnly
+        } else {
+            interaction.preferredInteractionTypes = .automatic
+        }
         interaction.delegate = self
         hostView.isUserInteractionEnabled = true
         hostView.addInteraction(interaction)
         interactionBox = interaction
-        diag("liveText interaction attached to transparent host")
+        diag("liveText interaction attached to imageView (stock)")
     }
 
     // Analyse `image` (the still currently displayed) and hand
     // the analysis to the interaction. A nil image clears.
     @objc public func setImage(_ image: UIImage?) {
+        layoutFrozen = false
         generation += 1
         let gen = generation
         hasText = false
@@ -99,23 +110,22 @@ public final class LALiveTextController: NSObject {
 
 @available(iOS 16.0, *)
 extension LALiveTextController: ImageAnalysisInteractionDelegate {
-    // Host frame == displayed image content rect (cell-synced),
-    // so the content area is the whole host.
-    public func contentsRect(
-        for interaction: ImageAnalysisInteraction) -> CGRect {
-        return CGRect(x: 0, y: 0, width: 1, height: 1)
-    }
-
+    // No contentsRect: the interaction sits on the UIImageView
+    // itself, which computes it from contentMode (stock path).
     public func imageAnalysisInteraction(
         _ interaction: ImageAnalysisInteraction,
         shouldSelectTextAt point: CGPoint) -> Bool {
-        diag("liveText long-press hit text at \(point)")
+        // Freeze cell layout NOW: the magnifier/menu layout
+        // passes that follow must not rewrite zoom/offset.
+        layoutFrozen = true
+        diag("liveText long-press hit text at \(point), layout frozen")
         return true
     }
 
     public func imageAnalysisInteraction(
         _ interaction: ImageAnalysisInteraction,
         didChangeHasActiveTextSelection hasActiveTextSelection: Bool) {
+        if !hasActiveTextSelection { layoutFrozen = false }
         diag("liveText selection changed active=\(hasActiveTextSelection)")
     }
 }

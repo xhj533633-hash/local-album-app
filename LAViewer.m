@@ -57,7 +57,6 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
 @property (nonatomic, strong, nullable) NSUUID *loadToken;
 @property (nonatomic, strong, nullable) PHLivePhotoView *liveView;
 @property (nonatomic, strong) LALiveTextController *liveText; // v3.32
-@property (nonatomic, strong) UIView *liveTextHost; // v3.37 transparent host
 @property (nonatomic, strong, nullable) UIImage *lastDisplayedImage; // v3.37
 @property (nonatomic, assign) BOOL liveTextDone; // v3.32 analysed this activation
 @property (nonatomic, strong) UILongPressGestureRecognizer *longPress; // v3.33
@@ -177,25 +176,15 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
         self.imageView = [[UIImageView alloc] initWithFrame:self.bounds];
         self.imageView.contentMode = UIViewContentModeScaleAspectFit;
         [self.scrollView addSubview:self.imageView];
-        // v3.37: native Live Text (system button / selection /
-        // menu) on a transparent plain host covering the
-        // displayed image rect, NOT on the zooming imageView:
-        // there, forming a selection blanked the photo (app
-        // alive). Host has no image; system overlay draws only
-        // highlights/handles over the untouched imageView.
-        // Host frame is synced in layout/zoom below; it only
-        // takes touches once text is found, so video/GIF and
-        // text-less stills keep the old touch path.
-        self.liveTextHost = [[UIView alloc] initWithFrame:self.bounds];
-        self.liveTextHost.backgroundColor = [UIColor clearColor];
-        self.liveTextHost.userInteractionEnabled = NO;
-        [self.scrollView addSubview:self.liveTextHost];
+        // v3.38: native Live Text (system button / selection /
+        // menu) directly on the imageView -- Apple's stock
+        // combination (no contentsRect delegate,
+        // .automaticTextOnly). Long-press blanked the screen
+        // in v3.32-v3.37; layoutFrozen (set in
+        // shouldSelectTextAt) now freezes the fill/layout
+        // rewrites below until selection ends.
         self.liveText = [[LALiveTextController alloc]
-            initWithHostView:self.liveTextHost];
-        __weak typeof(self) weakSelf = self;
-        self.liveText.onHasTextChanged = ^(BOOL hasText) {
-            weakSelf.liveTextHost.userInteractionEnabled = hasText;
-        };
+            initWithHostView:self.imageView];
 
         self.playButton = LAIconButtonSized(@"play.circle.fill",
                                             [UIColor colorWithWhite:1 alpha:0.9], 56);
@@ -263,11 +252,13 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     // media shrink in mediaRect, then width-fill zoom > 1):
     // an offset drift there was never corrected. Manual pinch
     // and the double-tap animation own the offset meanwhile.
-    // v3.37: while a text selection is active, never re-assert
-    // fit layout -- selection/menu presentation triggers layout
-    // passes, and rewriting zoom/offset mid-selection is one
-    // way the picture ended up blank/offscreen.
-    if (!self.liveText.hasActiveSelection &&
+    // v3.38: from shouldSelectTextAt (layoutFrozen, earlier
+    // than hasActiveSelection) until selection ends, never
+    // re-assert fit layout -- magnifier/menu presentation
+    // triggers layout passes, and rewriting zoom/offset then
+    // pushed the picture offscreen (whole screen blank).
+    if (!self.liveText.layoutFrozen &&
+        !self.liveText.hasActiveSelection &&
         (self.scrollView.zoomScale == 1.0 ||
         (!self.manualZoom && !self.programmaticZoom))) {
         // Explicit media rect (v2.19): bottom-anchored above the
@@ -283,7 +274,10 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     }
     self.playerLayer.frame = self.imageView.bounds;
     if (self.liveView) self.liveView.frame = self.imageView.bounds;
-    [self syncLiveTextHostFrame]; // v3.37
+    // Defensive: if anything cleared the still mid-selection,
+    // put the same item's image back (cleared on configure).
+    if (!self.imageView.image && self.lastDisplayedImage && self.item)
+        self.imageView.image = self.lastDisplayedImage;
     self.playButton.frame = CGRectMake((self.bounds.size.width - 72) / 2,
                                        (self.bounds.size.height - 72) / 2, 72, 72);
     self.loadingSpinner.center = CGPointMake(CGRectGetMidX(self.bounds),
@@ -293,42 +287,13 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     // chrome-avoid shrink must land in this same layout pass,
     // before the cell is ever drawn full-screen (v2.12). Only
     // on size change, so the immersive spring is never snapped.
-    if (!CGSizeEqualToSize(self.chromeFitBoundsSize, self.bounds.size) &&
+    if (!self.liveText.layoutFrozen &&
+        !CGSizeEqualToSize(self.chromeFitBoundsSize, self.bounds.size) &&
         !CGRectIsEmpty(self.chromeAvailRect) && self.item) {
         [self applyChromeFitAvailRect:self.chromeAvailRect];
     }
 }
 
-// v3.37: host frame == displayed image content rect in
-// scrollView coordinates (aspect-fit rect inside imageView,
-// scaled by the current zoom). Both live in the scroll view,
-// so contentOffset moves them together; only zoom/layout/
-// image changes need a resync.
-- (void)syncLiveTextHostFrame {
-    if (!self.liveTextHost) return;
-    // Defensive: if anything cleared the still mid-selection,
-    // put the same item's image back (cleared on configure).
-    if (!self.imageView.image && self.lastDisplayedImage && self.item)
-        self.imageView.image = self.lastDisplayedImage;
-    CGRect b = self.imageView.bounds;
-    CGSize img = self.imageView.image.size;
-    CGRect fit = b;
-    if (img.width > 0 && img.height > 0 &&
-        b.size.width > 0 && b.size.height > 0) {
-        CGFloat k = MIN(b.size.width / img.width,
-                        b.size.height / img.height);
-        fit.size = CGSizeMake(img.width * k, img.height * k);
-        fit.origin = CGPointMake((b.size.width - fit.size.width) / 2,
-                                 (b.size.height - fit.size.height) / 2);
-    }
-    CGFloat z = MAX(0.01, self.scrollView.zoomScale);
-    CGRect f = self.imageView.frame; // transformed frame
-    self.liveTextHost.frame = CGRectMake(
-        f.origin.x + fit.origin.x * z,
-        f.origin.y + fit.origin.y * z,
-        fit.size.width * z, fit.size.height * z);
-    [self.scrollView bringSubviewToFront:self.liveTextHost];
-}
 - (UIView *)viewForZoomingInScrollView:(UIScrollView *)scrollView {
     return self.imageView; // Live rides inside imageView
 }
@@ -359,6 +324,12 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     self.scrollView.panGestureRecognizer.enabled = NO;
 }
 - (void)applyChromeFitAvailRect:(CGRect)avail {
+    // v3.38: frozen during text selection -- remember the
+    // avail rect only; layout re-applies it after unfreeze.
+    if (self.liveText.layoutFrozen) {
+        self.chromeAvailRect = avail;
+        return;
+    }
     self.chromeAvailRect = avail;
     self.chromeFitBoundsSize = self.bounds.size;
     CGRect b = self.bounds;
@@ -572,7 +543,6 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     NSInteger vm = [self videoPanMode];
     scrollView.panGestureRecognizer.enabled = vm == 1 || vm == 3;
     if (s > 1.05) [self loadFullResolutionIfNeeded];
-    [self syncLiveTextHostFrame]; // v3.37 host follows zoom
 }
 // v2.83: see displayedImagePixelArea. Returns YES if applied.
 - (BOOL)applyDisplayedImage:(UIImage *)img final:(BOOL)final {
@@ -588,7 +558,6 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     }
     self.imageView.image = img;
     self.lastDisplayedImage = img; // v3.37
-    [self syncLiveTextHostFrame];
     self.displayedImagePixelArea = MAX(area,
                                        self.displayedImagePixelArea);
     self.displayedImageIsFinal = final;
@@ -658,6 +627,7 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
 - (void)scrollViewDidEndZooming:(UIScrollView *)scrollView
                        withView:(UIView *)view atScale:(CGFloat)scale {
     (void)view;
+    if (self.liveText.layoutFrozen) return; // v3.38
     if (fabs(scale - 1.0) <= 0.01 && self.manualZoom) {
         if (!CGRectIsEmpty(self.chromeAvailRect) && self.item)
             [self applyChromeFitAvailRect:self.chromeAvailRect];
@@ -1221,7 +1191,6 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     [self.liveText clear]; // v3.32
     self.liveTextDone = NO;
     self.lastDisplayedImage = keptImage; // v3.37
-    self.liveTextHost.userInteractionEnabled = NO;
     // v2.25: external files need the folder's security scope
     // open before AVPlayer/ImageIO touch the path.
     if ([item[@"externalPath"] length])
@@ -1419,7 +1388,6 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
         // recognizer, not the live view's own.
         self.liveView.userInteractionEnabled = NO;
         [self.imageView addSubview:self.liveView];
-        [self syncLiveTextHostFrame]; // v3.37 host stays on top
         NSUUID *token = self.loadToken;
         NSURL *still = [store fileURLForItem:item];
         NSURL *paired = [store pairedVideoURLForItem:item];
@@ -1816,7 +1784,6 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     [self.liveText clear]; // v3.32
     self.liveTextDone = NO;
     self.lastDisplayedImage = nil; // v3.37
-    self.liveTextHost.userInteractionEnabled = NO;
     self.item = nil;
     self.preloadedItem = nil;
     self.imageView.image = nil;

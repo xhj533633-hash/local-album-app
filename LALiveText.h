@@ -4,10 +4,10 @@
 // Declared by hand so the ObjC compile does not depend on a
 // build-generated -Swift.h header; the runtime class name is
 // pinned by the @objc attribute on the Swift side.
-// v3.37: the interaction sits on a transparent plain-UIView
-// host covering the displayed image rect, NOT on the zooming
-// imageView itself -- on the imageView, forming a selection
-// blanked the photo (app alive, no crash).
+// v3.38: interaction directly on the cell's imageView
+// (Apple's stock combination); layoutFrozen turns on in
+// shouldSelectTextAt so the cell skips fill/layout rewrites
+// until selection ends (long-press blanked the screen).
 NS_ASSUME_NONNULL_BEGIN
 @interface LALiveTextController : NSObject
 - (instancetype)initWithHostView:(UIView *)hostView;
@@ -15,6 +15,7 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)setImage:(UIImage * _Nullable)image;
 - (void)clear;
 @property (nonatomic, readonly) BOOL hasActiveSelection;
+@property (nonatomic, readonly) BOOL layoutFrozen; // v3.38
 @property (nonatomic, readonly) BOOL hasText;
 @property (nonatomic, copy, nullable) void (^onHasTextChanged)(BOOL hasText);
 @end
