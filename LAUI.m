@@ -173,43 +173,72 @@ UIVisualEffectView *LAGlassViewStyled(CGFloat radius, BOOL interactive, NSIntege
     return v;
 }
 
-// v3.49: frosted backdrop for sidebar/menu. Thin light material
-// blurs the whole thumbnail grid and lifts it toward white, so
-// the clear-glass panel + dark text read clearly; a faint extra
-// white wash in contentView evens out dark thumbnails. Driven by
-// alpha from the caller, in sync with panel slide / menu morph.
+// v3.49 frosted backdrop for sidebar/menu, lightened in v3.50:
+// user circled the sidebar interior -- outlines readable, details
+// not. SystemThinMaterialLight was too foggy, so: ultra-thin
+// material scrubbed to a partial fraction (paused animator, the
+// standard partial-blur technique) + white wash 0.10 -> 0.04.
+// Thumbnail shapes/colors stay recognizable under the clear
+// glass, fine detail stays soft. Driven by alpha from the
+// caller, in sync with panel slide / menu morph.
+static const void *kLABackdropAnimatorKey = &kLABackdropAnimatorKey;
+static const void *kLABackdropFrostedKey = &kLABackdropFrostedKey;
+static void LAApplyBackdropBlur(UIVisualEffectView *view) {
+    UIViewPropertyAnimator *old =
+        objc_getAssociatedObject(view, kLABackdropAnimatorKey);
+    [old stopAnimation:YES];
+    view.effect = nil;
+    UIViewPropertyAnimator *anim = [[UIViewPropertyAnimator alloc]
+        initWithDuration:1 curve:UIViewAnimationCurveLinear animations:^{
+            view.effect = [UIBlurEffect effectWithStyle:
+                UIBlurEffectStyleSystemUltraThinMaterialLight];
+        }];
+    anim.fractionComplete = 0.55;
+    objc_setAssociatedObject(view, kLABackdropAnimatorKey, anim,
+                             OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
 UIVisualEffectView *LABackdropBlurView(void) {
     UIVisualEffectView *v;
     if (UIAccessibilityIsReduceTransparencyEnabled()) {
         v = [[UIVisualEffectView alloc] initWithEffect:nil];
-        v.backgroundColor = [UIColor colorWithWhite:1 alpha:0.55];
+        v.backgroundColor = [UIColor colorWithWhite:1 alpha:0.35];
     } else {
-        v = [[UIVisualEffectView alloc] initWithEffect:
-            [UIBlurEffect effectWithStyle:
-                UIBlurEffectStyleSystemThinMaterialLight]];
+        v = [[UIVisualEffectView alloc] initWithEffect:nil];
         UIView *wash = [[UIView alloc] init];
-        wash.backgroundColor = [UIColor colorWithWhite:1 alpha:0.10];
+        wash.backgroundColor = [UIColor colorWithWhite:1 alpha:0.04];
         wash.autoresizingMask = UIViewAutoresizingFlexibleWidth |
                                 UIViewAutoresizingFlexibleHeight;
         [v.contentView addSubview:wash];
+        LAApplyBackdropBlur(v);
+        objc_setAssociatedObject(v, kLABackdropFrostedKey, @YES,
+                                 OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
     v.alpha = 0;
     return v;
 }
 void LASetBackdropFrosted(UIVisualEffectView *view, BOOL frosted) {
     if (!view) return;
-    BOOL isFrosted = view.effect != nil;
+    BOOL isFrosted = [objc_getAssociatedObject(view, kLABackdropFrostedKey) boolValue];
     if (frosted == isFrosted &&
         !UIAccessibilityIsReduceTransparencyEnabled()) return;
+    objc_setAssociatedObject(view, kLABackdropFrostedKey, @(frosted),
+                             OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     if (frosted && !UIAccessibilityIsReduceTransparencyEnabled()) {
         view.backgroundColor = [UIColor clearColor];
-        view.effect = [UIBlurEffect effectWithStyle:
-            UIBlurEffectStyleSystemThinMaterialLight];
+        LAApplyBackdropBlur(view);
         for (UIView *sub in view.contentView.subviews) sub.alpha = 1;
     } else if (frosted) {
+        UIViewPropertyAnimator *old =
+            objc_getAssociatedObject(view, kLABackdropAnimatorKey);
+        [old stopAnimation:YES];
         view.effect = nil;
-        view.backgroundColor = [UIColor colorWithWhite:1 alpha:0.55];
+        view.backgroundColor = [UIColor colorWithWhite:1 alpha:0.35];
     } else {
+        UIViewPropertyAnimator *old =
+            objc_getAssociatedObject(view, kLABackdropAnimatorKey);
+        [old stopAnimation:YES];
+        objc_setAssociatedObject(view, kLABackdropAnimatorKey, nil,
+                                 OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         view.effect = nil;
         view.backgroundColor = [UIColor colorWithWhite:0 alpha:0.10];
         for (UIView *sub in view.contentView.subviews) sub.alpha = 0;
