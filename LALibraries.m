@@ -142,21 +142,12 @@ static NSMutableDictionary *LARefreshWaiters(void) {
         count:0 scope:@{@"smart": @"hidden"}]];
     [sections addObject:@{@"title": @"系统图库", @"key": @"syslib",
                           @"rows": lib}];
-    // v3.41 置顶 rows are assembled after every group exists
-    // (defaults 截屏/由我拍摄 + user-pinned rows, persisted in
-    // la_system_pinned as smart:<key> / col:<id>).
+    // v3.63 置顶 rows are assembled after every group exists from
+    // la_system_pinned (smart:<key> / col:<id>) only. 截屏/由我拍摄
+    // are seeded into that list once (migration below), so they show
+    // as before but long-press 取消置顶 removes them for good; both
+    // also live in 媒体类型, where they can be pinned again.
     NSMutableArray *pinned = [NSMutableArray array];
-    NSArray *pinDefs = @[
-        @[@"截屏", @"camera.viewfinder",
-          @(PHAssetCollectionSubtypeSmartAlbumScreenshots), @"screenshots"],
-        @[@"由我拍摄", @"person.crop.square",
-          @(PHAssetCollectionSubtypeSmartAlbumUserLibrary), @"userLibrary"],
-    ];
-    for (NSArray *d in pinDefs) {
-        NSUInteger n = [self countForSmart:[d[2] integerValue]];
-        if (n) [pinned addObject:[self systemRow:d[0] symbol:d[1]
-                                           count:n scope:@{@"smart": d[3]}]];
-    }
     // 相册： user albums (regular + synced), real counts.
     NSMutableArray *albumRows = [NSMutableArray array];
     for (NSNumber *typeNum in @[@(PHAssetCollectionTypeAlbum),
@@ -210,6 +201,10 @@ static NSMutableDictionary *LARefreshWaiters(void) {
           @(PHAssetCollectionSubtypeSmartAlbumTimelapses), @"timelapse"],
         @[@"电影效果", @"film",
           @(PHAssetCollectionSubtypeSmartAlbumCinematic), @"cinematic"],
+        @[@"截屏", @"camera.viewfinder",
+          @(PHAssetCollectionSubtypeSmartAlbumScreenshots), @"screenshots"],
+        @[@"由我拍摄", @"person.crop.square",
+          @(PHAssetCollectionSubtypeSmartAlbumUserLibrary), @"userLibrary"],
     ];
     NSMutableArray *typeRows = [NSMutableArray array];
     for (NSArray *d in typeDefs) {
@@ -220,9 +215,24 @@ static NSMutableDictionary *LARefreshWaiters(void) {
     if (typeRows.count)
         [sections addObject:@{@"title": @"媒体类型", @"key": @"systypes",
                               @"rows": typeRows}];
-    // v3.41: user-pinned rows duplicate into 置顶 (defaults stay).
-    NSArray *pinKeys = [[NSUserDefaults standardUserDefaults]
-        arrayForKey:@"la_system_pinned"] ?: @[];
+    // v3.63: pinned rows duplicate into 置顶. One-time seed of the
+    // former hardcoded defaults at the front, preserving the old
+    // order (defaults first, then user pins); the seeded flag keeps
+    // a later 取消置顶 from being undone on the next launch.
+    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+    NSMutableArray *pinList = [[defaults arrayForKey:@"la_system_pinned"]
+        mutableCopy] ?: [NSMutableArray array];
+    if (![defaults boolForKey:@"la_system_pin_defaults_seeded"]) {
+        NSArray *seed = @[@"smart:screenshots", @"smart:userLibrary"];
+        NSMutableArray *merged = [NSMutableArray array];
+        for (NSString *k in seed)
+            if (![pinList containsObject:k]) [merged addObject:k];
+        [merged addObjectsFromArray:pinList];
+        pinList = merged;
+        [defaults setObject:pinList forKey:@"la_system_pinned"];
+        [defaults setBool:YES forKey:@"la_system_pin_defaults_seeded"];
+    }
+    NSArray *pinKeys = pinList;
     if (pinKeys.count) {
         NSMutableDictionary *byKey = [NSMutableDictionary dictionary];
         for (NSDictionary *sec in sections)
