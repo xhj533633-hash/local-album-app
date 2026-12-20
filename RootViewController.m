@@ -5567,6 +5567,12 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     // a 44pt transparent frame made the system menu morph from
     // an oversized square and left a square ring (v2.2).
     dots.frame = CGRectMake(w - 67, 15, 19, 19);
+    // v3.56: border ring needs explicit radius -- without it the
+    // layer border is a square (clear mode showed square ring;
+    // regular mode's system menu button config masked it).
+    dots.layer.cornerRadius = 9.5;
+    dots.layer.cornerCurve = kCACornerCurveContinuous;
+    dots.clipsToBounds = YES;
     dots.layer.borderWidth = 1.2;
     dots.layer.borderColor =
         [UIColor colorWithDynamicProvider:^UIColor *(UITraitCollection *tc) {
