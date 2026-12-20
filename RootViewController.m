@@ -4243,54 +4243,33 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 }
 - (void)shareTapped {
     if ([self scopeSystem]) {
-        // Export selected system assets to temp files off-main,
-        // then share. (Local share used store file URLs.)
         NSArray<NSString *> *ids = [self selectedArray];
+        if (!ids.count) return;
+        LAShowToast(self.view, @"正在准备分享…");
         __weak typeof(self) weakSelf = self;
-        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-            NSMutableArray *urls = [NSMutableArray array];
-            PHFetchResult<PHAsset *> *assets =
-                [PHAsset fetchAssetsWithLocalIdentifiers:ids options:nil];
-            dispatch_group_t group = dispatch_group_create();
-            [assets enumerateObjectsUsingBlock:^(PHAsset *asset, NSUInteger i, BOOL *stop) {
-                PHAssetResource *res =
-                    [PHAssetResource assetResourcesForAsset:asset].firstObject;
-                if (!res) return;
-                NSString *dir = [NSTemporaryDirectory()
-                    stringByAppendingPathComponent:
-                        [NSUUID UUID].UUIDString];
-                [[NSFileManager defaultManager]
-                    createDirectoryAtPath:dir
-                    withIntermediateDirectories:YES
-                                     attributes:nil error:nil];
-                NSURL *tmp = [NSURL fileURLWithPath:
-                    [dir stringByAppendingPathComponent:
-                        res.originalFilename ?: @"media"]];
-                [[NSFileManager defaultManager] removeItemAtURL:tmp error:nil];
-                PHAssetResourceRequestOptions *o =
-                    [[PHAssetResourceRequestOptions alloc] init];
-                o.networkAccessAllowed = YES;
-                dispatch_group_enter(group);
-                [[PHAssetResourceManager defaultManager]
-                    writeDataForAssetResource:res toFile:tmp options:o
-                    completionHandler:^(NSError *err) {
-                        if (!err) @synchronized (urls) { [urls addObject:tmp]; }
-                        dispatch_group_leave(group);
-                    }];
+        NSMutableArray *urls = [NSMutableArray array];
+        dispatch_group_t group = dispatch_group_create();
+        for (NSString *aid in ids) {
+            dispatch_group_enter(group);
+            [LALibraries exportSystemAssetID:aid
+                completion:^(NSURL *url, NSString *message) {
+                (void)message;
+                if (url) @synchronized (urls) { [urls addObject:url]; }
+                dispatch_group_leave(group);
             }];
-            dispatch_group_wait(group, DISPATCH_TIME_FOREVER);
-            dispatch_async(dispatch_get_main_queue(), ^{
-                if (!urls.count) {
-                    LAShowToast(weakSelf.view, @"分享失败"); return;
-                }
-                UIActivityViewController *share =
-                    [[UIActivityViewController alloc]
-                        initWithActivityItems:urls applicationActivities:nil];
-                share.popoverPresentationController.sourceView =
-                    weakSelf.selectBar;
-                [weakSelf presentViewController:share animated:YES
-                                     completion:nil];
-            });
+        }
+        dispatch_group_notify(group, dispatch_get_main_queue(), ^{
+            if (!urls.count) {
+                LAShowToast(weakSelf.view, @"分享失败，请检查网络后重试");
+                return;
+            }
+            UIActivityViewController *share =
+                [[UIActivityViewController alloc]
+                    initWithActivityItems:urls applicationActivities:nil];
+            share.popoverPresentationController.sourceView =
+                weakSelf.selectBar;
+            [weakSelf presentViewController:share animated:YES
+                                 completion:nil];
         });
         return;
     }

@@ -52,6 +52,10 @@ extern NSNotificationName const LALibrariesSystemDidChangeNotification;
                     completion:(void (^ _Nullable)(NSString * _Nullable collectionID, NSString * _Nullable message))completion;
 // Editable user albums from cache: @{id,name,count}; refreshes async if empty.
 + (NSArray<NSDictionary *> *)cachedSystemAlbums;
+// v3.75 export one system asset (incl. iCloud-shared / not-downloaded)
+// to a temp file for sharing; network download + PHImageManager fallback.
++ (void)exportSystemAssetID:(NSString *)assetID
+                 completion:(void (^)(NSURL * _Nullable url, NSString * _Nullable message))completion;
 + (void)invalidateSystemCaches;
 // v2.28 PhotoKit change coordinator: one observer, throttled
 // (0.5s coalesce). Posts LALibrariesSystemDidChangeNotification

@@ -3884,51 +3884,25 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     if (!item) return;
     LAStore *store = [LAStore sharedStore];
     if ([item[@"phAssetID"] length]) {
-        PHAsset *asset = [PHAsset fetchAssetsWithLocalIdentifiers:
-                          @[item[@"phAssetID"]] options:nil].firstObject;
-        PHAssetResource *res = nil;
-        for (PHAssetResource *r in
-             [PHAssetResource assetResourcesForAsset:asset]) {
-            if (r.type == PHAssetResourceTypePhoto ||
-                r.type == PHAssetResourceTypeVideo ||
-                r.type == PHAssetResourceTypeFullSizePhoto ||
-                r.type == PHAssetResourceTypeFullSizeVideo) {
-                res = r; break;
-            }
-        }
-        if (!res) res =
-            [PHAssetResource assetResourcesForAsset:asset].firstObject;
-        if (!res) { LAShowToast(self.view, @"分享失败"); return; }
-        NSString *dir = [NSTemporaryDirectory()
-            stringByAppendingPathComponent:[NSUUID UUID].UUIDString];
-        [[NSFileManager defaultManager] createDirectoryAtPath:dir
-            withIntermediateDirectories:YES attributes:nil error:nil];
-        NSURL *tmp = [NSURL fileURLWithPath:
-            [dir stringByAppendingPathComponent:
-                res.originalFilename ?: @"media"]];
-        [[NSFileManager defaultManager] removeItemAtURL:tmp error:nil];
-        PHAssetResourceRequestOptions *o =
-            [[PHAssetResourceRequestOptions alloc] init];
-        o.networkAccessAllowed = YES;
+        // v3.75: shared/iCloud assets download first; show feedback
+        // immediately instead of looking like no reaction.
+        LAShowToast(self.view, @"正在准备分享…");
         __weak typeof(self) weakSelf = self;
-        [[PHAssetResourceManager defaultManager]
-            writeDataForAssetResource:res toFile:tmp options:o
-            completionHandler:^(NSError *err) {
-                dispatch_async(dispatch_get_main_queue(), ^{
-                    if (err) {
-                        LAShowToast(weakSelf.view, @"分享失败");
-                        return;
-                    }
-                    UIActivityViewController *share =
-                        [[UIActivityViewController alloc]
-                            initWithActivityItems:@[tmp]
-                            applicationActivities:nil];
-                    share.popoverPresentationController.sourceView =
-                        weakSelf.bottomBar;
-                    [weakSelf presentViewController:share animated:YES
-                                         completion:nil];
-                });
-            }];
+        [LALibraries exportSystemAssetID:item[@"phAssetID"]
+            completion:^(NSURL *url, NSString *message) {
+            if (!url) {
+                LAShowToast(weakSelf.view, message ?: @"分享失败");
+                return;
+            }
+            UIActivityViewController *share =
+                [[UIActivityViewController alloc]
+                    initWithActivityItems:@[url]
+                    applicationActivities:nil];
+            share.popoverPresentationController.sourceView =
+                weakSelf.bottomBar;
+            [weakSelf presentViewController:share animated:YES
+                                 completion:nil];
+        }];
         return;
     }
     NSMutableArray *urls = [NSMutableArray arrayWithObject:

@@ -1212,6 +1212,108 @@ static NSMutableDictionary *LARefreshWaiters(void) {
         [LACache() removeObjectsForKeys:drop];
     }
 }
+
+// v3.75: shared-album / iCloud-not-downloaded assets: the old share
+// path wrote the first PHAssetResource with no progress UI, so a
+// cloud download looked like "no reaction" and a failed resource
+// write (common for cloud-shared assets) ended silently. Export
+// here: best resource first (network allowed), then PHImageManager
+// fallback (requestAVAsset export for video, image data for photo),
+// always calling back exactly once on the main queue.
++ (void)exportSystemAssetID:(NSString *)assetID
+                 completion:(void (^)(NSURL *, NSString *))completion {
+    void (^done)(NSURL *, NSString *) = ^(NSURL *u, NSString *msg) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (completion) completion(u, msg);
+        });
+    };
+    PHAsset *asset = [PHAsset fetchAssetsWithLocalIdentifiers:@[assetID]
+                                                      options:nil].firstObject;
+    if (!asset) { done(nil, @"找不到这个媒体"); return; }
+    NSArray<PHAssetResource *> *resources =
+        [PHAssetResource assetResourcesForAsset:asset];
+    PHAssetResource *best = nil;
+    NSArray<NSNumber *> *order = asset.mediaType == PHAssetMediaTypeVideo
+        ? @[@(PHAssetResourceTypeFullSizeVideo), @(PHAssetResourceTypeVideo)]
+        : @[@(PHAssetResourceTypeFullSizePhoto), @(PHAssetResourceTypePhoto)];
+    for (NSNumber *t in order) {
+        for (PHAssetResource *r in resources)
+            if (r.type == t.integerValue) { best = r; break; }
+        if (best) break;
+    }
+    if (!best) best = resources.firstObject;
+    NSString *dir = [NSTemporaryDirectory()
+        stringByAppendingPathComponent:[NSUUID UUID].UUIDString];
+    [[NSFileManager defaultManager] createDirectoryAtPath:dir
+        withIntermediateDirectories:YES attributes:nil error:nil];
+    NSString *name = best.originalFilename.length ? best.originalFilename
+        : (asset.mediaType == PHAssetMediaTypeVideo ? @"video.mov" : @"photo.jpg");
+    NSURL *tmp = [NSURL fileURLWithPath:[dir stringByAppendingPathComponent:name]];
+    void (^fallback)(void) = ^{
+        if (asset.mediaType == PHAssetMediaTypeVideo) {
+            PHVideoRequestOptions *o = [[PHVideoRequestOptions alloc] init];
+            o.networkAccessAllowed = YES;
+            o.deliveryMode = PHVideoRequestOptionsDeliveryModeHighQualityFormat;
+            o.version = PHVideoRequestOptionsVersionCurrent;
+            [[PHImageManager defaultManager] requestAVAssetForVideo:asset
+                options:o resultHandler:^(AVAsset *av, AVAudioMix *mix, NSDictionary *info) {
+                (void)mix; (void)info;
+                if (!av) { done(nil, @"视频下载失败，请检查网络后重试"); return; }
+                if ([av isKindOfClass:[AVURLAsset class]]) {
+                    NSURL *src = ((AVURLAsset *)av).URL;
+                    [[NSFileManager defaultManager] removeItemAtURL:tmp error:nil];
+                    NSError *e = nil;
+                    if ([[NSFileManager defaultManager] copyItemAtURL:src
+                        toURL:tmp error:&e]) { done(tmp, nil); return; }
+                }
+                AVAssetExportSession *ex = [[AVAssetExportSession alloc]
+                    initWithAsset:av presetName:AVAssetExportPresetPassthrough];
+                if (!ex) { done(nil, @"视频导出失败"); return; }
+                NSURL *out = [tmp URLByDeletingPathExtension];
+                out = [out URLByAppendingPathExtension:@"mov"];
+                [[NSFileManager defaultManager] removeItemAtURL:out error:nil];
+                ex.outputURL = out;
+                ex.outputFileType = AVFileTypeQuickTimeMovie;
+                ex.shouldOptimizeForNetworkUse = YES;
+                [ex exportAsynchronouslyWithCompletionHandler:^{
+                    if (ex.status == AVAssetExportSessionStatusCompleted)
+                        done(out, nil);
+                    else done(nil, @"视频导出失败，请重试");
+                }];
+            }];
+        } else {
+            PHImageRequestOptions *o = [[PHImageRequestOptions alloc] init];
+            o.networkAccessAllowed = YES;
+            o.deliveryMode = PHImageRequestOptionsDeliveryModeHighQualityFormat;
+            o.version = PHImageRequestOptionsVersionCurrent;
+            [[PHImageManager defaultManager]
+                requestImageDataAndOrientationForAsset:asset options:o
+                resultHandler:^(NSData *data, NSString *uti,
+                                CGImagePropertyOrientation orient, NSDictionary *info) {
+                (void)uti; (void)orient; (void)info;
+                if (!data.length) { done(nil, @"图片下载失败，请检查网络后重试"); return; }
+                NSError *e = nil;
+                if ([data writeToURL:tmp options:NSDataWritingAtomic error:&e])
+                    done(tmp, nil);
+                else done(nil, @"图片保存失败");
+            }];
+        }
+    };
+    if (!best) { fallback(); return; }
+    PHAssetResourceRequestOptions *o =
+        [[PHAssetResourceRequestOptions alloc] init];
+    o.networkAccessAllowed = YES;
+    [[PHAssetResourceManager defaultManager]
+        writeDataForAssetResource:best toFile:tmp options:o
+        completionHandler:^(NSError *err) {
+            unsigned long long size = [[[NSFileManager defaultManager]
+                attributesOfItemAtPath:tmp.path error:nil]
+                [NSFileSize] unsignedLongLongValue];
+            if (!err && size > 0) done(tmp, nil);
+            else fallback();
+        }];
+}
+
 + (NSArray<NSDictionary *> *)cachedSystemAlbums {
     NSMutableArray *out = [NSMutableArray array];
     for (NSDictionary *sec in [self cachedSystemSections]) {
