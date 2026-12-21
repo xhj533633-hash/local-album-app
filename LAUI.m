@@ -28,11 +28,11 @@ static NSHashTable *LAGlassButtons(void) {
     return t;
 }
 static const void *kLAGlassInteractiveKey = &kLAGlassInteractiveKey;
+static const void *kLAGlassForcedRegularKey = &kLAGlassForcedRegularKey;
 static const void *kLAGlassSymbolKey = &kLAGlassSymbolKey;
 static const void *kLAGlassPointSizeKey = &kLAGlassPointSizeKey;
 
-static UIVisualEffect *LAGlassEffect(BOOL interactive) {
-    NSInteger style = LAGlassEffectStyle();
+static UIVisualEffect *LAGlassEffectWithStyle(BOOL interactive, NSInteger style) {
     // Device-proven path (TextMark + LocalAlbum v2.10, both verified
     // liquid glass on iOS 27): bare alloc/init of UIGlassEffect,
     // style/interactive/tint via KVC, layer cornerRadius on the
@@ -66,6 +66,9 @@ static UIVisualEffect *LAGlassEffect(BOOL interactive) {
     // Below iOS 26 there is no clear/regular distinction to honour:
     // ultra-thin material for both.
     return [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemUltraThinMaterial];
+}
+static UIVisualEffect *LAGlassEffect(BOOL interactive) {
+    return LAGlassEffectWithStyle(interactive, LAGlassEffectStyle());
 }
 
 
@@ -116,8 +119,12 @@ static void LARefreshGlassStyle(void) {
         } else {
             BOOL interactive = [objc_getAssociatedObject(
                 v, kLAGlassInteractiveKey) boolValue];
+            BOOL forcedRegular = [objc_getAssociatedObject(
+                v, kLAGlassForcedRegularKey) boolValue];
             v.backgroundColor = [UIColor clearColor];
-            v.effect = LAGlassEffect(interactive);
+            v.effect = forcedRegular
+                ? LAGlassEffectWithStyle(interactive, 0)
+                : LAGlassEffect(interactive);
         }
     }
     for (UIButton *b in [LAMenuButtons() allObjects])
@@ -148,8 +155,8 @@ UIVisualEffectView *LAGlassView(CGFloat radius, BOOL interactive) {
 // The style argument is legacy (sidebar used to force clear);
 // v3.46 the global switch wins for every surface, whichever the
 // caller asked for, so the app never mixes clear and regular.
-UIVisualEffectView *LAGlassViewStyled(CGFloat radius, BOOL interactive, NSInteger style) {
-    (void)style;
+static UIVisualEffectView *LAGlassViewInternal(CGFloat radius, BOOL interactive,
+                                               BOOL forcedRegular) {
     LAObserveGlassStyle();
     UIVisualEffectView *v;
     if (UIAccessibilityIsReduceTransparencyEnabled()) {
@@ -158,7 +165,10 @@ UIVisualEffectView *LAGlassViewStyled(CGFloat radius, BOOL interactive, NSIntege
         v.layer.borderWidth = 0.5;
         v.layer.borderColor = [UIColor separatorColor].CGColor;
     } else {
-        v = [[UIVisualEffectView alloc] initWithEffect:LAGlassEffect(interactive)];
+        UIVisualEffect *effect = forcedRegular
+            ? LAGlassEffectWithStyle(interactive, 0)
+            : LAGlassEffect(interactive);
+        v = [[UIVisualEffectView alloc] initWithEffect:effect];
         v.backgroundColor = [UIColor clearColor];
     }
     v.layer.cornerRadius = radius;
@@ -169,8 +179,21 @@ UIVisualEffectView *LAGlassViewStyled(CGFloat radius, BOOL interactive, NSIntege
     v.contentView.clipsToBounds = YES;
     objc_setAssociatedObject(v, kLAGlassInteractiveKey, @(interactive),
                              OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    if (forcedRegular)
+        objc_setAssociatedObject(v, kLAGlassForcedRegularKey, @YES,
+                                 OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     [LAGlassViews() addObject:v];
     return v;
+}
+UIVisualEffectView *LAGlassViewStyled(CGFloat radius, BOOL interactive, NSInteger style) {
+    (void)style;
+    return LAGlassViewInternal(radius, interactive, NO);
+}
+// v4.26: selection bottom bar only -- regular glass + caller
+// shadow, so it reads as glass over the white grid footer like
+// the benchmark instead of vanishing into pure white.
+UIVisualEffectView *LAGlassViewRegular(CGFloat radius, BOOL interactive) {
+    return LAGlassViewInternal(radius, interactive, YES);
 }
 
 // v3.49 frosted backdrop for sidebar/menu, lightened in v3.50,

@@ -3912,16 +3912,32 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     self.selectBar = [[UIView alloc] init];
     self.selectBar.hidden = YES;
     [self.view addSubview:self.selectBar];
-    UIVisualEffectView *left = LAGlassView(25, YES); left.tag = 31;
-    // v4.24: capsule interactive like the side circles, and the
-    // buttons sit ABOVE the glass as siblings (not inside its
-    // contentView) so glyphs stay crisp over the refraction --
-    // same arrangement as the editor glass buttons (v4.18).
-    UIVisualEffectView *capsule = LAGlassView(25, YES); capsule.tag = 30;
-    UIVisualEffectView *right = LAGlassView(25, YES); right.tag = 32;
-    [self.selectBar addSubview:left];
-    [self.selectBar addSubview:capsule];
-    [self.selectBar addSubview:right];
+    // v4.26: bottom bar forced regular glass + shadow (user
+    // choice): clear glass over the white grid footer rendered
+    // pure white; the benchmark bar is regular glass with grey
+    // tone, edge highlight and shadow. Glass clips to bounds,
+    // so each piece sits in a plain wrapper carrying the
+    // shadow; wrappers keep tags 30/31/32 for layoutSelectBar.
+    // v4.24 arrangement kept: buttons ABOVE the glass as
+    // siblings so glyphs stay crisp over the refraction.
+    UIView *(^barPiece)(NSInteger) = ^UIView *(NSInteger tag) {
+        UIView *wrap = [[UIView alloc] init];
+        wrap.tag = tag;
+        wrap.layer.shadowColor = [UIColor blackColor].CGColor;
+        wrap.layer.shadowOpacity = 0.16;
+        wrap.layer.shadowRadius = 14;
+        wrap.layer.shadowOffset = CGSizeMake(0, 5);
+        UIVisualEffectView *glass = LAGlassViewRegular(25, YES);
+        glass.frame = wrap.bounds;
+        glass.autoresizingMask = UIViewAutoresizingFlexibleWidth |
+                                 UIViewAutoresizingFlexibleHeight;
+        [wrap addSubview:glass];
+        [self.selectBar addSubview:wrap];
+        return wrap;
+    };
+    UIView *left = barPiece(31);
+    UIView *capsule = barPiece(30);
+    UIView *right = barPiece(32);
     NSArray *defs = @[
         @[@"square.and.arrow.up", @"shareTapped", @"分享", left],
         @[@"folder", @"moveTapped", @"移动", capsule],
@@ -3949,6 +3965,14 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     CGFloat midW = 165;
     mid.frame = CGRectMake((bw - midW) / 2, 0, midW, 50);
     [self.selectBar viewWithTag:32].frame = CGRectMake(bw - 50, 0, 50, 50);
+    // v4.26: explicit shadow paths (no offscreen pass while the
+    // bar slides); radius 25 = piece height/2.
+    for (NSInteger tag = 30; tag <= 32; tag++) {
+        UIView *piece = [self.selectBar viewWithTag:tag];
+        piece.layer.shadowPath =
+            [UIBezierPath bezierPathWithRoundedRect:piece.bounds
+                                       cornerRadius:25].CGPath;
+    }
     // Tags: 21 share (left), 22 move + 23 ... (capsule),
     // 24 delete (right). v4.24 buttons are selectBar siblings
     // above the glass, so frames are in selectBar coordinates.

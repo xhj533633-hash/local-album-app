@@ -12,6 +12,12 @@ UIVisualEffectView *LAGlassView(CGFloat radius, BOOL interactive);
 // style arg is legacy; v3.46 the global la_glass_style switch
 // (0 clear default / 1 regular) drives every glass surface.
 UIVisualEffectView *LAGlassViewStyled(CGFloat radius, BOOL interactive, NSInteger style);
+// v4.26: forced regular liquid glass, ignoring the global
+// clear/regular switch (selection bottom bar: clear glass over
+// the white grid footer rendered pure white, benchmark bar is
+// regular glass with grey tone + shadow). Refresh keeps it
+// regular when the switch toggles.
+UIVisualEffectView *LAGlassViewRegular(CGFloat radius, BOOL interactive);
 // v3.49 backdrop frost: whole-grid blur + light wash shown while
 // the sidebar / "..." menu is open, so clear-glass panels and
 // dark text stay readable over busy thumbnails. Caller drives
