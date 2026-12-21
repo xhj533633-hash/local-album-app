@@ -55,6 +55,7 @@
 @property (nonatomic, assign) CGFloat rulerStartVal;
 @property (nonatomic, assign) BOOL ratioOpen;
 @property (nonatomic, assign) BOOL adjusting;
+@property (nonatomic, assign) BOOL rotating;
 @property (nonatomic, assign) CGFloat contentScale;
 @property (nonatomic, assign) CGPoint contentOffset;
 @property (nonatomic, assign) CGFloat pinchStartScale;
@@ -328,8 +329,8 @@
     [self.view addSubview:pill];
     NSArray *tools = self.isVideo
         ? @[@[@"时长", @"timeline.selection"], @[@"裁切", @"crop"],
-            @[@"旋转", @"rotate.right"], @[@"翻转", @"arrow.left.and.right.righttriangle.left.righttriangle.right"]]
-        : @[@[@"旋转", @"rotate.right"],
+            @[@"旋转", @"rotate.left"], @[@"翻转", @"arrow.left.and.right.righttriangle.left.righttriangle.right"]]
+        : @[@[@"旋转", @"rotate.left"],
             @[@"翻转", @"arrow.left.and.right.righttriangle.left.righttriangle.right"],
             @[@"裁切", @"crop"], @[@"比例", @"rectangle.on.rectangle"]];
     for (NSInteger i = 0; i < (NSInteger)tools.count; i++) {
@@ -471,7 +472,15 @@
     // Never set frame under the rotation/perspective transform:
     // bounds inflated a little more on every layout pass, the
     // image drifted off the crop frame and eventually crashed.
-    self.mediaWrap.bounds = CGRectMake(0, 0, fit.width, fit.height);
+    // Wrap bounds stay in the media's own orientation: on odd
+    // quarter turns the unrotated rect is fit swapped, so the
+    // 90-degree rotation lands exactly on fit. (v4.10 set bounds
+    // to fit itself, so the image was aspect-filled into the
+    // swapped rect, rotated, then clipped by clipView -- it
+    // looked zoomed/cropped instead of turning as a whole.)
+    CGSize wrapSize = (self.quarterTurns % 2)
+        ? CGSizeMake(fit.height, fit.width) : fit;
+    self.mediaWrap.bounds = CGRectMake(0, 0, wrapSize.width, wrapSize.height);
     self.mediaWrap.center = CGPointMake(fit.width / 2, fit.height / 2);
     self.imageView.frame = self.mediaWrap.bounds;
     self.playerLayer.frame = self.mediaWrap.bounds;
@@ -759,14 +768,42 @@
     [self refreshToolSelection];
 }
 - (void)rotate {
-    self.quarterTurns = (self.quarterTurns + 1) % 4;
+    // v4.11 benchmark rotation (frame-measured from recording):
+    // counter-clockwise 90 degrees, the whole image turns as one
+    // rigid rect around the centre, scaling to fit the new
+    // orientation, ~0.4s ease-out with no overshoot. The crop
+    // frame/dim and the ruler + mode circles fade out first and
+    // come back after it lands; nothing clips the image mid-turn.
+    if (self.rotating) return;
+    self.rotating = YES;
+    if (self.quarterTurns == -4) self.quarterTurns = 0;
+    self.quarterTurns -= 1;
     self.cropNorm = CGRectMake(0, 0, 1, 1); self.aspect = 0;
     self.contentScale = 1; self.contentOffset = CGPointZero;
+    self.clipView.clipsToBounds = NO;
+    self.cropOverlay.userInteractionEnabled = NO;
+    NSMutableArray<UIView *> *fade = [NSMutableArray arrayWithObject:self.cropOverlay];
+    if (self.isVideo) { if (!self.trimBox.hidden) [fade addObject:self.trimBox]; }
+    else {
+        [fade addObject:self.rulerBox];
+        [fade addObjectsFromArray:self.modeBtns];
+    }
     [self.view setNeedsLayout];
-    [UIView animateWithDuration:0.35 delay:0 usingSpringWithDamping:0.86
-          initialSpringVelocity:0.2 options:0 animations:^{
+    [UIView animateWithDuration:0.1 animations:^{
+        for (UIView *v in fade) v.alpha = 0;
+    }];
+    [UIView animateWithDuration:0.42 delay:0
+        options:UIViewAnimationOptionCurveEaseOut animations:^{
         [self.view layoutIfNeeded];
-    } completion:nil];
+    } completion:^(BOOL finished) {
+        self.clipView.clipsToBounds = YES;
+        [UIView animateWithDuration:0.2 animations:^{
+            for (UIView *v in fade) v.alpha = 1;
+        } completion:^(BOOL done) {
+            self.cropOverlay.userInteractionEnabled = YES;
+            self.rotating = NO;
+        }];
+    }];
     [self markDirty:YES];
 }
 - (void)flip {
