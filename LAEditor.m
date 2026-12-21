@@ -128,11 +128,10 @@
 }
 - (void)viewDidLoad {
     [super viewDidLoad];
-    // Clear stale crash file so next-launch popup = fresh crash.
-    NSString *docs = NSSearchPathForDirectoriesInDomains(
-        NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
-    [[NSFileManager defaultManager] removeItemAtPath:
-        [docs stringByAppendingPathComponent:@"last-crash.txt"] error:nil];
+    // v4.06: do NOT delete last-crash.txt here -- v4.05 did,
+    // destroying evidence dismissed with 稍后 before copying.
+    // The launch snapshot (pending/archive) is only removed by
+    // the popup's explicit 清除并关闭.
     [LADiagnostics log:@"editor entered"];
     self.view.backgroundColor = [UIColor systemBackgroundColor];
     self.ambientView = [[UIImageView alloc] init];

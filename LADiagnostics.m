@@ -59,8 +59,33 @@ static void LAExceptionHandler(NSException *exception) {
     if (gPrevHandler) gPrevHandler(exception);
 }
 
+static NSString *LAReadDoc(NSString *name) {
+    return [NSString stringWithContentsOfFile:LADocPath(name)
+        encoding:NSUTF8StringEncoding error:nil] ?: @"";
+}
+
+static void LAWriteDoc(NSString *name, NSString *text) {
+    [text writeToFile:LADocPath(name) atomically:YES
+             encoding:NSUTF8StringEncoding error:nil];
+}
+
 @implementation LADiagnostics
 
+// v4.06: why the v4.05 popup fired only once. Two holes:
+// (1) install logged "app launch" BEFORE the pending check ran
+//     (1.2s later), so the diag log's last line was never the
+//     DANGER tail -- kill-type deaths (jetsam/watchdog, no crash
+//     file) never surfaced. Only the first popup, backed by a
+//     real crash file, showed.
+// (2) Editor entry deleted last-crash.txt, destroying evidence
+//     the user had dismissed with 稍后 before copying.
+// Fix: snapshot the previous session at install, before logging
+// this launch; a foreground-session flag (written on become
+// active, removed on background/terminate) marks abnormal death
+// even with no crash file and a "done" tail; the snapshot is
+// kept in pending-crash.txt + crash-archive.txt and re-presented
+// every launch until the user explicitly clears it. Settings
+// 指南 also has a permanent 上次崩溃日志 entry.
 + (void)install {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
@@ -71,6 +96,59 @@ static void LAExceptionHandler(NSException *exception) {
         NSSetUncaughtExceptionHandler(&LAExceptionHandler);
         int sigs[] = {SIGABRT, SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGTRAP};
         for (int i = 0; i < 6; i++) signal(sigs[i], &LASignalHandler);
+
+        // Snapshot previous session BEFORE logging this launch.
+        NSString *crash = LAReadDoc(@"last-crash.txt");
+        NSString *diag = LAReadDoc(@"live-text-diag.log");
+        BOOL flagLeft = [[NSFileManager defaultManager]
+            fileExistsAtPath:LADocPath(@"session-active.flag")];
+        BOOL dangerTail = NO;
+        if (diag.length) {
+            NSArray<NSString *> *lines =
+                [diag componentsSeparatedByString:@"\n"];
+            for (NSInteger i = (NSInteger)lines.count - 1; i >= 0; i--) {
+                NSString *l = lines[i];
+                if (!l.length) continue;
+                if ([l containsString:@"app launch"]) continue;
+                dangerTail = [l containsString:@"DANGER"];
+                break;
+            }
+        }
+        if (crash.length || flagLeft || dangerTail) {
+            NSString *tail = diag.length > 8000
+                ? [diag substringFromIndex:diag.length - 8000] : diag;
+            NSString *full = [NSString stringWithFormat:
+                @"%@\n--- diag log (tail) ---\n%@",
+                crash.length ? crash
+                    : @"(no crash file; previous foreground session "
+                       "ended abnormally: kill/watchdog/jetsam)",
+                tail];
+            LAWriteDoc(@"pending-crash.txt", full);
+            LAWriteDoc(@"crash-archive.txt", full);
+        }
+
+        NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
+        [nc addObserverForName:UIApplicationDidBecomeActiveNotification
+            object:nil queue:nil usingBlock:^(__unused NSNotification *n) {
+                LAWriteDoc(@"session-active.flag",
+                    [[NSDate date] description]);
+            }];
+        [nc addObserverForName:UIApplicationDidEnterBackgroundNotification
+            object:nil queue:nil usingBlock:^(__unused NSNotification *n) {
+                [[NSFileManager defaultManager] removeItemAtPath:
+                    LADocPath(@"session-active.flag") error:nil];
+                [LADiagnostics log:@"session background (clean)"];
+            }];
+        [nc addObserverForName:UIApplicationWillTerminateNotification
+            object:nil queue:nil usingBlock:^(__unused NSNotification *n) {
+                [[NSFileManager defaultManager] removeItemAtPath:
+                    LADocPath(@"session-active.flag") error:nil];
+                [LADiagnostics log:@"session terminate (clean)"];
+            }];
+        [nc addObserverForName:UIApplicationDidReceiveMemoryWarningNotification
+            object:nil queue:nil usingBlock:^(__unused NSNotification *n) {
+                [LADiagnostics log:@"DANGER memory warning"];
+            }];
         [self log:@"app launch, diagnostics installed"];
     });
 }
@@ -93,42 +171,20 @@ static void LAExceptionHandler(NSException *exception) {
         fh = [NSFileHandle fileHandleForWritingAtPath:path];
     }
     if (!fh) return;
-    // Keep the log bounded: restart past 128 KB.
+    // Keep the log bounded: restart past 128 KB. v4.06: seek
+    // back to 0 after truncating -- the old code left the offset
+    // past 128 KB, leaving a sparse NUL-filled file.
     if ([fh seekToEndOfFile] > 128 * 1024) {
         [fh truncateFileAtOffset:0];
+        [fh seekToFileOffset:0];
     }
     [fh writeData:[line dataUsingEncoding:NSUTF8StringEncoding]];
     [fh synchronizeFile];
     [fh closeFile];
 }
 
-+ (void)presentPendingCrashIfAnyFrom:(UIViewController *)presenter {
-    static BOOL shown;
-    if (shown || !presenter) return;
-    NSString *crash = [NSString stringWithContentsOfFile:
-        LADocPath(@"last-crash.txt") encoding:NSUTF8StringEncoding
-        error:nil];
-    NSString *diag = [NSString stringWithContentsOfFile:
-        LADocPath(@"live-text-diag.log") encoding:NSUTF8StringEncoding
-        error:nil];
-    // No crash file but the previous session died right at a
-    // Live Text danger point (kill/watchdog/jetsam leave no
-    // handler trace): still surface the breadcrumb log.
-    BOOL dangerTail = NO;
-    if (!crash.length && diag.length) {
-        NSArray<NSString *> *lines = [diag componentsSeparatedByString:@"\n"];
-        for (NSInteger i = (NSInteger)lines.count - 1; i >= 0; i--) {
-            NSString *l = lines[i];
-            if (!l.length) continue;
-            dangerTail = [l containsString:@"DANGER"];
-            break;
-        }
-    }
-    if (!crash.length && !dangerTail) return;
-    shown = YES;
-    NSString *full = [NSString stringWithFormat:@"%@\n--- diag log ---\n%@",
-        crash.length ? crash : @"(no crash file; died at danger point)",
-        diag ?: @""];
++ (void)presentText:(NSString *)full
+               from:(UIViewController *)presenter {
     NSString *summary = full.length > 1200
         ? [full substringToIndex:1200] : full;
     UIAlertController *alert = [UIAlertController
@@ -136,6 +192,8 @@ static void LAExceptionHandler(NSException *exception) {
         message:summary
         preferredStyle:UIAlertControllerStyleAlert];
     __weak UIViewController *weakPresenter = presenter;
+    // Copy/share/稍后 keep the log: it re-presents next launch
+    // and stays viewable in 设置·指南. Only 清除 deletes it.
     [alert addAction:[UIAlertAction actionWithTitle:@"复制日志"
         style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *a) {
             [UIPasteboard generalPasteboard].string = full;
@@ -145,18 +203,74 @@ static void LAExceptionHandler(NSException *exception) {
             UIActivityViewController *share =
                 [[UIActivityViewController alloc]
                     initWithActivityItems:@[full] applicationActivities:nil];
-            [weakPresenter presentViewController:share animated:YES
-                                      completion:nil];
+            UIViewController *top = weakPresenter;
+            while (top.presentedViewController)
+                top = top.presentedViewController;
+            share.popoverPresentationController.sourceView = top.view;
+            [top presentViewController:share animated:YES completion:nil];
         }]];
     [alert addAction:[UIAlertAction actionWithTitle:@"清除并关闭"
         style:UIAlertActionStyleDestructive handler:^(__unused UIAlertAction *a) {
             NSFileManager *fm = [NSFileManager defaultManager];
-            [fm removeItemAtPath:LADocPath(@"last-crash.txt") error:nil];
-            [fm removeItemAtPath:LADocPath(@"live-text-diag.log") error:nil];
+            for (NSString *name in @[@"last-crash.txt",
+                    @"live-text-diag.log", @"pending-crash.txt",
+                    @"crash-archive.txt"])
+                [fm removeItemAtPath:LADocPath(name) error:nil];
         }]];
-    [alert addAction:[UIAlertAction actionWithTitle:@"稍后"
+    [alert addAction:[UIAlertAction actionWithTitle:@"稍后（下次打开再弹）"
         style:UIAlertActionStyleCancel handler:nil]];
     [presenter presentViewController:alert animated:YES completion:nil];
+}
+
++ (void)presentPendingCrashIfAnyFrom:(UIViewController *)presenter {
+    static BOOL shown;
+    static NSInteger attempts;
+    if (shown || !presenter) return;
+    NSString *pending = LAReadDoc(@"pending-crash.txt");
+    if (!pending.length) return;
+    // v4.06: if something else is already presented (passcode,
+    // sheet), retry instead of marking shown and losing it.
+    UIViewController *top = presenter;
+    while (top.presentedViewController)
+        top = top.presentedViewController;
+    if (!top.view.window || top != presenter) {
+        if (++attempts <= 15) {
+            __weak UIViewController *weakPresenter = presenter;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                (int64_t)(1.0 * NSEC_PER_SEC)),
+                dispatch_get_main_queue(), ^{
+                    [LADiagnostics presentPendingCrashIfAnyFrom:
+                        weakPresenter];
+                });
+        }
+        return;
+    }
+    shown = YES;
+    [self presentText:pending from:presenter];
+}
+
++ (void)presentLatestLogFrom:(UIViewController *)presenter {
+    if (!presenter) return;
+    NSString *full = LAReadDoc(@"pending-crash.txt");
+    if (!full.length) full = LAReadDoc(@"crash-archive.txt");
+    if (!full.length) {
+        NSString *crash = LAReadDoc(@"last-crash.txt");
+        NSString *diag = LAReadDoc(@"live-text-diag.log");
+        if (crash.length || diag.length)
+            full = [NSString stringWithFormat:@"%@\n--- diag log ---\n%@",
+                crash.length ? crash : @"(no crash file)", diag];
+    }
+    if (!full.length) {
+        UIAlertController *alert = [UIAlertController
+            alertControllerWithTitle:@"诊断：上次崩溃日志"
+            message:@"暂无崩溃日志。"
+            preferredStyle:UIAlertControllerStyleAlert];
+        [alert addAction:[UIAlertAction actionWithTitle:@"好"
+            style:UIAlertActionStyleCancel handler:nil]];
+        [presenter presentViewController:alert animated:YES completion:nil];
+        return;
+    }
+    [self presentText:full from:presenter];
 }
 
 @end

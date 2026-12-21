@@ -3,6 +3,7 @@
 #import "LAUI.h"
 #import "LAAppSettings.h"
 #import "LAPreviewCache.h"
+#import "LADiagnostics.h"
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import <objc/runtime.h>
 
@@ -481,6 +482,7 @@
         ], @"footer": @"所有照片和视频只存在本 App 的本地图库里，不进系统相册。删除 App 会同时删除本地图库的全部数据，无法恢复，请先备份或把重要内容存回系统相册。"},
         @{@"title": @"指南", @"rows": @[
             [self actionRow:@"使用指南" detail:@"分享存入、私密相册、手势速查" action:@"guide"],
+            [self actionRow:@"上次崩溃日志" detail:@"查看、复制或分享诊断日志" action:@"crashLog"],
             [self infoRow:@"版本"
                    detail:[NSBundle mainBundle].infoDictionary[@"CFBundleShortVersionString"] ?: @""],
         ]},
@@ -682,6 +684,8 @@
         if (self.onChangePassword) self.onChangePassword();
     } else if ([action isEqualToString:@"decoy"]) {
         if (self.onSetDecoyPassword) self.onSetDecoyPassword();
+    } else if ([action isEqualToString:@"crashLog"]) {
+        [LADiagnostics presentLatestLogFrom:self];
     } else if ([action isEqualToString:@"guide"]) {
         [self.navigationController pushViewController:
             [[LAGuideViewController alloc] init] animated:YES];
