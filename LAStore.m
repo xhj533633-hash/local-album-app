@@ -16,7 +16,7 @@ NSString * const LAUncategorizedAlbumID = @"uncategorized";
 // pixels. The old pipeline generated 400px thumbs and then decoded
 // them at 200x200, so 2-3 column grids upscaled ~2-3x and looked
 // soft. Thumbs are now generated/decoded at 800px max side.
-static const CGFloat LAThumbMaxPixel = 1200; // v2.91 sharper grid previews
+static const CGFloat LAThumbMaxPixel = 1600; // v4.40 sharper grid previews (was 1200)
 
 // ImageIO downsample: decodes straight to <=maxPixel without ever
 // materialising the full original. Returned image has scale 1, so
@@ -55,13 +55,15 @@ static CGFloat LAImageMaxPixel(NSURL *url) {
 // v4.00 external thumbnail disk cache (benchmark route).
 // External thumbs used to decode the 1200px original through
 // the file provider on every grid entry -- no disk cache at
-// all. Now: 600px JPEG in Caches/ExternalThumbs keyed by
-// path+size+mtime, capped ~256MB with oldest-first pruning.
-static const CGFloat LAExtThumbMaxPixel = 600;
+// all. Now: 1200px JPEG in Caches/ExternalThumbs keyed by
+// path+size+mtime, capped ~384MB with oldest-first pruning.
+// v4.40: 600px upscaled in 2-4 column / span-2 cells and
+// looked soft; key bumped so old 600px cache files regenerate.
+static const CGFloat LAExtThumbMaxPixel = 1200;
 static NSURL *LAExtThumbCacheURL(NSDictionary *item) {
     NSString *path = item[@"externalPath"];
     if (!path.length) return nil;
-    NSString *key = [NSString stringWithFormat:@"%@|%lld|%.0f", path,
+    NSString *key = [NSString stringWithFormat:@"v2-1200|%@|%lld|%.0f", path,
         [item[@"fileSize"] longLongValue],
         [item[@"createdAt"] doubleValue]];
     NSData *d = [key dataUsingEncoding:NSUTF8StringEncoding];
@@ -80,13 +82,13 @@ static NSURL *LAExtThumbCacheURL(NSDictionary *item) {
 }
 static void LAExtThumbCacheWrite(NSURL *url, UIImage *img) {
     if (!url || !img) return;
-    NSData *jpeg = UIImageJPEGRepresentation(img, 0.8);
+    NSData *jpeg = UIImageJPEGRepresentation(img, 0.85);
     if (!jpeg.length) return;
     [[NSFileManager defaultManager]
         createDirectoryAtURL:[url URLByDeletingLastPathComponent]
         withIntermediateDirectories:YES attributes:nil error:nil];
     [jpeg writeToURL:url options:NSDataWritingAtomic error:nil];
-    // Occasional prune to ~256MB, oldest first.
+    // Occasional prune to ~384MB, oldest first.
     static volatile int32_t writes;
     if (OSAtomicIncrement32(&writes) % 64 != 0) return;
     dispatch_async(dispatch_get_global_queue(
@@ -108,13 +110,13 @@ static void LAExtThumbCacheWrite(NSURL *url, UIImage *img) {
             [rows addObject:@{@"url": f, @"size": size ?: @0,
                               @"date": date ?: [NSDate distantPast]}];
         }
-        if (total <= 256LL * 1024 * 1024) return;
+        if (total <= 384LL * 1024 * 1024) return;
         [rows sortUsingComparator:^NSComparisonResult(
                 NSDictionary *a, NSDictionary *b) {
             return [a[@"date"] compare:b[@"date"]];
         }];
         for (NSDictionary *row in rows) {
-            if (total <= 224LL * 1024 * 1024) break;
+            if (total <= 320LL * 1024 * 1024) break;
             if ([[NSFileManager defaultManager]
                     removeItemAtURL:row[@"url"] error:nil])
                 total -= [row[@"size"] longLongValue];
@@ -796,7 +798,7 @@ static NSDictionary *LAAppGroupDiagnostics(void) {
         }
         AVAssetImageGenerator *gen = [AVAssetImageGenerator assetImageGeneratorWithAsset:asset];
         gen.appliesPreferredTrackTransform = YES;
-        gen.maximumSize = CGSizeMake(800, 800);
+        gen.maximumSize = CGSizeMake(LAThumbMaxPixel, LAThumbMaxPixel);
         CGImageRef cg = [gen copyCGImageAtTime:CMTimeMakeWithSeconds(MIN(0.5, duration / 2), 600)
                                     actualTime:nil error:nil];
         if (cg) { thumbSource = [UIImage imageWithCGImage:cg]; CGImageRelease(cg); }
@@ -957,7 +959,7 @@ static NSDictionary *LAAppGroupDiagnostics(void) {
         AVAssetImageGenerator *gen =
             [AVAssetImageGenerator assetImageGeneratorWithAsset:asset];
         gen.appliesPreferredTrackTransform = YES;
-        gen.maximumSize = CGSizeMake(800, 800);
+        gen.maximumSize = CGSizeMake(LAThumbMaxPixel, LAThumbMaxPixel);
         CGImageRef cg = [gen copyCGImageAtTime:
             CMTimeMakeWithSeconds(MIN(0.5, duration / 2), 600)
             actualTime:nil error:nil];
@@ -1076,7 +1078,7 @@ static NSDictionary *LAAppGroupDiagnostics(void) {
         // 800px thumbs decode to ~1-2.6 MB each; 96 MB keeps a few
         // screens of 2-3 column grid resident without pressuring
         // the viewer (NSCache still evicts under memory pressure).
-        cache.totalCostLimit = 192 * 1024 * 1024;
+        cache.totalCostLimit = 256 * 1024 * 1024; // v4.40 bigger thumbs
     });
     return cache;
 }
@@ -1284,11 +1286,20 @@ static NSDictionary *LAAppGroupDiagnostics(void) {
         NSInteger cols = MAX(1, [LAAppSettings sharedSettings].columns);
         CGFloat cellPx = [UIScreen mainScreen].bounds.size.width / cols *
                          [UIScreen mainScreen].nativeScale;
-        // v4.31 scroll: 768-1280px thumbs for ~440px cells meant
-        // big decodes/uploads and 96MB cache eviction churn while
-        // scrolling. 1.5x cell pixels (640-1024) stays sharp at
-        // rest and pinched-in, far less decode pressure.
-        CGFloat thumbPx = MIN(1024, MAX(640, cellPx * 1.5));
+        // v4.40 sharpness: v4.31's 1.5x / 640px floor looked
+        // soft -- aspect-fill crops to the short side, span-2
+        // and pinched-to-fewer-columns cells are far wider than
+        // the global-columns cellPx, and the id-keyed cache
+        // keeps the first (small) decode. Request 2.2x cell
+        // pixels with a 960px floor, and enough long side that
+        // the short side still covers 1.6x the cell after the
+        // aspect-fill crop (portrait 9:16 was upscaled ~1.2x).
+        CGFloat thumbPx = MIN(1600, MAX(960, cellPx * 2.2));
+        if (asset.pixelWidth > 0 && asset.pixelHeight > 0) {
+            CGFloat ratio = MAX(asset.pixelWidth, asset.pixelHeight) /
+                            MIN(asset.pixelWidth, asset.pixelHeight);
+            thumbPx = MIN(1800, MAX(thumbPx, cellPx * 1.6 * ratio));
+        }
         // v2.92: thumbnail aspect must match the original. A
         // square targetSize + AspectFill delivered a square-
         // cropped thumb; shown in the natural-aspect cell and
@@ -1377,7 +1388,7 @@ static NSDictionary *LAAppGroupDiagnostics(void) {
     }
     if ([item[@"externalPath"] length]) {
         // v4.00: external stills via the disk thumb cache --
-        // 600px, provider original decoded once ever per file.
+        // 1200px since v4.40, provider original decoded once ever per file.
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
             NSURL *cacheURL = LAExtThumbCacheURL(item);
             UIImage *thumb = cacheURL

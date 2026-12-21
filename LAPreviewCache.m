@@ -4,7 +4,7 @@
 #import <Photos/Photos.h>
 #import <CommonCrypto/CommonDigest.h>
 
-static const CGFloat kLAPreviewMaxDimension = 360;
+static const CGFloat kLAPreviewMaxDimension = 540; // v4.40: 360 upscaled in grid cells, soft
 static const double kLAPreviewClipSeconds = 20;
 static const double kLAPreviewMaxFPS = 30;
 
@@ -52,7 +52,7 @@ static const double kLAPreviewMaxFPS = 30;
 // file (same path, new content) regenerates instead of replaying
 // the stale preview.
 - (NSString *)keyForItem:(NSDictionary *)item {
-    NSString *seed = [NSString stringWithFormat:@"v3-20s-sdr-nobar|%@|%@|%.0f",
+    NSString *seed = [NSString stringWithFormat:@"v4-540-20s-sdr-nobar|%@|%@|%.0f",
         item[@"id"] ?: @"", item[@"fileSize"] ?: @0,
         [item[@"createdAt"] doubleValue]];
     const char *utf8 = seed.UTF8String;
@@ -254,8 +254,8 @@ static const double kLAPreviewMaxFPS = 30;
 }
 
 // Reader -> writer transcode: first 20s (whole clip if shorter),
-// scaled to max dimension 360 (even dimensions), frames dropped
-// to min(30, source fps), H.264 at ~15kbps per fps, no audio.
+// scaled to max dimension 540 (even dimensions), frames dropped
+// to min(30, source fps), H.264 at ~25kbps per fps (v4.40, was 15 at 360px), no audio.
 // v3.14: goes through an AVMutableVideoComposition pinned to
 // BT.709 SDR so HDR sources are tone-mapped instead of carrying
 // PQ/HLG attachments into the preview (over-bright thumbnails);
@@ -345,7 +345,7 @@ static const double kLAPreviewMaxFPS = 30;
         AVVideoWidthKey: @(outW),
         AVVideoHeightKey: @(outH),
         AVVideoCompressionPropertiesKey: @{
-            AVVideoAverageBitRateKey: @((NSInteger)(15000 * fps)),
+            AVVideoAverageBitRateKey: @((NSInteger)(25000 * fps)),
             AVVideoMaxKeyFrameIntervalKey: @((NSInteger)MAX(1, fps)),
             AVVideoProfileLevelKey: AVVideoProfileLevelH264BaselineAutoLevel,
         },
