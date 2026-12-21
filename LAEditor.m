@@ -649,6 +649,8 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
 @property (nonatomic, strong) AVPlayerLayer *playerLayer;
 @property (nonatomic, strong) UIView *cropOverlay;
 @property (nonatomic, strong) UIButton *doneBtn;
+@property (nonatomic, strong) UIMenu *saveMenu; // v4.34
+@property (nonatomic, assign) BOOL saveMenuAttached;
 @property (nonatomic, strong) UILabel *angleLabel;
 @property (nonatomic, strong) UISlider *angleSlider;
 @property (nonatomic, strong) UILabel *trimTimeLabel;
@@ -963,8 +965,9 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
         identifier:nil handler:^(__kindof UIAction *a) {
             (void)a; [weakDone startSaveOverwrite:YES];
         }];
-    saveAct.subtitle = self.overwriteEnabled
-        ? @"覆盖原媒体" : (self.overwriteNote ?: @"覆盖原媒体");
+    // v4.34: no subtitle notes; single-line rows keep the
+    // icon and title on the same centre line (custom menu
+    // subtitle rows offset the title above the icon).
     if (!self.overwriteEnabled)
         saveAct.attributes = UIMenuElementAttributesDisabled;
     UIAction *copyAct = [UIAction actionWithTitle:@"保存为拷贝"
@@ -972,9 +975,10 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
         identifier:nil handler:^(__kindof UIAction *a) {
             (void)a; [weakDone startSaveOverwrite:NO];
         }];
-    copyAct.subtitle = @"原媒体保留";
-    LAAttachSystemMenu(self.doneBtn,
-        [UIMenu menuWithTitle:@"" children:@[saveAct, copyAct]]);
+    self.saveMenu = [UIMenu menuWithTitle:@""
+                                children:@[saveAct, copyAct]];
+    // Attached by markDirty: only while dirty (完成 state);
+    // clean + previously edited shows red 复原 instead.
     // Straighten ruler (image) / trim sliders (video).
     self.rulerBox = [[UIView alloc] init]; self.rulerBox.tag = 110;
     [self.view addSubview:self.rulerBox];
@@ -1615,14 +1619,52 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
         [self.cropOverlay.layer addSublayer:lock];
     }
 }
+- (void)setRevertAvailable:(BOOL)revertAvailable {
+    _revertAvailable = revertAvailable;
+    if (self.doneBtn) [self markDirty:self.dirty];
+}
 - (void)markDirty:(BOOL)d {
     self.dirty = d;
-    self.doneBtn.enabled = d;
+    if (!self.doneBtn) return;
+    BOOL revert = !d && self.revertAvailable;
+    [self.doneBtn setTitle:revert ? @"复原" : @"完成"
+                  forState:UIControlStateNormal];
+    self.doneBtn.enabled = d || revert;
     self.doneBtn.backgroundColor = d
         ? [[UIColor systemYellowColor] colorWithAlphaComponent:0.88]
         : [UIColor clearColor];
-    [self.doneBtn setTitleColor:d ? [UIColor blackColor] : [UIColor labelColor]
+    [self.doneBtn setTitleColor:revert ? [UIColor systemRedColor]
+        : (d ? [UIColor blackColor] : [UIColor labelColor])
                        forState:UIControlStateNormal];
+    [self.doneBtn removeTarget:self action:@selector(revertTapped)
+              forControlEvents:UIControlEventTouchUpInside];
+    if (d && self.saveMenu && !self.saveMenuAttached) {
+        LAAttachSystemMenu(self.doneBtn, self.saveMenu);
+        self.saveMenuAttached = YES;
+    } else if (!d && self.saveMenuAttached) {
+        LADetachSystemMenu(self.doneBtn);
+        self.saveMenuAttached = NO;
+    }
+    if (revert)
+        [self.doneBtn addTarget:self action:@selector(revertTapped)
+               forControlEvents:UIControlEventTouchUpInside];
+}
+- (void)revertTapped {
+    UIAlertController *alert = [UIAlertController
+        alertControllerWithTitle:@"复原到原始媒体？"
+        message:@"之前的编辑将被移除。"
+        preferredStyle:UIAlertControllerStyleAlert];
+    __weak typeof(self) ws = self;
+    [alert addAction:[UIAlertAction actionWithTitle:@"取消"
+        style:UIAlertActionStyleCancel handler:nil]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"复原"
+        style:UIAlertActionStyleDestructive
+        handler:^(UIAlertAction *a) {
+            (void)a;
+            if (ws.onRevert) ws.onRevert();
+            [ws dismissViewControllerAnimated:YES completion:nil];
+        }]];
+    [self presentViewController:alert animated:YES completion:nil];
 }
 - (void)cropPan:(UIPanGestureRecognizer *)g {
     CGPoint p = [g locationInView:self.cropOverlay];

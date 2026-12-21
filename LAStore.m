@@ -888,6 +888,34 @@ static NSDictionary *LAAppGroupDiagnostics(void) {
             NSUUID.UUID.UUIDString, ext]];
     NSError *err = nil;
     if (![fm copyItemAtURL:srcURL toURL:stage error:&err]) return NO;
+    // v4.34: keep the pre-edit original for 复原. Only the
+    // first overwrite backs up, so revert always returns to
+    // the true original, not the previous edit.
+    if (![item[@"origFileName"] length] && [item[@"fileName"] length]) {
+        NSString *oext = [item[@"fileName"] pathExtension].lowercaseString;
+        if (!oext.length) oext = @"jpg";
+        NSString *origName = [NSString stringWithFormat:
+            @"%@.orig.%@", itemID, oext];
+        if ([fm copyItemAtURL:[self.mediaURL
+                URLByAppendingPathComponent:item[@"fileName"]]
+                        toURL:[self.mediaURL
+                URLByAppendingPathComponent:origName] error:nil]) {
+            item[@"origFileName"] = origName;
+            NSString *paired = item[@"pairedVideoName"];
+            if (paired.length) {
+                NSString *pext = paired.pathExtension.lowercaseString;
+                if (!pext.length) pext = @"mov";
+                NSString *origPaired = [NSString stringWithFormat:
+                    @"%@.orig-live.%@", itemID, pext];
+                if ([fm copyItemAtURL:[self.mediaURL
+                        URLByAppendingPathComponent:paired]
+                                toURL:[self.mediaURL
+                        URLByAppendingPathComponent:origPaired]
+                                error:nil])
+                    item[@"origPairedVideoName"] = origPaired;
+            }
+        }
+    }
     NSString *oldName = item[@"fileName"];
     if ([oldName isEqualToString:newName]) {
         [fm removeItemAtURL:dest error:nil];
@@ -959,6 +987,51 @@ static NSDictionary *LAAppGroupDiagnostics(void) {
     return YES;
 }
 
+- (BOOL)hasOriginalBackupForItemID:(NSString *)itemID {
+    NSDictionary *item = [self itemWithID:itemID];
+    NSString *name = item[@"origFileName"];
+    return name.length && [[NSFileManager defaultManager]
+        fileExistsAtPath:[self.mediaURL
+            URLByAppendingPathComponent:name].path];
+}
+- (BOOL)revertItemID:(NSString *)itemID {
+    NSMutableDictionary *item = [self mutableItemWithID:itemID];
+    NSString *origName = item[@"origFileName"];
+    if (!item || !origName.length) return NO;
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSURL *origURL = [self.mediaURL URLByAppendingPathComponent:origName];
+    if (![fm fileExistsAtPath:origURL.path]) return NO;
+    // Reuse the overwrite path (metadata/thumb refresh); the
+    // existing backup means it will not back up the edit.
+    if (![self replaceItemID:itemID withFileAtURL:origURL]) return NO;
+    item = [self mutableItemWithID:itemID];
+    NSString *origPaired = item[@"origPairedVideoName"];
+    if (origPaired.length) {
+        NSString *pext = origPaired.pathExtension.lowercaseString;
+        if (!pext.length) pext = @"mov";
+        NSString *pairedName = [NSString stringWithFormat:
+            @"%@-live.%@", itemID, pext];
+        NSURL *pairedDest = [self.mediaURL
+            URLByAppendingPathComponent:pairedName];
+        [fm removeItemAtURL:pairedDest error:nil];
+        if ([fm copyItemAtURL:[self.mediaURL
+                URLByAppendingPathComponent:origPaired]
+                        toURL:pairedDest error:nil]) {
+            item[@"pairedVideoName"] = pairedName;
+            NSDictionary *attrs = [fm attributesOfItemAtPath:
+                pairedDest.path error:nil];
+            item[@"pairedVideoSize"] = @([attrs[NSFileSize] longLongValue]);
+        }
+        [fm removeItemAtURL:[self.mediaURL
+            URLByAppendingPathComponent:origPaired] error:nil];
+        [item removeObjectForKey:@"origPairedVideoName"];
+    }
+    [fm removeItemAtURL:origURL error:nil];
+    [item removeObjectForKey:@"origFileName"];
+    [LAStore evictCachesForItemID:itemID];
+    [self save];
+    return YES;
+}
 - (NSURL *)fileURLForItem:(NSDictionary *)item {
     // v2.24 external library: item points at the original file in
     // the user-picked folder (security scope kept open by
@@ -1516,6 +1589,11 @@ static NSDictionary *LAAppGroupDiagnostics(void) {
         if (paired) [fm removeItemAtURL:paired error:nil];
         NSURL *thumb = [self thumbURLForItem:i];
         if (thumb) [fm removeItemAtURL:thumb error:nil];
+        for (NSString *key in @[@"origFileName",
+                                @"origPairedVideoName"])
+            if ([i[key] length])
+                [fm removeItemAtURL:[self.mediaURL
+                    URLByAppendingPathComponent:i[key]] error:nil];
         [self.mutableItems removeObject:i];
     }
     [self save];

@@ -124,6 +124,10 @@ extern NSString * const LAUncategorizedAlbumID; // legacy v1 pseudo-id, migratio
 // id/album/favorite/date), refresh dimensions/thumb, drop the
 // paired Live video (edited still is no longer Live).
 - (BOOL)replaceItemID:(NSString *)itemID withFileAtURL:(NSURL *)srcURL;
+// v4.34: first overwrite keeps the original file as a backup
+// (origFileName); revert restores it and drops the backup.
+- (BOOL)hasOriginalBackupForItemID:(NSString *)itemID;
+- (BOOL)revertItemID:(NSString *)itemID;
 // Drop id-keyed thumb/viewer caches after an overwrite so the
 // grid and viewer stop showing the pre-edit image.
 + (void)evictCachesForItemID:(NSString *)itemID;

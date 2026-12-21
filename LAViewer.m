@@ -3457,6 +3457,61 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
                 if (ok && weakSelf.onChange) weakSelf.onChange();
             }
         };
+        // v4.34: previously edited media opens with a red
+        // 复原 button instead of 完成. System: adjustment data
+        // on the asset (ours or Photos'); revert goes through
+        // PhotoKit back to the original. Local: original
+        // backup kept by the first overwrite. External: never.
+        if (weakSelf.systemLibrary) {
+            PHAsset *asset = [PHAsset fetchAssetsWithLocalIdentifiers:
+                @[item[@"phAssetID"] ?: @""] options:nil].firstObject;
+            if (asset) {
+                PHContentEditingInputRequestOptions *o =
+                    [[PHContentEditingInputRequestOptions alloc] init];
+                o.networkAccessAllowed = NO;
+                o.canHandleAdjustmentData =
+                    ^BOOL(PHAdjustmentData *d) { (void)d; return YES; };
+                __weak LAEditorViewController *weakEd = ed;
+                [asset requestContentEditingInputWithOptions:o
+                    completionHandler:^(PHContentEditingInput *input,
+                                        NSDictionary *info) {
+                    (void)info;
+                    if (!input.adjustmentData) return;
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        weakEd.revertAvailable = YES;
+                    });
+                }];
+            }
+            ed.onRevert = ^{
+                PHAsset *a = [PHAsset fetchAssetsWithLocalIdentifiers:
+                    @[item[@"phAssetID"] ?: @""] options:nil].firstObject;
+                if (!a) { LAShowToast(weakSelf.view, @"复原失败"); return; }
+                [[PHPhotoLibrary sharedPhotoLibrary] performChanges:^{
+                    PHAssetChangeRequest *req = [PHAssetChangeRequest
+                        changeRequestForAsset:a];
+                    [req revertAssetContentToOriginal];
+                } completionHandler:^(BOOL done, NSError *e) {
+                    (void)e;
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        if (done) [weakSelf refreshCurrentAfterOverwrite];
+                        LAShowToast(weakSelf.view,
+                            done ? @"已复原" : @"复原失败");
+                        if (done && weakSelf.onChange)
+                            weakSelf.onChange();
+                    });
+                }];
+            };
+        } else if (!weakSelf.readOnly) {
+            ed.revertAvailable = [[LAStore sharedStore]
+                hasOriginalBackupForItemID:item[@"id"]];
+            ed.onRevert = ^{
+                BOOL ok = [[LAStore sharedStore]
+                    revertItemID:item[@"id"]];
+                if (ok) [weakSelf refreshCurrentAfterOverwrite];
+                LAShowToast(weakSelf.view, ok ? @"已复原" : @"复原失败");
+                if (ok && weakSelf.onChange) weakSelf.onChange();
+            };
+        }
         [weakSelf presentViewController:ed animated:YES completion:nil];
     };
     if ([item[@"phAssetID"] length]) {
