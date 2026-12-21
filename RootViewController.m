@@ -3956,13 +3956,39 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         (void)def[3];
         [self.selectBar addSubview:b];
     }
+    // v4.27: 复制 moves out of the ... menu into the centre of
+    // the middle capsule (user request), icon + 10pt caption
+    // like the editor tool pill; tag 25 keeps 21-24 stable.
+    UIButton *dup = [[LAFeedbackButton alloc] initWithFrame:CGRectZero];
+    dup.tag = 25;
+    dup.tintColor = [UIColor labelColor];
+    dup.accessibilityLabel = @"复制";
+    UIImageView *dupIcon = [[UIImageView alloc] initWithImage:
+        LASymbolImage(@"plus.square.on.square", 18)];
+    dupIcon.tag = 401;
+    dupIcon.contentMode = UIViewContentModeCenter;
+    dupIcon.tintColor = [UIColor labelColor];
+    dupIcon.userInteractionEnabled = NO;
+    [dup addSubview:dupIcon];
+    UILabel *dupLabel = [[UILabel alloc] init];
+    dupLabel.tag = 402;
+    dupLabel.text = @"复制";
+    dupLabel.font = [UIFont systemFontOfSize:10];
+    dupLabel.textColor = [UIColor labelColor];
+    dupLabel.textAlignment = NSTextAlignmentCenter;
+    dupLabel.numberOfLines = 1;
+    dupLabel.userInteractionEnabled = NO;
+    [dup addSubview:dupLabel];
+    [dup addTarget:self action:@selector(duplicateSelected)
+        forControlEvents:UIControlEventTouchUpInside];
+    [self.selectBar addSubview:dup];
 }
 
 - (void)layoutSelectBar {
     CGFloat bw = self.selectBar.bounds.size.width;
     [self.selectBar viewWithTag:31].frame = CGRectMake(0, 0, 50, 50);
     UIView *mid = [self.selectBar viewWithTag:30];
-    CGFloat midW = 165;
+    CGFloat midW = 190; // v4.27: three controls (move/复制/...)
     mid.frame = CGRectMake((bw - midW) / 2, 0, midW, 50);
     [self.selectBar viewWithTag:32].frame = CGRectMake(bw - 50, 0, 50, 50);
     // v4.26: explicit shadow paths (no offscreen pass while the
@@ -3973,13 +3999,20 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
             [UIBezierPath bezierPathWithRoundedRect:piece.bounds
                                        cornerRadius:25].CGPath;
     }
-    // Tags: 21 share (left), 22 move + 23 ... (capsule),
-    // 24 delete (right). v4.24 buttons are selectBar siblings
-    // above the glass, so frames are in selectBar coordinates.
+    // Tags: 21 share (left), 22 move + 25 复制 + 23 ...
+    // (capsule), 24 delete (right). v4.24 buttons are
+    // selectBar siblings above the glass, so frames are in
+    // selectBar coordinates. Capsule controls: centres inset
+    // 36.5 from the ends (editor-pill inset), 复制 dead
+    // centre, even 58.5 spacing, 48 hit frames.
     CGFloat midX = (bw - midW) / 2;
     [[self.selectBar viewWithTag:21] setFrame:CGRectMake(1, 1, 48, 48)];
-    [[self.selectBar viewWithTag:22] setFrame:CGRectMake(midX + 17.25, 1, 48, 48)];
-    [[self.selectBar viewWithTag:23] setFrame:CGRectMake(midX + 99.75, 1, 48, 48)];
+    [[self.selectBar viewWithTag:22] setFrame:CGRectMake(midX + 12.5, 1, 48, 48)];
+    UIButton *dup = [self.selectBar viewWithTag:25];
+    dup.frame = CGRectMake(midX + 71, 1, 48, 48);
+    [dup viewWithTag:401].frame = CGRectMake(0, 3, 48, 24);
+    [dup viewWithTag:402].frame = CGRectMake(0, 29, 48, 14);
+    [[self.selectBar viewWithTag:23] setFrame:CGRectMake(midX + 129.5, 1, 48, 48)];
     [[self.selectBar viewWithTag:24] setFrame:CGRectMake(bw - 49, 1, 48, 48)];
 }
 
@@ -4082,6 +4115,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     UIButton *move = [self.selectBar viewWithTag:22];
     UIButton *del = [self.selectBar viewWithTag:24];
     UIButton *more = [self.selectBar viewWithTag:23];
+    UIButton *dup = [self.selectBar viewWithTag:25];
     BOOL systemLib = [self scopeSystem];
     BOOL external = [self scopeExternal];
     // v3.94: system-library folder button becomes
@@ -4102,10 +4136,12 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     // External originals are read-only: no delete there.
     del.enabled = hasSelection && !external;
     more.enabled = hasSelection;
+    dup.enabled = hasSelection;
     share.alpha = share.enabled ? 1 : 0.3;
     move.alpha = move.enabled ? 1 : 0.3;
     del.alpha = del.enabled ? 1 : 0.3;
     more.alpha = more.enabled ? 1 : 0.3;
+    dup.alpha = dup.enabled ? 1 : 0.3;
     if (selecting && hasSelection)
         [self refreshSelectionMenu:more];
     // v3.94: move button menu only in the system library;
@@ -5178,9 +5214,8 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 - (void)refreshSelectionMenu:(UIButton *)button {
     NSArray<NSDictionary *> *items = [self selectedItems];
     if (!items.count) return;
-    BOOL allFav = YES, allHidden = YES;
+    BOOL allHidden = YES;
     for (NSDictionary *i in items) {
-        if (![i[@"favorite"] boolValue]) allFav = NO;
         if (![i[@"hidden"] boolValue]) allHidden = NO;
     }
     __weak typeof(self) weakSelf = self;
@@ -5189,18 +5224,14 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     // v3.93: vertical rows like the grid ... menu (fig2):
     // plain actions, icon left / title aligned, no palette
     // columns and no section groups. Visual top to bottom
-    // 拷贝/复制/隐藏/收藏/添加到; upward menus display
-    // children reversed, so encode bottom-first.
+    // 拷贝/隐藏/添加到 (v4.27: 复制 moved to the capsule
+    // centre, 收藏 removed at user request); upward menus
+    // display children reversed, encode bottom-first.
     LAAttachSystemMenu(button, [UIMenu menuWithTitle:@""
         children:@[addTo,
-            LAMenuAction(allFav ? @"取消收藏" : @"收藏",
-                         allFav ? @"heart.fill" : @"heart", nil, NO, NO,
-                         ^{ [weakSelf toggleFavoriteSelected]; }),
             LAMenuAction(allHidden ? @"取消隐藏" : @"隐藏",
                          @"eye.slash", nil, NO, NO,
                          ^{ [weakSelf toggleHiddenSelected]; }),
-            LAMenuAction(@"复制", @"plus.square.on.square", nil, NO, NO,
-                         ^{ [weakSelf duplicateSelected]; }),
             LAMenuAction(@"拷贝", @"doc.on.doc", nil, NO, NO,
                          ^{ [weakSelf copySelected]; }),
         ]]);
