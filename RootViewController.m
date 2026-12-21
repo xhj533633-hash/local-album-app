@@ -1828,12 +1828,17 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     self.importButton.frame = self.importGlass.frame;
     self.moreButton.bounds = self.moreGlass.bounds;
     self.moreButton.center = self.moreGlass.center;
-    // v2.54: both arrows bottom-centre, same row as ... circle.
-    CGFloat arrowX = (b.size.width - 50) / 2;
-    self.scrollTopGlass.frame = CGRectMake(arrowX, b.size.height - safe.bottom - 50, 50, 50);
-    self.scrollTopButton.frame = self.scrollTopGlass.frame;
-    self.scrollBottomGlass.frame = CGRectMake(arrowX, b.size.height - safe.bottom - 50, 50, 50);
-    self.scrollBottomButton.frame = self.scrollBottomGlass.frame;
+    // v4.29: both arrows centred just below the marked spot
+    // (measured: box bottom ~825pt on the 956pt screen, i.e.
+    // button top there, centre 64 above the safe-area bottom;
+    // was flush on the safe area, centre 25). bounds+center:
+    // they carry the show/hide translation transform.
+    for (UIView *v in @[self.scrollTopGlass, self.scrollTopButton,
+                        self.scrollBottomGlass, self.scrollBottomButton]) {
+        v.bounds = CGRectMake(0, 0, 50, 50);
+        v.center = CGPointMake(b.size.width / 2,
+            b.size.height - safe.bottom - 64);
+    }
     self.topEdgeContainer.frame = CGRectMake(0, 0, b.size.width, safe.top + 56);
     [self applyTopEdgeEffect];
 
