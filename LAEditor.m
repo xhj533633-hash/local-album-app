@@ -632,7 +632,7 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
     if ((self = [super init])) {
         _sourceURL = url; _isVideo = isVideo;
         _cropNorm = CGRectMake(0, 0, 1, 1); _contentScale = 1;
-        _toolBtns = [NSMutableArray array]; _modeBtns = [NSMutableArray array]; _selTool = isVideo ? 0 : 2;
+        _toolBtns = [NSMutableArray array]; _modeBtns = [NSMutableArray array]; _selTool = isVideo ? 0 : 1; // v4.30 image order: ratio/crop/flip/rotate
         _segments = [NSMutableArray array]; _selectedSegment = -1;
         _barX = -1; _lastLabelTenth = -1;
         self.modalPresentationStyle = UIModalPresentationFullScreen;
@@ -1080,12 +1080,15 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
     UIVisualEffectView *pill = LAGlassView(31, YES);
     pill.tag = 120;
     [self.view addSubview:pill];
+    // v4.30 user order: video duration/crop/flip/rotate;
+    // image ratio/crop/flip/rotate.
     NSArray *tools = self.isVideo
         ? @[@[@"时长", @"timeline.selection"], @[@"裁切", @"crop"],
-            @[@"旋转", @"rotate.left"], @[@"翻转", @"arrow.left.and.right.righttriangle.left.righttriangle.right"]]
-        : @[@[@"旋转", @"rotate.left"],
             @[@"翻转", @"arrow.left.and.right.righttriangle.left.righttriangle.right"],
-            @[@"裁切", @"crop"], @[@"比例", @"rectangle.on.rectangle"]];
+            @[@"旋转", @"rotate.left"]]
+        : @[@[@"比例", @"rectangle.on.rectangle"], @[@"裁切", @"crop"],
+            @[@"翻转", @"arrow.left.and.right.righttriangle.left.righttriangle.right"],
+            @[@"旋转", @"rotate.left"]];
     for (NSInteger i = 0; i < (NSInteger)tools.count; i++) {
         UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
         b.tag = i;
@@ -2476,13 +2479,13 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
                 options:0 animations:^{ [self.view layoutIfNeeded]; }
                 completion:nil];
         }
-        if (i == 2) [self rotate];
-        if (i == 3) [self flip];
+        if (i == 2) [self flip];
+        if (i == 3) [self rotate];
     } else {
-        if (i == 0) [self rotate];
-        if (i == 1) [self flip];
-        if (i == 2) { self.selTool = i; }
-        if (i == 3) { self.selTool = i; [self showAspectSheet]; }
+        if (i == 0) { self.selTool = i; [self showAspectSheet]; }
+        if (i == 1) { self.selTool = i; }
+        if (i == 2) [self flip];
+        if (i == 3) [self rotate];
     }
     [self refreshToolSelection];
 }
@@ -2898,7 +2901,7 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
     [LADiagnostics log:@"editor ratio done"];
 }
 - (void)toggleRatio {
-    self.selTool = 3;
+    self.selTool = 0;
     [self applyRatioOpen:!self.ratioOpen];
     [self refreshToolSelection];
 }

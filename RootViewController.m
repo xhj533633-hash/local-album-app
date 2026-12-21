@@ -1828,16 +1828,16 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     self.importButton.frame = self.importGlass.frame;
     self.moreButton.bounds = self.moreGlass.bounds;
     self.moreButton.center = self.moreGlass.center;
-    // v4.29: both arrows centred just below the marked spot
-    // (measured: box bottom ~825pt on the 956pt screen, i.e.
-    // button top there, centre 64 above the safe-area bottom;
-    // was flush on the safe area, centre 25). bounds+center:
-    // they carry the show/hide translation transform.
+    // v4.30: arrows at the red-box spot (measured centre
+    // ~732pt on the 956pt screen, i.e. 190 above the
+    // safe-area bottom), clear of the selection pill below
+    // (v4.29 centre 64 overlapped it). bounds+center: they
+    // carry the show/hide translation transform.
     for (UIView *v in @[self.scrollTopGlass, self.scrollTopButton,
                         self.scrollBottomGlass, self.scrollBottomButton]) {
         v.bounds = CGRectMake(0, 0, 50, 50);
         v.center = CGPointMake(b.size.width / 2,
-            b.size.height - safe.bottom - 64);
+            b.size.height - safe.bottom - 190);
     }
     self.topEdgeContainer.frame = CGRectMake(0, 0, b.size.width, safe.top + 56);
     [self applyTopEdgeEffect];
@@ -3270,7 +3270,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         CGFloat maxY = scrollView.contentSize.height -
             scrollView.bounds.size.height + scrollView.contentInset.bottom;
         BOOL showTop = dir < 0 && y > -scrollView.contentInset.top + 200;
-        BOOL showBottom = dir > 0 && y < maxY - 200 && !self.selecting;
+        BOOL showBottom = dir > 0 && y < maxY - 200; // v4.30: arrows sit clear of the pill, show while selecting too
         [self setScrollArrowTop:YES shown:showTop];
         [self scheduleViewerPreload];
         [self setScrollArrowTop:NO shown:showBottom];
