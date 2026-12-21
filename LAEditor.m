@@ -3,16 +3,14 @@
 #import <AVFoundation/AVFoundation.h>
 #import <CoreImage/CoreImage.h>
 
-// v4.02 measured from recording (720px wide, pt=px*0.611):
-// ambient blurred-media background; cancel/done 86x34, second row
-// left/right glass pills 110x46 (flip+rotate / ratio+dots), auto
-// 76x28 centre; crop frame + grid immediately on entry; three
-// 52pt mode circles above tick ruler (selected centred, angle in
-// circle); bottom floating island pill 214x64 flush safe-area
-// bottom, ambient tint through glass, selected tool black+bold
-// with yellow dot, others grey; ratio = horizontal label strip
-// above pill (selected grey capsule) + orientation toggle;
-// done turns yellow when dirty.
+// v4.04 measured from template screenshot (1320x2868, pt=px/3):
+// three mode circles 50pt diameter, centres 71pt apart, selected
+// centred, 1.5pt grey ring, filled glyph ~17pt; angle number +
+// yellow ring only when non-zero. Bottom floating island pill
+// 217x62 (native liquid glass), item centres 48-54pt apart,
+// icon glyph ~20-24pt, label native caption size, selected
+// black semibold + yellow dot, others grey. Editing behaviour
+// unchanged from v4.03 (crop on entry, pinch, ratio strip).
 @interface LAEditorViewController ()
 @property (nonatomic, strong) NSURL *sourceURL;
 @property (nonatomic, assign) BOOL isVideo;
@@ -88,6 +86,39 @@
     b.layer.borderColor = [UIColor separatorColor].CGColor;
     [b addTarget:self action:sel forControlEvents:UIControlEventTouchUpInside];
     return b;
+}
+- (UIImage *)modeIcon:(NSInteger)mode {
+    // Template glyphs drawn to match the system editor: filled
+    // semicircle / vertical trapezoid / horizontal trapezoid,
+    // each bisected by its axis line. Rendered as a template so
+    // tint follows selection state.
+    CGSize sz = CGSizeMake(26, 22);
+    UIGraphicsBeginImageContextWithOptions(sz, NO, 0);
+    CGContextRef ctx = UIGraphicsGetCurrentContext();
+    CGContextSetFillColorWithColor(ctx, [UIColor blackColor].CGColor);
+    CGContextSetStrokeColorWithColor(ctx, [UIColor blackColor].CGColor);
+    CGContextSetLineWidth(ctx, 1.4);
+    if (mode == 0) {
+        CGContextMoveToPoint(ctx, 1, 11); CGContextAddLineToPoint(ctx, 25, 11);
+        CGContextStrokePath(ctx);
+        CGContextAddArc(ctx, 13, 11, 8, 0, M_PI, NO);
+        CGContextClosePath(ctx); CGContextFillPath(ctx);
+    } else if (mode == 1) {
+        CGContextMoveToPoint(ctx, 13, 0); CGContextAddLineToPoint(ctx, 13, 22);
+        CGContextStrokePath(ctx);
+        CGContextMoveToPoint(ctx, 8, 5); CGContextAddLineToPoint(ctx, 18, 5);
+        CGContextAddLineToPoint(ctx, 21, 18); CGContextAddLineToPoint(ctx, 5, 18);
+        CGContextClosePath(ctx); CGContextFillPath(ctx);
+    } else {
+        CGContextMoveToPoint(ctx, 0, 11); CGContextAddLineToPoint(ctx, 26, 11);
+        CGContextStrokePath(ctx);
+        CGContextMoveToPoint(ctx, 8, 6); CGContextAddLineToPoint(ctx, 21, 3);
+        CGContextAddLineToPoint(ctx, 21, 19); CGContextAddLineToPoint(ctx, 8, 16);
+        CGContextClosePath(ctx); CGContextFillPath(ctx);
+    }
+    UIImage *img = UIGraphicsGetImageFromCurrentImageContext();
+    UIGraphicsEndImageContext();
+    return [img imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
 }
 - (void)viewDidLoad {
     [super viewDidLoad];
@@ -177,23 +208,17 @@
     UIPanGestureRecognizer *rpan = [[UIPanGestureRecognizer alloc]
         initWithTarget:self action:@selector(rulerPan:)];
     [self.rulerBox addGestureRecognizer:rpan];
-    NSArray *modeIcons = @[@"circle.lefthalf.filled",
-        @"arrow.up.and.down.righttriangle.up.righttriangle.down",
-        @"arrow.left.and.right.righttriangle.left.righttriangle.right"];
     for (NSInteger i = 0; i < 3; i++) {
         UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
         b.tag = i; b.tintColor = [UIColor labelColor];
-        b.layer.cornerRadius = 26; b.layer.cornerCurve = kCACornerCurveContinuous;
-        b.layer.borderWidth = 1.2;
-        b.layer.borderColor = [UIColor colorWithWhite:0 alpha:0.35].CGColor;
-        b.backgroundColor = [UIColor colorWithWhite:1 alpha:0.25];
-        b.titleLabel.font = [UIFont monospacedDigitSystemFontOfSize:14
+        b.layer.cornerRadius = 25; b.layer.cornerCurve = kCACornerCurveContinuous;
+        b.layer.borderWidth = 1.5;
+        b.layer.borderColor = [UIColor colorWithWhite:0 alpha:0.33].CGColor;
+        b.backgroundColor = [UIColor colorWithWhite:1 alpha:0.35];
+        b.titleLabel.font = [UIFont monospacedDigitSystemFontOfSize:15
             weight:UIFontWeightMedium];
         [b setTitleColor:[UIColor labelColor] forState:UIControlStateNormal];
-        [b setImage:[UIImage systemImageNamed:modeIcons[i]
-            withConfiguration:[UIImageSymbolConfiguration
-                configurationWithPointSize:19 weight:UIImageSymbolWeightRegular]]
-            forState:UIControlStateNormal];
+        [b setImage:[self modeIcon:i] forState:UIControlStateNormal];
         [b addTarget:self action:@selector(modeTapped:)
             forControlEvents:UIControlEventTouchUpInside];
         [self.view addSubview:b];
@@ -232,7 +257,7 @@
     [self updateTrimLabel];
 
     // Bottom tool pill on native glass.
-    UIVisualEffectView *pill = LAGlassView(32, YES);
+    UIVisualEffectView *pill = LAGlassView(31, YES);
     pill.tag = 120;
     [self.view addSubview:pill];
     NSArray *tools = self.isVideo
@@ -244,18 +269,24 @@
     for (NSInteger i = 0; i < (NSInteger)tools.count; i++) {
         UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
         b.tag = i;
+        b.accessibilityLabel = tools[i][0];
+        // Manual icon+label: UIButtonConfiguration squeezed the
+        // title into vertical single characters on device (v4.03
+        // screenshot). Native caption size, one line, centred.
         UIImageSymbolConfiguration *cfg = [UIImageSymbolConfiguration
-            configurationWithPointSize:18 weight:UIImageSymbolWeightRegular];
-        [b setImage:[UIImage systemImageNamed:tools[i][1] withConfiguration:cfg]
-           forState:UIControlStateNormal];
-        [b setTitle:tools[i][0] forState:UIControlStateNormal];
-        b.titleLabel.font = [UIFont systemFontOfSize:11 weight:UIFontWeightMedium];
-        b.tintColor = [UIColor labelColor];
-        [b setTitleColor:[UIColor labelColor] forState:UIControlStateNormal];
-        UIButtonConfiguration *bc = [UIButtonConfiguration plainButtonConfiguration];
-        bc.imagePlacement = NSDirectionalRectEdgeTop;
-        bc.imagePadding = 3;
-        b.configuration = bc;
+            configurationWithPointSize:20 weight:UIImageSymbolWeightRegular];
+        UIImageView *iv = [[UIImageView alloc] initWithImage:
+            [UIImage systemImageNamed:tools[i][1] withConfiguration:cfg]];
+        iv.tag = 401; iv.contentMode = UIViewContentModeCenter;
+        iv.userInteractionEnabled = NO;
+        [b addSubview:iv];
+        UILabel *lb = [[UILabel alloc] init];
+        lb.tag = 402; lb.text = tools[i][0];
+        lb.font = [UIFont preferredFontForTextStyle:UIFontTextStyleCaption2];
+        lb.textAlignment = NSTextAlignmentCenter;
+        lb.numberOfLines = 1;
+        lb.userInteractionEnabled = NO;
+        [b addSubview:lb];
         [b addTarget:self action:@selector(toolTapped:)
     forControlEvents:UIControlEventTouchUpInside];
         [pill.contentView addSubview:b];
@@ -313,18 +344,23 @@
     [self.view viewWithTag:98].frame = b;
     [self.view viewWithTag:103].frame =
         CGRectMake((b.size.width - 76) / 2, top + 58, 76, 28);
-    CGFloat pillW = MIN(214, b.size.width - 120);
+    CGFloat pillW = MIN(217, b.size.width - 120);
     UIVisualEffectView *pill = [self.view viewWithTag:120];
     // bounds+center: pill carries entrance transform, frame is
     // undefined under a non-identity transform.
-    pill.bounds = CGRectMake(0, 0, pillW, 58);
+    pill.bounds = CGRectMake(0, 0, pillW, 62);
     pill.center = CGPointMake(b.size.width / 2, b.size.height - bottom - 31);
     pill.layer.shadowColor = [UIColor blackColor].CGColor;
     pill.layer.shadowOpacity = 0.18; pill.layer.shadowRadius = 18;
     pill.layer.shadowOffset = CGSizeMake(0, 6);
     CGFloat tw = pillW / MAX(1, (NSInteger)self.toolBtns.count);
-    for (NSInteger i = 0; i < (NSInteger)self.toolBtns.count; i++)
-        self.toolBtns[i].frame = CGRectMake(i * tw, 0, tw, 58);
+    for (NSInteger i = 0; i < (NSInteger)self.toolBtns.count; i++) {
+        self.toolBtns[i].frame = CGRectMake(i * tw, 0, tw, 62);
+        [self.toolBtns[i] viewWithTag:401].frame =
+            CGRectMake((tw - 28) / 2, 7, 28, 28);
+        [self.toolBtns[i] viewWithTag:402].frame =
+            CGRectMake(0, 38, tw, 16);
+    }
     CGFloat rulerY = b.size.height - bottom - 60 - 66;
     self.rulerBox.frame = CGRectMake(24, rulerY, b.size.width - 48, 58);
     self.angleLabel.hidden = YES;
@@ -336,8 +372,8 @@
     // Mode circles: selected centred above ruler, others beside it.
     for (NSInteger i = 0; i < (NSInteger)self.modeBtns.count; i++) {
         NSInteger rel = i - self.rulerMode;
-        CGFloat cx = b.size.width / 2 + rel * 72;
-        self.modeBtns[i].frame = CGRectMake(cx - 26, rulerY - 66, 52, 52);
+        CGFloat cx = b.size.width / 2 + rel * 71;
+        self.modeBtns[i].frame = CGRectMake(cx - 25, rulerY - 60, 50, 50);
         self.modeBtns[i].alpha = self.ratioOpen ? 0 : 1;
         self.modeBtns[i].userInteractionEnabled = !self.ratioOpen;
     }
@@ -350,7 +386,7 @@
     self.toastLabel.frame = CGRectMake((b.size.width - 150) / 2, top + 112, 150, 30);
     if (self.toolBtns.count) {
         CGFloat tw2 = pillW / self.toolBtns.count;
-        self.selDot.frame = CGRectMake(self.selTool * tw2 + tw2 / 2 - 2.5, 5, 5, 5);
+        self.selDot.frame = CGRectMake(self.selTool * tw2 + tw2 / 2 - 2.5, 4, 5, 5);
     }
     self.trimBox.frame = CGRectMake(24, rulerY - 14, b.size.width - 48, 72);
     self.trimLabel.frame = CGRectMake(0, 0, self.trimBox.bounds.size.width, 16);
@@ -796,10 +832,11 @@
     for (NSInteger i = 0; i < (NSInteger)self.toolBtns.count; i++) {
         BOOL sel = i == self.selTool;
         UIColor *c = sel ? [UIColor labelColor] : [UIColor secondaryLabelColor];
-        self.toolBtns[i].tintColor = c;
-        [self.toolBtns[i] setTitleColor:c forState:UIControlStateNormal];
-        self.toolBtns[i].titleLabel.font = [UIFont systemFontOfSize:11
-            weight:sel ? UIFontWeightSemibold : UIFontWeightMedium];
+        [(UIImageView *)[self.toolBtns[i] viewWithTag:401] setTintColor:c];
+        UILabel *lb = (UILabel *)[self.toolBtns[i] viewWithTag:402];
+        lb.textColor = c;
+        lb.font = sel ? [UIFont systemFontOfSize:11 weight:UIFontWeightSemibold]
+                      : [UIFont preferredFontForTextStyle:UIFontTextStyleCaption2];
     }
     [self.view setNeedsLayout];
 }
@@ -808,23 +845,18 @@
          : self.rulerMode == 1 ? self.vertTilt : self.horizTilt;
 }
 - (void)refreshModeCircles {
-    NSArray *icons = @[@"circle.lefthalf.filled",
-        @"arrow.up.and.down.righttriangle.up.righttriangle.down",
-        @"arrow.left.and.right.righttriangle.left.righttriangle.right"];
     for (NSInteger i = 0; i < (NSInteger)self.modeBtns.count; i++) {
         UIButton *b = self.modeBtns[i];
-        if (i == self.rulerMode) {
+        CGFloat v = [self currentRulerValue];
+        if (i == self.rulerMode && v != 0) {
             [b setImage:nil forState:UIControlStateNormal];
-            [b setTitle:[NSString stringWithFormat:@"%.0f", [self currentRulerValue]]
+            [b setTitle:[NSString stringWithFormat:@"%.0f", v]
                forState:UIControlStateNormal];
             b.layer.borderColor = [UIColor systemYellowColor].CGColor;
         } else {
             [b setTitle:nil forState:UIControlStateNormal];
-            [b setImage:[UIImage systemImageNamed:icons[i]
-                withConfiguration:[UIImageSymbolConfiguration
-                    configurationWithPointSize:19 weight:UIImageSymbolWeightRegular]]
-                forState:UIControlStateNormal];
-            b.layer.borderColor = [UIColor colorWithWhite:0 alpha:0.35].CGColor;
+            [b setImage:[self modeIcon:i] forState:UIControlStateNormal];
+            b.layer.borderColor = [UIColor colorWithWhite:0 alpha:0.33].CGColor;
         }
     }
 }
