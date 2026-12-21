@@ -1423,6 +1423,12 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 @property (nonatomic, assign) BOOL topEdgeInstalled;
 @property (nonatomic, strong) LANaturalGridLayout *gridLayout;
 @property (nonatomic, strong) UIView *selectBar;
+// v4.24 selection top corners: select-all (left) / exit (right),
+// same 48pt glass circles, shown only while selecting.
+@property (nonatomic, strong) UIVisualEffectView *selectAllGlass;
+@property (nonatomic, strong) UIButton *selectAllButton;
+@property (nonatomic, strong) UIVisualEffectView *exitSelectGlass;
+@property (nonatomic, strong) UIButton *exitSelectButton;
 - (void)refreshSelectionMenu:(UIButton *)button;
 @property (nonatomic, strong) UILabel *emptyLabel;
 @property (nonatomic, weak, nullable) LAGridFooterView *countFooter;
@@ -1788,6 +1794,16 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     self.favGlass.frame = CGRectMake(b.size.width - 176, topY, 48, 48);
     self.importGlass.frame = CGRectMake(b.size.width - 120, topY, 48, 48);
     self.selectGlass.frame = CGRectMake(b.size.width - 64, topY, 48, 48);
+    // v4.24: bounds+center, never frame -- these carry the
+    // slide-in/out translation transform while selecting.
+    for (UIView *v in @[self.selectAllGlass, self.selectAllButton]) {
+        v.bounds = CGRectMake(0, 0, 48, 48);
+        v.center = CGPointMake(16 + 24, topY + 24);
+    }
+    for (UIView *v in @[self.exitSelectGlass, self.exitSelectButton]) {
+        v.bounds = CGRectMake(0, 0, 48, 48);
+        v.center = CGPointMake(b.size.width - 16 - 24, topY + 24);
+    }
 
     CGFloat bottomY = b.size.height - safe.bottom - 12 - 56;
     // v3.29: match viewer share circle (measured fig1: 50pt,
@@ -1905,6 +1921,32 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     self.importButton.hidden = YES;
     self.selectGlass.hidden = YES;
     self.selectButton.hidden = YES;
+
+    // v4.24: selection corners (fig2) -- left select-all,
+    // right X exit, identical 48pt glass circles at the same
+    // top inset as the rest of the top bar. Glass sibling with
+    // the button above it (editor v4.18 lesson: glyphs inside
+    // the glass layer refract and deform). Hidden until
+    // selecting; refreshBottomBar slides them with the bar.
+    self.selectAllGlass = LAGlassView(24, YES);
+    self.exitSelectGlass = LAGlassView(24, YES);
+    self.selectAllButton = LAIconButtonSized(@"checkmark.circle",
+        [UIColor labelColor], 20);
+    self.exitSelectButton = LAIconButtonSized(@"xmark",
+        [UIColor labelColor], 17);
+    LAIconButtonSetLabel(self.selectAllButton, @"全选");
+    LAIconButtonSetLabel(self.exitSelectButton, @"退出选择");
+    [self.selectAllButton addTarget:self
+        action:@selector(selectAllTapped)
+        forControlEvents:UIControlEventTouchUpInside];
+    [self.exitSelectButton addTarget:self
+        action:@selector(exitSelectTapped)
+        forControlEvents:UIControlEventTouchUpInside];
+    for (UIView *v in @[self.selectAllGlass, self.selectAllButton,
+                        self.exitSelectGlass, self.exitSelectButton]) {
+        v.hidden = YES;
+        [self.view addSubview:v];
+    }
 
     self.searchBarGlass = LAGlassView(26, NO);
     self.searchBarGlass.hidden = YES;
@@ -3870,7 +3912,11 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     self.selectBar.hidden = YES;
     [self.view addSubview:self.selectBar];
     UIVisualEffectView *left = LAGlassView(25, YES); left.tag = 31;
-    UIVisualEffectView *capsule = LAGlassView(25, NO); capsule.tag = 30;
+    // v4.24: capsule interactive like the side circles, and the
+    // buttons sit ABOVE the glass as siblings (not inside its
+    // contentView) so glyphs stay crisp over the refraction --
+    // same arrangement as the editor glass buttons (v4.18).
+    UIVisualEffectView *capsule = LAGlassView(25, YES); capsule.tag = 30;
     UIVisualEffectView *right = LAGlassView(25, YES); right.tag = 32;
     [self.selectBar addSubview:left];
     [self.selectBar addSubview:capsule];
@@ -3890,7 +3936,8 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         b.accessibilityLabel = def[2];
         [b addTarget:self action:NSSelectorFromString(def[1])
             forControlEvents:UIControlEventTouchUpInside];
-        [((UIVisualEffectView *)def[3]).contentView addSubview:b];
+        (void)def[3];
+        [self.selectBar addSubview:b];
     }
 }
 
@@ -3901,13 +3948,14 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     CGFloat midW = 165;
     mid.frame = CGRectMake((bw - midW) / 2, 0, midW, 50);
     [self.selectBar viewWithTag:32].frame = CGRectMake(bw - 50, 0, 50, 50);
+    // Tags: 21 share (left), 22 move + 23 ... (capsule),
+    // 24 delete (right). v4.24 buttons are selectBar siblings
+    // above the glass, so frames are in selectBar coordinates.
+    CGFloat midX = (bw - midW) / 2;
     [[self.selectBar viewWithTag:21] setFrame:CGRectMake(1, 1, 48, 48)];
-    // Tags: 21 share (left), 22 move + 23 cancel (capsule),
-    // 24 delete (right). v2.51 laid 24 in the capsule and 23 in
-    // the right circle -- wrong icons / blank right circle.
-    [[self.selectBar viewWithTag:22] setFrame:CGRectMake(17.25, 1, 48, 48)];
-    [[self.selectBar viewWithTag:23] setFrame:CGRectMake(99.75, 1, 48, 48)];
-    [[self.selectBar viewWithTag:24] setFrame:CGRectMake(1, 1, 48, 48)];
+    [[self.selectBar viewWithTag:22] setFrame:CGRectMake(midX + 17.25, 1, 48, 48)];
+    [[self.selectBar viewWithTag:23] setFrame:CGRectMake(midX + 99.75, 1, 48, 48)];
+    [[self.selectBar viewWithTag:24] setFrame:CGRectMake(bw - 49, 1, 48, 48)];
 }
 
 - (void)refreshBottomBar {
@@ -3934,7 +3982,9 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         // bar slides down away. Glass: translation only.
         if (self.bottomBarAnimator.state == UIViewAnimatingStateActive)
             LACapturePresentation(self.bottomBarAnimator,
-                @[self.selectBar, self.moreGlass, self.moreButton]);
+                @[self.selectBar, self.moreGlass, self.moreButton,
+                  self.selectAllGlass, self.selectAllButton,
+                  self.exitSelectGlass, self.exitSelectButton]);
         self.moreGlass.transform = CGAffineTransformIdentity;
         self.moreButton.transform = CGAffineTransformIdentity;
         self.moreGlass.hidden = self.moreHiddenByTripleTap || self.moreHiddenByScroll;
@@ -3942,6 +3992,11 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         if (firstLayout) {
             self.selectBar.transform = CGAffineTransformIdentity;
             self.selectBar.hidden = !selecting;
+            for (UIView *v in @[self.selectAllGlass, self.selectAllButton,
+                                self.exitSelectGlass, self.exitSelectButton]) {
+                v.transform = CGAffineTransformIdentity;
+                v.hidden = !selecting;
+            }
             self.moreGlass.hidden = selecting || self.moreHiddenByTripleTap || self.moreHiddenByScroll;
             self.moreButton.hidden = selecting || self.moreHiddenByTripleTap || self.moreHiddenByScroll;
         } else {
@@ -3950,6 +4005,16 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
                 self.selectBar.transform =
                     CGAffineTransformMakeTranslation(0, 70);
             self.selectBar.hidden = NO;
+            // v4.24: top corners slide down in / up out with the
+            // bar (translation only, glass never fades/scales).
+            if (selecting &&
+                CGAffineTransformIsIdentity(self.selectAllGlass.transform))
+                for (UIView *v in @[self.selectAllGlass, self.selectAllButton,
+                                    self.exitSelectGlass, self.exitSelectButton])
+                    v.transform = CGAffineTransformMakeTranslation(0, -70);
+            for (UIView *v in @[self.selectAllGlass, self.selectAllButton,
+                                self.exitSelectGlass, self.exitSelectButton])
+                v.hidden = NO;
             UICubicTimingParameters *easeOut =
                 [[UICubicTimingParameters alloc]
                     initWithAnimationCurve:UIViewAnimationCurveEaseOut];
@@ -3960,6 +4025,11 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
                 self.selectBar.transform = selecting
                     ? CGAffineTransformIdentity
                     : CGAffineTransformMakeTranslation(0, 70);
+                for (UIView *v in @[self.selectAllGlass, self.selectAllButton,
+                                    self.exitSelectGlass, self.exitSelectButton])
+                    v.transform = selecting
+                        ? CGAffineTransformIdentity
+                        : CGAffineTransformMakeTranslation(0, -70);
             }];
             [animator addCompletion:^(UIViewAnimatingPosition pos) {
                 (void)pos;
@@ -3973,6 +4043,11 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
                 self.moreGlass.transform = CGAffineTransformIdentity;
                 self.moreButton.transform = CGAffineTransformIdentity;
                 self.selectBar.transform = CGAffineTransformIdentity;
+                for (UIView *v in @[self.selectAllGlass, self.selectAllButton,
+                                    self.exitSelectGlass, self.exitSelectButton]) {
+                    v.hidden = !nowSelecting;
+                    v.transform = CGAffineTransformIdentity;
+                }
             }];
             self.bottomBarAnimator = animator;
             [animator startAnimation];
@@ -4015,6 +4090,14 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     else if (!systemLib)
         LADetachSystemMenu(move);
     del.tintColor = trash ? [UIColor systemRedColor] : [UIColor labelColor];
+    // v4.24: select-all filled once everything is selected.
+    BOOL allSelected = self.items.count > 0 &&
+        self.selectedIDs.count >= self.items.count;
+    [self.selectAllButton setImage:LASymbolImage(
+        allSelected ? @"checkmark.circle.fill" : @"checkmark.circle", 20)
+        forState:UIControlStateNormal];
+    self.selectAllButton.enabled = self.items.count > 0;
+    self.selectAllButton.alpha = self.items.count > 0 ? 1 : 0.3;
     self.countFooter.label.text = [self countText];
 }
 
@@ -4542,6 +4625,21 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 
 - (void)selectTapped {
     [self setSelecting:!self.selecting];
+}
+// v4.24: top-left select-all / top-right exit while selecting.
+- (void)selectAllTapped {
+    if (!self.selecting || self.items.count == 0) return;
+    for (NSDictionary *item in self.items)
+        if (item[@"id"]) [self.selectedIDs addObject:item[@"id"]];
+    [self.selectionFeedback prepare];
+    [self.selectionFeedback selectionChanged];
+    NSArray *visible = [self.collection indexPathsForVisibleItems];
+    if (visible.count) [self.collection reloadItemsAtIndexPaths:visible];
+    [self refreshTopBar];
+    [self refreshBottomBar];
+}
+- (void)exitSelectTapped {
+    if (self.selecting) [self setSelecting:NO];
 }
 - (NSArray<NSString *> *)selectedArray {
     return [self.selectedIDs allObjects];
