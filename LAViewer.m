@@ -41,6 +41,42 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     return CGRectMake(x, y, fitW, fitH);
 }
 
+// v4.36 横版图片左右留空: stills (image/Live/GIF) open at the
+// editor position -- same vertical centre as LAEditor's avail
+// rect (top+56 .. height-bottom-208) -- with the reference
+// screenshot's 16pt side margins (media x 48..1271px on a
+// 1320px screen = 16pt each side) and a 0.5pt black border
+// (the thinnest line in the editor crop frame: thirds grid).
+static BOOL LAEditorFrameEnabled(NSDictionary *item) {
+    return item && ![item[@"kind"] isEqualToString:@"video"] &&
+        [LAAppSettings sharedSettings].viewerEditorFrame;
+}
+static UIEdgeInsets LAViewerSafeInsets(UIView *view) {
+    UIEdgeInsets safe = view.safeAreaInsets;
+    if (safe.top <= 0 && safe.bottom <= 0) {
+        UIWindow *win = view.window;
+        if (!win) {
+            for (UIWindow *w in [UIApplication sharedApplication].windows)
+                if (w.isKeyWindow) { win = w; break; }
+        }
+        if (win) safe = win.safeAreaInsets;
+    }
+    return safe;
+}
+static CGRect LAEditorFrameRect(CGRect b, UIEdgeInsets safe,
+                                double mw, double mh) {
+    CGFloat availY = safe.top + 56;
+    CGFloat availH = b.size.height - safe.bottom - 208 - availY;
+    CGRect avail = CGRectMake(16, availY, b.size.width - 32,
+                              MAX(1, availH));
+    CGFloat k = MIN(avail.size.width / MAX(1, mw),
+                    avail.size.height / MAX(1, mh));
+    CGSize fit = CGSizeMake(mw * k, mh * k);
+    return CGRectMake((b.size.width - fit.width) / 2,
+                      availY + (avail.size.height - fit.height) / 2,
+                      fit.width, fit.height);
+}
+
 #pragma mark - Viewer cell
 
 @interface LAViewerCell : UICollectionViewCell <UIScrollViewDelegate,
@@ -144,6 +180,7 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
 // Long media: shrink the whole canvas into the chrome-free rect
 // while controls show; identity (full-screen fit) in immersive.
 - (void)applyChromeFitAvailRect:(CGRect)avail;
+- (void)updateEditorBorder; // v4.36
 @end
 
 @implementation LAViewerCell
@@ -447,7 +484,9 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     double mw = [self.item[@"width"] doubleValue];
     double mh = [self.item[@"height"] doubleValue];
     if (b.size.width <= 0 || mw <= 0 || mh <= 0) return;
-    self.mediaRect = LAMediaFitRect(b, avail, mw, mh, [self isVideo]);
+    self.mediaRect = LAEditorFrameEnabled(self.item)
+        ? LAEditorFrameRect(b, LAViewerSafeInsets(self), mw, mh)
+        : LAMediaFitRect(b, avail, mw, mh, [self isVideo]);
     self.mediaBottomY = CGRectGetMaxY(self.mediaRect);
     self.scrollView.transform = CGAffineTransformIdentity;
     // v2.73: fill modes for every kind (image/Live/GIF/video).
@@ -492,7 +531,13 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     // takes the same formulas (mode 0 width-full top-snapped,
     // mode 1 height-full side-cropped centred).
     CGFloat scale, offsetX, offsetY;
-    if (self.fillMode == 1) { // 上下铺满: height fills, sides crop
+    if (self.fillMode == 0 && LAEditorFrameEnabled(self.item)) {
+        // v4.36 framed rest state: mediaRect IS the on-screen
+        // rect (editor position, 16pt side margins), zoom 1.
+        scale = 1;
+        offsetX = -self.mediaRect.origin.x;
+        offsetY = -self.mediaRect.origin.y;
+    } else if (self.fillMode == 1) { // 上下铺满: height fills, sides crop
         scale = H / mh;
         offsetX = (mw * scale - W) / 2; // centred horizontally
         // v2.73: double-tap anchor -- the tapped media point
@@ -586,6 +631,17 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     // horizontal drags move the video (v2.68). Enlarging via
     // pinch re-enables it in scrollViewDidZoom (mode 1).
     self.scrollView.panGestureRecognizer.enabled = heightFillPan;
+    [self updateEditorBorder]; // v4.36
+}
+- (void)updateEditorBorder {
+    if (LAEditorFrameEnabled(self.item)) {
+        self.imageView.layer.borderColor = [UIColor blackColor].CGColor;
+        // Constant 0.5pt on screen at any zoom/fill scale.
+        self.imageView.layer.borderWidth =
+            0.5 / MAX(0.01, self.scrollView.zoomScale);
+    } else {
+        self.imageView.layer.borderWidth = 0;
+    }
 }
 // v3.32 Live Text: still images in all three libraries, Live
 // stills included; video posters and GIF frames are not
@@ -653,6 +709,7 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     // paging; v2.65 arbitrates by enabled state, no delegate).
     NSInteger vm = [self videoPanMode];
     scrollView.panGestureRecognizer.enabled = vm == 1 || vm == 3;
+    [self updateEditorBorder]; // v4.36 constant 0.5pt
     if (s > 1.05) [self loadFullResolutionIfNeeded];
     [self syncLiveTextHostFrame]; // v3.40
 }
@@ -799,6 +856,7 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     if (mw <= 0 || mh <= 0 || self.bounds.size.width <= 0) return 0;
     CGFloat fillScale = self.fillMode == 1
         ? self.bounds.size.height / mh
+        : LAEditorFrameEnabled(self.item) ? 1
         : self.bounds.size.width / mw;
     CGFloat z = self.scrollView.zoomScale;
     if (z > fillScale * 1.01) return 1; // enlarged: drag moves
@@ -1330,6 +1388,7 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     self.preloadedItem = nil;
     self.fillMode = [self isVideo]
         ? [LAAppSettings sharedSettings].videoFillDefault : 0;
+    [self updateEditorBorder]; // v4.36
     self.appliedFillMode = -1;
     self.manualZoom = NO;
     self.chromeAvailRect = CGRectZero;
@@ -1911,6 +1970,7 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     self.item = nil;
     self.preloadedItem = nil;
     self.imageView.image = nil;
+    self.imageView.layer.borderWidth = 0; // v4.36
     self.displayedImagePixelArea = 0; // v2.83
     self.displayedImageIsFinal = NO;
     self.livePhotoIsFinal = NO;
@@ -2340,17 +2400,38 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
 - (void)setAmbientFromImage:(UIImage *)src itemID:(NSString *)iid {
     if (!src || !iid) return;
     self.ambientItemID = iid;
-    __weak typeof(self) weakSelf = self;
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        UIGraphicsBeginImageContextWithOptions(CGSizeMake(32, 32), NO, 1);
-        [src drawInRect:CGRectMake(0, 0, 32, 32)];
-        UIImage *tiny = UIGraphicsGetImageFromCurrentImageContext();
-        UIGraphicsEndImageContext();
-        dispatch_async(dispatch_get_main_queue(), ^{
-            if ([weakSelf.ambientItemID isEqualToString:iid])
-                weakSelf.ambientView.image = tiny;
-        });
-    });
+    // v4.36: synchronous 32px render on the main thread (tiny
+    // enough to be sub-millisecond) so the mask is already on
+    // screen at the opening instant -- the old async hop plus
+    // post-landing fade showed plain backdrop first.
+    UIGraphicsBeginImageContextWithOptions(CGSizeMake(32, 32), NO, 1);
+    [src drawInRect:CGRectMake(0, 0, 32, 32)];
+    UIImage *tiny = UIGraphicsGetImageFromCurrentImageContext();
+    UIGraphicsEndImageContext();
+    self.ambientView.image = tiny;
+    self.ambientWrap.alpha = 1;
+    [self.ambientWrap layoutIfNeeded];
+    [self.ambientWrap.layer displayIfNeeded];
+}
+// v4.36: transition hands over the grid thumbnail before the
+// fly-in first frame, covering system/external items whose
+// poster has not loaded into the cell yet.
+- (void)prepareAmbientMaskWithImage:(UIImage *)image {
+    if (![LAAppSettings sharedSettings].viewerAmbientMask) return;
+    (void)self.view; // force viewDidLoad: ambient views exist
+    self.ambientWrap.hidden = NO;
+    self.ambientWrap.alpha = 1;
+    NSDictionary *item = self.currentItem;
+    UIImage *src = image ?: [self currentCell].imageView.image
+        ?: [[LAStore sharedStore] cachedThumbnailForItem:item]
+        ?: [[LAStore sharedStore] thumbnailForItem:item];
+    if (src) [self setAmbientFromImage:src itemID:item[@"id"]];
+    [self.view layoutIfNeeded];
+    [self.ambientWrap.layer displayIfNeeded];
+    [CATransaction flush];
+}
+- (BOOL)currentUsesEditorFrame {
+    return LAEditorFrameEnabled(self.currentItem);
 }
 - (void)updateAmbientMask {
     BOOL on = [LAAppSettings sharedSettings].viewerAmbientMask;
@@ -2362,21 +2443,24 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     if ([iid isEqualToString:self.ambientItemID] &&
         self.ambientView.image) return;
     UIImage *src = [self currentCell].imageView.image
-        ?: [[LAStore sharedStore] cachedThumbnailForItem:item];
+        ?: [[LAStore sharedStore] cachedThumbnailForItem:item]
+        ?: [[LAStore sharedStore] thumbnailForItem:item];
     if (src) { [self setAmbientFromImage:src itemID:iid]; return; }
     // Poster not loaded yet (system/external async): retry once.
     if ([iid isEqualToString:self.ambientRetryID]) return;
     self.ambientRetryID = iid;
     __weak typeof(self) weakSelf = self;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
-                                 (int64_t)(0.4 * NSEC_PER_SEC)),
+                                 (int64_t)(0.1 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
         if (![weakSelf.currentItem[@"id"] isEqualToString:iid]) return;
         if ([iid isEqualToString:weakSelf.ambientItemID] &&
             weakSelf.ambientView.image) return;
         UIImage *retry = [weakSelf currentCell].imageView.image
             ?: [[LAStore sharedStore]
-                   cachedThumbnailForItem:weakSelf.currentItem];
+                   cachedThumbnailForItem:weakSelf.currentItem]
+            ?: [[LAStore sharedStore]
+                   thumbnailForItem:weakSelf.currentItem];
         if (retry) [weakSelf setAmbientFromImage:retry itemID:iid];
     });
 }
@@ -2451,6 +2535,10 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     double mh = [item[@"height"] doubleValue];
     if (mw <= 0 || mh <= 0) return b;
     BOOL isVideo = [item[@"kind"] isEqualToString:@"video"];
+    // v4.36: framed stills land exactly at the editor rect.
+    if (LAEditorFrameEnabled(item))
+        return LAEditorFrameRect(b, LAViewerSafeInsets(self.view),
+                                 mw, mh);
     CGRect r = LAMediaFitRect(b, [self chromeAvailRect], mw, mh, isVideo);
     // v3.23: the flyer must land on the cell's ACTUAL display
     // rect (applyFillModeAnimated), not the shrunk fit rect.
@@ -2486,14 +2574,11 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     // the first transition frame; only the paging collection
     // waits for the flyer to land (v2.8 delay fix).
     self.collection.alpha = hidden ? 0 : 1;
-    // v4.35: mask waits for the flyer to land, then fades in
-    // with the media instead of popping over the backdrop.
-    if (hidden) {
-        self.ambientWrap.alpha = 0;
-    } else if ([LAAppSettings sharedSettings].viewerAmbientMask) {
-        [UIView animateWithDuration:0.25 animations:^{
-            self.ambientWrap.alpha = 1;
-        }];
+    // v4.36: mask is pre-rendered and visible from the first
+    // transition frame, behind the flyer -- no landing fade.
+    if ([LAAppSettings sharedSettings].viewerAmbientMask) {
+        self.ambientWrap.hidden = NO;
+        self.ambientWrap.alpha = 1;
     }
     for (UIView *v in [self chromeViews]) v.alpha = self.chromeHidden ? 0 : 1;
     self.immersiveInfo.alpha = hidden ? 0 : [self immersiveInfoAlpha];
@@ -2542,6 +2627,7 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     [self.ambientWrap addSubview:self.ambientWash];
     [self.view addSubview:self.ambientWrap];
     [self.view addSubview:self.collection];
+    [self updateAmbientMask]; // v4.36 rendered before first frame
 
     [self buildTopBar];
     [self buildBadges];
@@ -5436,6 +5522,10 @@ static CGRect LAAspectFitRect(CGSize imageSize, CGRect bounds) {
     UIImageView *flyer = [[UIImageView alloc] initWithImage:image];
     flyer.contentMode = UIViewContentModeScaleAspectFill;
     flyer.clipsToBounds = YES;
+    if ([viewer currentUsesEditorFrame]) { // v4.36 black border
+        flyer.layer.borderColor = [UIColor blackColor].CGColor;
+        flyer.layer.borderWidth = 0.5;
+    }
     flyer.layer.cornerCurve = kCACornerCurveContinuous;
 
     if (self.presenting) {
@@ -5446,6 +5536,7 @@ static CGRect LAAspectFitRect(CGSize imageSize, CGRect bounds) {
         // Viewer bg clear during the flight so backdrop + chrome
         // show through; restored on landing.
         toVC.view.backgroundColor = [UIColor clearColor];
+        [viewer prepareAmbientMaskWithImage:image]; // v4.36
         [viewer setContentHiddenForTransition:YES];
         [viewer.view layoutIfNeeded];
         // Now in the window with real safe area: fly straight to
@@ -5529,6 +5620,9 @@ static CGRect LAAspectFitRect(CGSize imageSize, CGRect bounds) {
                to:(UIViewController *)toVC {
     if (self.presenting) {
         toVC.view.frame = [ctx finalFrameForViewController:toVC];
+        LAViewerViewController *viewer =
+            (LAViewerViewController *)toVC;
+        [viewer prepareAmbientMaskWithImage:viewer.currentImage];
         toVC.view.alpha = 0;
         [container addSubview:toVC.view];
         LAAnimateSpring(0.25, 1.0, 0, ^{

@@ -36,6 +36,11 @@ NS_ASSUME_NONNULL_BEGIN
 - (CGRect)currentMediaDisplayRect;
 - (NSArray<UIView *> *)chromeViews;
 - (void)setContentHiddenForTransition:(BOOL)hidden;
+// v4.36: render the ambient mask synchronously from the grid
+// thumbnail before the fly-in first frame; framed stills fly
+// with their black border.
+- (void)prepareAmbientMaskWithImage:(nullable UIImage *)image;
+- (BOOL)currentUsesEditorFrame;
 - (void)fadeChromeForDismiss:(void (^)(void))completion;
 @end
 

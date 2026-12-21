@@ -288,6 +288,8 @@ NSString * const LAAppSettingsDidChangeNotification = @"LAAppSettingsDidChange";
 - (void)setViewerBackground:(NSInteger)v { [self setInt:v forKey:@"la_viewer_bg"]; }
 - (BOOL)viewerAmbientMask { return [self boolForKey:@"la_viewer_ambient_mask" default:NO]; }
 - (void)setViewerAmbientMask:(BOOL)v { [self setBool:v forKey:@"la_viewer_ambient_mask"]; }
+- (BOOL)viewerEditorFrame { return [self boolForKey:@"la_viewer_editor_frame" default:NO]; }
+- (void)setViewerEditorFrame:(BOOL)v { [self setBool:v forKey:@"la_viewer_editor_frame"]; }
 - (BOOL)showFilmstrip { return [self boolForKey:@"la_show_filmstrip" default:YES]; }
 - (void)setShowFilmstrip:(BOOL)v { [self setBool:v forKey:@"la_show_filmstrip"]; }
 - (BOOL)pinchClose { return [self boolForKey:@"la_pinch_close" default:YES]; }
