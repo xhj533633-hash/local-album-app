@@ -17,6 +17,7 @@
 @property (nonatomic, strong) NSURL *sourceURL;
 @property (nonatomic, assign) BOOL isVideo;
 @property (nonatomic, strong) UIView *mediaWrap;
+@property (nonatomic, strong) UIView *clipView;
 @property (nonatomic, strong) UIImageView *imageView;
 @property (nonatomic, strong) AVPlayer *player;
 @property (nonatomic, strong) AVPlayerLayer *playerLayer;
@@ -55,13 +56,17 @@
 @property (nonatomic, assign) CGFloat rulerStartVal;
 @property (nonatomic, assign) BOOL ratioOpen;
 @property (nonatomic, assign) BOOL adjusting;
+@property (nonatomic, assign) CGFloat contentScale;
+@property (nonatomic, assign) CGPoint contentOffset;
+@property (nonatomic, assign) CGFloat pinchStartScale;
+@property (nonatomic, assign) CGPoint dragOffset;
 @end
 
 @implementation LAEditorViewController
 - (instancetype)initWithSourceURL:(NSURL *)url isVideo:(BOOL)isVideo {
     if ((self = [super init])) {
         _sourceURL = url; _isVideo = isVideo;
-        _cropNorm = CGRectMake(0, 0, 1, 1);
+        _cropNorm = CGRectMake(0, 0, 1, 1); _contentScale = 1;
         _toolBtns = [NSMutableArray array]; _modeBtns = [NSMutableArray array]; _selTool = isVideo ? 1 : 2;
         self.modalPresentationStyle = UIModalPresentationFullScreen;
     }
@@ -97,9 +102,12 @@
     UIView *wash = [[UIView alloc] init];
     wash.backgroundColor = [UIColor colorWithWhite:1 alpha:0.32];
     wash.tag = 98; [self.view addSubview:wash];
+    self.clipView = [[UIView alloc] init];
+    self.clipView.clipsToBounds = YES;
+    [self.view addSubview:self.clipView];
     self.mediaWrap = [[UIView alloc] init];
     self.mediaWrap.clipsToBounds = NO;
-    [self.view addSubview:self.mediaWrap];
+    [self.clipView addSubview:self.mediaWrap];
     if (self.isVideo) {
         AVURLAsset *asset = [AVURLAsset URLAssetWithURL:self.sourceURL options:nil];
         self.duration = CMTimeGetSeconds(asset.duration);
@@ -135,7 +143,11 @@
     [self.view addSubview:self.cropOverlay];
     UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc]
         initWithTarget:self action:@selector(cropPan:)];
+    pan.maximumNumberOfTouches = 1;
     [self.cropOverlay addGestureRecognizer:pan];
+    UIPinchGestureRecognizer *pinch = [[UIPinchGestureRecognizer alloc]
+        initWithTarget:self action:@selector(cropPinch:)];
+    [self.cropOverlay addGestureRecognizer:pinch];
 
     UIButton *cancel = [self capsule:@"取消" action:@selector(cancelTapped)];
     cancel.tag = 101; [self.view addSubview:cancel];
@@ -150,46 +162,6 @@
     autoBtn.titleLabel.font = [UIFont systemFontOfSize:14 weight:UIFontWeightMedium];
     autoBtn.backgroundColor = [UIColor clearColor];
     [self.view addSubview:autoBtn];
-    // Left island: flip + rotate. Right island: ratio + dots.
-    UIVisualEffectView *leftPill = LAGlassView(23, YES); leftPill.tag = 105;
-    [self.view addSubview:leftPill];
-    UIVisualEffectView *rightPill = LAGlassView(23, YES); rightPill.tag = 106;
-    [self.view addSubview:rightPill];
-    NSArray *leftIcons = @[@"arrow.left.and.right.righttriangle.left.righttriangle.right",
-                           @"rotate.right"];
-    for (NSInteger i = 0; i < 2; i++) {
-        UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
-        b.tag = 130 + i; b.tintColor = [UIColor labelColor];
-        UIImageSymbolConfiguration *cfg = [UIImageSymbolConfiguration
-            configurationWithPointSize:20 weight:UIImageSymbolWeightRegular];
-        [b setImage:[UIImage systemImageNamed:leftIcons[i] withConfiguration:cfg]
-           forState:UIControlStateNormal];
-        [b addTarget:self action:(i == 0 ? @selector(flip) : @selector(rotate))
-    forControlEvents:UIControlEventTouchUpInside];
-        [leftPill.contentView addSubview:b];
-    }
-    UIButton *ratioBtn = [UIButton buttonWithType:UIButtonTypeSystem];
-    ratioBtn.tag = 132; ratioBtn.tintColor = [UIColor labelColor];
-    [ratioBtn setImage:[UIImage systemImageNamed:@"rectangle.on.rectangle"
-        withConfiguration:[UIImageSymbolConfiguration
-            configurationWithPointSize:20 weight:UIImageSymbolWeightRegular]]
-        forState:UIControlStateNormal];
-    [ratioBtn addTarget:self action:@selector(toggleRatio)
-        forControlEvents:UIControlEventTouchUpInside];
-    ratioBtn.hidden = self.isVideo;
-    [rightPill.contentView addSubview:ratioBtn];
-    UIButton *dots = [UIButton buttonWithType:UIButtonTypeSystem];
-    dots.tag = 104; dots.tintColor = [UIColor labelColor];
-    [dots setImage:[UIImage systemImageNamed:@"ellipsis"
-        withConfiguration:[UIImageSymbolConfiguration
-            configurationWithPointSize:17 weight:UIImageSymbolWeightSemibold]]
-        forState:UIControlStateNormal];
-    dots.menu = [UIMenu menuWithTitle:@"" children:@[
-        [UIAction actionWithTitle:@"还原" image:[UIImage systemImageNamed:@"arrow.counterclockwise"]
-                       identifier:nil handler:^(__kindof UIAction *a) { [self resetAll]; }]]];
-    dots.showsMenuAsPrimaryAction = YES;
-    [rightPill.contentView addSubview:dots];
-
     // Straighten ruler (image) / trim sliders (video).
     self.rulerBox = [[UIView alloc] init]; self.rulerBox.tag = 110;
     [self.view addSubview:self.rulerBox];
@@ -273,7 +245,7 @@
         UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
         b.tag = i;
         UIImageSymbolConfiguration *cfg = [UIImageSymbolConfiguration
-            configurationWithPointSize:20 weight:UIImageSymbolWeightRegular];
+            configurationWithPointSize:18 weight:UIImageSymbolWeightRegular];
         [b setImage:[UIImage systemImageNamed:tools[i][1] withConfiguration:cfg]
            forState:UIControlStateNormal];
         [b setTitle:tools[i][0] forState:UIControlStateNormal];
@@ -282,7 +254,7 @@
         [b setTitleColor:[UIColor labelColor] forState:UIControlStateNormal];
         UIButtonConfiguration *bc = [UIButtonConfiguration plainButtonConfiguration];
         bc.imagePlacement = NSDirectionalRectEdgeTop;
-        bc.imagePadding = 4;
+        bc.imagePadding = 3;
         b.configuration = bc;
         [b addTarget:self action:@selector(toolTapped:)
     forControlEvents:UIControlEventTouchUpInside];
@@ -305,6 +277,7 @@
     self.toastLabel.alpha = 0;
     [self.view addSubview:self.toastLabel];
     [self refreshToolSelection];
+    [self refreshModeCircles];
     [self markDirty:NO];
 }
 - (void)viewDidAppear:(BOOL)animated {
@@ -340,26 +313,19 @@
     [self.view viewWithTag:98].frame = b;
     [self.view viewWithTag:103].frame =
         CGRectMake((b.size.width - 76) / 2, top + 58, 76, 28);
-    UIVisualEffectView *lp = [self.view viewWithTag:105];
-    UIVisualEffectView *rp = [self.view viewWithTag:106];
-    lp.frame = CGRectMake(16, top + 50, 110, 46);
-    rp.frame = CGRectMake(b.size.width - 126, top + 50, 110, 46);
-    [lp.contentView viewWithTag:130].frame = CGRectMake(0, 0, 55, 46);
-    [lp.contentView viewWithTag:131].frame = CGRectMake(55, 0, 55, 46);
-    [rp.contentView viewWithTag:132].frame = CGRectMake(0, 0, 55, 46);
-    [rp.contentView viewWithTag:104].frame =
-        CGRectMake(self.isVideo ? 27 : 55, 0, 55, 46);
-    CGFloat pillW = MIN(232, b.size.width - 120);
+    CGFloat pillW = MIN(214, b.size.width - 120);
     UIVisualEffectView *pill = [self.view viewWithTag:120];
-    pill.frame = CGRectMake((b.size.width - pillW) / 2,
-                            b.size.height - bottom - 66, pillW, 64);
+    // bounds+center: pill carries entrance transform, frame is
+    // undefined under a non-identity transform.
+    pill.bounds = CGRectMake(0, 0, pillW, 58);
+    pill.center = CGPointMake(b.size.width / 2, b.size.height - bottom - 31);
     pill.layer.shadowColor = [UIColor blackColor].CGColor;
     pill.layer.shadowOpacity = 0.18; pill.layer.shadowRadius = 18;
     pill.layer.shadowOffset = CGSizeMake(0, 6);
     CGFloat tw = pillW / MAX(1, (NSInteger)self.toolBtns.count);
     for (NSInteger i = 0; i < (NSInteger)self.toolBtns.count; i++)
-        self.toolBtns[i].frame = CGRectMake(i * tw, 0, tw, 64);
-    CGFloat rulerY = pill.frame.origin.y - 66;
+        self.toolBtns[i].frame = CGRectMake(i * tw, 0, tw, 58);
+    CGFloat rulerY = b.size.height - bottom - 60 - 66;
     self.rulerBox.frame = CGRectMake(24, rulerY, b.size.width - 48, 58);
     self.angleLabel.hidden = YES;
     for (int i = 0; i <= 40; i++) {
@@ -377,10 +343,10 @@
     }
     self.rulerBox.alpha = self.ratioOpen ? 0 : 1;
     self.rulerBox.userInteractionEnabled = !self.ratioOpen;
-    self.ratioStrip.frame = CGRectMake(0, pill.frame.origin.y - 58,
+    self.ratioStrip.frame = CGRectMake(0, b.size.height - bottom - 60 - 58,
                                        b.size.width, 44);
     self.orientBtn.frame = CGRectMake((b.size.width - 92) / 2,
-                                      pill.frame.origin.y - 112, 92, 40);
+                                      b.size.height - bottom - 60 - 112, 92, 40);
     self.toastLabel.frame = CGRectMake((b.size.width - 150) / 2, top + 112, 150, 30);
     if (self.toolBtns.count) {
         CGFloat tw2 = pillW / self.toolBtns.count;
@@ -399,13 +365,24 @@
     CGSize fit = CGSizeMake(ms.width * k, ms.height * k);
     self.mediaRect = CGRectMake((b.size.width - fit.width) / 2,
         avail.origin.y + (avail.size.height - fit.height) / 2, fit.width, fit.height);
-    self.mediaWrap.frame = self.mediaRect;
+    self.clipView.frame = self.mediaRect;
+    // Never set frame under the rotation/perspective transform:
+    // bounds inflated a little more on every layout pass, the
+    // image drifted off the crop frame and eventually crashed.
+    self.mediaWrap.bounds = CGRectMake(0, 0, fit.width, fit.height);
+    self.mediaWrap.center = CGPointMake(fit.width / 2, fit.height / 2);
     self.imageView.frame = self.mediaWrap.bounds;
     self.playerLayer.frame = self.mediaWrap.bounds;
-    CGFloat cover = 1 + fabs(self.straighten) / 110.0;
+    CGFloat rad = fabs(self.straighten) * M_PI / 180.0;
+    CGFloat ar = fit.height / MAX(1, fit.width);
+    CGFloat cover = MAX(cos(rad) + ar * sin(rad),
+                        cos(rad) + sin(rad) / MAX(0.01, ar));
     CGAffineTransform t = CGAffineTransformMakeRotation(
         self.quarterTurns * M_PI_2 + self.straighten * M_PI / 180.0);
-    t = CGAffineTransformScale(t, cover * (self.flipped ? -1 : 1), cover);
+    CGFloat cs = cover * self.contentScale;
+    t = CGAffineTransformScale(t, cs * (self.flipped ? -1 : 1), cs);
+    t = CGAffineTransformConcat(t, CGAffineTransformMakeTranslation(
+        self.contentOffset.x, self.contentOffset.y));
     CATransform3D t3 = CATransform3DMakeAffineTransform(t);
     if (!self.isVideo && (self.vertTilt != 0 || self.horizTilt != 0)) {
         CATransform3D persp = CATransform3DIdentity;
@@ -426,6 +403,8 @@
                       r.size.height * self.cropNorm.size.height);
 }
 - (void)drawCrop {
+    if (CGRectIsEmpty(self.cropOverlay.bounds) ||
+        !isfinite(self.cropNorm.origin.x + self.cropNorm.size.width)) return;
     for (UIView *v in [self.cropOverlay.subviews copy]) [v removeFromSuperview];
     for (CALayer *l in [self.cropOverlay.layer.sublayers copy]) [l removeFromSuperlayer];
     CGRect c = [self cropRectInOverlay];
@@ -506,24 +485,40 @@
     CGPoint p = [g locationInView:self.cropOverlay];
     CGRect c = [self cropRectInOverlay];
     if (g.state == UIGestureRecognizerStateBegan) {
-        self.dragStart = p; self.dragCrop = self.cropNorm;
+        self.dragStart = p; self.dragCrop = self.cropNorm; self.dragOffset = self.contentOffset;
         CGPoint corners[4] = {c.origin, {CGRectGetMaxX(c), c.origin.y},
             {c.origin.x, CGRectGetMaxY(c)}, {CGRectGetMaxX(c), CGRectGetMaxY(c)}};
         self.dragMode = CGRectContainsPoint(c, p) ? 1 : 0;
         for (int i = 0; i < 4; i++)
-            if (hypot(p.x - corners[i].x, p.y - corners[i].y) < 36)
+            if (hypot(p.x - corners[i].x, p.y - corners[i].y) < 60)
                 self.dragMode = 2 + i;
         CGPoint mids[4] = {{CGRectGetMidX(c), c.origin.y}, {CGRectGetMidX(c), CGRectGetMaxY(c)},
             {c.origin.x, CGRectGetMidY(c)}, {CGRectGetMaxX(c), CGRectGetMidY(c)}};
         for (int i = 0; i < 4; i++)
-            if (self.dragMode < 2 && hypot(p.x - mids[i].x, p.y - mids[i].y) < 32)
+            if (self.dragMode < 2 && hypot(p.x - mids[i].x, p.y - mids[i].y) < 52)
                 self.dragMode = 6 + i;
+        if (self.dragMode < 2) { // near an edge drags that edge
+            if (fabs(p.y - c.origin.y) < 30) self.dragMode = 6;
+            else if (fabs(p.y - CGRectGetMaxY(c)) < 30) self.dragMode = 7;
+            else if (fabs(p.x - c.origin.x) < 30) self.dragMode = 8;
+            else if (fabs(p.x - CGRectGetMaxX(c)) < 30) self.dragMode = 9;
+        }
         self.adjusting = self.dragMode != 0;
         [self drawCrop];
     } else if (g.state == UIGestureRecognizerStateChanged && self.dragMode) {
         CGFloat dx = (p.x - self.dragStart.x) / MAX(1, self.cropOverlay.bounds.size.width);
         CGFloat dy = (p.y - self.dragStart.y) / MAX(1, self.cropOverlay.bounds.size.height);
         CGRect n = self.dragCrop;
+        if (self.dragMode == 1 && self.contentScale > 1.01) {
+            CGFloat mx = (self.contentScale - 1) * self.mediaRect.size.width / 2 + 40;
+            CGFloat my = (self.contentScale - 1) * self.mediaRect.size.height / 2 + 40;
+            self.contentOffset = CGPointMake(
+                MAX(-mx, MIN(mx, self.dragOffset.x + p.x - self.dragStart.x)),
+                MAX(-my, MIN(my, self.dragOffset.y + p.y - self.dragStart.y)));
+            [self.view setNeedsLayout];
+            [self markDirty:YES];
+            return;
+        }
         if (self.dragMode == 1) {
             n.origin.x += dx; n.origin.y += dy;
         } else if (self.dragMode >= 6) {
@@ -573,6 +568,33 @@
         [self drawCrop];
     }
 }
+- (void)cropPinch:(UIPinchGestureRecognizer *)g {
+    if (g.state == UIGestureRecognizerStateBegan) {
+        self.pinchStartScale = self.contentScale;
+        self.adjusting = YES; [self drawCrop];
+    } else if (g.state == UIGestureRecognizerStateChanged) {
+        self.contentScale = MAX(1, MIN(5, self.pinchStartScale * g.scale));
+        if (self.contentScale <= 1.01) self.contentOffset = CGPointZero;
+        [self.view setNeedsLayout];
+        [self markDirty:YES];
+    } else if (g.state == UIGestureRecognizerStateEnded ||
+               g.state == UIGestureRecognizerStateCancelled) {
+        self.adjusting = NO; [self drawCrop];
+    }
+}
+- (CGRect)effectiveCropNorm {
+    CGRect c = self.cropNorm;
+    if (self.contentScale <= 1.01) return c;
+    CGFloat s = self.contentScale;
+    CGFloat ox = self.contentOffset.x / MAX(1, self.mediaRect.size.width);
+    CGFloat oy = self.contentOffset.y / MAX(1, self.mediaRect.size.height);
+    CGRect r = CGRectMake((c.origin.x - 0.5 - ox) / s + 0.5,
+                          (c.origin.y - 0.5 - oy) / s + 0.5,
+                          c.size.width / s, c.size.height / s);
+    r.origin.x = MAX(0, MIN(r.origin.x, 1 - r.size.width));
+    r.origin.y = MAX(0, MIN(r.origin.y, 1 - r.size.height));
+    return r;
+}
 - (void)angleChanged {
     self.straighten = round(self.angleSlider.value);
     self.angleLabel.text = [NSString stringWithFormat:@"%.0f°", self.straighten];
@@ -618,26 +640,28 @@
 - (void)rotate {
     self.quarterTurns = (self.quarterTurns + 1) % 4;
     self.cropNorm = CGRectMake(0, 0, 1, 1); self.aspect = 0;
+    self.contentScale = 1; self.contentOffset = CGPointZero;
+    [self.view setNeedsLayout];
     [UIView animateWithDuration:0.35 delay:0 usingSpringWithDamping:0.86
           initialSpringVelocity:0.2 options:0 animations:^{
         [self.view layoutIfNeeded];
     } completion:nil];
-    [self.view setNeedsLayout];
     [self markDirty:YES];
 }
 - (void)flip {
     self.flipped = !self.flipped;
+    [self.view setNeedsLayout];
     [UIView animateWithDuration:0.35 delay:0 usingSpringWithDamping:0.86
           initialSpringVelocity:0.2 options:0 animations:^{
         [self.view layoutIfNeeded];
     } completion:nil];
-    [self.view setNeedsLayout];
     [self markDirty:YES];
 }
 - (void)resetAll {
     self.cropNorm = CGRectMake(0, 0, 1, 1);
     self.quarterTurns = 0; self.flipped = NO; self.aspect = 0;
     self.straighten = 0; self.vertTilt = 0; self.horizTilt = 0;
+    self.contentScale = 1; self.contentOffset = CGPointZero;
     self.angleSlider.value = 0; self.angleLabel.text = @"0°";
     [self setRatioOpen:NO]; [self refreshModeCircles];
     if (self.isVideo) { self.startSlider.value = 0; self.endSlider.value = 1;
@@ -775,7 +799,7 @@
         self.toolBtns[i].tintColor = c;
         [self.toolBtns[i] setTitleColor:c forState:UIControlStateNormal];
         self.toolBtns[i].titleLabel.font = [UIFont systemFontOfSize:11
-            weight:sel ? UIFontWeightBold : UIFontWeightMedium];
+            weight:sel ? UIFontWeightSemibold : UIFontWeightMedium];
     }
     [self.view setNeedsLayout];
 }
@@ -808,6 +832,7 @@
     if (b.tag == self.rulerMode) return;
     self.rulerMode = b.tag;
     [self refreshModeCircles];
+    [self.view setNeedsLayout];
     [UIView animateWithDuration:0.4 delay:0 usingSpringWithDamping:0.86
           initialSpringVelocity:0.3 options:0 animations:^{
         [self.view layoutIfNeeded];
@@ -912,7 +937,8 @@
           initialSpringVelocity:0.2 options:0 animations:^{
         self.ratioStrip.alpha = open ? 1 : 0;
         self.orientBtn.alpha = open ? 1 : 0;
-        [self.view layoutIfNeeded];
+        for (UIButton *mb in self.modeBtns) mb.alpha = open ? 0 : 1;
+        self.rulerBox.alpha = open ? 0 : 1;
     } completion:nil];
     self.ratioStrip.userInteractionEnabled = open;
     self.orientBtn.userInteractionEnabled = open;
@@ -953,7 +979,7 @@
 }
 - (void)exportImage {
     NSURL *src = self.sourceURL;
-    CGRect crop = self.cropNorm;
+    CGRect crop = [self effectiveCropNorm];
     NSInteger turns = self.quarterTurns;
     BOOL flipped = self.flipped;
     CGFloat straighten = self.straighten;
@@ -1026,10 +1052,10 @@
     CGSize natural = CGSizeApplyAffineTransform(track.naturalSize,
                                                track.preferredTransform);
     natural = CGSizeMake(fabs(natural.width), fabs(natural.height));
-    CGRect cropPx = CGRectMake(natural.width * self.cropNorm.origin.x,
-                               natural.height * self.cropNorm.origin.y,
-                               natural.width * self.cropNorm.size.width,
-                               natural.height * self.cropNorm.size.height);
+    CGRect cropPx = CGRectMake(natural.width * [self effectiveCropNorm].origin.x,
+                               natural.height * [self effectiveCropNorm].origin.y,
+                               natural.width * [self effectiveCropNorm].size.width,
+                               natural.height * [self effectiveCropNorm].size.height);
     CGSize render = cropPx.size;
     if (self.quarterTurns % 2) render = CGSizeMake(render.height, render.width);
     render.width = MAX(2, floor(render.width / 2) * 2);
