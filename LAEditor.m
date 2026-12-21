@@ -711,8 +711,8 @@
     } else {
         if (i == 0) [self rotate];
         if (i == 1) [self flip];
-        if (i == 2) { self.selTool = i; [self setRatioOpen:NO]; }
-        if (i == 3) { self.selTool = i; [self setRatioOpen:!self.ratioOpen]; }
+        if (i == 2) { self.selTool = i; [self applyRatioOpen:NO]; }
+        if (i == 3) { self.selTool = i; [self applyRatioOpen:!self.ratioOpen]; }
     }
     [self refreshToolSelection];
 }
@@ -742,7 +742,7 @@
     self.straighten = 0; self.vertTilt = 0; self.horizTilt = 0;
     self.contentScale = 1; self.contentOffset = CGPointZero;
     self.angleSlider.value = 0; self.angleLabel.text = @"0°";
-    [self setRatioOpen:NO]; [self refreshModeCircles];
+    [self applyRatioOpen:NO]; [self refreshModeCircles];
     if (self.isVideo) { self.startSlider.value = 0; self.endSlider.value = 1;
         [self updateTrimLabel]; }
     [self.view setNeedsLayout];
@@ -1004,14 +1004,18 @@
             weight:sel ? UIFontWeightSemibold : UIFontWeightMedium];
     }
 }
-- (void)setRatioOpen:(BOOL)open {
-    @try { [self setRatioOpenInner:open]; }
+// NOT named setRatioOpen: — that is the synthesized setter for the
+// ratioOpen property, so self.ratioOpen = open inside re-entered
+// this method infinitely (log: "ratio open start" repeated within
+// the same millisecond until watchdog kill). That was the crash.
+- (void)applyRatioOpen:(BOOL)open {
+    @try { [self applyRatioOpenInner:open]; }
     @catch (NSException *e) {
         [LADiagnostics log:[NSString stringWithFormat:
             @"editor ratio exception %@ %@", e.name, e.reason]];
     }
 }
-- (void)setRatioOpenInner:(BOOL)open {
+- (void)applyRatioOpenInner:(BOOL)open {
     if (self.isVideo) open = NO;
     [LADiagnostics log:[NSString stringWithFormat:
         @"DANGER editor ratio %@ start", open ? @"open" : @"close"]];
@@ -1036,7 +1040,7 @@
 }
 - (void)toggleRatio {
     self.selTool = 3;
-    [self setRatioOpen:!self.ratioOpen];
+    [self applyRatioOpen:!self.ratioOpen];
     [self refreshToolSelection];
 }
 - (void)orientTapped {
