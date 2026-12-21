@@ -3,6 +3,150 @@
 #import "LADiagnostics.h"
 #import <AVFoundation/AVFoundation.h>
 #import <CoreImage/CoreImage.h>
+#import <CommonCrypto/CommonDigest.h>
+#import <ImageIO/ImageIO.h>
+
+// v4.20 instant thumbnail strip. The old path generated up to
+// 96 frames one generator at a time with +-0.5s tolerance
+// (near-exact seeks into long-GOP video), copied the slot
+// array and redrew the whole strip every 6 frames, while
+// playback redrew it again 20x/sec. Now: a coarse pass
+// (~12 frames, wide tolerance = nearest keyframe, 4 parallel
+// generators) fills the whole strip first, a refine pass
+// replaces every slot at full strip resolution, each arrival
+// invalidates only its own cells, playback no longer redraws
+// the strip, and the finished strip is cached in memory and
+// on disk so reopening the same video is instant.
+static NSCache *LATimelineMemoryCache(void) {
+    static NSCache *cache;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        cache = [[NSCache alloc] init];
+        cache.totalCostLimit = 24 * 1024 * 1024;
+    });
+    return cache;
+}
+// Force-decode off the main thread so drawRect never pays
+// lazy JPEG/CGImage decode while the strip is loading.
+static UIImage *LADecodedImage(CGImageRef cg) {
+    if (!cg) return nil;
+    size_t w = CGImageGetWidth(cg), h = CGImageGetHeight(cg);
+    if (!w || !h) return [UIImage imageWithCGImage:cg];
+    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+    CGContextRef ctx = CGBitmapContextCreate(NULL, w, h, 8, w * 4, cs,
+        kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little);
+    CGColorSpaceRelease(cs);
+    if (!ctx) return [UIImage imageWithCGImage:cg];
+    CGContextDrawImage(ctx, CGRectMake(0, 0, w, h), cg);
+    CGImageRef out = CGBitmapContextCreateImage(ctx);
+    CGContextRelease(ctx);
+    UIImage *img = out ? [UIImage imageWithCGImage:out]
+                       : [UIImage imageWithCGImage:cg];
+    if (out) CGImageRelease(out);
+    return img;
+}
+// Disk identity from size + duration + head/middle/tail
+// samples: the same video exported to a fresh temp file by
+// the system library still hits the cache, unlike a path key.
+static NSString *LATimelineDiskKey(NSURL *url, double duration,
+                                   NSInteger count) {
+    NSFileHandle *fh = [NSFileHandle fileHandleForReadingFromURL:url
+                                                            error:nil];
+    if (!fh) return nil;
+    unsigned long long size = [fh seekToEndOfFile];
+    CC_SHA256_CTX ctx;
+    CC_SHA256_Init(&ctx);
+    NSString *meta = [NSString stringWithFormat:@"%llu|%.3f|%ld|",
+                      size, duration, (long)count];
+    NSData *md = [meta dataUsingEncoding:NSUTF8StringEncoding];
+    CC_SHA256_Update(&ctx, md.bytes, (CC_LONG)md.length);
+    unsigned long long offs[3] = {0, size / 2,
+                                  size > 32768 ? size - 32768 : 0};
+    for (int i = 0; i < 3; i++) {
+        [fh seekToFileOffset:offs[i]];
+        NSData *d = [fh readDataOfLength:32768];
+        if (d.length)
+            CC_SHA256_Update(&ctx, d.bytes, (CC_LONG)d.length);
+    }
+    [fh closeFile];
+    unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256_Final(digest, &ctx);
+    NSMutableString *hex = [NSMutableString stringWithCapacity:64];
+    for (int i = 0; i < CC_SHA256_DIGEST_LENGTH; i++)
+        [hex appendFormat:@"%02x", digest[i]];
+    return hex;
+}
+static NSString *LATimelineCacheRoot(void) {
+    NSString *caches = NSSearchPathForDirectoriesInDomains(
+        NSCachesDirectory, NSUserDomainMask, YES).firstObject;
+    return [caches stringByAppendingPathComponent:@"TimelineThumbs"];
+}
+static NSArray *LATimelineLoadDisk(NSString *key, NSInteger count) {
+    if (!key) return nil;
+    NSString *dir = [LATimelineCacheRoot()
+        stringByAppendingPathComponent:key];
+    NSMutableArray *thumbs = [NSMutableArray arrayWithCapacity:count];
+    for (NSInteger i = 0; i < count; i++) {
+        NSString *path = [dir stringByAppendingPathComponent:
+            [NSString stringWithFormat:@"%03ld.jpg", (long)i]];
+        NSData *data = [NSData dataWithContentsOfFile:path];
+        if (!data) return nil;
+        CGImageSourceRef src = CGImageSourceCreateWithData(
+            (__bridge CFDataRef)data, nil);
+        CGImageRef cg = src ? CGImageSourceCreateImageAtIndex(src, 0, nil)
+                            : nil;
+        if (src) CFRelease(src);
+        if (!cg) return nil;
+        [thumbs addObject:LADecodedImage(cg)];
+        CGImageRelease(cg);
+    }
+    return thumbs;
+}
+static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
+    if (!key || !thumbs.count) return;
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSString *root = LATimelineCacheRoot();
+    NSString *dir = [root stringByAppendingPathComponent:key];
+    [fm createDirectoryAtPath:dir withIntermediateDirectories:YES
+                   attributes:nil error:nil];
+    for (NSInteger i = 0; i < (NSInteger)thumbs.count; i++) {
+        id obj = thumbs[i];
+        if (![obj isKindOfClass:[UIImage class]]) continue;
+        NSData *jpg = UIImageJPEGRepresentation(obj, 0.72);
+        NSString *path = [dir stringByAppendingPathComponent:
+            [NSString stringWithFormat:@"%03ld.jpg", (long)i]];
+        [jpg writeToFile:path atomically:YES];
+    }
+    // Cap the whole strip cache at ~48MB, oldest video first.
+    NSMutableArray *entries = [NSMutableArray array];
+    unsigned long long total = 0;
+    for (NSString *name in [fm contentsOfDirectoryAtPath:root error:nil]) {
+        NSString *path = [root stringByAppendingPathComponent:name];
+        NSDictionary *attrs = [fm attributesOfItemAtPath:path error:nil];
+        if (![attrs[NSFileType] isEqualToString:NSFileTypeDirectory])
+            continue;
+        unsigned long long bytes = 0;
+        for (NSString *f in [fm contentsOfDirectoryAtPath:path error:nil]) {
+            NSDictionary *fa = [fm attributesOfItemAtPath:
+                [path stringByAppendingPathComponent:f] error:nil];
+            bytes += [fa[NSFileSize] unsignedLongLongValue];
+        }
+        total += bytes;
+        [entries addObject:@{@"path": path, @"bytes": @(bytes),
+                             @"date": attrs[NSFileModificationDate]
+                                 ?: [NSDate distantPast]}];
+    }
+    [entries sortUsingComparator:^NSComparisonResult(NSDictionary *a,
+                                                      NSDictionary *b) {
+        return [a[@"date"] compare:b[@"date"]];
+    }];
+    for (NSDictionary *e in entries) {
+        if (total <= 48ULL * 1024 * 1024) break;
+        if ([e[@"path"] isEqualToString:dir]) continue;
+        [fm removeItemAtPath:e[@"path"] error:nil];
+        total -= [e[@"bytes"] unsignedLongLongValue];
+    }
+}
 
 // v4.04 measured from template screenshot (1320x2868, pt=px/3):
 // three mode circles 50pt diameter, centres 71pt apart, selected
@@ -324,6 +468,12 @@
 @property (nonatomic, assign) BOOL barDragging;
 @property (nonatomic, assign) BOOL stripScrubbing; // dragging thumbnail strip
 @property (nonatomic, strong) LATimelineContentView *timelineContent;
+@property (nonatomic, strong) NSMutableArray *thumbSlots; // v4.20
+@property (nonatomic, strong) NSMutableIndexSet *thumbExact;
+@property (nonatomic, strong) NSMutableArray *thumbGenerators;
+@property (nonatomic, assign) NSInteger thumbLoadToken;
+@property (nonatomic, copy) NSString *thumbMemoryKey;
+@property (nonatomic, copy) NSString *thumbDiskKey;
 @property (nonatomic, strong) NSMutableArray *segments;
 @property (nonatomic, assign) NSInteger selectedSegment;
 @property (nonatomic, assign) double playheadTime;
@@ -387,6 +537,8 @@
 - (void)dealloc {
     if (_timeObserver) [_player removeTimeObserver:_timeObserver];
     [_player pause];
+    for (AVAssetImageGenerator *gen in _thumbGenerators)
+        [gen cancelAllCGImageGeneration];
 }
 - (UIButton *)capsule:(NSString *)title action:(SEL)sel {
     UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
@@ -880,14 +1032,19 @@
     } completion:nil];
 }
 - (CGSize)mediaSize {
+    // v4.20: cache after first read -- layout calls this every
+    // pass, and building an AVURLAsset + loading tracks
+    // synchronously each time stalled the main thread (and
+    // the strip's first paint) during presentation.
+    if (self.origMediaSize.width > 0) return self.origMediaSize;
     if (self.isVideo) {
         AVAssetTrack *t = [[AVURLAsset URLAssetWithURL:self.sourceURL options:nil]
             tracksWithMediaType:AVMediaTypeVideo].firstObject;
         CGSize s = t ? CGSizeApplyAffineTransform(t.naturalSize, t.preferredTransform)
                      : CGSizeMake(3, 4);
-        return CGSizeMake(fabs(s.width), fabs(s.height));
+        self.origMediaSize = CGSizeMake(fabs(s.width), fabs(s.height));
+        return self.origMediaSize;
     }
-    if (self.origMediaSize.width > 0) return self.origMediaSize;
     CGSize s = self.imageView.image.size;
     return s.width > 0 ? s : CGSizeMake(3, 4);
 }
@@ -1360,8 +1517,12 @@
     self.timelineContent.selectedIndex = self.selectedSegment;
     self.timelineContent.playhead = self.playheadTime;
     self.timelineContent.pxPerSec = self.pxPerSec;
-    if (force || fabs(self.playheadTime - self.lastDrawnPlayhead) *
-                     self.pxPerSec >= 1) {
+    // v4.20: playback ticks (20/sec) must not redraw the whole
+    // strip -- the white bar is a separate overlay and segment
+    // frames are static; only the pending span grows while
+    // marking. This also frees the main thread while the
+    // thumbnails are still arriving.
+    if (force || self.marking) {
         self.lastDrawnPlayhead = self.playheadTime;
         [self.timelineContent setNeedsDisplay];
     }
@@ -1810,38 +1971,179 @@
 - (void)loadTimelineThumbs {
     NSInteger count = self.duration <= 30 ? 24
                     : self.duration <= 120 ? 48 : 96;
-    NSMutableArray *slots = [NSMutableArray array];
+    NSMutableArray *slots = [NSMutableArray arrayWithCapacity:count];
     for (NSInteger i = 0; i < count; i++) [slots addObject:[NSNull null]];
+    self.thumbSlots = slots;
+    self.thumbExact = [NSMutableIndexSet indexSet];
     self.timelineContent.thumbs = slots;
-    NSMutableArray *times = [NSMutableArray array];
-    for (NSInteger i = 0; i < count; i++)
-        [times addObject:[NSValue valueWithCMTime:CMTimeMakeWithSeconds(
-            self.duration * (i + 0.5) / count, 600)]];
-    AVAssetImageGenerator *gen = [AVAssetImageGenerator
-        assetImageGeneratorWithAsset:[AVURLAsset URLAssetWithURL:self.sourceURL
-                                                          options:nil]];
-    gen.appliesPreferredTrackTransform = YES;
-    gen.maximumSize = CGSizeMake(160, 160);
-    gen.requestedTimeToleranceBefore = CMTimeMake(1, 2);
-    gen.requestedTimeToleranceAfter = CMTimeMake(1, 2);
+    NSInteger token = ++self.thumbLoadToken;
+    // Memory cache first, keyed by path+size+mtime: reopening
+    // the same file in this session paints the strip in
+    // viewDidLoad, before the presentation animation ends.
+    NSDictionary *attrs = [[NSFileManager defaultManager]
+        attributesOfItemAtPath:self.sourceURL.path error:nil];
+    if (attrs) {
+        self.thumbMemoryKey = [NSString stringWithFormat:@"%@|%llu|%.0f|%ld",
+            self.sourceURL.path,
+            [attrs[NSFileSize] unsignedLongLongValue],
+            [attrs[NSFileModificationDate] timeIntervalSince1970],
+            (long)count];
+        NSArray *cached = [LATimelineMemoryCache()
+            objectForKey:self.thumbMemoryKey];
+        if (cached.count == (NSUInteger)count) {
+            [slots setArray:cached];
+            [self.thumbExact addIndexesInRange:NSMakeRange(0, count)];
+            [self.timelineContent setNeedsDisplay];
+            return;
+        }
+    }
+    // Disk cache (identity by content samples, so a fresh
+    // system-library temp export still hits), else generate.
+    NSURL *url = self.sourceURL;
+    double duration = self.duration;
     __weak typeof(self) ws = self;
-    __block NSInteger received = 0;
-    [gen generateCGImagesAsynchronouslyForTimes:times
-        completionHandler:^(CMTime t, CGImageRef cg, CMTime a,
-                            AVAssetImageGeneratorResult r, NSError *e) {
-            if (!cg) return;
-            UIImage *img = [UIImage imageWithCGImage:cg];
-            double sec = CMTimeGetSeconds(t);
-            NSInteger idx = (NSInteger)(sec / MAX(0.01, ws.duration) * count);
-            idx = MAX(0, MIN(count - 1, idx));
-            dispatch_async(dispatch_get_main_queue(), ^{
-                NSMutableArray *cur = [ws.timelineContent.thumbs mutableCopy];
-                if (idx < (NSInteger)cur.count) cur[idx] = img;
-                ws.timelineContent.thumbs = cur;
-                if (++received % 6 == 0 || received >= count)
-                    [ws.timelineContent setNeedsDisplay];
-            });
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSString *diskKey = LATimelineDiskKey(url, duration, count);
+        NSArray *disk = LATimelineLoadDisk(diskKey, count);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (!ws || ws.thumbLoadToken != token) return;
+            ws.thumbDiskKey = diskKey;
+            if (disk) {
+                [ws.thumbSlots setArray:disk];
+                [ws.thumbExact addIndexesInRange:NSMakeRange(0, count)];
+                if (ws.thumbMemoryKey)
+                    [LATimelineMemoryCache() setObject:[disk copy]
+                        forKey:ws.thumbMemoryKey cost:count * 60000];
+                [ws.timelineContent setNeedsDisplay];
+                return;
+            }
+            [ws generateTimelineThumbs:count token:token];
+        });
+    });
+}
+- (void)generateTimelineThumbs:(NSInteger)count token:(NSInteger)token {
+    // Coarse pass: ~12 frames at block centres, wide tolerance
+    // (nearest keyframe, no long-GOP exact seek), each arrival
+    // placeholder-fills its whole block so the strip is fully
+    // covered almost immediately. Refine pass then replaces
+    // every slot at full strip resolution, uniform order.
+    NSInteger stride = count > 48 ? 8 : 4;
+    NSMutableArray *coarse = [NSMutableArray array];
+    for (NSInteger i = stride / 2; i < count; i += stride)
+        [coarse addObject:@(i)];
+    __weak typeof(self) ws = self;
+    [self generateThumbIndices:coarse count:count maxSize:112
+        tolerance:MAX(0.5, self.duration / MAX(1, (NSInteger)coarse.count) / 2)
+        token:token placeholderStride:stride completion:^{
+            if (!ws || ws.thumbLoadToken != token) return;
+            NSMutableArray *rest = [NSMutableArray array];
+            for (NSInteger off = 0; off < stride; off++)
+                for (NSInteger i = off; i < count; i += stride)
+                    if (![coarse containsObject:@(i)])
+                        [rest addObject:@(i)];
+            [rest addObjectsFromArray:coarse]; // refresh coarse last
+            [ws generateThumbIndices:rest count:count maxSize:160
+                tolerance:MAX(0.5, ws.duration / count / 2)
+                token:token placeholderStride:0 completion:^{
+                    [ws finishTimelineThumbs:count token:token];
+                }];
         }];
+}
+- (void)generateThumbIndices:(NSArray<NSNumber *> *)indices
+                       count:(NSInteger)count
+                     maxSize:(CGFloat)maxSize
+                   tolerance:(double)tolerance
+                       token:(NSInteger)token
+           placeholderStride:(NSInteger)stride
+                  completion:(void (^)(void))completion {
+    if (!indices.count) { if (completion) completion(); return; }
+    // 4 parallel generators, indices dealt round-robin so the
+    // first arrivals already spread across the whole timeline.
+    NSInteger lanes = MIN(4, (NSInteger)indices.count);
+    __block NSInteger finished = 0;
+    __block BOOL completed = NO;
+    __weak typeof(self) ws = self;
+    double duration = self.duration;
+    for (NSInteger lane = 0; lane < lanes; lane++) {
+        NSMutableArray *times = [NSMutableArray array];
+        for (NSInteger j = lane; j < (NSInteger)indices.count; j += lanes) {
+            NSInteger idx = [indices[j] integerValue];
+            [times addObject:[NSValue valueWithCMTime:
+                CMTimeMakeWithSeconds(duration * (idx + 0.5) / count, 600)]];
+        }
+        AVAssetImageGenerator *gen = [AVAssetImageGenerator
+            assetImageGeneratorWithAsset:
+                [AVURLAsset URLAssetWithURL:self.sourceURL options:nil]];
+        gen.appliesPreferredTrackTransform = YES;
+        gen.maximumSize = CGSizeMake(maxSize, maxSize);
+        gen.requestedTimeToleranceBefore =
+            CMTimeMakeWithSeconds(tolerance, 600);
+        gen.requestedTimeToleranceAfter =
+            CMTimeMakeWithSeconds(tolerance, 600);
+        if (!self.thumbGenerators)
+            self.thumbGenerators = [NSMutableArray array];
+        [self.thumbGenerators addObject:gen];
+        [gen generateCGImagesAsynchronouslyForTimes:times
+            completionHandler:^(CMTime t, CGImageRef cg, CMTime a,
+                                AVAssetImageGeneratorResult r, NSError *e) {
+                UIImage *img = cg ? LADecodedImage(cg) : nil;
+                double sec = CMTimeGetSeconds(t);
+                NSInteger idx = (NSInteger)llround(
+                    sec / MAX(0.01, duration) * count - 0.5);
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    if (!ws || ws.thumbLoadToken != token) return;
+                    if (img)
+                        [ws placeTimelineThumb:img index:idx count:count
+                            placeholderStride:stride];
+                    if (++finished >= (NSInteger)indices.count &&
+                        !completed) {
+                        completed = YES;
+                        if (completion) completion();
+                    }
+                });
+            }];
+    }
+}
+- (void)placeTimelineThumb:(UIImage *)img index:(NSInteger)idx
+                     count:(NSInteger)count
+         placeholderStride:(NSInteger)stride {
+    if (idx < 0 || idx >= count ||
+        idx >= (NSInteger)self.thumbSlots.count) return;
+    self.thumbSlots[idx] = img;
+    [self.thumbExact addIndex:idx];
+    NSInteger lo = idx, hi = idx;
+    if (stride > 1) {
+        lo = MAX(0, idx - stride / 2);
+        hi = MIN(count - 1, lo + stride - 1);
+        lo = MAX(0, hi - stride + 1);
+        for (NSInteger i = lo; i <= hi; i++)
+            if (![self.thumbExact containsIndex:i])
+                self.thumbSlots[i] = img;
+    }
+    self.timelineContent.thumbs = self.thumbSlots;
+    CGFloat w = self.timelineContent.bounds.size.width;
+    if (w > 0) {
+        CGFloat tw = w / count;
+        [self.timelineContent setNeedsDisplayInRect:
+            CGRectMake(lo * tw, 0, (hi - lo + 1) * tw, 72)];
+    } else {
+        [self.timelineContent setNeedsDisplay];
+    }
+}
+- (void)finishTimelineThumbs:(NSInteger)count token:(NSInteger)token {
+    if (token != self.thumbLoadToken) return;
+    // Only cache a (near-)complete strip; a mostly-failed load
+    // retries next open instead of caching placeholders.
+    if ((NSInteger)self.thumbExact.count < count * 9 / 10) return;
+    NSArray *snapshot = [self.thumbSlots copy];
+    if (self.thumbMemoryKey)
+        [LATimelineMemoryCache() setObject:snapshot
+            forKey:self.thumbMemoryKey cost:count * 60000];
+    NSString *diskKey = self.thumbDiskKey;
+    if (diskKey)
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+            LATimelineSaveDisk(diskKey, snapshot);
+        });
 }
 - (void)toolTapped:(UIButton *)b {
     [LADiagnostics log:[NSString stringWithFormat:
@@ -2066,6 +2368,12 @@
     AVAssetImageGenerator *gen = [AVAssetImageGenerator
         assetImageGeneratorWithAsset:[AVURLAsset URLAssetWithURL:self.sourceURL options:nil]];
     gen.appliesPreferredTrackTransform = YES;
+    // v4.20: ambient is drawn at 32px; without a cap this
+    // decoded a full-resolution frame at editor open,
+    // competing with the thumbnail strip for the decoder.
+    gen.maximumSize = CGSizeMake(64, 64);
+    gen.requestedTimeToleranceBefore = CMTimeMake(1, 1);
+    gen.requestedTimeToleranceAfter = CMTimeMake(1, 1);
     [gen generateCGImagesAsynchronouslyForTimes:
         @[[NSValue valueWithCMTime:CMTimeMakeWithSeconds(0.1, 600)]]
         completionHandler:^(CMTime t, CGImageRef cg, CMTime a,
