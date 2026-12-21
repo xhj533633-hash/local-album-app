@@ -2208,6 +2208,11 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
 @property (nonatomic, assign) NSInteger index;
 @property (nonatomic, assign) LAUnlockMode unlockMode;
 @property (nonatomic, strong) UICollectionView *collection;
+@property (nonatomic, strong) UIView *ambientWrap; // v4.35 编辑同款遮罩
+@property (nonatomic, strong) UIImageView *ambientView;
+@property (nonatomic, strong) UIVisualEffectView *ambientWash;
+@property (nonatomic, copy, nullable) NSString *ambientItemID;
+@property (nonatomic, copy, nullable) NSString *ambientRetryID;
 @property (nonatomic, strong) UIView *topBar;
 @property (nonatomic, strong) UIVisualEffectView *viewerCloseGlass;
 @property (nonatomic, strong) UIToolbar *bottomBar; // v2.81 native toolbar
@@ -2328,6 +2333,53 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
         default: return [UIColor whiteColor];
     }
 }
+// v4.35: refresh the editor-style mask for the current item.
+// Source is the cell poster (image / video poster / Live still /
+// GIF frame all land in imageView) or the memory thumbnail;
+// drawn down to 32px off-main exactly like LAEditor loadAmbient.
+- (void)setAmbientFromImage:(UIImage *)src itemID:(NSString *)iid {
+    if (!src || !iid) return;
+    self.ambientItemID = iid;
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        UIGraphicsBeginImageContextWithOptions(CGSizeMake(32, 32), NO, 1);
+        [src drawInRect:CGRectMake(0, 0, 32, 32)];
+        UIImage *tiny = UIGraphicsGetImageFromCurrentImageContext();
+        UIGraphicsEndImageContext();
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if ([weakSelf.ambientItemID isEqualToString:iid])
+                weakSelf.ambientView.image = tiny;
+        });
+    });
+}
+- (void)updateAmbientMask {
+    BOOL on = [LAAppSettings sharedSettings].viewerAmbientMask;
+    self.ambientWrap.hidden = !on;
+    if (!on) { self.ambientItemID = nil; return; }
+    NSDictionary *item = self.currentItem;
+    NSString *iid = item[@"id"];
+    if (!iid) return;
+    if ([iid isEqualToString:self.ambientItemID] &&
+        self.ambientView.image) return;
+    UIImage *src = [self currentCell].imageView.image
+        ?: [[LAStore sharedStore] cachedThumbnailForItem:item];
+    if (src) { [self setAmbientFromImage:src itemID:iid]; return; }
+    // Poster not loaded yet (system/external async): retry once.
+    if ([iid isEqualToString:self.ambientRetryID]) return;
+    self.ambientRetryID = iid;
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                 (int64_t)(0.4 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        if (![weakSelf.currentItem[@"id"] isEqualToString:iid]) return;
+        if ([iid isEqualToString:weakSelf.ambientItemID] &&
+            weakSelf.ambientView.image) return;
+        UIImage *retry = [weakSelf currentCell].imageView.image
+            ?: [[LAStore sharedStore]
+                   cachedThumbnailForItem:weakSelf.currentItem];
+        if (retry) [weakSelf setAmbientFromImage:retry itemID:iid];
+    });
+}
 - (NSArray<UIView *> *)chromeViews {
     return @[self.topBar, self.bottomBar, self.filmStrip,
              self.videoBadge, self.albumBadge, self.playerWrap];
@@ -2434,6 +2486,15 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     // the first transition frame; only the paging collection
     // waits for the flyer to land (v2.8 delay fix).
     self.collection.alpha = hidden ? 0 : 1;
+    // v4.35: mask waits for the flyer to land, then fades in
+    // with the media instead of popping over the backdrop.
+    if (hidden) {
+        self.ambientWrap.alpha = 0;
+    } else if ([LAAppSettings sharedSettings].viewerAmbientMask) {
+        [UIView animateWithDuration:0.25 animations:^{
+            self.ambientWrap.alpha = 1;
+        }];
+    }
     for (UIView *v in [self chromeViews]) v.alpha = self.chromeHidden ? 0 : 1;
     self.immersiveInfo.alpha = hidden ? 0 : [self immersiveInfoAlpha];
     self.albumBar.alpha = (!hidden && !self.chromeHidden && self.albumBarVisible) ? 1 : 0;
@@ -2463,6 +2524,23 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     self.collection.backgroundColor = [UIColor clearColor];
     self.collection.contentInsetAdjustmentBehavior = UIScrollViewContentInsetAdjustmentNever;
     [self.collection registerClass:[LAViewerCell class] forCellWithReuseIdentifier:@"page"];
+    // v4.35: editor-identical backdrop mask (ambient tiny image
+    // aspect-fill + system thin material light wash, LAEditor
+    // v4.10), under the paging collection; switch-gated, all
+    // media kinds (image/video/Live/GIF) share this path.
+    self.ambientWrap = [[UIView alloc] initWithFrame:self.view.bounds];
+    self.ambientWrap.userInteractionEnabled = NO;
+    self.ambientWrap.hidden =
+        ![LAAppSettings sharedSettings].viewerAmbientMask;
+    self.ambientView = [[UIImageView alloc] init];
+    self.ambientView.contentMode = UIViewContentModeScaleAspectFill;
+    self.ambientView.clipsToBounds = YES;
+    [self.ambientWrap addSubview:self.ambientView];
+    self.ambientWash = [[UIVisualEffectView alloc] initWithEffect:
+        [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemThinMaterialLight]];
+    self.ambientWash.userInteractionEnabled = NO;
+    [self.ambientWrap addSubview:self.ambientWash];
+    [self.view addSubview:self.ambientWrap];
     [self.view addSubview:self.collection];
 
     [self buildTopBar];
@@ -2695,6 +2773,7 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
             : (self.traitCollection.userInterfaceStyle == UIUserInterfaceStyleDark ? 0 : 1);
         self.view.backgroundColor =
             [UIColor colorWithWhite:baseWhite alpha:1.0 - 0.75 * progress];
+        self.ambientWrap.alpha = 1.0 - 0.75 * progress; // v4.35
         CGFloat chrome = (self.chromeHidden ? 0 : 1.0) * MAX(0, 1.0 - progress * 2.8);
         for (UIView *v in [self chromeViews]) v.alpha = chrome;
         self.albumBar.alpha = self.albumBarVisible ? chrome : 0;
@@ -2752,6 +2831,7 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
         self.collection.transform = CGAffineTransformIdentity;
         self.collection.layer.cornerRadius = 0;
         self.view.backgroundColor = [self backdropColor];
+        self.ambientWrap.alpha = 1; // v4.35
         CGFloat chrome = self.chromeHidden ? 0 : 1.0;
         for (UIView *cv in [self chromeViews]) cv.alpha = chrome;
         self.albumBar.alpha = (self.albumBarVisible && !self.chromeHidden) ? chrome : 0;
@@ -2943,6 +3023,9 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     [super viewDidLayoutSubviews];
     CGRect b = self.view.bounds;
     UIEdgeInsets safe = self.view.safeAreaInsets;
+    self.ambientWrap.frame = b;
+    self.ambientView.frame = b;
+    self.ambientWash.frame = b;
     self.collection.frame = b;
     UICollectionViewFlowLayout *layout =
         (UICollectionViewFlowLayout *)self.collection.collectionViewLayout;
@@ -3032,8 +3115,11 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
         self.chromeState != 0;
     // Foreground follows backdrop, not system appearance.
     NSInteger bg = [LAAppSettings sharedSettings].viewerBackground;
-    self.overrideUserInterfaceStyle = bg == 1
-        ? UIUserInterfaceStyleDark
+    // v4.35: light mask => light foreground like the editor.
+    self.overrideUserInterfaceStyle =
+        [LAAppSettings sharedSettings].viewerAmbientMask
+        ? UIUserInterfaceStyleLight
+        : bg == 1 ? UIUserInterfaceStyleDark
         : bg == 0 ? UIUserInterfaceStyleLight
                   : UIUserInterfaceStyleUnspecified;
     [self setNeedsStatusBarAppearanceUpdate];
@@ -3620,6 +3706,7 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
 - (void)refreshChromeLight {
     NSDictionary *item = self.currentItem;
     if (!item) return;
+    [self updateAmbientMask]; // v4.35 page/open follows current
     NSString *place = item[@"placeName"];
     self.titleLabel.text = item[@"originalName"] ?: item[@"fileName"];
     self.subtitleLabel.text =
@@ -3779,8 +3866,10 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
         [LAAppSettings sharedSettings].swipeDownDismiss ||
         self.chromeState != 0;
     NSInteger bgStyle = [LAAppSettings sharedSettings].viewerBackground;
-    self.overrideUserInterfaceStyle = bgStyle == 1
-        ? UIUserInterfaceStyleDark
+    self.overrideUserInterfaceStyle =
+        [LAAppSettings sharedSettings].viewerAmbientMask
+        ? UIUserInterfaceStyleLight
+        : bgStyle == 1 ? UIUserInterfaceStyleDark
         : bgStyle == 0 ? UIUserInterfaceStyleLight
                        : UIUserInterfaceStyleUnspecified;
     BOOL isVideo = [item[@"kind"] isEqualToString:@"video"];

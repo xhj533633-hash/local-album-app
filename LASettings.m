@@ -400,6 +400,8 @@
                      detail:@"关闭控件后底部显示文件名与大小"],
             [self menuRow:@"背景颜色" key:@"viewerBackground" options:@[
                 @[@0, @"白色"], @[@1, @"黑色"], @[@2, @"跟随系统"]]],
+            [self switchRow:@"打开媒体显示编辑遮罩" key:@"viewerAmbientMask"
+                     detail:@"图片/视频/Live/GIF 打开时背景用与进入编辑时一样的模糊遮罩，覆盖背景颜色"],
             [self switchRow:@"胶片预览条" key:@"showFilmstrip"
                      detail:@"大图底部胶片条，关则不显示"],
             [self switchRow:@"捏合关闭" key:@"pinchClose"
