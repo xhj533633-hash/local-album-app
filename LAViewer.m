@@ -3270,27 +3270,44 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
         if (!url) { LAShowToast(weakSelf.view, @"无法打开编辑"); return; }
         LAEditorViewController *ed =
             [[LAEditorViewController alloc] initWithSourceURL:url isVideo:isVideo];
-        ed.onSave = ^(NSURL *edited) {
+        void (^saveEdited)(NSArray<NSURL *> *) = ^(NSArray<NSURL *> *files) {
             if (weakSelf.systemLibrary) {
                 [[PHPhotoLibrary sharedPhotoLibrary] performChanges:^{
-                    if (isVideo)
-                        [PHAssetChangeRequest creationRequestForAssetFromVideoAtFileURL:edited];
-                    else
-                        [PHAssetChangeRequest creationRequestForAssetFromImageAtFileURL:edited];
+                    for (NSURL *edited in files) {
+                        if (isVideo)
+                            [PHAssetChangeRequest creationRequestForAssetFromVideoAtFileURL:edited];
+                        else
+                            [PHAssetChangeRequest creationRequestForAssetFromImageAtFileURL:edited];
+                    }
                 } completionHandler:^(BOOL ok, NSError *e) {
                     dispatch_async(dispatch_get_main_queue(), ^{
-                        LAShowToast(weakSelf.view, ok ? @"已保存编辑副本" : @"保存失败");
+                        LAShowToast(weakSelf.view, ok
+                            ? (files.count > 1
+                                ? [NSString stringWithFormat:@"已保存 %lu 段",
+                                      (unsigned long)files.count]
+                                : @"已保存编辑副本")
+                            : @"保存失败");
                         if (ok && weakSelf.onChange) weakSelf.onChange();
                     });
                 }];
             } else {
                 NSString *albumID = weakSelf.readOnly ? @"" : (item[@"albumId"] ?: @"");
-                NSString *nid = [[LAStore sharedStore] importFileAtURL:edited
-                    albumID:albumID originalName:edited.lastPathComponent];
-                LAShowToast(weakSelf.view, nid ? @"已保存编辑副本" : @"保存失败");
-                if (nid && weakSelf.onChange) weakSelf.onChange();
+                NSInteger saved = 0;
+                for (NSURL *edited in files) {
+                    NSString *nid = [[LAStore sharedStore] importFileAtURL:edited
+                        albumID:albumID originalName:edited.lastPathComponent];
+                    if (nid) saved++;
+                }
+                LAShowToast(weakSelf.view, saved
+                    ? (files.count > 1
+                        ? [NSString stringWithFormat:@"已保存 %ld 段", (long)saved]
+                        : @"已保存编辑副本")
+                    : @"保存失败");
+                if (saved && weakSelf.onChange) weakSelf.onChange();
             }
         };
+        ed.onSave = ^(NSURL *edited) { saveEdited(@[edited]); };
+        ed.onSaveMultiple = ^(NSArray<NSURL *> *files) { saveEdited(files); };
         [weakSelf presentViewController:ed animated:YES completion:nil];
     };
     if ([item[@"phAssetID"] length]) {

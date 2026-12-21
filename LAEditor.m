@@ -26,6 +26,8 @@
 @property (nonatomic, assign) double duration;
 @property (nonatomic, assign) double pxPerSec;
 @property (nonatomic, assign) double playhead;
+@property (nonatomic, assign) double pendingStart; // -1 none (v4.14 marking)
+@property (nonatomic, assign) double pendingEnd;
 @property (nonatomic, assign) NSInteger selectedIndex;
 @property (nonatomic, weak) UIScrollView *scrollView;
 @property (nonatomic, copy) void (^onSelect)(NSInteger idx);
@@ -47,6 +49,7 @@
     if ((self = [super init])) {
         self.backgroundColor = [UIColor clearColor];
         self.selectedIndex = -1;
+        self.pendingStart = -1;
     }
     return self;
 }
@@ -215,6 +218,26 @@
               withAttributes:attr];
         }
     }
+    // v4.14: segment being marked (开始 tapped, not yet 结束):
+    // translucent yellow span from the start mark to the playhead.
+    if (self.pendingStart >= 0) {
+        double ps = MIN(self.pendingStart, self.pendingEnd);
+        double pe = MAX(self.pendingStart, self.pendingEnd);
+        CGFloat x = ps * self.pxPerSec;
+        CGFloat w = MAX(3, (pe - ps) * self.pxPerSec);
+        UIBezierPath *pend = [UIBezierPath bezierPathWithRoundedRect:
+            CGRectMake(x, 8, w, 48) cornerRadius:8];
+        [[[UIColor systemYellowColor] colorWithAlphaComponent:0.35] setFill];
+        [pend fill];
+        [[UIColor systemYellowColor] setStroke];
+        pend.lineWidth = 2;
+        [pend stroke];
+        CGFloat sx = self.pendingStart * self.pxPerSec;
+        UIBezierPath *h = [UIBezierPath bezierPathWithRoundedRect:
+            CGRectMake(sx - 7, 13, 14, 38) cornerRadius:7];
+        [[UIColor systemYellowColor] setFill];
+        [h fill];
+    }
     CGFloat px = self.playhead * self.pxPerSec;
     [[UIColor whiteColor] setFill];
     CGContextFillRect(ctx, CGRectMake(px - 1, 4, 2, 54));
@@ -238,8 +261,16 @@
 @property (nonatomic, strong) UISlider *angleSlider;
 @property (nonatomic, strong) UILabel *trimTimeLabel;
 @property (nonatomic, strong) UILabel *trimSummaryLabel;
-@property (nonatomic, strong) UIButton *addSegmentBtn;
+@property (nonatomic, strong) UIButton *exportBtn;
+@property (nonatomic, strong) UIButton *startEndBtn;
 @property (nonatomic, strong) UIButton *deleteSegmentBtn;
+@property (nonatomic, assign) BOOL marking; // v4.14 开始 tapped, awaiting 结束
+@property (nonatomic, assign) double markStart;
+@property (nonatomic, assign) BOOL scrubDrag; // dragging on the video frame
+@property (nonatomic, assign) double scrubDragStartTime;
+@property (nonatomic, assign) double scrubLatest;
+@property (nonatomic, assign) BOOL scrubInFlight;
+@property (nonatomic, assign) BOOL scrubPending;
 @property (nonatomic, strong) UILabel *bubbleLabel;
 @property (nonatomic, strong) UIScrollView *timelineScroll;
 @property (nonatomic, strong) LATimelineContentView *timelineContent;
@@ -530,19 +561,45 @@
     self.trimSummaryLabel.textColor = [UIColor secondaryLabelColor];
     self.trimSummaryLabel.textAlignment = NSTextAlignmentCenter;
     [self.trimBox addSubview:self.trimSummaryLabel];
-    self.addSegmentBtn = [UIButton buttonWithType:UIButtonTypeSystem];
-    [self.addSegmentBtn setTitle:@"+ 片段" forState:UIControlStateNormal];
-    self.addSegmentBtn.titleLabel.font = [UIFont systemFontOfSize:14
+    // v4.14: top-right of the trim panel is 导出 (was +片段);
+    // segment marking moved to the 开始/结束 button centred
+    // below the video frame.
+    self.exportBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    [self.exportBtn setTitle:@"导出" forState:UIControlStateNormal];
+    self.exportBtn.titleLabel.font = [UIFont systemFontOfSize:14
         weight:UIFontWeightSemibold];
-    [self.addSegmentBtn setTitleColor:[UIColor whiteColor]
+    [self.exportBtn setTitleColor:[UIColor whiteColor]
         forState:UIControlStateNormal];
-    self.addSegmentBtn.backgroundColor = [UIColor blackColor];
-    self.addSegmentBtn.layer.cornerRadius = 16;
-    self.addSegmentBtn.layer.cornerCurve = kCACornerCurveContinuous;
-    self.addSegmentBtn.accessibilityLabel = @"添加片段";
-    [self.addSegmentBtn addTarget:self action:@selector(addSegmentTapped)
+    self.exportBtn.backgroundColor = [UIColor blackColor];
+    self.exportBtn.layer.cornerRadius = 16;
+    self.exportBtn.layer.cornerCurve = kCACornerCurveContinuous;
+    self.exportBtn.accessibilityLabel = @"导出";
+    [self.exportBtn addTarget:self action:@selector(exportTapped)
         forControlEvents:UIControlEventTouchUpInside];
-    [self.trimBox addSubview:self.addSegmentBtn];
+    [self.trimBox addSubview:self.exportBtn];
+    self.startEndBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    [self.startEndBtn setTitle:@"开始" forState:UIControlStateNormal];
+    self.startEndBtn.titleLabel.font = [UIFont systemFontOfSize:15
+        weight:UIFontWeightSemibold];
+    [self.startEndBtn setTitleColor:[UIColor whiteColor]
+        forState:UIControlStateNormal];
+    self.startEndBtn.tintColor = [UIColor whiteColor];
+    [self.startEndBtn setImage:[UIImage systemImageNamed:@"record.circle"
+        withConfiguration:[UIImageSymbolConfiguration
+            configurationWithPointSize:15 weight:UIImageSymbolWeightSemibold]]
+        forState:UIControlStateNormal];
+    self.startEndBtn.backgroundColor = [UIColor blackColor];
+    self.startEndBtn.layer.cornerRadius = 20;
+    self.startEndBtn.layer.cornerCurve = kCACornerCurveContinuous;
+    self.startEndBtn.layer.shadowColor = [UIColor blackColor].CGColor;
+    self.startEndBtn.layer.shadowOpacity = 0.18;
+    self.startEndBtn.layer.shadowRadius = 12;
+    self.startEndBtn.layer.shadowOffset = CGSizeMake(0, 4);
+    self.startEndBtn.accessibilityLabel = @"开始选段";
+    self.startEndBtn.hidden = !self.isVideo;
+    [self.startEndBtn addTarget:self action:@selector(startEndTapped)
+        forControlEvents:UIControlEventTouchUpInside];
+    [self.view addSubview:self.startEndBtn];
     self.timelineScroll = [[UIScrollView alloc] init];
     self.timelineScroll.showsHorizontalScrollIndicator = NO;
     self.timelineScroll.delaysContentTouches = NO;
@@ -573,7 +630,7 @@
     };
     UILabel *hint = [[UILabel alloc] init];
     hint.tag = 113;
-    hint.text = @"拖黄框两端改起止 · 点片段选中";
+    hint.text = @"点开始，拖动视频或进度条，再点结束";
     hint.font = [UIFont systemFontOfSize:11];
     hint.textColor = [UIColor tertiaryLabelColor];
     hint.textAlignment = NSTextAlignmentCenter;
@@ -760,7 +817,12 @@
     CGFloat tw3 = self.trimBox.bounds.size.width;
     self.trimTimeLabel.frame = CGRectMake(16, 12, 86, 20);
     self.trimSummaryLabel.frame = CGRectMake(100, 12, tw3 - 196, 20);
-    self.addSegmentBtn.frame = CGRectMake(tw3 - 92, 6, 78, 32);
+    self.exportBtn.frame = CGRectMake(tw3 - 92, 6, 78, 32);
+    // 开始/结束 centred in the gap below the video frame,
+    // above the trim panel; only with the duration tool.
+    self.startEndBtn.hidden = !self.isVideo || self.trimBox.hidden;
+    self.startEndBtn.frame = CGRectMake((b.size.width - 104) / 2,
+        self.trimBox.frame.origin.y - 46, 104, 40);
     self.timelineScroll.frame = CGRectMake(12, 42, tw3 - 24, 72);
     [self layoutTimelineContent];
     [self.trimBox viewWithTag:113].frame = CGRectMake(0, 118, tw3, 16);
@@ -934,7 +996,23 @@
             else if (fabs(p.x - CGRectGetMaxX(c)) < 30) self.dragMode = 9;
         }
         self.adjusting = self.dragMode != 0;
+        // v4.14: on the duration tool, dragging inside the frame
+        // scrubs the video steplessly (开始 -> drag -> 结束);
+        // crop corners/edges still win, pinch-zoomed content
+        // still pans.
+        self.scrubDrag = self.isVideo && !self.trimBox.hidden &&
+            self.dragMode == 1 && self.contentScale <= 1.01;
+        if (self.scrubDrag) {
+            self.scrubDragStartTime = self.playheadTime;
+            self.timelineDragging = YES;
+            [self.player pause];
+        }
         [self drawCrop];
+    } else if (g.state == UIGestureRecognizerStateChanged && self.scrubDrag) {
+        double secPerPt = self.duration /
+            MAX(1, self.cropOverlay.bounds.size.width);
+        [self smoothSeek:self.scrubDragStartTime +
+            (p.x - self.dragStart.x) * secPerPt];
     } else if (g.state == UIGestureRecognizerStateChanged && self.dragMode) {
         CGFloat dx = (p.x - self.dragStart.x) / MAX(1, self.cropOverlay.bounds.size.width);
         CGFloat dy = (p.y - self.dragStart.y) / MAX(1, self.cropOverlay.bounds.size.height);
@@ -995,6 +1073,11 @@
     } else if (g.state == UIGestureRecognizerStateEnded ||
                g.state == UIGestureRecognizerStateCancelled) {
         self.adjusting = NO; self.dragMode = 0;
+        if (self.scrubDrag) {
+            self.scrubDrag = NO;
+            self.timelineDragging = NO;
+            [self.player play];
+        }
         [self drawCrop];
     }
 }
@@ -1046,10 +1129,19 @@
 - (void)playbackTick:(double)s {
     if (!self.isVideo) return;
     if (self.timelineDragging) { self.playheadTime = s; return; }
+    if (self.marking) {
+        // No segment jumping while marking; reaching the end
+        // closes the segment there.
+        self.lastPlayTime = s;
+        self.playheadTime = s;
+        if (s >= self.duration - 0.05) { [self finishMarking:self.duration]; return; }
+        [self updateTimelineUI:NO];
+        return;
+    }
     if (self.segments.count) {
         // Jump only when playback crosses a segment end; a manual
         // seek into a gap plays through so a new segment can be
-        // added there with +片段.
+        // added there by marking.
         for (NSInteger i = 0; i < (NSInteger)self.segments.count; i++) {
             NSDictionary *g = self.segments[i];
             double gs = [g[@"s"] doubleValue], ge = [g[@"e"] doubleValue];
@@ -1111,6 +1203,10 @@
         CGFloat cx = self.trimBox.frame.origin.x + 12 +
             mid * self.pxPerSec - self.timelineScroll.contentOffset.x;
         cx = MAX(54, MIN(self.view.bounds.size.width - 54, cx));
+        // keep clear of the centred 开始/结束 button (104 wide)
+        CGFloat centre = self.view.bounds.size.width / 2;
+        if (fabs(cx - centre) < 96)
+            cx = centre + (cx < centre ? -96 : 96);
         self.deleteSegmentBtn.frame = CGRectMake(cx - 38,
             self.trimBox.frame.origin.y - 44, 76, 36);
         self.deleteSegmentBtn.hidden = NO;
@@ -1125,10 +1221,16 @@
     double total = 0;
     for (NSDictionary *g in self.segments)
         total += [g[@"e"] doubleValue] - [g[@"s"] doubleValue];
-    self.trimSummaryLabel.text = self.segments.count
+    self.trimSummaryLabel.text = self.marking
+        ? [NSString stringWithFormat:@"选段中 %@ – %@",
+              [self formatTime:MIN(self.markStart, self.playheadTime)],
+              [self formatTime:MAX(self.markStart, self.playheadTime)]]
+        : self.segments.count
         ? [NSString stringWithFormat:@"%ld 段 · 共 %.1fs",
               (long)self.segments.count, total]
         : [NSString stringWithFormat:@"未选片段 · 整段 %.1fs", self.duration];
+    self.timelineContent.pendingStart = self.marking ? self.markStart : -1;
+    self.timelineContent.pendingEnd = self.playheadTime;
     self.timelineContent.segments = self.segments;
     self.timelineContent.selectedIndex = self.selectedSegment;
     self.timelineContent.playhead = self.playheadTime;
@@ -1196,7 +1298,7 @@
     else ge = MIN(nextStart, MAX(target, gs + 0.3));
     g[@"s"] = @(gs); g[@"e"] = @(ge);
     [self showBubbleForSegment:idx];
-    [self seekPlayhead:isStart ? gs : MAX(gs, ge - 0.1) exact:NO];
+    [self smoothSeek:isStart ? gs : MAX(gs, ge - 0.1)];
     [self markDirty:YES];
     [self updateTimelineUI];
 }
@@ -1227,46 +1329,96 @@
     double d = MAX(prevEnd - os, MIN(nextStart - oe, delta));
     g[@"s"] = @(os + d); g[@"e"] = @(oe + d);
     [self showBubbleForSegment:idx];
-    [self seekPlayhead:os + d exact:NO];
+    [self smoothSeek:os + d];
     [self markDirty:YES];
     [self updateTimelineUI];
 }
 - (void)timelineScrub:(double)time state:(NSInteger)state {
     if (state == 0) { self.timelineDragging = YES; [self.player pause]; }
-    [self seekPlayhead:time exact:state == 2];
+    [self smoothSeek:time];
     if (state == 2) { self.timelineDragging = NO; [self.player play]; }
 }
-- (void)addSegmentTapped {
-    double t = self.playheadTime;
-    // free intervals between existing segments
-    NSMutableArray *gaps = [NSMutableArray array];
-    double cursor = 0;
-    for (NSDictionary *g in self.segments) {
-        if ([g[@"s"] doubleValue] > cursor)
-            [gaps addObject:@[@(cursor), g[@"s"]]];
-        cursor = MAX(cursor, [g[@"e"] doubleValue]);
+// v4.14 stepless scrub: zero-tolerance seeks, coalesced so
+// only one is in flight and the latest target wins -- the
+// frame follows the finger continuously instead of jumping
+// in tolerance-sized steps.
+- (void)smoothSeek:(double)t {
+    t = MAX(0, MIN(self.duration, t));
+    self.playheadTime = t; self.lastPlayTime = t;
+    self.scrubLatest = t;
+    [self updateTimelineUI];
+    if (self.scrubInFlight) { self.scrubPending = YES; return; }
+    self.scrubInFlight = YES;
+    __weak typeof(self) ws = self;
+    [self.player seekToTime:CMTimeMakeWithSeconds(t, 600)
+        toleranceBefore:kCMTimeZero toleranceAfter:kCMTimeZero
+        completionHandler:^(BOOL finished) {
+            ws.scrubInFlight = NO;
+            if (ws.scrubPending) {
+                ws.scrubPending = NO;
+                [ws smoothSeek:ws.scrubLatest];
+            }
+        }];
+}
+- (void)refreshStartEndBtn {
+    [self.startEndBtn setTitle:self.marking ? @"结束" : @"开始"
+        forState:UIControlStateNormal];
+    [self.startEndBtn setImage:[UIImage systemImageNamed:
+        self.marking ? @"stop.fill" : @"record.circle"
+        withConfiguration:[UIImageSymbolConfiguration
+            configurationWithPointSize:15 weight:UIImageSymbolWeightSemibold]]
+        forState:UIControlStateNormal];
+    self.startEndBtn.backgroundColor = self.marking
+        ? [UIColor systemRedColor] : [UIColor blackColor];
+    self.startEndBtn.accessibilityLabel = self.marking ? @"结束选段" : @"开始选段";
+    UILabel *hint = (UILabel *)[self.trimBox viewWithTag:113];
+    hint.text = self.marking ? @"拖动到结束位置，点结束完成片段"
+                             : @"点开始，拖动视频或进度条，再点结束";
+}
+- (void)startEndTapped {
+    UIImpactFeedbackGenerator *fb = [[UIImpactFeedbackGenerator alloc]
+        initWithStyle:UIImpactFeedbackStyleLight];
+    [fb impactOccurred];
+    if (!self.marking) {
+        double t = CMTimeGetSeconds(self.player.currentTime);
+        if (!isfinite(t)) t = self.playheadTime;
+        self.marking = YES;
+        self.markStart = MAX(0, MIN(self.duration, t));
+        self.selectedSegment = -1;
+        [self refreshStartEndBtn];
+        [self updateTimelineUI];
+    } else {
+        double t = CMTimeGetSeconds(self.player.currentTime);
+        if (!isfinite(t)) t = self.playheadTime;
+        [self finishMarking:t];
     }
-    if (cursor < self.duration) [gaps addObject:@[@(cursor), @(self.duration)]];
-    NSArray *chosen = nil;
-    for (NSArray *gap in gaps) {
-        if (t >= [gap[0] doubleValue] - 0.01 && t < [gap[1] doubleValue]) {
-            chosen = gap; break;
-        }
-    }
-    if (!chosen) {
-        for (NSArray *gap in gaps)
-            if ([gap[0] doubleValue] > t) { chosen = gap; break; }
-    }
-    if (!chosen && gaps.count) chosen = gaps.lastObject;
-    if (!chosen || [chosen[1] doubleValue] - [chosen[0] doubleValue] < 0.3) {
-        [self showToast:@"没有空位了"];
+}
+- (void)cancelMarking {
+    if (!self.marking) return;
+    self.marking = NO;
+    [self refreshStartEndBtn];
+    [self updateTimelineUI];
+}
+- (void)finishMarking:(double)endTime {
+    double s = MIN(self.markStart, endTime);
+    double e = MAX(self.markStart, endTime);
+    s = MAX(0, s); e = MIN(self.duration, e);
+    self.marking = NO;
+    [self refreshStartEndBtn];
+    if (e - s < 0.3) {
+        [self showToast:@"片段太短"];
+        [self updateTimelineUI];
         return;
     }
-    double gs = MAX(t, [chosen[0] doubleValue]);
-    if ([chosen[1] doubleValue] - gs < 0.3)
-        gs = [chosen[1] doubleValue] - 0.3;
-    double ge = MIN(gs + 3, [chosen[1] doubleValue]);
-    NSMutableDictionary *g = [@{@"s": @(gs), @"e": @(ge)} mutableCopy];
+    for (NSDictionary *g in self.segments) {
+        if (s < [g[@"e"] doubleValue] - 0.01 &&
+            e > [g[@"s"] doubleValue] + 0.01) {
+            [self showToast:@"与已有片段重叠"];
+            [self updateTimelineUI];
+            return;
+        }
+    }
+    NSMutableDictionary *g = [@{@"s": @(s), @"e": @(e)} mutableCopy];
     [self.segments addObject:g];
     self.selectedSegment = self.segments.count - 1;
     [self sortSegments];
@@ -1274,15 +1426,84 @@
         initWithStyle:UIImpactFeedbackStyleLight];
     [fb impactOccurred];
     [self markDirty:YES];
-    [self seekPlayhead:gs exact:YES];
+    [self seekPlayhead:s exact:YES];
     [self.player play];
-    // scroll the new segment into view
     CGFloat vw = self.timelineScroll.bounds.size.width;
-    CGFloat x = gs * self.pxPerSec;
+    CGFloat x = s * self.pxPerSec;
     CGFloat maxOff = MAX(0, self.timelineScroll.contentSize.width - vw);
     [self.timelineScroll setContentOffset:
         CGPointMake(MAX(0, MIN(maxOff, x - vw * 0.3)), 0) animated:YES];
     [self updateTimelineUI];
+}
+- (void)exportTapped {
+    if (self.marking) { [self showToast:@"先点结束完成片段"]; return; }
+    if (!self.segments.count) { [self showToast:@"先点开始选一段"]; return; }
+    UIAlertController *sheet = [UIAlertController
+        alertControllerWithTitle:[NSString stringWithFormat:
+            @"导出 %ld 段", (long)self.segments.count]
+        message:nil preferredStyle:UIAlertControllerStyleActionSheet];
+    __weak typeof(self) ws = self;
+    [sheet addAction:[UIAlertAction
+        actionWithTitle:[NSString stringWithFormat:
+            @"导出所有分段（%ld 条）", (long)self.segments.count]
+        style:UIAlertActionStyleDefault
+        handler:^(UIAlertAction *a) { [ws exportSeparate]; }]];
+    [sheet addAction:[UIAlertAction
+        actionWithTitle:@"拼接导出一整段"
+        style:UIAlertActionStyleDefault
+        handler:^(UIAlertAction *a) { [ws exportSpliced]; }]];
+    [sheet addAction:[UIAlertAction actionWithTitle:@"取消"
+        style:UIAlertActionStyleCancel handler:nil]];
+    sheet.popoverPresentationController.sourceView = self.exportBtn;
+    sheet.popoverPresentationController.sourceRect = self.exportBtn.bounds;
+    [self presentViewController:sheet animated:YES completion:nil];
+}
+- (void)setExporting:(BOOL)on {
+    self.exportBtn.enabled = !on;
+    self.startEndBtn.enabled = !on;
+    self.doneBtn.enabled = !on && self.dirty;
+    [self.exportBtn setTitle:on ? @"导出中…" : @"导出"
+        forState:UIControlStateNormal];
+    if (on) [self.player pause];
+}
+- (void)exportSpliced {
+    [self setExporting:YES];
+    __weak typeof(self) ws = self;
+    [self exportVideoRanges:self.segments completion:^(NSURL *url) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (url) [ws finishSave:url];
+            else { [ws setExporting:NO]; [ws showToast:@"导出失败"]; }
+        });
+    }];
+}
+- (void)exportSeparate {
+    [self setExporting:YES];
+    NSMutableArray *urls = [NSMutableArray array];
+    [self exportSeparateAt:0 urls:urls];
+}
+- (void)exportSeparateAt:(NSInteger)idx urls:(NSMutableArray *)urls {
+    if (idx >= (NSInteger)self.segments.count) {
+        if (self.onSaveMultiple) self.onSaveMultiple(urls);
+        else for (NSURL *u in urls) if (self.onSave) self.onSave(u);
+        [self dismissViewControllerAnimated:YES completion:nil];
+        return;
+    }
+    __weak typeof(self) ws = self;
+    [self exportVideoRanges:@[self.segments[idx]] completion:^(NSURL *url) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (!url) {
+                [ws setExporting:NO];
+                [ws showToast:idx ? @"部分导出失败" : @"导出失败"];
+                if (urls.count) {
+                    if (ws.onSaveMultiple) ws.onSaveMultiple(urls);
+                    else for (NSURL *u in urls) if (ws.onSave) ws.onSave(u);
+                }
+                return;
+            }
+            [urls addObject:url];
+            [ws exportSeparateAt:idx + 1 urls:urls];
+        });
+    }];
 }
 - (void)deleteSegmentTapped {
     if (self.selectedSegment < 0 ||
@@ -1362,7 +1583,10 @@
     NSInteger i = b.tag;
     if (self.isVideo) {
         if (i == 0) { self.trimBox.hidden = NO; self.selTool = i; }
-        if (i == 1) { self.trimBox.hidden = YES; self.selTool = i; }
+        if (i == 1) {
+            [self cancelMarking];
+            self.trimBox.hidden = YES; self.selTool = i;
+        }
         if (i == 0 || i == 1) {
             [self.view setNeedsLayout];
             [UIView animateWithDuration:0.35 delay:0
@@ -1398,6 +1622,7 @@
     NSMutableArray<UIView *> *fade = [NSMutableArray arrayWithObject:self.cropOverlay];
     if (self.isVideo) {
         if (!self.trimBox.hidden) [fade addObject:self.trimBox];
+        if (!self.startEndBtn.hidden) [fade addObject:self.startEndBtn];
         if (!self.deleteSegmentBtn.hidden) [fade addObject:self.deleteSegmentBtn];
     }
     else {
@@ -1439,6 +1664,7 @@
     self.angleSlider.value = 0; self.angleLabel.text = @"0°";
     [self applyRatioOpen:NO]; [self refreshModeCircles];
     if (self.isVideo) {
+        [self cancelMarking];
         [self.segments removeAllObjects];
         self.selectedSegment = -1;
         [self seekPlayhead:0 exact:YES];
@@ -1768,7 +1994,14 @@
 - (void)doneTapped {
     self.doneBtn.enabled = NO;
     [self.player pause];
-    if (self.isVideo) [self exportVideo];
+    if (self.isVideo) {
+        NSArray *ranges = self.segments.count ? self.segments
+            : @[@{@"s": @0, @"e": @(self.duration)}];
+        __weak typeof(self) ws = self;
+        [self exportVideoRanges:ranges completion:^(NSURL *url) {
+            [ws finishSave:url];
+        }];
+    }
     else [self exportImage];
 }
 - (void)finishSave:(NSURL *)url {
@@ -1845,10 +2078,11 @@
         [self finishSave:out];
     });
 }
-- (void)exportVideo {
+- (void)exportVideoRanges:(NSArray *)ranges
+               completion:(void (^)(NSURL *))completion {
     AVURLAsset *asset = [AVURLAsset URLAssetWithURL:self.sourceURL options:nil];
     AVAssetTrack *track = [asset tracksWithMediaType:AVMediaTypeVideo].firstObject;
-    if (!track) { [self finishSave:nil]; return; }
+    if (!track) { completion(nil); return; }
     CGSize natural = CGSizeApplyAffineTransform(track.naturalSize,
                                                track.preferredTransform);
     natural = CGSizeMake(fabs(natural.width), fabs(natural.height));
@@ -1861,10 +2095,9 @@
     render.width = MAX(2, floor(render.width / 2) * 2);
     render.height = MAX(2, floor(render.height / 2) * 2);
     AVMutableComposition *comp = [AVMutableComposition composition];
-    // v4.13: chosen segments concatenated in order; no segments
-    // means the whole video. Original file is never touched.
-    NSArray *ranges = self.segments.count ? self.segments
-        : @[@{@"s": @0, @"e": @(self.duration)}];
+    // v4.13/v4.14: ranges concatenated in order (all segments
+    // for splice/完成, one segment per file for 分段导出).
+    // Original file is never touched.
     AVMutableCompositionTrack *vt = [comp addMutableTrackWithMediaType:AVMediaTypeVideo
         preferredTrackID:kCMPersistentTrackID_Invalid];
     AVAssetTrack *at = [asset tracksWithMediaType:AVMediaTypeAudio].firstObject;
@@ -1882,7 +2115,7 @@
         if (![vt insertTimeRange:range ofTrack:track atTime:cursor error:&err]) {
             [LADiagnostics log:[NSString stringWithFormat:
                 @"editor export segment insert failed %@", err]];
-            [self finishSave:nil];
+            completion(nil);
             return;
         }
         if (ct) {
@@ -1928,7 +2161,7 @@
     ex.videoComposition = vc;
     ex.shouldOptimizeForNetworkUse = YES;
     [ex exportAsynchronouslyWithCompletionHandler:^{
-        [self finishSave:ex.status == AVAssetExportSessionStatusCompleted ? out : nil];
+        completion(ex.status == AVAssetExportSessionStatusCompleted ? out : nil);
     }];
 }
 @end
