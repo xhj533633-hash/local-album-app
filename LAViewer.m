@@ -3264,6 +3264,9 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
 - (void)editTapped {
     NSDictionary *item = self.currentItem;
     if (!item) return;
+    // v4.28: entering the editor stops the viewer's video /
+    // Live playback (and its sound) right away.
+    [[self currentCell] pause];
     BOOL isVideo = [item[@"kind"] isEqualToString:@"video"];
     __weak typeof(self) weakSelf = self;
     void (^present)(NSURL *) = ^(NSURL *url) {

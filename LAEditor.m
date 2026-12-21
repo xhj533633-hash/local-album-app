@@ -615,6 +615,7 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
 @property (nonatomic, assign) BOOL ratioOpen;
 @property (nonatomic, assign) BOOL adjusting;
 @property (nonatomic, assign) BOOL rotating;
+@property (nonatomic, assign) NSInteger rotateGen; // v4.28 continuous taps
 @property (nonatomic, assign) CGFloat contentScale;
 @property (nonatomic, assign) CGPoint contentOffset;
 @property (nonatomic, assign) CGFloat pinchStartScale;
@@ -2486,14 +2487,19 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
     [self refreshToolSelection];
 }
 - (void)rotate {
-    // v4.11 benchmark rotation (frame-measured from recording):
-    // counter-clockwise 90 degrees, the whole image turns as one
-    // rigid rect around the centre, scaling to fit the new
-    // orientation, ~0.4s ease-out with no overshoot. The crop
-    // frame/dim and the ruler + mode circles fade out first and
-    // come back after it lands; nothing clips the image mid-turn.
-    if (self.rotating) return;
+    // v4.11 benchmark rotation: counter-clockwise 90 degrees,
+    // the whole image turns as one rigid rect around the
+    // centre, scaling to fit the new orientation, ease-out
+    // with no overshoot; crop frame/dim and ruler + mode
+    // circles fade out and come back after it lands; nothing
+    // clips the image mid-turn.
+    // v4.28 (benchmark recording, frame-measured): each turn
+    // is ~0.3s and taps during a turn retarget immediately --
+    // continuous tapping keeps it spinning with no dead time
+    // (was 0.42s + 0.2s fade-in with taps blocked, ~0.62s per
+    // turn). Controls stay hidden until the final landing.
     self.rotating = YES;
+    NSInteger gen = ++self.rotateGen;
     if (self.quarterTurns == -4) self.quarterTurns = 0;
     self.quarterTurns -= 1;
     self.cropNorm = CGRectMake(0, 0, 1, 1); self.aspect = 0;
@@ -2518,17 +2524,21 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
     [UIView animateWithDuration:0.1 animations:^{
         for (UIView *v in fade) v.alpha = 0;
     }];
-    [UIView animateWithDuration:0.42 delay:0
-        options:UIViewAnimationOptionCurveEaseOut animations:^{
+    [UIView animateWithDuration:0.3 delay:0
+        options:UIViewAnimationOptionCurveEaseOut |
+                UIViewAnimationOptionBeginFromCurrentState
+        animations:^{
         [self.view layoutIfNeeded];
     } completion:^(BOOL finished) {
+        if (gen != self.rotateGen) return; // superseded tap
         self.clipView.clipsToBounds = YES;
         self.clipView.backgroundColor = [UIColor whiteColor];
         self.perspView.clipsToBounds = YES;
-        [UIView animateWithDuration:0.2 animations:^{
+        [UIView animateWithDuration:0.15 animations:^{
             self.whiteView.alpha = 1;
             for (UIView *v in fade) v.alpha = 1;
         } completion:^(BOOL done) {
+            if (gen != self.rotateGen) return;
             self.cropOverlay.userInteractionEnabled = YES;
             self.rotating = NO;
         }];
