@@ -51,6 +51,11 @@ static void LASidebarSetText(UILabel *label, NSString *text) {
 @property (nonatomic, strong, nullable) AVPlayer *thumbPlayer;
 @property (nonatomic, strong, nullable) AVPlayerLayer *thumbPlayerLayer;
 @property (nonatomic, copy, nullable) NSString *thumbPlayingID;
+@property (nonatomic, copy, nullable) NSString *thumbRequestedID; // v4.31 scroll: dedupe preview requests
+@property (nonatomic, copy, nullable) NSString *fitSizeText;
+@property (nonatomic, assign) CGFloat fitSizeW;
+@property (nonatomic, copy, nullable) NSString *fitDurText;
+@property (nonatomic, assign) CGFloat fitDurW;
 - (void)startThumbPlayback:(AVPlayerItem *)playerItem itemID:(NSString *)itemID;
 - (void)stopThumbPlayback;
 - (void)configureWithItem:(NSDictionary *)item selecting:(BOOL)selecting selected:(BOOL)selected;
@@ -185,8 +190,15 @@ static void LASidebarSetText(UILabel *label, NSString *text) {
         self.thumbPlayerLayer.frame = self.imageView.bounds;
         [CATransaction commit];
     }
-    CGSize sizeFit = [self.sizeLabel sizeThatFits:CGSizeMake(r.size.width - 12, 18)];
-    CGFloat sizeW = MIN(sizeFit.width + 12, MAX(24, r.size.width - 12));
+    // v4.31 scroll: sizeThatFits per layoutSubviews (every cell,
+    // every scroll frame) was main-thread text measurement;
+    // cache by text -- width only changes when text does.
+    if (![self.fitSizeText isEqualToString:self.sizeLabel.text]) {
+        self.fitSizeText = self.sizeLabel.text;
+        self.fitSizeW = [self.sizeLabel
+            sizeThatFits:CGSizeMake(1000, 18)].width;
+    }
+    CGFloat sizeW = MIN(self.fitSizeW + 12, MAX(24, r.size.width - 12));
     self.sizeLabel.frame = CGRectMake(r.origin.x + 6,
         MAX(r.origin.y + 2, CGRectGetMaxY(r) - 24), sizeW,
         MIN(18, MAX(10, r.size.height - 8)));
@@ -203,12 +215,17 @@ static void LASidebarSetText(UILabel *label, NSString *text) {
         textT = MIN(MAX((r.size.width - 62) / 14.0, 0), 1);
         textT = textT * textT * (3 - 2 * textT);
     }
-    self.durationIcon.text = self.badgeIconText;
+    if (![self.durationIcon.text isEqualToString:self.badgeIconText])
+        self.durationIcon.text = self.badgeIconText;
     self.durationIcon.alpha = 1;
     self.durationText.alpha = textT;
-    CGSize textFit = [self.durationText sizeThatFits:CGSizeMake(90, 18)];
+    if (![self.fitDurText isEqualToString:self.durationText.text]) {
+        self.fitDurText = self.durationText.text;
+        self.fitDurW = [self.durationText
+            sizeThatFits:CGSizeMake(90, 18)].width;
+    }
     CGFloat iconW = self.badgeIconText.length ? 14 : 0;
-    CGFloat textW = textFit.width * textT;
+    CGFloat textW = self.fitDurW * textT;
     CGFloat pad = 6;
     CGFloat maxBadgeW = MAX(20, r.size.width - 12);
     // v2.51: triangle-only badge is 18x18 at inset 6 -- exactly
@@ -428,6 +445,7 @@ static void LASidebarSetText(UILabel *label, NSString *text) {
         self.thumbToken = nil;
     }
     self.itemID = nil;
+    self.thumbRequestedID = nil;
     self.imageView.image = nil;
     self.imageView.alpha = 1.0;
     self.alpha = 1.0;
@@ -1540,6 +1558,17 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 @property (nonatomic, assign) NSUInteger viewerPreloadToken;
 @property (nonatomic, assign) NSUInteger thumbPlayToken;
 @property (nonatomic, assign) NSTimeInterval lastThumbPlayUpdate; // v3.71 throttle
+@property (nonatomic, assign) NSTimeInterval lastThumbPlaySchedule; // v4.31
+// v4.31 scroll: eff* snapshot. Each getter built the scope key
+// and re-read the whole overrides dict from defaults; cellForItem
+// called five per cell while scrolling. Refreshed on reloadGrid /
+// viewWillAppear / spacing-corner preview.
+@property (nonatomic, assign) NSInteger effCacheLayout;
+@property (nonatomic, assign) BOOL effCacheSquare;
+@property (nonatomic, assign) NSInteger effCacheInfo;
+@property (nonatomic, assign) BOOL effCacheBadge;
+@property (nonatomic, assign) CGFloat effCacheCorner;
+@property (nonatomic, assign) BOOL effCacheValid;
 @property (nonatomic, assign) NSUInteger countPhotos;
 @property (nonatomic, assign) NSUInteger countVideos;
 @property (nonatomic, copy, nullable) NSString *titleCoverKey;
@@ -1641,6 +1670,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 }
 
 - (void)viewWillAppear:(BOOL)animated {
+    [self refreshEffCache]; // v4.31 settings may have changed
     [super viewWillAppear:animated];
     [[LAStore sharedStore] reload];
     [self reloadAll];
@@ -2031,6 +2061,14 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     return [[LAAppSettings sharedSettings]
         thumbCornerValueForScopeKey:[self scopeViewKey]];
 }
+- (void)refreshEffCache {
+    self.effCacheLayout = [self effLayoutStyle];
+    self.effCacheSquare = [self effSquareView];
+    self.effCacheInfo = [self effThumbInfo];
+    self.effCacheBadge = [self effBadgeDuration];
+    self.effCacheCorner = [self effThumbCornerValue];
+    self.effCacheValid = YES;
+}
 - (void)applySpacingCornerPreview:(NSNumber *)spacing corner:(NSNumber *)corner {
     // v3.85: spacing changes reflow every row, so keeping the
     // same contentOffset landed on different photos and the
@@ -2043,6 +2081,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     CGFloat oldSpacing = [self effGridSpacing];
     self.previewSpacing = spacing;
     self.previewCorner = corner;
+    [self refreshEffCache]; // v4.31 corner preview for new cells
     CGFloat newSpacing = [self effGridSpacing];
     if (fabs(newSpacing - oldSpacing) > 0.001) {
         NSInteger anchorItem = -1;
@@ -2810,11 +2849,12 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     LAGridCell *cell = [collectionView dequeueReusableCellWithReuseIdentifier:@"cell"
                                                                  forIndexPath:indexPath];
     NSDictionary *item = self.items[indexPath.item];
-    cell.effLayoutStyle = [self effLayoutStyle];
-    cell.effSquareView = [self effSquareView];
-    cell.effThumbInfo = [self effThumbInfo];
-    cell.effBadgeDuration = [self effBadgeDuration];
-    cell.effThumbCorner = [self effThumbCornerValue];
+    if (!self.effCacheValid) [self refreshEffCache];
+    cell.effLayoutStyle = self.effCacheLayout;
+    cell.effSquareView = self.effCacheSquare;
+    cell.effThumbInfo = self.effCacheInfo;
+    cell.effBadgeDuration = self.effCacheBadge;
+    cell.effThumbCorner = self.effCacheCorner;
     [cell configureWithItem:item
                   selecting:self.selecting
                    selected:[self.selectedIDs containsObject:item[@"id"]]];
@@ -3250,7 +3290,13 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         self.lastThumbPlayUpdate = tNow;
         [self updateThumbPlayback];
     }
-    [self scheduleThumbPlayback];
+    // v4.31: dispatch_after on every scroll event (120Hz) churned
+    // timers/blocks; the 80ms in-scroll update above already
+    // starts previews, settle pass only needs ~7Hz scheduling.
+    if (tNow - self.lastThumbPlaySchedule > 0.15) {
+        self.lastThumbPlaySchedule = tNow;
+        [self scheduleThumbPlayback];
+    }
     CGFloat y = scrollView.contentOffset.y;
     CGFloat dy = y - self.scrollTrackY;
     self.scrollTrackY = y;
@@ -3306,7 +3352,9 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     // preview file -- no concurrency cap. Not generated yet:
     // static poster while LAPreviewCache transcodes in the
     // background, then playback starts on completion.
-    NSMutableSet<LAGridCell *> *candidates = [NSMutableSet set];
+    // (cell,item) pairs; UIView is not NSCopying, no dict keys.
+    NSMutableArray<NSArray *> *candidates = [NSMutableArray array];
+    NSMutableSet<LAGridCell *> *candidateCells = [NSMutableSet set];
     if (on) {
         for (NSIndexPath *ip in [self.collection indexPathsForVisibleItems]) {
             if (ip.item < 0 || ip.item >= (NSInteger)self.items.count)
@@ -3343,32 +3391,42 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
             UICollectionViewCell *c =
                 [self.collection cellForItemAtIndexPath:ip];
             if ([c isKindOfClass:[LAGridCell class]])
-                [candidates addObject:(LAGridCell *)c];
+                [candidates addObject:@[(LAGridCell *)c, item]];
+                [candidateCells addObject:(LAGridCell *)c];
         }
     }
     for (UICollectionViewCell *c in self.collection.visibleCells)
         if ([c isKindOfClass:[LAGridCell class]] &&
-            ![candidates containsObject:(LAGridCell *)c])
+            ![candidateCells containsObject:(LAGridCell *)c])
             [(LAGridCell *)c stopThumbPlayback];
-    for (LAGridCell *cell in candidates) {
+    for (NSArray *pair in candidates) {
+        LAGridCell *cell = pair[0];
         NSString *itemID = cell.itemID;
         if (!itemID) continue;
         if ([cell.thumbPlayingID isEqualToString:itemID]) {
             [cell.thumbPlayer play];
             continue;
         }
-        NSInteger idx = [self gridIndexForItemID:itemID];
-        if (idx < 0) continue;
-        NSDictionary *item = self.items[idx];
+        // v4.31 scroll root cause: gridIndexForItemID linear-scanned
+        // the whole library per visible video cell, every 80ms
+        // during scroll (thousands x dozens on main). The item was
+        // already in hand from indexPathsForVisibleItems.
+        NSDictionary *item = pair[1];
+        if (![item[@"id"] isEqualToString:itemID]) continue;
         NSURL *preview = [[LAPreviewCache sharedCache]
             cachedPreviewURLForItem:item];
         if (preview) {
             [cell startThumbPlayback:[AVPlayerItem playerItemWithURL:preview]
                               itemID:itemID];
-        } else {
+        } else if (![cell.thumbRequestedID isEqualToString:itemID]) {
+            // v4.31: one in-flight request per cell/item; the 80ms
+            // scroll pass re-asked for every uncached preview.
+            cell.thumbRequestedID = itemID;
             __weak LAGridCell *weakCell = cell;
             [[LAPreviewCache sharedCache] ensurePreviewForItem:item
                 completion:^(NSURL *url) {
+                    if ([weakCell.thumbRequestedID isEqualToString:itemID])
+                        weakCell.thumbRequestedID = nil;
                     if (url &&
                         [weakCell.itemID isEqualToString:itemID] &&
                         ![weakCell.thumbPlayingID isEqualToString:itemID] &&
@@ -3539,6 +3597,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
                                 animated:NO];
 }
 - (void)reloadGrid {
+    [self refreshEffCache]; // v4.31 eff snapshot per reload
     [self syncEffectiveSortKey]; // v3.25 per-album sort
     // v2.31: reloadData + layout invalidation used to drop the
     // grid back to the top (tap ... / pick a view option, return

@@ -1117,7 +1117,11 @@ static NSDictionary *LAAppGroupDiagnostics(void) {
         NSInteger cols = MAX(1, [LAAppSettings sharedSettings].columns);
         CGFloat cellPx = [UIScreen mainScreen].bounds.size.width / cols *
                          [UIScreen mainScreen].nativeScale;
-        CGFloat thumbPx = MIN(1280, MAX(768, cellPx * 2));
+        // v4.31 scroll: 768-1280px thumbs for ~440px cells meant
+        // big decodes/uploads and 96MB cache eviction churn while
+        // scrolling. 1.5x cell pixels (640-1024) stays sharp at
+        // rest and pinched-in, far less decode pressure.
+        CGFloat thumbPx = MIN(1024, MAX(640, cellPx * 1.5));
         // v2.92: thumbnail aspect must match the original. A
         // square targetSize + AspectFill delivered a square-
         // cropped thumb; shown in the natural-aspect cell and
