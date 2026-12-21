@@ -1679,7 +1679,13 @@
         initWithStyle:UIImpactFeedbackStyleLight];
     [fb impactOccurred];
     [self markDirty:YES];
-    [self seekPlayhead:s exact:YES];
+    // v4.19: stay where 结束 was tapped instead of jumping
+    // back to the segment start, so the next segment can be
+    // marked from there. Seeking to the end point (rather
+    // than not seeking at all) also resets lastPlayTime, so
+    // playbackTick does not see a segment-end crossing and
+    // jump to the next/first segment.
+    [self seekPlayhead:MAX(0, MIN(self.duration, endTime)) exact:YES];
     [self resumePlaybackIfWanted];
     [self updateTimelineUI];
 }
