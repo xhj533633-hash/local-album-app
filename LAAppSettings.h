@@ -53,6 +53,8 @@ extern NSString * const LAAppSettingsDidChangeNotification;
 @property (nonatomic, assign) BOOL hideDotsOnScroll; // default NO (v3.81)
 @property (nonatomic, assign) double albumPillCenterX; // 0..1 of bounds, -1 unset
 @property (nonatomic, assign) double albumPillCenterY; // 0..1 of bounds, -1 unset
+@property (nonatomic, assign) double scrollArrowCenterX; // 0..1 of bounds, -1 unset (v4.32 drag)
+@property (nonatomic, assign) double scrollArrowCenterY; // 0..1 of bounds, -1 unset (v4.32 drag)
 @property (nonatomic, assign) NSInteger videoFillDefault; // video only: 0左右铺满吸附顶部 1上下铺满, default 0
 @property (nonatomic, assign) NSInteger shortVideoPlacement; // video <9:16: 0居中 1居中往上 2置顶, default 0
 @property (nonatomic, assign) BOOL defaultImmersive;    // default NO

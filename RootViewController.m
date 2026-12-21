@@ -1469,6 +1469,8 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 @property (nonatomic, assign) NSInteger scrollTrackDirection;
 @property (nonatomic, strong, nullable) NSTimer *scrollArrowTimer;
 @property (nonatomic, assign) BOOL scrollArrowTopShown;
+@property (nonatomic, assign) CGPoint scrollArrowDragStart; // v4.32
+@property (nonatomic, assign) BOOL scrollArrowDragging; // v4.32
 @property (nonatomic, strong) UIButton *importButton;
 @property (nonatomic, copy, nullable) NSString *moreMenuSignature;
 @property (nonatomic, strong, nullable) UIViewPropertyAnimator *sidebarAnimator;
@@ -1863,11 +1865,31 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     // 440x956pt screen: 53pt from the right edge, 52.6% of
     // the height), clear of the selection pill. bounds+center:
     // they carry the show/hide translation transform.
-    for (UIView *v in @[self.scrollTopGlass, self.scrollTopButton,
-                        self.scrollBottomGlass, self.scrollBottomButton]) {
-        v.bounds = CGRectMake(0, 0, 50, 50);
-        v.center = CGPointMake(b.size.width - 53,
-            b.size.height * 0.526);
+    // v4.32: press-hold drag moves the shared spot; the saved
+    // bounds fraction wins over the default, clamped on screen.
+    // While dragging the pan owns the centre (layout must not
+    // fight the finger, same rule as the album pill).
+    {
+        LAAppSettings *arrowSettings = [LAAppSettings sharedSettings];
+        CGPoint arrowCenter;
+        if (arrowSettings.scrollArrowCenterX >= 0 &&
+            arrowSettings.scrollArrowCenterY >= 0) {
+            arrowCenter = CGPointMake(
+                arrowSettings.scrollArrowCenterX * b.size.width,
+                arrowSettings.scrollArrowCenterY * b.size.height);
+        } else {
+            arrowCenter = CGPointMake(b.size.width - 53,
+                b.size.height * 0.526);
+        }
+        arrowCenter.x = MAX(8 + 25,
+            MIN(b.size.width - 8 - 25, arrowCenter.x));
+        arrowCenter.y = MAX(safe.top + 4 + 25,
+            MIN(b.size.height - safe.bottom - 4 - 25, arrowCenter.y));
+        for (UIView *v in @[self.scrollTopGlass, self.scrollTopButton,
+                            self.scrollBottomGlass, self.scrollBottomButton]) {
+            v.bounds = CGRectMake(0, 0, 50, 50);
+            if (!self.scrollArrowDragging) v.center = arrowCenter;
+        }
     }
     self.topEdgeContainer.frame = CGRectMake(0, 0, b.size.width, safe.top + 56);
     [self applyTopEdgeEffect];
@@ -3276,8 +3298,55 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     }
 }
 - (void)hideScrollArrows {
+    if (self.scrollArrowDragging) return; // v4.32: never vanish mid-drag
     [self setScrollArrowTop:YES shown:NO];
     [self setScrollArrowTop:NO shown:NO];
+}
+// v4.32: press-hold drag on a shown arrow moves the shared
+// to-top/to-bottom spot (only one shows at a time). A plain
+// tap still jumps: the pan only recognises once the finger
+// moves, and cancels the button touch so releasing after a
+// drag never fires the jump. Position persists as a bounds
+// fraction, so rotation/resize keeps the spot.
+- (void)scrollArrowPanned:(UIPanGestureRecognizer *)pan {
+    CGRect b = self.view.bounds;
+    UIEdgeInsets safe = self.view.safeAreaInsets;
+    if (pan.state == UIGestureRecognizerStateBegan) {
+        self.scrollArrowDragStart = self.scrollTopButton.center;
+        self.scrollArrowDragging = YES;
+        [self.scrollArrowTimer invalidate];
+        self.scrollArrowTimer = nil;
+        // Grabbing mid show/hide spring: drop the translation
+        // so the circle sits exactly under the finger.
+        for (UIView *v in @[self.scrollTopGlass, self.scrollTopButton,
+                            self.scrollBottomGlass, self.scrollBottomButton]) {
+            [v.layer removeAllAnimations];
+            v.transform = CGAffineTransformIdentity;
+        }
+        LAHapticSelection();
+    }
+    CGPoint t = [pan translationInView:self.view];
+    CGPoint c = CGPointMake(self.scrollArrowDragStart.x + t.x,
+                            self.scrollArrowDragStart.y + t.y);
+    c.x = MAX(8 + 25, MIN(b.size.width - 8 - 25, c.x));
+    c.y = MAX(safe.top + 4 + 25,
+              MIN(b.size.height - safe.bottom - 4 - 25, c.y));
+    for (UIView *v in @[self.scrollTopGlass, self.scrollTopButton,
+                        self.scrollBottomGlass, self.scrollBottomButton])
+        v.center = c;
+    if (pan.state == UIGestureRecognizerStateEnded ||
+        pan.state == UIGestureRecognizerStateCancelled ||
+        pan.state == UIGestureRecognizerStateFailed) {
+        LAAppSettings *s = [LAAppSettings sharedSettings];
+        s.scrollArrowCenterX = c.x / b.size.width;
+        s.scrollArrowCenterY = c.y / b.size.height;
+        self.scrollArrowDragging = NO;
+        // Restart the usual auto-hide from release.
+        [self.scrollArrowTimer invalidate];
+        self.scrollArrowTimer = [NSTimer
+            scheduledTimerWithTimeInterval:2.5 target:self
+            selector:@selector(hideScrollArrows) userInfo:nil repeats:NO];
+    }
 }
 - (void)scrollViewDidScroll:(UIScrollView *)scrollView {
     if (scrollView != self.collection) return;
@@ -3298,6 +3367,10 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         [self scheduleThumbPlayback];
     }
     CGFloat y = scrollView.contentOffset.y;
+    if (self.scrollArrowDragging) { // v4.32: momentum behind the drag must not swap/hide the arrow
+        self.scrollTrackY = y;
+        return;
+    }
     CGFloat dy = y - self.scrollTrackY;
     self.scrollTrackY = y;
     if (fabs(dy) < 0.5) return;
@@ -3958,6 +4031,14 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         forControlEvents:UIControlEventTouchUpInside];
     [self.scrollBottomButton addTarget:self action:@selector(scrollToBottomTapped)
         forControlEvents:UIControlEventTouchUpInside];
+    // v4.32: press-hold drag either arrow to move the shared spot.
+    for (UIButton *arrow in @[self.scrollTopButton, self.scrollBottomButton]) {
+        UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc]
+            initWithTarget:self action:@selector(scrollArrowPanned:)];
+        pan.maximumNumberOfTouches = 1;
+        [arrow addGestureRecognizer:pan];
+        arrow.accessibilityHint = @"按住拖动可调节位置";
+    }
     [self.view addSubview:self.scrollTopButton];
     [self.view addSubview:self.scrollBottomButton];
     [self refreshMoreMenu];
