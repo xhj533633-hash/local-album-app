@@ -99,33 +99,60 @@
     return b;
 }
 - (UIImage *)modeIcon:(NSInteger)mode {
-    // Template glyphs drawn to match the system editor: filled
-    // semicircle / vertical trapezoid / horizontal trapezoid,
-    // each bisected by its axis line. Rendered as a template so
-    // tint follows selection state.
-    CGSize sz = CGSizeMake(26, 22);
+    // v4.10 measured vs benchmark (fig2): glyph bboxes
+    // 21x17 / 17x21 / 21x17pt. Disc/trapezoid bisected by a
+    // white axis gap, axis stubs extending past the shape.
+    CGSize sz = CGSizeMake(22, 22);
     UIGraphicsBeginImageContextWithOptions(sz, NO, 0);
     CGContextRef ctx = UIGraphicsGetCurrentContext();
     CGContextSetFillColorWithColor(ctx, [UIColor blackColor].CGColor);
     CGContextSetStrokeColorWithColor(ctx, [UIColor blackColor].CGColor);
-    CGContextSetLineWidth(ctx, 1.4);
+    CGContextSetLineWidth(ctx, 1.3);
     if (mode == 0) {
-        CGContextMoveToPoint(ctx, 1, 11); CGContextAddLineToPoint(ctx, 25, 11);
+        CGContextAddArc(ctx, 11, 11, 7.5, 0, M_PI * 2, NO);
+        CGContextFillPath(ctx);
+        CGContextSetBlendMode(ctx, kCGBlendModeClear);
+        CGContextFillRect(ctx, CGRectMake(3.5, 10.25, 15, 1.5));
+        CGContextSetBlendMode(ctx, kCGBlendModeNormal);
+        CGContextMoveToPoint(ctx, 0.5, 11); CGContextAddLineToPoint(ctx, 3.5, 11);
+        CGContextMoveToPoint(ctx, 18.5, 11); CGContextAddLineToPoint(ctx, 21.5, 11);
         CGContextStrokePath(ctx);
-        CGContextAddArc(ctx, 13, 11, 8, 0, M_PI, NO);
-        CGContextClosePath(ctx); CGContextFillPath(ctx);
     } else if (mode == 1) {
-        CGContextMoveToPoint(ctx, 13, 0); CGContextAddLineToPoint(ctx, 13, 22);
-        CGContextStrokePath(ctx);
-        CGContextMoveToPoint(ctx, 8, 5); CGContextAddLineToPoint(ctx, 18, 5);
-        CGContextAddLineToPoint(ctx, 21, 18); CGContextAddLineToPoint(ctx, 5, 18);
+        // trapezoid: top 10 wide, bottom 16, height 14, rounded
+        CGContextMoveToPoint(ctx, 7, 4);
+        CGContextAddLineToPoint(ctx, 15, 4);
+        CGContextAddQuadCurveToPoint(ctx, 16.2, 4, 16.6, 5.4);
+        CGContextAddLineToPoint(ctx, 18.6, 16.2);
+        CGContextAddQuadCurveToPoint(ctx, 19, 18, 17.4, 18);
+        CGContextAddLineToPoint(ctx, 4.6, 18);
+        CGContextAddQuadCurveToPoint(ctx, 3, 18, 3.4, 16.2);
+        CGContextAddLineToPoint(ctx, 5.4, 5.4);
+        CGContextAddQuadCurveToPoint(ctx, 5.8, 4, 7, 4);
         CGContextClosePath(ctx); CGContextFillPath(ctx);
+        CGContextSetBlendMode(ctx, kCGBlendModeClear);
+        CGContextFillRect(ctx, CGRectMake(10.25, 4, 1.5, 14));
+        CGContextSetBlendMode(ctx, kCGBlendModeNormal);
+        CGContextMoveToPoint(ctx, 11, 0.5); CGContextAddLineToPoint(ctx, 11, 4);
+        CGContextMoveToPoint(ctx, 11, 18); CGContextAddLineToPoint(ctx, 11, 21.5);
+        CGContextStrokePath(ctx);
     } else {
-        CGContextMoveToPoint(ctx, 0, 11); CGContextAddLineToPoint(ctx, 26, 11);
-        CGContextStrokePath(ctx);
-        CGContextMoveToPoint(ctx, 8, 6); CGContextAddLineToPoint(ctx, 21, 3);
-        CGContextAddLineToPoint(ctx, 21, 19); CGContextAddLineToPoint(ctx, 8, 16);
+        // horizontal trapezoid: left edge 9, right edge 15
+        CGContextMoveToPoint(ctx, 4, 6.5);
+        CGContextAddLineToPoint(ctx, 16.2, 3.8);
+        CGContextAddQuadCurveToPoint(ctx, 18, 3.4, 18, 5.2);
+        CGContextAddLineToPoint(ctx, 18, 16.8);
+        CGContextAddQuadCurveToPoint(ctx, 18, 18.6, 16.2, 18.2);
+        CGContextAddLineToPoint(ctx, 4, 15.5);
+        CGContextAddQuadCurveToPoint(ctx, 2.6, 15.2, 2.6, 13.8);
+        CGContextAddLineToPoint(ctx, 2.6, 8.2);
+        CGContextAddQuadCurveToPoint(ctx, 2.6, 6.8, 4, 6.5);
         CGContextClosePath(ctx); CGContextFillPath(ctx);
+        CGContextSetBlendMode(ctx, kCGBlendModeClear);
+        CGContextFillRect(ctx, CGRectMake(2.6, 10.25, 15.4, 1.5));
+        CGContextSetBlendMode(ctx, kCGBlendModeNormal);
+        CGContextMoveToPoint(ctx, 0.5, 11); CGContextAddLineToPoint(ctx, 2.6, 11);
+        CGContextMoveToPoint(ctx, 18, 11); CGContextAddLineToPoint(ctx, 21.5, 11);
+        CGContextStrokePath(ctx);
     }
     UIImage *img = UIGraphicsGetImageFromCurrentImageContext();
     UIGraphicsEndImageContext();
@@ -150,9 +177,14 @@
     // re-render on every alpha/layout change in the ratio/crop
     // path, which flash-exited on device in v4.02-v4.04 despite
     // @try/@catch (not an NSException). Wash only.
-    UIView *wash = [[UIView alloc] init];
-    wash.backgroundColor = [UIColor colorWithWhite:1 alpha:0.32];
-    wash.tag = 98; [self.view addSubview:wash];
+    // v4.10: native Photos-style blurred backdrop -- system
+    // thin material over the enlarged ambient image. (The
+    // v4.05 removal was a wrong suspect; the flash-exit was
+    // the setRatioOpen: recursion, fixed in v4.07.)
+    UIVisualEffectView *wash = [[UIVisualEffectView alloc] initWithEffect:
+        [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemThinMaterialLight]];
+    wash.tag = 98; wash.userInteractionEnabled = NO;
+    [self.view addSubview:wash];
     self.clipView = [[UIView alloc] init];
     self.clipView.clipsToBounds = YES;
     [self.view addSubview:self.clipView];
@@ -219,14 +251,6 @@
     self.doneBtn = [self capsule:@"完成" action:@selector(doneTapped)];
     self.doneBtn.tag = 102; self.doneBtn.enabled = NO;
     [self.view addSubview:self.doneBtn];
-    UIButton *autoBtn = [self capsule:@"自动" action:@selector(autoTapped)];
-    autoBtn.tag = 103;
-    [autoBtn setImage:[UIImage systemImageNamed:@"crop"] forState:UIControlStateNormal];
-    autoBtn.tintColor = [UIColor secondaryLabelColor];
-    [autoBtn setTitleColor:[UIColor secondaryLabelColor] forState:UIControlStateNormal];
-    autoBtn.titleLabel.font = [UIFont systemFontOfSize:14 weight:UIFontWeightMedium];
-    autoBtn.backgroundColor = [UIColor clearColor];
-    [self.view addSubview:autoBtn];
     // Straighten ruler (image) / trim sliders (video).
     self.rulerBox = [[UIView alloc] init]; self.rulerBox.tag = 110;
     [self.view addSubview:self.rulerBox];
@@ -389,8 +413,6 @@
     [self.view viewWithTag:102].frame = CGRectMake(b.size.width - 106, top + 8, 86, 34);
     self.ambientView.frame = b;
     [self.view viewWithTag:98].frame = b;
-    [self.view viewWithTag:103].frame =
-        CGRectMake((b.size.width - 76) / 2, top + 58, 76, 28);
     CGFloat pillW = MIN(217, b.size.width - 120);
     UIVisualEffectView *pill = [self.view viewWithTag:120];
     // bounds+center: pill carries entrance transform, frame is
@@ -437,8 +459,8 @@
     self.startSlider.frame = CGRectMake(0, 18, self.trimBox.bounds.size.width, 24);
     self.endSlider.frame = CGRectMake(0, 44, self.trimBox.bounds.size.width, 24);
     // Media fits between auto row and ruler, never under bars.
-    CGRect avail = CGRectMake(12, top + 108, b.size.width - 24,
-                              (self.isVideo ? rulerY - 16 : rulerY - 72) - top - 118);
+    CGRect avail = CGRectMake(12, top + 56, b.size.width - 24,
+                              (self.isVideo ? rulerY - 16 : rulerY - 72) - top - 66);
     CGSize ms = [self mediaSize];
     if (self.quarterTurns % 2) ms = CGSizeMake(ms.height, ms.width);
     CGFloat k = MIN(avail.size.width / ms.width, avail.size.height / ms.height);
@@ -817,7 +839,7 @@
                       @(3.0/4), @(2.0/3), @(9.0/16)];
     __weak typeof(self) ws = self;
     __weak UIViewController *weakSheet = sheet;
-    CGFloat x = 14;
+    CGFloat x = 12;
     for (NSInteger i = 0; i < (NSInteger)names.count; i++) {
         UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
         [b setTitle:names[i] forState:UIControlStateNormal];
@@ -834,7 +856,7 @@
         b.layer.borderColor = [UIColor labelColor].CGColor;
         // v4.09: shrunk so all nine fit one row, no scrolling
         // to reach the right side (fig4 proportions).
-        CGFloat widths[] = {36, 42, 50, 44, 40, 36, 30, 28, 26};
+        CGFloat widths[] = {36, 42, 44, 40, 40, 36, 30, 28, 36};
         CGFloat w = widths[i], h = 36;
         if (v > 0) h = MAX(34, MIN(56, w / v));
         if (v < 0) { b.layer.borderWidth = 0; }
