@@ -1828,16 +1828,16 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     self.importButton.frame = self.importGlass.frame;
     self.moreButton.bounds = self.moreGlass.bounds;
     self.moreButton.center = self.moreGlass.center;
-    // v4.30: arrows at the red-box spot (measured centre
-    // ~732pt on the 956pt screen, i.e. 190 above the
-    // safe-area bottom), clear of the selection pill below
-    // (v4.29 centre 64 overlapped it). bounds+center: they
-    // carry the show/hide translation transform.
+    // v4.31: arrows at the fig1 right-middle circled spot
+    // (red annotation measured centre x387pt/y503pt on the
+    // 440x956pt screen: 53pt from the right edge, 52.6% of
+    // the height), clear of the selection pill. bounds+center:
+    // they carry the show/hide translation transform.
     for (UIView *v in @[self.scrollTopGlass, self.scrollTopButton,
                         self.scrollBottomGlass, self.scrollBottomButton]) {
         v.bounds = CGRectMake(0, 0, 50, 50);
-        v.center = CGPointMake(b.size.width / 2,
-            b.size.height - safe.bottom - 190);
+        v.center = CGPointMake(b.size.width - 53,
+            b.size.height * 0.526);
     }
     self.topEdgeContainer.frame = CGRectMake(0, 0, b.size.width, safe.top + 56);
     [self applyTopEdgeEffect];

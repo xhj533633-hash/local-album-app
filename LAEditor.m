@@ -518,6 +518,120 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
 }
 @end
 
+
+// v4.31: video crop gains the three angle circles. An affine
+// layer instruction cannot express straighten-into-bounding-box
+// plus the vertical/horizontal perspective quad, so when any
+// angle is non-zero export runs through this compositor: the
+// same canvas geometry as the preview (preferred -> rotate/flip
+// into the bounding-box canvas -> perspective quad -> crop),
+// composited over white so the border matches the preview.
+@interface LAAngleVideoInstruction : AVMutableVideoCompositionInstruction
+@property (nonatomic, assign) CGAffineTransform sourceTransform; // UIKit coords, source px -> canvas px
+@property (nonatomic, assign) CGSize canvasSize;
+@property (nonatomic, assign) CGRect cropRect; // canvas px
+@property (nonatomic, assign) CGFloat vertTilt;
+@property (nonatomic, assign) CGFloat horizTilt;
+@end
+@implementation LAAngleVideoInstruction
+- (NSArray<NSValue *> *)requiredSourceTrackIDs {
+    NSMutableArray *ids = [NSMutableArray array];
+    for (AVVideoCompositionLayerInstruction *l in self.layerInstructions)
+        [ids addObject:@(l.trackID)];
+    return ids;
+}
+- (id)copyWithZone:(NSZone *)zone {
+    LAAngleVideoInstruction *c = [super copyWithZone:zone];
+    c.sourceTransform = self.sourceTransform;
+    c.canvasSize = self.canvasSize;
+    c.cropRect = self.cropRect;
+    c.vertTilt = self.vertTilt;
+    c.horizTilt = self.horizTilt;
+    return c;
+}
+@end
+
+@interface LAAngleVideoCompositor : NSObject <AVVideoCompositing>
+@property (nonatomic, strong) AVVideoCompositionRenderContext *renderContext;
+@property (nonatomic, strong) CIContext *ciContext;
+@end
+@implementation LAAngleVideoCompositor
+- (NSDictionary *)sourcePixelBufferAttributes {
+    return @{(id)kCVPixelBufferPixelFormatTypeKey:
+        @[@(kCVPixelFormatType_32BGRA)]};
+}
+- (NSDictionary *)requiredPixelBufferAttributesForRenderContext {
+    return @{(id)kCVPixelBufferPixelFormatTypeKey:
+        @(kCVPixelFormatType_32BGRA)};
+}
+- (void)renderContextChanged:(AVVideoCompositionRenderContext *)ctx {
+    self.renderContext = ctx;
+    if (!self.ciContext)
+        self.ciContext = [CIContext contextWithOptions:
+            @{kCIContextWorkingColorSpace: [NSNull null]}];
+}
+- (void)cancelAllPendingVideoCompositionRequests {}
+- (void)startVideoCompositionRequest:(AVAsynchronousVideoCompositionRequest *)request {
+    LAAngleVideoInstruction *ins =
+        (LAAngleVideoInstruction *)request.videoCompositionInstruction;
+    CVPixelBufferRef src = [request sourceFrameByTrackID:
+        ins.layerInstructions.firstObject.trackID];
+    CVPixelBufferRef out = [self.renderContext newPixelBuffer];
+    if (!src || !out) {
+        if (out) CVPixelBufferRelease(out);
+        [request finishWithError:[NSError errorWithDomain:@"LAEditor"
+            code:1 userInfo:nil]];
+        return;
+    }
+    CIImage *img = [CIImage imageWithCVPixelBuffer:src];
+    // UIKit (top-left, y down) -> Core Image (bottom-left, y up):
+    // conjugate the affine by the source-height flip, then the
+    // canvas-height flip is folded into the quad/crop below by
+    // rendering the crop rect flipped. Simpler: build the whole
+    // mapping in CI coords directly.
+    CGFloat srcH = CVPixelBufferGetHeight(src);
+    CGFloat canvasW = ins.canvasSize.width, canvasH = ins.canvasSize.height;
+    CGAffineTransform flipSrc = CGAffineTransformMake(1, 0, 0, -1, 0, srcH);
+    CGAffineTransform flipCanvas = CGAffineTransformMake(1, 0, 0, -1, 0, canvasH);
+    CGAffineTransform t = CGAffineTransformConcat(flipSrc,
+        CGAffineTransformConcat(ins.sourceTransform, flipCanvas));
+    img = [img imageByApplyingTransform:t];
+    if (ins.vertTilt != 0 || ins.horizTilt != 0) {
+        CGFloat vx = ins.vertTilt * 0.004 * canvasW;
+        CGFloat hy = ins.horizTilt * 0.004 * canvasH;
+        CIFilter *f = [CIFilter filterWithName:@"CIPerspectiveTransform"];
+        [f setValue:img forKey:kCIInputImageKey];
+        [f setValue:[CIVector vectorWithX:vx Y:canvasH + hy]
+             forKey:@"inputTopLeft"];
+        [f setValue:[CIVector vectorWithX:canvasW - vx Y:canvasH - hy]
+             forKey:@"inputTopRight"];
+        [f setValue:[CIVector vectorWithX:-vx Y:-hy]
+             forKey:@"inputBottomLeft"];
+        [f setValue:[CIVector vectorWithX:canvasW + vx Y:hy]
+             forKey:@"inputBottomRight"];
+        img = f.outputImage;
+    }
+    CGRect crop = ins.cropRect;
+    CGRect ciCrop = CGRectMake(crop.origin.x,
+        canvasH - crop.origin.y - crop.size.height,
+        crop.size.width, crop.size.height);
+    CIImage *white = [[CIImage imageWithColor:[CIColor whiteColor]]
+        imageByCroppingToRect:ciCrop];
+    img = [[img imageByCroppingToRect:ciCrop]
+        imageByCompositingOverImage:white];
+    // Shift the crop to the render origin.
+    img = [img imageByApplyingTransform:
+        CGAffineTransformMakeTranslation(-ciCrop.origin.x, -ciCrop.origin.y)];
+    CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    [self.ciContext render:img toCVPixelBuffer:out
+        bounds:CGRectMake(0, 0, crop.size.width, crop.size.height)
+        colorSpace:cs];
+    CGColorSpaceRelease(cs);
+    [request finishWithComposedVideoFrame:out];
+    CVPixelBufferRelease(out);
+}
+@end
+
 @interface LAEditorViewController () <UIScrollViewDelegate>
 @property (nonatomic, strong) NSURL *sourceURL;
 @property (nonatomic, assign) BOOL isVideo;
@@ -861,9 +975,18 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
         // small glyph. Glass here refracted the glyph huge and
         // thickened the ring (fig2), so no glass on the circles.
         b.backgroundColor = [UIColor colorWithWhite:1 alpha:0.55];
-        b.titleLabel.font = [UIFont monospacedDigitSystemFontOfSize:15
+        // v4.31: the value lives in its own label above the
+        // button (benchmark: number stays visible while the
+        // ruler is dragged; the UIButton title vanished
+        // mid-adjust on device).
+        UILabel *val = [[UILabel alloc] initWithFrame:CGRectMake(0, 0, 50, 50)];
+        val.tag = 410; val.hidden = YES;
+        val.font = [UIFont monospacedDigitSystemFontOfSize:15
             weight:UIFontWeightMedium];
-        [b setTitleColor:[UIColor labelColor] forState:UIControlStateNormal];
+        val.textColor = [UIColor labelColor];
+        val.textAlignment = NSTextAlignmentCenter;
+        val.userInteractionEnabled = NO;
+        [b addSubview:val];
         [b setImage:[self modeIcon:i] forState:UIControlStateNormal];
         [b addTarget:self action:@selector(modeTapped:)
             forControlEvents:UIControlEventTouchUpInside];
@@ -877,8 +1000,7 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
         tick.tag = 200 + i;
         [self.rulerBox addSubview:tick];
     }
-    self.rulerBox.hidden = self.isVideo;
-    for (UIButton *b in self.modeBtns) b.hidden = self.isVideo;
+    [self updateAngleControlsVisibility];
 
     self.trimBox = [[UIView alloc] init]; self.trimBox.tag = 111;
     [self.view addSubview:self.trimBox];
@@ -1238,7 +1360,7 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
 - (CGSize)canvasSize {
     CGSize ms = [self mediaSize];
     CGFloat angle = (self.quarterTurns * 90.0 +
-        (self.isVideo ? 0 : self.straighten)) * M_PI / 180.0;
+        self.straighten) * M_PI / 180.0; // v4.31 video too
     CGFloat c = fabs(cos(angle)), s = fabs(sin(angle));
     return CGSizeMake(ms.width * c + ms.height * s,
                       ms.width * s + ms.height * c);
@@ -1315,10 +1437,9 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
     [self syncStripToPlayhead];
     [self syncPrecisionSlider];
     [self positionDeleteButton];
-    CGFloat mediaBottom = self.isVideo
-        ? (self.trimBox.hidden ? rulerY - 16
-                               : self.trimBox.frame.origin.y - 52)
-        : rulerY - 72;
+    CGFloat mediaBottom = self.isVideo && !self.trimBox.hidden
+        ? self.trimBox.frame.origin.y - 52
+        : rulerY - 72; // v4.31 video crop shows circles+ruler
     CGRect avail = CGRectMake(12, top + 56, b.size.width - 24,
                               mediaBottom - top - 66);
     // v4.23: fit the rotated bounding-box canvas, not the
@@ -1352,24 +1473,20 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
     // everywhere a transform is applied.
     self.canvasView.bounds = CGRectMake(0, 0, fit.width, fit.height);
     self.canvasView.center = CGPointMake(fit.width / 2, fit.height / 2);
-    if (self.isVideo) {
-        self.canvasView.transform = CGAffineTransformIdentity;
-    } else {
-        // Pinch zooms the whole final canvas (white border and
-        // perspective included), so export is a plain crop of
-        // that canvas -- exact at any zoom/offset.
-        CGAffineTransform zoom = CGAffineTransformMakeScale(
-            self.contentScale, self.contentScale);
-        self.canvasView.transform = CGAffineTransformConcat(zoom,
-            CGAffineTransformMakeTranslation(self.contentOffset.x,
-                                             self.contentOffset.y));
-    }
+    // Pinch zooms the whole final canvas (white border and
+    // perspective included), so export is a plain crop of
+    // that canvas -- exact at any zoom/offset. v4.31: video
+    // uses the same canvas stack as image.
+    CGAffineTransform zoom = CGAffineTransformMakeScale(
+        self.contentScale, self.contentScale);
+    self.canvasView.transform = CGAffineTransformConcat(zoom,
+        CGAffineTransformMakeTranslation(self.contentOffset.x,
+                                         self.contentOffset.y));
     self.whiteView.frame = CGRectMake(0, 0, fit.width, fit.height);
     self.perspView.bounds = CGRectMake(0, 0, fit.width, fit.height);
     self.perspView.center = CGPointMake(fit.width / 2, fit.height / 2);
-    self.perspView.layer.transform = self.isVideo
-        ? CATransform3DIdentity
-        : LAPerspectiveTransform(fit, self.vertTilt, self.horizTilt);
+    self.perspView.layer.transform =
+        LAPerspectiveTransform(fit, self.vertTilt, self.horizTilt);
     // Wrap bounds stay in the media's own orientation, scaled
     // by the canvas fit factor, so quarter+straighten rotation
     // lands its corners exactly on the canvas edges.
@@ -1380,15 +1497,8 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
     self.playerLayer.frame = self.mediaWrap.bounds;
     CGAffineTransform t = CGAffineTransformMakeRotation(
         self.quarterTurns * M_PI_2 +
-        (self.isVideo ? 0 : self.straighten * M_PI / 180.0));
-    if (self.isVideo) {
-        CGFloat cs = self.contentScale;
-        t = CGAffineTransformScale(t, cs * (self.flipped ? -1 : 1), cs);
-        t = CGAffineTransformConcat(t, CGAffineTransformMakeTranslation(
-            self.contentOffset.x, self.contentOffset.y));
-    } else {
-        t = CGAffineTransformScale(t, self.flipped ? -1 : 1, 1);
-    }
+        self.straighten * M_PI / 180.0);
+    t = CGAffineTransformScale(t, self.flipped ? -1 : 1, 1);
     self.mediaWrap.layer.transform = CATransform3DMakeAffineTransform(t);
     self.cropOverlay.frame = self.mediaRect;
     if (!CGSizeEqualToSize(self.lastDrawnSize, self.cropOverlay.bounds.size) ||
@@ -2473,6 +2583,7 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
             self.trimBox.hidden = YES; self.selTool = i;
         }
         if (i == 0 || i == 1) {
+            [self updateAngleControlsVisibility];
             [self.view setNeedsLayout];
             [UIView animateWithDuration:0.35 delay:0
                 usingSpringWithDamping:0.86 initialSpringVelocity:0.2
@@ -2515,11 +2626,10 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
     self.perspView.clipsToBounds = NO;
     self.cropOverlay.userInteractionEnabled = NO;
     NSMutableArray<UIView *> *fade = [NSMutableArray arrayWithObject:self.cropOverlay];
-    if (self.isVideo) {
-        if (!self.trimBox.hidden) [fade addObject:self.trimBox];
+    if (self.isVideo && !self.trimBox.hidden) {
+        [fade addObject:self.trimBox];
         if (!self.deleteSegmentBtn.hidden) [fade addObject:self.deleteSegmentBtn];
-    }
-    else {
+    } else {
         [fade addObject:self.rulerBox];
         [fade addObjectsFromArray:self.modeBtns];
     }
@@ -2746,24 +2856,68 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
     return self.rulerMode == 0 ? self.straighten
          : self.rulerMode == 1 ? self.vertTilt : self.horizTilt;
 }
+- (void)updateAngleControlsVisibility {
+    // Image: always (ratio sheet hides via applyRatioOpen).
+    // Video: only on the crop tool (duration tool has trimBox).
+    BOOL show = !self.isVideo || self.trimBox.hidden;
+    if (self.ratioOpen) show = NO;
+    self.rulerBox.hidden = !show;
+    for (UIButton *b in self.modeBtns) b.hidden = !show;
+    self.rulerBox.userInteractionEnabled = show;
+    for (UIButton *b in self.modeBtns) b.userInteractionEnabled = show;
+}
+- (CGFloat)rulerValueForMode:(NSInteger)mode {
+    return mode == 0 ? self.straighten
+         : mode == 1 ? self.vertTilt : self.horizTilt;
+}
+- (void)setRulerValue:(CGFloat)v forMode:(NSInteger)mode {
+    if (mode == 0) { self.straighten = v; [self maintainAspectCrop]; }
+    else if (mode == 1) self.vertTilt = v;
+    else self.horizTilt = v;
+}
 - (void)refreshModeCircles {
     for (NSInteger i = 0; i < (NSInteger)self.modeBtns.count; i++) {
         UIButton *b = self.modeBtns[i];
-        CGFloat v = [self currentRulerValue];
+        UILabel *val = [b viewWithTag:410];
+        CGFloat v = [self rulerValueForMode:i];
+        // v4.31 benchmark: the selected circle shows its number
+        // live while adjusting and after; yellow ring while
+        // non-zero. Own label, never the button title.
         if (i == self.rulerMode && v != 0) {
             [b setImage:nil forState:UIControlStateNormal];
-            [b setTitle:[NSString stringWithFormat:@"%.0f", v]
-               forState:UIControlStateNormal];
+            val.text = [NSString stringWithFormat:@"%.0f", v];
+            val.hidden = NO;
             b.layer.borderColor = [UIColor systemYellowColor].CGColor;
         } else {
-            [b setTitle:nil forState:UIControlStateNormal];
+            val.hidden = YES;
             [b setImage:[self modeIcon:i] forState:UIControlStateNormal];
-            b.layer.borderColor = [UIColor colorWithWhite:0 alpha:0.33].CGColor;
+            b.layer.borderColor = v != 0
+                ? [UIColor systemYellowColor].CGColor
+                : [UIColor colorWithWhite:0 alpha:0.33].CGColor;
         }
     }
 }
 - (void)modeTapped:(UIButton *)b {
-    if (b.tag == self.rulerMode) return;
+    if (b.tag == self.rulerMode) {
+        // v4.31 benchmark: tapping the selected circle after
+        // adjusting resets that angle to the default (0),
+        // animated back; other circles keep their values.
+        CGFloat v = [self currentRulerValue];
+        if (v == 0) return;
+        UIImpactFeedbackGenerator *fb = [[UIImpactFeedbackGenerator alloc]
+            initWithStyle:UIImpactFeedbackStyleLight];
+        [fb impactOccurred];
+        NSInteger mode = self.rulerMode;
+        [self setRulerValue:0 forMode:mode];
+        [self refreshModeCircles];
+        [self.view setNeedsLayout];
+        [UIView animateWithDuration:0.35 delay:0
+            usingSpringWithDamping:0.86 initialSpringVelocity:0.2
+            options:0 animations:^{ [self.view layoutIfNeeded]; }
+            completion:nil];
+        [self markDirty:YES];
+        return;
+    }
     self.rulerMode = b.tag;
     [self refreshModeCircles];
     [self.view setNeedsLayout];
@@ -2784,12 +2938,7 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
             UISelectionFeedbackGenerator *fb = [[UISelectionFeedbackGenerator alloc] init];
             [fb selectionChanged];
         }
-        if (self.rulerMode == 0) {
-            self.straighten = v;
-            [self maintainAspectCrop];
-        }
-        else if (self.rulerMode == 1) self.vertTilt = v;
-        else self.horizTilt = v;
+        [self setRulerValue:v forMode:self.rulerMode];
         [self refreshModeCircles];
         [self.view setNeedsLayout];
         [self markDirty:YES];
@@ -2892,12 +3041,9 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
     // removed here. Restore a fade only after device confirms.
     self.ratioStrip.hidden = !open;
     self.orientBtn.hidden = !open;
-    for (UIButton *mb in self.modeBtns) mb.hidden = open || self.isVideo;
-    self.rulerBox.hidden = open || self.isVideo;
     self.ratioStrip.userInteractionEnabled = open;
     self.orientBtn.userInteractionEnabled = open;
-    for (UIButton *mb in self.modeBtns) mb.userInteractionEnabled = !open;
-    self.rulerBox.userInteractionEnabled = !open;
+    [self updateAngleControlsVisibility];
     [LADiagnostics log:@"editor ratio done"];
 }
 - (void)toggleRatio {
@@ -3076,31 +3222,65 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
         cursor = CMTimeAdd(cursor, range.duration);
     }
     AVMutableVideoComposition *vc = [AVMutableVideoComposition videoComposition];
-    vc.renderSize = render;
     vc.frameDuration = CMTimeMake(1, 30);
-    AVMutableVideoCompositionInstruction *ins =
-        [AVMutableVideoCompositionInstruction videoCompositionInstruction];
-    ins.timeRange = CMTimeRangeMake(kCMTimeZero, comp.duration);
-    AVMutableVideoCompositionLayerInstruction *layer =
-        [AVMutableVideoCompositionLayerInstruction
-            videoCompositionLayerInstructionWithAssetTrack:vt];
-    // preferred -> crop translate -> flip/rotate about render centre
-    CGAffineTransform t = track.preferredTransform;
-    t = CGAffineTransformConcat(t,
-        CGAffineTransformMakeTranslation(-cropPx.origin.x, -cropPx.origin.y));
-    CGFloat angle = self.quarterTurns * M_PI_2;
-    CGAffineTransform centre = CGAffineTransformMakeTranslation(
-        render.width / 2, render.height / 2);
-    CGAffineTransform rot = CGAffineTransformMakeRotation(angle);
-    if (self.flipped) rot = CGAffineTransformScale(rot, -1, 1);
-    CGAffineTransform back = CGAffineTransformMakeTranslation(
-        -cropPx.size.width / 2, -cropPx.size.height / 2);
-    t = CGAffineTransformConcat(t, back);
-    t = CGAffineTransformConcat(t, rot);
-    t = CGAffineTransformConcat(t, centre);
-    [layer setTransform:t atTime:kCMTimeZero];
-    ins.layerInstructions = @[layer];
-    vc.instructions = @[ins];
+    if (self.straighten != 0 || self.vertTilt != 0 || self.horizTilt != 0) {
+        // v4.31 angle path: same canvas geometry as preview.
+        CGSize canvas = [self canvasSize];
+        CGRect ec = [self effectiveCropNorm];
+        CGRect cropRect = CGRectMake(canvas.width * ec.origin.x,
+            canvas.height * ec.origin.y,
+            canvas.width * ec.size.width, canvas.height * ec.size.height);
+        cropRect.size.width = MAX(2, floor(cropRect.size.width / 2) * 2);
+        cropRect.size.height = MAX(2, floor(cropRect.size.height / 2) * 2);
+        vc.renderSize = cropRect.size;
+        vc.customVideoCompositorClass = [LAAngleVideoCompositor class];
+        LAAngleVideoInstruction *ins = [[LAAngleVideoInstruction alloc] init];
+        ins.timeRange = CMTimeRangeMake(kCMTimeZero, comp.duration);
+        ins.canvasSize = canvas;
+        ins.cropRect = cropRect;
+        ins.vertTilt = self.vertTilt;
+        ins.horizTilt = self.horizTilt;
+        // preferred -> centre -> flip -> quarter+straighten ->
+        // canvas centre (point order, UIKit coords).
+        CGAffineTransform t = track.preferredTransform;
+        t = CGAffineTransformConcat(t, CGAffineTransformMakeTranslation(
+            -natural.width / 2, -natural.height / 2));
+        if (self.flipped)
+            t = CGAffineTransformConcat(t, CGAffineTransformMakeScale(-1, 1));
+        t = CGAffineTransformConcat(t, CGAffineTransformMakeRotation(
+            self.quarterTurns * M_PI_2 + self.straighten * M_PI / 180.0));
+        t = CGAffineTransformConcat(t, CGAffineTransformMakeTranslation(
+            canvas.width / 2, canvas.height / 2));
+        ins.sourceTransform = t;
+        ins.layerInstructions = @[[AVMutableVideoCompositionLayerInstruction
+            videoCompositionLayerInstructionWithAssetTrack:vt]];
+        vc.instructions = @[ins];
+    } else {
+        vc.renderSize = render;
+        AVMutableVideoCompositionInstruction *ins =
+            [AVMutableVideoCompositionInstruction videoCompositionInstruction];
+        ins.timeRange = CMTimeRangeMake(kCMTimeZero, comp.duration);
+        AVMutableVideoCompositionLayerInstruction *layer =
+            [AVMutableVideoCompositionLayerInstruction
+                videoCompositionLayerInstructionWithAssetTrack:vt];
+        // preferred -> crop translate -> flip/rotate about render centre
+        CGAffineTransform t = track.preferredTransform;
+        t = CGAffineTransformConcat(t,
+            CGAffineTransformMakeTranslation(-cropPx.origin.x, -cropPx.origin.y));
+        CGFloat angle = self.quarterTurns * M_PI_2;
+        CGAffineTransform centre = CGAffineTransformMakeTranslation(
+            render.width / 2, render.height / 2);
+        CGAffineTransform rot = CGAffineTransformMakeRotation(angle);
+        if (self.flipped) rot = CGAffineTransformScale(rot, -1, 1);
+        CGAffineTransform back = CGAffineTransformMakeTranslation(
+            -cropPx.size.width / 2, -cropPx.size.height / 2);
+        t = CGAffineTransformConcat(t, back);
+        t = CGAffineTransformConcat(t, rot);
+        t = CGAffineTransformConcat(t, centre);
+        [layer setTransform:t atTime:kCMTimeZero];
+        ins.layerInstructions = @[layer];
+        vc.instructions = @[ins];
+    }
     NSURL *out = [self tempURL:@"mp4"];
     AVAssetExportSession *ex = [[AVAssetExportSession alloc]
         initWithAsset:comp presetName:AVAssetExportPresetHighestQuality];
