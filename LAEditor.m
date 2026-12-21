@@ -349,7 +349,7 @@
         [b addSubview:iv];
         UILabel *lb = [[UILabel alloc] init];
         lb.tag = 402; lb.text = tools[i][0];
-        lb.font = [UIFont preferredFontForTextStyle:UIFontTextStyleCaption2];
+        lb.font = [UIFont systemFontOfSize:10];
         lb.textAlignment = NSTextAlignmentCenter;
         lb.numberOfLines = 1;
         lb.userInteractionEnabled = NO;
@@ -360,8 +360,16 @@
         [self.toolBtns addObject:b];
     }
     self.selDot = [[UIView alloc] init];
-    self.selDot.backgroundColor = [UIColor systemYellowColor];
-    self.selDot.layer.cornerRadius = 2.5;
+    self.selDot.backgroundColor = [UIColor clearColor];
+    CAShapeLayer *tri = [CAShapeLayer layer];
+    UIBezierPath *tp = [UIBezierPath bezierPath];
+    [tp moveToPoint:CGPointMake(0, 0)];
+    [tp addLineToPoint:CGPointMake(9, 0)];
+    [tp addLineToPoint:CGPointMake(4.5, 6)];
+    [tp closePath];
+    tri.path = tp.CGPath;
+    tri.fillColor = [UIColor systemYellowColor].CGColor;
+    [self.selDot.layer addSublayer:tri];
     [pill.contentView addSubview:self.selDot];
     // v4.08: ratio opens the fig2 sheet; the old ratio strip is
     // no longer built/shown.
@@ -414,22 +422,26 @@
     [self.view viewWithTag:102].frame = CGRectMake(b.size.width - 106, top + 8, 86, 34);
     self.ambientView.frame = b;
     [self.view viewWithTag:98].frame = b;
-    CGFloat pillW = MIN(217, b.size.width - 120);
+    CGFloat pillW = MIN(218, b.size.width - 120);
     UIVisualEffectView *pill = [self.view viewWithTag:120];
     // bounds+center: pill carries entrance transform, frame is
     // undefined under a non-identity transform.
     pill.bounds = CGRectMake(0, 0, pillW, 62);
-    pill.center = CGPointMake(b.size.width / 2, b.size.height - bottom - 31);
+    pill.center = CGPointMake(b.size.width / 2, b.size.height - bottom - 27);
     pill.layer.shadowColor = [UIColor blackColor].CGColor;
     pill.layer.shadowOpacity = 0.18; pill.layer.shadowRadius = 18;
     pill.layer.shadowOffset = CGSizeMake(0, 6);
-    CGFloat tw = pillW / MAX(1, (NSInteger)self.toolBtns.count);
+    // v4.12 measured vs benchmark: pill 218x62 capsule (r31),
+    // 4pt lower; item centres inset 36.5pt, spacing 48.3pt
+    // (was 54.3); label 10pt, glyph y ~40-48 (was 41-50).
+    CGFloat tw = (pillW - 73) / MAX(1, (NSInteger)self.toolBtns.count - 1);
     for (NSInteger i = 0; i < (NSInteger)self.toolBtns.count; i++) {
-        self.toolBtns[i].frame = CGRectMake(i * tw, 0, tw, 62);
+        CGFloat cx = 36.5 + i * tw;
+        self.toolBtns[i].frame = CGRectMake(cx - 24, 0, 48, 62);
         [self.toolBtns[i] viewWithTag:401].frame =
-            CGRectMake((tw - 28) / 2, 7, 28, 28);
+            CGRectMake(10, 8, 28, 28);
         [self.toolBtns[i] viewWithTag:402].frame =
-            CGRectMake(0, 38, tw, 16);
+            CGRectMake(0, 37, 48, 14);
     }
     CGFloat rulerY = b.size.height - bottom - 60 - 66;
     self.rulerBox.frame = CGRectMake(24, rulerY, b.size.width - 48, 58);
@@ -452,8 +464,8 @@
     self.toastLabel.frame = CGRectMake((b.size.width - 150) / 2, top + 112, 150, 30);
     [self.view viewWithTag:121].frame = self.toastLabel.frame;
     if (self.toolBtns.count) {
-        CGFloat tw2 = pillW / self.toolBtns.count;
-        self.selDot.frame = CGRectMake(self.selTool * tw2 + tw2 / 2 - 2.5, 4, 5, 5);
+        CGFloat tw2 = (pillW - 73) / MAX(1, (NSInteger)self.toolBtns.count - 1);
+        self.selDot.frame = CGRectMake(36.5 + self.selTool * tw2 - 4.5, 4, 9, 6);
     }
     self.trimBox.frame = CGRectMake(24, rulerY - 14, b.size.width - 48, 72);
     self.trimLabel.frame = CGRectMake(0, 0, self.trimBox.bounds.size.width, 16);
@@ -959,8 +971,8 @@
         [(UIImageView *)[self.toolBtns[i] viewWithTag:401] setTintColor:c];
         UILabel *lb = (UILabel *)[self.toolBtns[i] viewWithTag:402];
         lb.textColor = c;
-        lb.font = sel ? [UIFont systemFontOfSize:11 weight:UIFontWeightSemibold]
-                      : [UIFont preferredFontForTextStyle:UIFontTextStyleCaption2];
+        lb.font = sel ? [UIFont systemFontOfSize:10 weight:UIFontWeightSemibold]
+                      : [UIFont systemFontOfSize:10];
     }
     [self.view setNeedsLayout];
 }
