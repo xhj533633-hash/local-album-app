@@ -248,12 +248,10 @@
         b.layer.cornerRadius = 25; b.layer.cornerCurve = kCACornerCurveContinuous;
         b.layer.borderWidth = 1.5;
         b.layer.borderColor = [UIColor colorWithWhite:0 alpha:0.33].CGColor;
-        b.backgroundColor = [UIColor clearColor];
-        UIVisualEffectView *mg = LAGlassView(25, YES);
-        mg.userInteractionEnabled = NO;
-        mg.autoresizingMask = UIViewAutoresizingFlexibleWidth |
-                              UIViewAutoresizingFlexibleHeight;
-        [b insertSubview:mg atIndex:0];
+        // v4.09 fig1 style: plain light fill + thin grey ring,
+        // small glyph. Glass here refracted the glyph huge and
+        // thickened the ring (fig2), so no glass on the circles.
+        b.backgroundColor = [UIColor colorWithWhite:1 alpha:0.55];
         b.titleLabel.font = [UIFont monospacedDigitSystemFontOfSize:15
             weight:UIFontWeightMedium];
         [b setTitleColor:[UIColor labelColor] forState:UIControlStateNormal];
@@ -798,17 +796,17 @@
     title.font = [UIFont systemFontOfSize:17 weight:UIFontWeightSemibold];
     title.textAlignment = NSTextAlignmentCenter;
     title.tag = 1; [sheet.view addSubview:title];
+    // v4.09: plain xmark like fig4, no glass. Crash root cause:
+    // the old addTarget:sheet action:dismissViewControllerAnimated:
+    // completion: -- UIControl passes (sender, event), so the
+    // event object was treated as the completion block and
+    // called -> flash-exit on tap. Only the UIAction below.
     UIButton *close = [UIButton buttonWithType:UIButtonTypeSystem];
-    [close setImage:[UIImage systemImageNamed:@"xmark"] forState:UIControlStateNormal];
+    [close setImage:[UIImage systemImageNamed:@"xmark"
+        withConfiguration:[UIImageSymbolConfiguration
+            configurationWithPointSize:17 weight:UIImageSymbolWeightMedium]]
+        forState:UIControlStateNormal];
     close.tintColor = [UIColor labelColor]; close.tag = 2;
-    UIVisualEffectView *cg = LAGlassView(18, YES);
-    cg.userInteractionEnabled = NO;
-    cg.autoresizingMask = UIViewAutoresizingFlexibleWidth |
-                          UIViewAutoresizingFlexibleHeight;
-    [close insertSubview:cg atIndex:0];
-    [close addTarget:sheet action:@selector(dismissViewControllerAnimated:completion:)
-    forControlEvents:UIControlEventTouchUpInside];
-    // target above needs args; use block via action below instead
     [sheet.view addSubview:close];
     UIScrollView *scroll = [[UIScrollView alloc] init];
     scroll.showsHorizontalScrollIndicator = NO; scroll.tag = 3;
@@ -819,11 +817,11 @@
                       @(3.0/4), @(2.0/3), @(9.0/16)];
     __weak typeof(self) ws = self;
     __weak UIViewController *weakSheet = sheet;
-    CGFloat x = 16;
+    CGFloat x = 14;
     for (NSInteger i = 0; i < (NSInteger)names.count; i++) {
         UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
         [b setTitle:names[i] forState:UIControlStateNormal];
-        b.titleLabel.font = [UIFont systemFontOfSize:14 weight:UIFontWeightSemibold];
+        b.titleLabel.font = [UIFont systemFontOfSize:13 weight:UIFontWeightSemibold];
         CGFloat v = [vals[i] doubleValue];
         BOOL selected = (v == 0 && self.aspect == 0) ||
                         (v > 0 && fabs(v - self.aspect) < 0.01);
@@ -834,10 +832,14 @@
         b.layer.cornerRadius = 8; b.layer.cornerCurve = kCACornerCurveContinuous;
         b.layer.borderWidth = selected ? 0 : 1.5;
         b.layer.borderColor = [UIColor labelColor].CGColor;
-        CGFloat w = 52, h = 36;
-        if (v > 0) { h = MIN(64, MAX(36, 52 / v)); w = h * v; if (w < 40) w = 40; }
+        // v4.09: shrunk so all nine fit one row, no scrolling
+        // to reach the right side (fig4 proportions).
+        CGFloat widths[] = {36, 42, 50, 44, 40, 36, 30, 28, 26};
+        CGFloat w = widths[i], h = 36;
+        if (v > 0) h = MAX(34, MIN(56, w / v));
+        if (v < 0) { b.layer.borderWidth = 0; }
         b.frame = CGRectMake(x, 70 - h / 2, w, h);
-        x += w + 12;
+        x += w + 8;
         [b addAction:[UIAction actionWithHandler:^(__kindof UIAction *a) {
             if (v < 0) [ws resetAll]; else [ws applyAspect:v];
             [weakSheet dismissViewControllerAnimated:YES completion:nil];
