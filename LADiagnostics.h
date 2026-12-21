@@ -14,10 +14,8 @@ NS_ASSUME_NONNULL_BEGIN
 // Timestamped breadcrumb: appended to the diag log on disk
 // (fsynced) and kept in memory for the signal handler.
 + (void)log:(NSString *)message;
-// v4.06: if the previous foreground session ended abnormally
-// (crash file, leftover session flag, or DANGER tail), present
-// the snapshot every launch until explicitly cleared.
-+ (void)presentPendingCrashIfAnyFrom:(UIViewController *)presenter;
+// v4.21: no auto-popup on launch; the snapshot is archived
+// and viewable on demand via 设置·指南.
 // Present the latest archived log on demand (设置·指南 entry),
 // or a 暂无崩溃日志 notice when there is none.
 + (void)presentLatestLogFrom:(UIViewController *)presenter;

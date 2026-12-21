@@ -83,9 +83,9 @@ static void LAWriteDoc(NSString *name, NSString *text) {
 // this launch; a foreground-session flag (written on become
 // active, removed on background/terminate) marks abnormal death
 // even with no crash file and a "done" tail; the snapshot is
-// kept in pending-crash.txt + crash-archive.txt and re-presented
-// every launch until the user explicitly clears it. Settings
-// 指南 also has a permanent 上次崩溃日志 entry.
+// kept in pending-crash.txt + crash-archive.txt. v4.21: no
+// longer auto-presented on launch; 设置·指南 keeps a permanent
+// 上次崩溃日志 entry to view/copy/share/clear it on demand.
 + (void)install {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
@@ -192,8 +192,8 @@ static void LAWriteDoc(NSString *name, NSString *text) {
         message:summary
         preferredStyle:UIAlertControllerStyleAlert];
     __weak UIViewController *weakPresenter = presenter;
-    // Copy/share/稍后 keep the log: it re-presents next launch
-    // and stays viewable in 设置·指南. Only 清除 deletes it.
+    // Copy/share/关闭 keep the log viewable in 设置·指南.
+    // Only 清除 deletes it.
     [alert addAction:[UIAlertAction actionWithTitle:@"复制日志"
         style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *a) {
             [UIPasteboard generalPasteboard].string = full;
@@ -217,36 +217,9 @@ static void LAWriteDoc(NSString *name, NSString *text) {
                     @"crash-archive.txt"])
                 [fm removeItemAtPath:LADocPath(name) error:nil];
         }]];
-    [alert addAction:[UIAlertAction actionWithTitle:@"稍后（下次打开再弹）"
+    [alert addAction:[UIAlertAction actionWithTitle:@"关闭"
         style:UIAlertActionStyleCancel handler:nil]];
     [presenter presentViewController:alert animated:YES completion:nil];
-}
-
-+ (void)presentPendingCrashIfAnyFrom:(UIViewController *)presenter {
-    static BOOL shown;
-    static NSInteger attempts;
-    if (shown || !presenter) return;
-    NSString *pending = LAReadDoc(@"pending-crash.txt");
-    if (!pending.length) return;
-    // v4.06: if something else is already presented (passcode,
-    // sheet), retry instead of marking shown and losing it.
-    UIViewController *top = presenter;
-    while (top.presentedViewController)
-        top = top.presentedViewController;
-    if (!top.view.window || top != presenter) {
-        if (++attempts <= 15) {
-            __weak UIViewController *weakPresenter = presenter;
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
-                (int64_t)(1.0 * NSEC_PER_SEC)),
-                dispatch_get_main_queue(), ^{
-                    [LADiagnostics presentPendingCrashIfAnyFrom:
-                        weakPresenter];
-                });
-        }
-        return;
-    }
-    shown = YES;
-    [self presentText:pending from:presenter];
 }
 
 + (void)presentLatestLogFrom:(UIViewController *)presenter {

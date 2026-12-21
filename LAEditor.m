@@ -1860,11 +1860,11 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
     __weak typeof(self) ws = self;
     [sheet addAction:[UIAlertAction
         actionWithTitle:[NSString stringWithFormat:
-            @"导出所有分段（%ld 条）", (long)self.segments.count]
+            @"分段（%ld条）", (long)self.segments.count]
         style:UIAlertActionStyleDefault
         handler:^(UIAlertAction *a) { [ws exportSeparate]; }]];
     [sheet addAction:[UIAlertAction
-        actionWithTitle:@"拼接导出一整段"
+        actionWithTitle:@"拼接"
         style:UIAlertActionStyleDefault
         handler:^(UIAlertAction *a) { [ws exportSpliced]; }]];
     [sheet addAction:[UIAlertAction actionWithTitle:@"取消"
