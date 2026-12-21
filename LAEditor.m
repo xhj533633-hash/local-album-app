@@ -1,5 +1,6 @@
 #import "LAEditor.h"
 #import "LAUI.h"
+#import "LADiagnostics.h"
 #import <AVFoundation/AVFoundation.h>
 #import <CoreImage/CoreImage.h>
 
@@ -58,6 +59,11 @@
 @property (nonatomic, assign) CGPoint contentOffset;
 @property (nonatomic, assign) CGFloat pinchStartScale;
 @property (nonatomic, assign) CGPoint dragOffset;
+@property (nonatomic, assign) CGSize origMediaSize;
+@property (nonatomic, assign) CGRect lastDrawnCrop;
+@property (nonatomic, assign) CGSize lastDrawnSize;
+@property (nonatomic, assign) CGFloat lastDrawnAspect;
+@property (nonatomic, assign) BOOL lastDrawnAdjusting;
 @end
 
 @implementation LAEditorViewController
@@ -162,8 +168,22 @@
                 [ws updateTrimLabel];
             }];
     } else {
-        self.imageView = [[UIImageView alloc] initWithImage:
-            [UIImage imageWithContentsOfFile:self.sourceURL.path]];
+        UIImage *full = [UIImage imageWithContentsOfFile:self.sourceURL.path];
+        self.origMediaSize = full.size;
+        // Preview downsample: full-res decode + full-screen frost
+        // + glass was a jetsam suspect when ratio/crop triggered
+        // extra layout passes (v4.03 flash-exit). Export still
+        // reads the original file.
+        CGFloat longest = MAX(full.size.width, full.size.height);
+        if (longest > 1600) {
+            CGFloat k = 1600 / longest;
+            CGSize sz = CGSizeMake(full.size.width * k, full.size.height * k);
+            UIGraphicsBeginImageContextWithOptions(sz, NO, 1);
+            [full drawInRect:CGRectMake(0, 0, sz.width, sz.height)];
+            full = UIGraphicsGetImageFromCurrentImageContext();
+            UIGraphicsEndImageContext();
+        }
+        self.imageView = [[UIImageView alloc] initWithImage:full];
         self.imageView.contentMode = UIViewContentModeScaleAspectFill;
         self.imageView.clipsToBounds = YES;
         [self.mediaWrap addSubview:self.imageView];
@@ -329,6 +349,7 @@
                      : CGSizeMake(3, 4);
         return CGSizeMake(fabs(s.width), fabs(s.height));
     }
+    if (self.origMediaSize.width > 0) return self.origMediaSize;
     CGSize s = self.imageView.image.size;
     return s.width > 0 ? s : CGSizeMake(3, 4);
 }
@@ -374,11 +395,7 @@
         NSInteger rel = i - self.rulerMode;
         CGFloat cx = b.size.width / 2 + rel * 71;
         self.modeBtns[i].frame = CGRectMake(cx - 25, rulerY - 60, 50, 50);
-        self.modeBtns[i].alpha = self.ratioOpen ? 0 : 1;
-        self.modeBtns[i].userInteractionEnabled = !self.ratioOpen;
     }
-    self.rulerBox.alpha = self.ratioOpen ? 0 : 1;
-    self.rulerBox.userInteractionEnabled = !self.ratioOpen;
     self.ratioStrip.frame = CGRectMake(0, b.size.height - bottom - 60 - 58,
                                        b.size.width, 44);
     self.orientBtn.frame = CGRectMake((b.size.width - 92) / 2,
@@ -429,7 +446,16 @@
     }
     self.mediaWrap.layer.transform = t3;
     self.cropOverlay.frame = self.mediaRect;
-    [self drawCrop];
+    if (!CGSizeEqualToSize(self.lastDrawnSize, self.cropOverlay.bounds.size) ||
+        !CGRectEqualToRect(self.lastDrawnCrop, self.cropNorm) ||
+        self.lastDrawnAspect != self.aspect ||
+        self.lastDrawnAdjusting != self.adjusting) {
+        self.lastDrawnSize = self.cropOverlay.bounds.size;
+        self.lastDrawnCrop = self.cropNorm;
+        self.lastDrawnAspect = self.aspect;
+        self.lastDrawnAdjusting = self.adjusting;
+        [self drawCrop];
+    }
 }
 - (CGRect)cropRectInOverlay {
     CGRect r = self.cropOverlay.bounds;
@@ -656,6 +682,13 @@
     [self markDirty:YES];
 }
 - (void)toolTapped:(UIButton *)b {
+    @try { [self toolTappedInner:b]; }
+    @catch (NSException *e) {
+        [LADiagnostics log:[NSString stringWithFormat:
+            @"editor tool %ld exception %@ %@", (long)b.tag, e.name, e.reason]];
+    }
+}
+- (void)toolTappedInner:(UIButton *)b {
     UIImpactFeedbackGenerator *fb = [[UIImpactFeedbackGenerator alloc]
         initWithStyle:UIImpactFeedbackStyleLight];
     [fb impactOccurred];
@@ -962,6 +995,13 @@
     }
 }
 - (void)setRatioOpen:(BOOL)open {
+    @try { [self setRatioOpenInner:open]; }
+    @catch (NSException *e) {
+        [LADiagnostics log:[NSString stringWithFormat:
+            @"editor ratio exception %@ %@", e.name, e.reason]];
+    }
+}
+- (void)setRatioOpenInner:(BOOL)open {
     if (self.isVideo) open = NO;
     self.ratioOpen = open;
     [self refreshRatioSelection];
@@ -974,7 +1014,8 @@
     } completion:nil];
     self.ratioStrip.userInteractionEnabled = open;
     self.orientBtn.userInteractionEnabled = open;
-    [self.view setNeedsLayout];
+    for (UIButton *mb in self.modeBtns) mb.userInteractionEnabled = !open;
+    self.rulerBox.userInteractionEnabled = !open;
 }
 - (void)toggleRatio {
     self.selTool = 3;
