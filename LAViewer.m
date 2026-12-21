@@ -3,6 +3,7 @@
 #import "LAPicker.h"
 #import "LAAppSettings.h"
 #import "LALibraries.h"
+#import "LAEditor.h"
 #import "LALiveText.h"
 #import "LADiagnostics.h"
 #import <AVFoundation/AVFoundation.h>
@@ -3233,11 +3234,12 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     info.accessibilityLabel = @"信息";
     // Bar-item menu: system morphs the glass group into the
     // menu and back (native shape animation, v2.81).
+    // v4.01: ellipsis becomes the edit button (slider icon).
     self.moreItem = [[UIBarButtonItem alloc]
-        initWithImage:[UIImage systemImageNamed:@"ellipsis"]
-                 menu:[UIMenu menuWithTitle:@"" children:@[]]];
-    self.moreItem.accessibilityLabel = @"更多";
-    [self refreshViewerMenu];
+        initWithImage:[UIImage systemImageNamed:@"slider.horizontal.3"]
+                style:UIBarButtonItemStylePlain
+               target:self action:@selector(editTapped)];
+    self.moreItem.accessibilityLabel = @"编辑";
     UIBarButtonItem *del = [[UIBarButtonItem alloc]
         initWithImage:[UIImage systemImageNamed:@"trash"]
                 style:UIBarButtonItemStylePlain
@@ -3252,13 +3254,55 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
             initWithBarButtonSystemItem:UIBarButtonSystemItemFixedSpace
                                  target:nil action:nil];
         spacer.width = 50;
-        self.bottomBar.items = @[share, flex, info, flex, spacer];
+        self.bottomBar.items = @[share, flex, info, self.moreItem, flex, spacer];
     } else {
         self.bottomBar.items = @[share, flex, self.favItem, info,
                                  self.moreItem, flex, del];
     }
 }
 
+- (void)editTapped {
+    NSDictionary *item = self.currentItem;
+    if (!item) return;
+    BOOL isVideo = [item[@"kind"] isEqualToString:@"video"];
+    __weak typeof(self) weakSelf = self;
+    void (^present)(NSURL *) = ^(NSURL *url) {
+        if (!url) { LAShowToast(weakSelf.view, @"无法打开编辑"); return; }
+        LAEditorViewController *ed =
+            [[LAEditorViewController alloc] initWithSourceURL:url isVideo:isVideo];
+        ed.onSave = ^(NSURL *edited) {
+            if (weakSelf.systemLibrary) {
+                [[PHPhotoLibrary sharedPhotoLibrary] performChanges:^{
+                    if (isVideo)
+                        [PHAssetChangeRequest creationRequestForAssetFromVideoAtFileURL:edited];
+                    else
+                        [PHAssetChangeRequest creationRequestForAssetFromImageAtFileURL:edited];
+                } completionHandler:^(BOOL ok, NSError *e) {
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        LAShowToast(weakSelf.view, ok ? @"已保存编辑副本" : @"保存失败");
+                        if (ok && weakSelf.onChange) weakSelf.onChange();
+                    });
+                }];
+            } else {
+                NSString *albumID = weakSelf.readOnly ? @"" : (item[@"albumId"] ?: @"");
+                NSString *nid = [[LAStore sharedStore] importFileAtURL:edited
+                    albumID:albumID originalName:edited.lastPathComponent];
+                LAShowToast(weakSelf.view, nid ? @"已保存编辑副本" : @"保存失败");
+                if (nid && weakSelf.onChange) weakSelf.onChange();
+            }
+        };
+        [weakSelf presentViewController:ed animated:YES completion:nil];
+    };
+    if ([item[@"phAssetID"] length]) {
+        LAShowToast(self.view, @"正在准备编辑…");
+        [LALibraries exportSystemAssetID:item[@"phAssetID"]
+            completion:^(NSURL *url, NSString *msg) {
+                dispatch_async(dispatch_get_main_queue(), ^{ present(url); });
+            }];
+    } else {
+        present([[LAStore sharedStore] fileURLForItem:item]);
+    }
+}
 - (void)refreshViewerMenu {
     if (!self.moreItem) return;
     __weak typeof(self) weakSelf = self;
