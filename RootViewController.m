@@ -1427,8 +1427,6 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 // same 48pt glass circles, shown only while selecting.
 @property (nonatomic, strong) UIVisualEffectView *selectAllGlass;
 @property (nonatomic, strong) UIButton *selectAllButton;
-@property (nonatomic, strong) UIVisualEffectView *exitSelectGlass;
-@property (nonatomic, strong) UIButton *exitSelectButton;
 - (void)refreshSelectionMenu:(UIButton *)button;
 - (BOOL)allItemsSelected;
 @property (nonatomic, strong) UILabel *emptyLabel;
@@ -1795,13 +1793,11 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     self.favGlass.frame = CGRectMake(b.size.width - 176, topY, 48, 48);
     self.importGlass.frame = CGRectMake(b.size.width - 120, topY, 48, 48);
     self.selectGlass.frame = CGRectMake(b.size.width - 64, topY, 48, 48);
-    // v4.24: bounds+center, never frame -- these carry the
-    // slide-in/out translation transform while selecting.
+    // v4.28: select-all moves to the top-right (the old X
+    // spot); cancel-selection lives in the capsule centre.
+    // bounds+center, never frame -- it carries the slide
+    // translation transform while selecting.
     for (UIView *v in @[self.selectAllGlass, self.selectAllButton]) {
-        v.bounds = CGRectMake(0, 0, 48, 48);
-        v.center = CGPointMake(16 + 24, topY + 24);
-    }
-    for (UIView *v in @[self.exitSelectGlass, self.exitSelectButton]) {
         v.bounds = CGRectMake(0, 0, 48, 48);
         v.center = CGPointMake(b.size.width - 16 - 24, topY + 24);
     }
@@ -1923,28 +1919,19 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     self.selectGlass.hidden = YES;
     self.selectButton.hidden = YES;
 
-    // v4.24: selection corners (fig2) -- left select-all,
-    // right X exit, identical 48pt glass circles at the same
-    // top inset as the rest of the top bar. Glass sibling with
+    // v4.28: select-all glass circle at the top-right (old X
+    // spot), 48pt at the top-bar inset. Glass sibling with
     // the button above it (editor v4.18 lesson: glyphs inside
     // the glass layer refract and deform). Hidden until
-    // selecting; refreshBottomBar slides them with the bar.
+    // selecting; refreshBottomBar slides it with the bar.
     self.selectAllGlass = LAGlassView(24, YES);
-    self.exitSelectGlass = LAGlassView(24, YES);
     self.selectAllButton = LAIconButtonSized(@"checkmark.circle",
         [UIColor labelColor], 20);
-    self.exitSelectButton = LAIconButtonSized(@"xmark",
-        [UIColor labelColor], 17);
     LAIconButtonSetLabel(self.selectAllButton, @"全选");
-    LAIconButtonSetLabel(self.exitSelectButton, @"退出选择");
     [self.selectAllButton addTarget:self
         action:@selector(selectAllTapped)
         forControlEvents:UIControlEventTouchUpInside];
-    [self.exitSelectButton addTarget:self
-        action:@selector(exitSelectTapped)
-        forControlEvents:UIControlEventTouchUpInside];
-    for (UIView *v in @[self.selectAllGlass, self.selectAllButton,
-                        self.exitSelectGlass, self.exitSelectButton]) {
+    for (UIView *v in @[self.selectAllGlass, self.selectAllButton]) {
         v.hidden = YES;
         [self.view addSubview:v];
     }
@@ -3956,15 +3943,16 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         (void)def[3];
         [self.selectBar addSubview:b];
     }
-    // v4.27: 复制 moves out of the ... menu into the centre of
-    // the middle capsule (user request), icon + 10pt caption
-    // like the editor tool pill; tag 25 keeps 21-24 stable.
+    // v4.28: 取消选择 in the centre of the middle capsule
+    // (复制 returns to the top of the ... menu), icon + 10pt
+    // caption like the editor tool pill; tag 25 keeps 21-24
+    // stable.
     UIButton *dup = [[LAFeedbackButton alloc] initWithFrame:CGRectZero];
     dup.tag = 25;
     dup.tintColor = [UIColor labelColor];
-    dup.accessibilityLabel = @"复制";
+    dup.accessibilityLabel = @"取消选择";
     UIImageView *dupIcon = [[UIImageView alloc] initWithImage:
-        LASymbolImage(@"plus.square.on.square", 18)];
+        LASymbolImage(@"xmark", 16)];
     dupIcon.tag = 401;
     dupIcon.contentMode = UIViewContentModeCenter;
     dupIcon.tintColor = [UIColor labelColor];
@@ -3972,14 +3960,14 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     [dup addSubview:dupIcon];
     UILabel *dupLabel = [[UILabel alloc] init];
     dupLabel.tag = 402;
-    dupLabel.text = @"复制";
+    dupLabel.text = @"取消选择";
     dupLabel.font = [UIFont systemFontOfSize:10];
     dupLabel.textColor = [UIColor labelColor];
     dupLabel.textAlignment = NSTextAlignmentCenter;
     dupLabel.numberOfLines = 1;
     dupLabel.userInteractionEnabled = NO;
     [dup addSubview:dupLabel];
-    [dup addTarget:self action:@selector(duplicateSelected)
+    [dup addTarget:self action:@selector(exitSelectTapped)
         forControlEvents:UIControlEventTouchUpInside];
     [self.selectBar addSubview:dup];
 }
@@ -3988,7 +3976,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     CGFloat bw = self.selectBar.bounds.size.width;
     [self.selectBar viewWithTag:31].frame = CGRectMake(0, 0, 50, 50);
     UIView *mid = [self.selectBar viewWithTag:30];
-    CGFloat midW = 190; // v4.27: three controls (move/复制/...)
+    CGFloat midW = 190; // v4.28: three controls (move/取消选择/...)
     mid.frame = CGRectMake((bw - midW) / 2, 0, midW, 50);
     [self.selectBar viewWithTag:32].frame = CGRectMake(bw - 50, 0, 50, 50);
     // v4.26: explicit shadow paths (no offscreen pass while the
@@ -3999,11 +3987,11 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
             [UIBezierPath bezierPathWithRoundedRect:piece.bounds
                                        cornerRadius:25].CGPath;
     }
-    // Tags: 21 share (left), 22 move + 25 复制 + 23 ...
+    // Tags: 21 share (left), 22 move + 25 取消选择 + 23 ...
     // (capsule), 24 delete (right). v4.24 buttons are
     // selectBar siblings above the glass, so frames are in
     // selectBar coordinates. Capsule controls: centres inset
-    // 36.5 from the ends (editor-pill inset), 复制 dead
+    // 36.5 from the ends (editor-pill inset), 取消选择 dead
     // centre, even 58.5 spacing, 48 hit frames.
     CGFloat midX = (bw - midW) / 2;
     [[self.selectBar viewWithTag:21] setFrame:CGRectMake(1, 1, 48, 48)];
@@ -4041,8 +4029,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         if (self.bottomBarAnimator.state == UIViewAnimatingStateActive)
             LACapturePresentation(self.bottomBarAnimator,
                 @[self.selectBar, self.moreGlass, self.moreButton,
-                  self.selectAllGlass, self.selectAllButton,
-                  self.exitSelectGlass, self.exitSelectButton]);
+                  self.selectAllGlass, self.selectAllButton]);
         self.moreGlass.transform = CGAffineTransformIdentity;
         self.moreButton.transform = CGAffineTransformIdentity;
         self.moreGlass.hidden = self.moreHiddenByTripleTap || self.moreHiddenByScroll;
@@ -4050,8 +4037,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         if (firstLayout) {
             self.selectBar.transform = CGAffineTransformIdentity;
             self.selectBar.hidden = !selecting;
-            for (UIView *v in @[self.selectAllGlass, self.selectAllButton,
-                                self.exitSelectGlass, self.exitSelectButton]) {
+            for (UIView *v in @[self.selectAllGlass, self.selectAllButton]) {
                 v.transform = CGAffineTransformIdentity;
                 v.hidden = !selecting;
             }
@@ -4067,11 +4053,9 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
             // bar (translation only, glass never fades/scales).
             if (selecting &&
                 CGAffineTransformIsIdentity(self.selectAllGlass.transform))
-                for (UIView *v in @[self.selectAllGlass, self.selectAllButton,
-                                    self.exitSelectGlass, self.exitSelectButton])
+                for (UIView *v in @[self.selectAllGlass, self.selectAllButton])
                     v.transform = CGAffineTransformMakeTranslation(0, -70);
-            for (UIView *v in @[self.selectAllGlass, self.selectAllButton,
-                                self.exitSelectGlass, self.exitSelectButton])
+            for (UIView *v in @[self.selectAllGlass, self.selectAllButton])
                 v.hidden = NO;
             UICubicTimingParameters *easeOut =
                 [[UICubicTimingParameters alloc]
@@ -4083,8 +4067,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
                 self.selectBar.transform = selecting
                     ? CGAffineTransformIdentity
                     : CGAffineTransformMakeTranslation(0, 70);
-                for (UIView *v in @[self.selectAllGlass, self.selectAllButton,
-                                    self.exitSelectGlass, self.exitSelectButton])
+                for (UIView *v in @[self.selectAllGlass, self.selectAllButton])
                     v.transform = selecting
                         ? CGAffineTransformIdentity
                         : CGAffineTransformMakeTranslation(0, -70);
@@ -4101,8 +4084,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
                 self.moreGlass.transform = CGAffineTransformIdentity;
                 self.moreButton.transform = CGAffineTransformIdentity;
                 self.selectBar.transform = CGAffineTransformIdentity;
-                for (UIView *v in @[self.selectAllGlass, self.selectAllButton,
-                                    self.exitSelectGlass, self.exitSelectButton]) {
+                for (UIView *v in @[self.selectAllGlass, self.selectAllButton]) {
                     v.hidden = !nowSelecting;
                     v.transform = CGAffineTransformIdentity;
                 }
@@ -4136,12 +4118,12 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     // External originals are read-only: no delete there.
     del.enabled = hasSelection && !external;
     more.enabled = hasSelection;
-    dup.enabled = hasSelection;
+    dup.enabled = YES; // 取消选择 works at zero selected too
     share.alpha = share.enabled ? 1 : 0.3;
     move.alpha = move.enabled ? 1 : 0.3;
     del.alpha = del.enabled ? 1 : 0.3;
     more.alpha = more.enabled ? 1 : 0.3;
-    dup.alpha = dup.enabled ? 1 : 0.3;
+    dup.alpha = 1;
     if (selecting && hasSelection)
         [self refreshSelectionMenu:more];
     // v3.94: move button menu only in the system library;
@@ -4153,7 +4135,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     del.tintColor = trash ? [UIColor systemRedColor] : [UIColor labelColor];
     // v4.24: select-all filled once everything is selected.
     // v4.25: it toggles -- tap again deselects all (staying in
-    // selection mode; the top-right X is the exit).
+    // selection mode; 取消选择 in the capsule exits).
     BOOL allSelected = [self allItemsSelected];
     [self.selectAllButton setImage:LASymbolImage(
         allSelected ? @"checkmark.circle.fill" : @"checkmark.circle", 20)
@@ -5224,8 +5206,8 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     // v3.93: vertical rows like the grid ... menu (fig2):
     // plain actions, icon left / title aligned, no palette
     // columns and no section groups. Visual top to bottom
-    // 拷贝/隐藏/添加到 (v4.27: 复制 moved to the capsule
-    // centre, 收藏 removed at user request); upward menus
+    // 复制/拷贝/隐藏/添加到 (v4.28: 复制 back on top of the
+    // menu, 收藏 removed at user request); upward menus
     // display children reversed, encode bottom-first.
     LAAttachSystemMenu(button, [UIMenu menuWithTitle:@""
         children:@[addTo,
@@ -5234,6 +5216,8 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
                          ^{ [weakSelf toggleHiddenSelected]; }),
             LAMenuAction(@"拷贝", @"doc.on.doc", nil, NO, NO,
                          ^{ [weakSelf copySelected]; }),
+            LAMenuAction(@"复制", @"plus.square.on.square", nil, NO, NO,
+                         ^{ [weakSelf duplicateSelected]; }),
         ]]);
 }
 

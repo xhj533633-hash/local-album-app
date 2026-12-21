@@ -581,7 +581,7 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
 @property (nonatomic, assign) double pinchStartPPS;
 @property (nonatomic, assign) BOOL timelineDragging;
 @property (nonatomic, assign) double lastDrawnPlayhead;
-@property (nonatomic, assign) BOOL precisionDefaulted; // v4.22 slider starts far right
+@property (nonatomic, assign) BOOL precisionDefaulted; // v4.28 slider starts middle
 @property (nonatomic, strong) CADisplayLink *stripLink; // v4.22 per-frame strip sync
 @property (nonatomic, assign) double tickPlayhead; // interpolation base
 @property (nonatomic, assign) NSTimeInterval tickTimestamp;
@@ -787,6 +787,9 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
         if (!isfinite(self.duration) || self.duration <= 0) self.duration = 1;
         self.player = [AVPlayer playerWithURL:self.sourceURL];
         self.player.muted = YES;
+        // v4.28: entering video edit stops playback; the
+        // play/pause button shows ▶ until the user plays.
+        self.userPaused = YES;
         self.playerLayer = [AVPlayerLayer playerLayerWithPlayer:self.player];
         self.playerLayer.videoGravity = AVLayerVideoGravityResizeAspectFill;
         [self.mediaWrap.layer addSublayer:self.playerLayer];
@@ -893,7 +896,7 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
     self.precisionSlider = [[UISlider alloc] init];
     self.precisionSlider.minimumValue = 0;
     self.precisionSlider.maximumValue = 1;
-    self.precisionSlider.value = 1; // v4.22: default far right
+    self.precisionSlider.value = 0.5; // v4.28: default middle
     self.precisionSlider.continuous = YES;
     self.precisionSlider.minimumTrackTintColor = [UIColor systemYellowColor];
     self.precisionSlider.accessibilityLabel = @"视频精度";
@@ -1701,10 +1704,10 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
     if (vw <= 0 || self.duration <= 0) return;
     double fit = vw / self.duration;
     if (!self.precisionDefaulted) {
-        // v4.22: precision slider defaults to the far right
-        // (max px/sec) on first layout.
+        // v4.28: precision slider defaults to the middle
+        // (log midpoint of px/sec) on first layout.
         double mn, mx; [self precisionRangeMin:&mn max:&mx];
-        self.pxPerSec = mx;
+        self.pxPerSec = sqrt(MAX(mn, 0.0001) * MAX(mx, mn));
         self.precisionDefaulted = YES;
     }
     if (self.pxPerSec < fit) self.pxPerSec = fit;
@@ -1838,7 +1841,7 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
         self.barDragging = YES;
         self.timelineDragging = YES;
         self.barDragStartX = self.barX < 0 ? vw / 2 : self.barX;
-        [self.player pause];
+        [self autoPauseForStripSlide];
     } else if (g.state == UIGestureRecognizerStateChanged) {
         // Bar moves, strip stays: time under the bar scrubs
         // steplessly as it is dragged.
@@ -1862,7 +1865,7 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
     if (sv != self.timelineScroll) return;
     self.stripScrubbing = YES;
     self.timelineDragging = YES;
-    [self.player pause];
+    [self autoPauseForStripSlide];
 }
 - (void)scrollViewDidScroll:(UIScrollView *)sv {
     if (sv != self.timelineScroll || !self.stripScrubbing) return;
@@ -1991,7 +1994,7 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
     [self updateTimelineUI:NO];
 }
 - (void)timelineScrub:(double)time state:(NSInteger)state {
-    if (state == 0) { self.timelineDragging = YES; [self.player pause]; }
+    if (state == 0) { self.timelineDragging = YES; [self autoPauseForStripSlide]; }
     [self smoothSeek:time];
     if (state == 2) { self.timelineDragging = NO; [self resumePlaybackIfWanted]; }
 }
@@ -2044,6 +2047,16 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
             configurationWithPointSize:16 weight:UIImageSymbolWeightSemibold]];
     [self.playPauseBtn bringSubviewToFront:self.playPauseIcon];
     self.playPauseBtn.accessibilityLabel = self.userPaused ? @"播放" : @"暂停";
+}
+// v4.28: sliding the thumbnail strip auto-pauses (desired
+// state, not just during the drag): playback does not resume
+// on release; the user taps ▶ to play again.
+- (void)autoPauseForStripSlide {
+    if (!self.userPaused) {
+        self.userPaused = YES;
+        [self refreshPlayPauseBtn];
+    }
+    [self.player pause];
 }
 - (void)resumePlaybackIfWanted {
     [self rebaseTick:self.playheadTime];
@@ -2232,7 +2245,7 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
 - (void)syncPrecisionSlider {
     if (!self.isVideo || !self.precisionSlider) return;
     double mn, mx; [self precisionRangeMin:&mn max:&mx];
-    if (mx <= mn || self.pxPerSec <= 0) { self.precisionSlider.value = 1; return; }
+    if (mx <= mn || self.pxPerSec <= 0) { self.precisionSlider.value = 0.5; return; }
     double v = log(MAX(mn, MIN(mx, self.pxPerSec)) / mn) / log(mx / mn);
     self.precisionSlider.value = (float)MAX(0, MIN(1, v));
 }
