@@ -295,7 +295,7 @@
 @property (nonatomic, strong) UILabel *angleLabel;
 @property (nonatomic, strong) UISlider *angleSlider;
 @property (nonatomic, strong) UILabel *trimTimeLabel;
-@property (nonatomic, strong) UILabel *trimSummaryLabel;
+@property (nonatomic, strong) UISlider *precisionSlider; // v4.17 stepless timeline zoom
 @property (nonatomic, strong) UIButton *exportBtn;
 @property (nonatomic, strong) UIButton *playPauseBtn;
 @property (nonatomic, assign) BOOL userPaused; // v4.15 explicit pause
@@ -397,6 +397,18 @@
     [b insertSubview:g atIndex:0];
     [b addTarget:self action:sel forControlEvents:UIControlEventTouchUpInside];
     return b;
+}
+- (void)addGlassToButton:(UIButton *)b radius:(CGFloat)radius {
+    // v4.17: 开始/暂停/导出 on liquid glass from the global
+    // factory, so they follow the clear/regular glass switch.
+    b.backgroundColor = [UIColor clearColor];
+    b.layer.cornerRadius = radius;
+    b.layer.cornerCurve = kCACornerCurveContinuous;
+    UIVisualEffectView *g = LAGlassView(radius, YES);
+    g.userInteractionEnabled = NO;
+    g.autoresizingMask = UIViewAutoresizingFlexibleWidth |
+                         UIViewAutoresizingFlexibleHeight;
+    [b insertSubview:g atIndex:0];
 }
 - (UIImage *)modeIcon:(NSInteger)mode {
     // v4.10 measured vs benchmark (fig2): glyph bboxes
@@ -598,12 +610,17 @@
         weight:UIFontWeightMedium];
     self.trimTimeLabel.textColor = [UIColor secondaryLabelColor];
     [self.trimBox addSubview:self.trimTimeLabel];
-    self.trimSummaryLabel = [[UILabel alloc] init];
-    self.trimSummaryLabel.font = [UIFont systemFontOfSize:13
-        weight:UIFontWeightMedium];
-    self.trimSummaryLabel.textColor = [UIColor secondaryLabelColor];
-    self.trimSummaryLabel.textAlignment = NSTextAlignmentCenter;
-    [self.trimBox addSubview:self.trimSummaryLabel];
+    // v4.17: position 5 text removed; a stepless precision
+    // slider (timeline zoom, px/sec) sits there instead.
+    self.precisionSlider = [[UISlider alloc] init];
+    self.precisionSlider.minimumValue = 0;
+    self.precisionSlider.maximumValue = 1;
+    self.precisionSlider.continuous = YES;
+    self.precisionSlider.minimumTrackTintColor = [UIColor systemYellowColor];
+    self.precisionSlider.accessibilityLabel = @"视频精度";
+    [self.precisionSlider addTarget:self action:@selector(precisionChanged:)
+        forControlEvents:UIControlEventValueChanged];
+    [self.trimBox addSubview:self.precisionSlider];
     // v4.14: top-right of the trim panel is 导出 (was +片段);
     // segment marking moved to the 开始/结束 button centred
     // below the video frame.
@@ -611,11 +628,9 @@
     [self.exportBtn setTitle:@"导出" forState:UIControlStateNormal];
     self.exportBtn.titleLabel.font = [UIFont systemFontOfSize:14
         weight:UIFontWeightSemibold];
-    [self.exportBtn setTitleColor:[UIColor whiteColor]
+    [self.exportBtn setTitleColor:[UIColor labelColor]
         forState:UIControlStateNormal];
-    self.exportBtn.backgroundColor = [UIColor blackColor];
-    self.exportBtn.layer.cornerRadius = 16;
-    self.exportBtn.layer.cornerCurve = kCACornerCurveContinuous;
+    [self addGlassToButton:self.exportBtn radius:22];
     self.exportBtn.accessibilityLabel = @"导出";
     [self.exportBtn addTarget:self action:@selector(exportTapped)
         forControlEvents:UIControlEventTouchUpInside];
@@ -624,40 +639,28 @@
     [self.startEndBtn setTitle:@"开始" forState:UIControlStateNormal];
     self.startEndBtn.titleLabel.font = [UIFont systemFontOfSize:15
         weight:UIFontWeightSemibold];
-    [self.startEndBtn setTitleColor:[UIColor whiteColor]
+    [self.startEndBtn setTitleColor:[UIColor labelColor]
         forState:UIControlStateNormal];
-    self.startEndBtn.tintColor = [UIColor whiteColor];
+    self.startEndBtn.tintColor = [UIColor labelColor];
     [self.startEndBtn setImage:[UIImage systemImageNamed:@"record.circle"
         withConfiguration:[UIImageSymbolConfiguration
             configurationWithPointSize:15 weight:UIImageSymbolWeightSemibold]]
         forState:UIControlStateNormal];
-    self.startEndBtn.backgroundColor = [UIColor blackColor];
-    self.startEndBtn.layer.cornerRadius = 20;
-    self.startEndBtn.layer.cornerCurve = kCACornerCurveContinuous;
-    self.startEndBtn.layer.shadowColor = [UIColor blackColor].CGColor;
-    self.startEndBtn.layer.shadowOpacity = 0.18;
-    self.startEndBtn.layer.shadowRadius = 12;
-    self.startEndBtn.layer.shadowOffset = CGSizeMake(0, 4);
+    [self addGlassToButton:self.startEndBtn radius:22];
     self.startEndBtn.accessibilityLabel = @"开始选段";
     self.startEndBtn.hidden = !self.isVideo;
     [self.startEndBtn addTarget:self action:@selector(startEndTapped)
         forControlEvents:UIControlEventTouchUpInside];
-    [self.view addSubview:self.startEndBtn];
+    [self.trimBox addSubview:self.startEndBtn];
     // v4.15: play/pause round button left of 开始/结束, same
     // black style; the pair is centred as one group in layout.
     self.playPauseBtn = [UIButton buttonWithType:UIButtonTypeSystem];
-    self.playPauseBtn.tintColor = [UIColor whiteColor];
-    self.playPauseBtn.backgroundColor = [UIColor blackColor];
-    self.playPauseBtn.layer.cornerRadius = 20;
-    self.playPauseBtn.layer.cornerCurve = kCACornerCurveContinuous;
-    self.playPauseBtn.layer.shadowColor = [UIColor blackColor].CGColor;
-    self.playPauseBtn.layer.shadowOpacity = 0.18;
-    self.playPauseBtn.layer.shadowRadius = 12;
-    self.playPauseBtn.layer.shadowOffset = CGSizeMake(0, 4);
+    self.playPauseBtn.tintColor = [UIColor labelColor];
+    [self addGlassToButton:self.playPauseBtn radius:22];
     self.playPauseBtn.hidden = !self.isVideo;
     [self.playPauseBtn addTarget:self action:@selector(playPauseTapped)
         forControlEvents:UIControlEventTouchUpInside];
-    [self.view addSubview:self.playPauseBtn];
+    [self.trimBox addSubview:self.playPauseBtn];
     [self refreshPlayPauseBtn];
     self.timelineScroll = [[UIScrollView alloc] init];
     self.timelineScroll.showsHorizontalScrollIndicator = NO;
@@ -722,13 +725,6 @@
         [weakSelf resumePlaybackIfWanted];
         [weakSelf updateTimelineUI];
     };
-    UILabel *hint = [[UILabel alloc] init];
-    hint.tag = 113;
-    hint.text = @"白条处点开始，拖动缩略图条，再点结束";
-    hint.font = [UIFont systemFontOfSize:11];
-    hint.textColor = [UIColor tertiaryLabelColor];
-    hint.textAlignment = NSTextAlignmentCenter;
-    [self.trimBox addSubview:hint];
     self.bubbleLabel = [[UILabel alloc] init];
     self.bubbleLabel.font = [UIFont monospacedDigitSystemFontOfSize:12
         weight:UIFontWeightMedium];
@@ -905,29 +901,23 @@
         CGFloat tw2 = (pillW - 73) / MAX(1, (NSInteger)self.toolBtns.count - 1);
         self.selDot.frame = CGRectMake(36.5 + self.selTool * tw2 - 4.5, 4, 9, 6);
     }
-    CGFloat trimH = 146;
+    // v4.17 annotated layout: 4=current/total top-left,
+    // 5=precision slider top-centre, strip, then bottom row
+    // 3=pause left, 1=开始/结束 centre, 2=导出 right.
+    CGFloat trimH = 178;
     self.trimBox.frame = CGRectMake(16, b.size.height - bottom - 68 - trimH,
                                     b.size.width - 32, trimH);
     CGFloat tw3 = self.trimBox.bounds.size.width;
-    self.trimTimeLabel.frame = CGRectMake(16, 12, 86, 20);
-    self.trimSummaryLabel.frame = CGRectMake(100, 12, tw3 - 196, 20);
-    self.exportBtn.frame = CGRectMake(tw3 - 92, 6, 78, 32);
-    // 开始/结束 centred in the gap below the video frame,
-    // above the trim panel; only with the duration tool.
-    // v4.15: play/pause (40) + 10 gap + 开始/结束 (104) centred
-    // as one 154-wide group.
-    self.startEndBtn.hidden = !self.isVideo || self.trimBox.hidden;
-    self.playPauseBtn.hidden = self.startEndBtn.hidden;
-    CGFloat groupX = (b.size.width - 154) / 2;
-    self.playPauseBtn.frame = CGRectMake(groupX,
-        self.trimBox.frame.origin.y - 46, 40, 40);
-    self.startEndBtn.frame = CGRectMake(groupX + 50,
-        self.trimBox.frame.origin.y - 46, 104, 40);
+    self.trimTimeLabel.frame = CGRectMake(16, 10, 150, 22);
+    self.precisionSlider.frame = CGRectMake(176, 4, tw3 - 192, 32);
     self.timelineScroll.frame = CGRectMake(12, 42, tw3 - 24, 72);
+    self.playPauseBtn.frame = CGRectMake(12, 122, 44, 44);
+    self.startEndBtn.frame = CGRectMake((tw3 - 116) / 2, 122, 116, 44);
+    self.exportBtn.frame = CGRectMake(tw3 - 104, 122, 92, 44);
     [self layoutTimelineContent];
     [self layoutPlayheadBar];
     [self syncStripToPlayhead];
-    [self.trimBox viewWithTag:113].frame = CGRectMake(0, 118, tw3, 16);
+    [self syncPrecisionSlider];
     [self positionDeleteButton];
     CGFloat mediaBottom = self.isVideo
         ? (self.trimBox.hidden ? rulerY - 16
@@ -1306,11 +1296,6 @@
             self.timelineScroll.bounds.size.width / 2 +
             mid * self.pxPerSec - self.timelineScroll.contentOffset.x;
         cx = MAX(54, MIN(self.view.bounds.size.width - 54, cx));
-        // keep clear of the centred play/pause + 开始/结束 group
-        // (154 wide, half 77; delete button half 38 + 5 gap)
-        CGFloat centre = self.view.bounds.size.width / 2;
-        if (fabs(cx - centre) < 120)
-            cx = centre + (cx < centre ? -120 : 120);
         self.deleteSegmentBtn.frame = CGRectMake(cx - 38,
             self.trimBox.frame.origin.y - 44, 76, 36);
         self.deleteSegmentBtn.hidden = NO;
@@ -1321,18 +1306,10 @@
 - (void)updateTimelineUI { [self updateTimelineUI:YES]; }
 - (void)updateTimelineUI:(BOOL)force {
     if (!self.isVideo) return;
-    self.trimTimeLabel.text = [self formatTime:self.playheadTime];
-    double total = 0;
-    for (NSDictionary *g in self.segments)
-        total += [g[@"e"] doubleValue] - [g[@"s"] doubleValue];
-    self.trimSummaryLabel.text = self.marking
-        ? [NSString stringWithFormat:@"选段中 %@ – %@",
-              [self formatTime:MIN(self.markStart, self.playheadTime)],
-              [self formatTime:MAX(self.markStart, self.playheadTime)]]
-        : self.segments.count
-        ? [NSString stringWithFormat:@"%ld 段 · 共 %.1fs",
-              (long)self.segments.count, total]
-        : [NSString stringWithFormat:@"未选片段 · 整段 %.1fs", self.duration];
+    // Position 4: current seconds / total duration.
+    self.trimTimeLabel.text = [NSString stringWithFormat:@"%@ / %@",
+        [self formatTime:self.playheadTime],
+        [self formatTime:self.duration]];
     self.timelineContent.pendingStart = self.marking ? self.markStart : -1;
     self.timelineContent.pendingEnd = self.playheadTime;
     self.timelineContent.segments = self.segments;
@@ -1465,7 +1442,7 @@
                 [g[@"s"] doubleValue] * self.pxPerSec -
                 self.timelineScroll.contentOffset.x;
     x = MAX(8, MIN(self.trimBox.bounds.size.width - 96, x));
-    self.bubbleLabel.frame = CGRectMake(x, 12, 88, 24);
+    self.bubbleLabel.frame = CGRectMake(x, 44, 88, 24);
     self.bubbleLabel.hidden = NO;
 }
 - (void)segmentEdge:(NSInteger)idx isStart:(BOOL)isStart
@@ -1590,12 +1567,16 @@
         withConfiguration:[UIImageSymbolConfiguration
             configurationWithPointSize:15 weight:UIImageSymbolWeightSemibold]]
         forState:UIControlStateNormal];
+    // Glass stays; marking tints it red with white text.
     self.startEndBtn.backgroundColor = self.marking
-        ? [UIColor systemRedColor] : [UIColor blackColor];
+        ? [[UIColor systemRedColor] colorWithAlphaComponent:0.9]
+        : [UIColor clearColor];
+    [self.startEndBtn setTitleColor:self.marking ? [UIColor whiteColor]
+                                                 : [UIColor labelColor]
+        forState:UIControlStateNormal];
+    self.startEndBtn.tintColor = self.marking ? [UIColor whiteColor]
+                                              : [UIColor labelColor];
     self.startEndBtn.accessibilityLabel = self.marking ? @"结束选段" : @"开始选段";
-    UILabel *hint = (UILabel *)[self.trimBox viewWithTag:113];
-    hint.text = self.marking ? @"拖动缩略图条到结束位置，点结束完成片段"
-                             : @"白条处点开始，拖动缩略图条，再点结束";
 }
 - (void)startEndTapped {
     UIImpactFeedbackGenerator *fb = [[UIImpactFeedbackGenerator alloc]
@@ -1730,6 +1711,28 @@
     [self markDirty:YES];
     [self updateTimelineUI];
 }
+- (void)precisionRangeMin:(double *)mn max:(double *)mx {
+    CGFloat vw = self.timelineScroll.bounds.size.width;
+    double fit = vw / MAX(0.01, self.duration);
+    double cap = MIN(MAX(fit * 10, 80), MAX(fit, 8000 / MAX(0.01, self.duration)));
+    if (mn) *mn = fit;
+    if (mx) *mx = MAX(fit, cap);
+}
+- (void)syncPrecisionSlider {
+    if (!self.isVideo || !self.precisionSlider) return;
+    double mn, mx; [self precisionRangeMin:&mn max:&mx];
+    if (mx <= mn || self.pxPerSec <= 0) { self.precisionSlider.value = 0; return; }
+    double v = log(MAX(mn, MIN(mx, self.pxPerSec)) / mn) / log(mx / mn);
+    self.precisionSlider.value = (float)MAX(0, MIN(1, v));
+}
+- (void)precisionChanged:(UISlider *)slider {
+    // Stepless: logarithmic px/sec between fit and the cap,
+    // anchored on the time under the stationary white bar.
+    double mn, mx; [self precisionRangeMin:&mn max:&mx];
+    self.pxPerSec = mn * pow(mx / mn, slider.value);
+    [self layoutTimelineContent];
+    [self updateTimelineUI];
+}
 - (void)timelinePinch:(UIPinchGestureRecognizer *)g {
     if (g.state == UIGestureRecognizerStateBegan) {
         self.pinchStartPPS = self.pxPerSec;
@@ -1740,6 +1743,7 @@
         // Zoom around the time under the stationary bar.
         self.pxPerSec = MAX(fit, MIN(maxPPS, self.pinchStartPPS * g.scale));
         [self layoutTimelineContent];
+        [self syncPrecisionSlider];
         [self updateTimelineUI];
     }
 }
@@ -1834,8 +1838,6 @@
     NSMutableArray<UIView *> *fade = [NSMutableArray arrayWithObject:self.cropOverlay];
     if (self.isVideo) {
         if (!self.trimBox.hidden) [fade addObject:self.trimBox];
-        if (!self.startEndBtn.hidden) [fade addObject:self.startEndBtn];
-        if (!self.playPauseBtn.hidden) [fade addObject:self.playPauseBtn];
         if (!self.deleteSegmentBtn.hidden) [fade addObject:self.deleteSegmentBtn];
     }
     else {
