@@ -1,11 +1,18 @@
 #import "LAEditor.h"
 #import "LAUI.h"
 #import <AVFoundation/AVFoundation.h>
+#import <CoreImage/CoreImage.h>
 
-// v4.01 first editor. Measured from references (1320px, /3=pt):
-// cancel/done capsules 86x34, auto 72x28, dots 50, bottom tool
-// pill 218x64 (icon 24, label 11), ruler above pill; ratio sheet
-// title 17 semibold, chips 36-64 high, selected system blue.
+// v4.02 measured from recording (720px wide, pt=px*0.611):
+// ambient blurred-media background; cancel/done 86x34, second row
+// left/right glass pills 110x46 (flip+rotate / ratio+dots), auto
+// 76x28 centre; crop frame + grid immediately on entry; three
+// 52pt mode circles above tick ruler (selected centred, angle in
+// circle); bottom floating island pill 214x64 flush safe-area
+// bottom, ambient tint through glass, selected tool black+bold
+// with yellow dot, others grey; ratio = horizontal label strip
+// above pill (selected grey capsule) + orientation toggle;
+// done turns yellow when dirty.
 @interface LAEditorViewController ()
 @property (nonatomic, strong) NSURL *sourceURL;
 @property (nonatomic, assign) BOOL isVideo;
@@ -35,6 +42,19 @@
 @property (nonatomic, assign) CGPoint dragStart;
 @property (nonatomic, assign) CGRect dragCrop;
 @property (nonatomic, strong) id timeObserver;
+@property (nonatomic, strong) UIImageView *ambientView;
+@property (nonatomic, strong) NSMutableArray<UIButton *> *modeBtns;
+@property (nonatomic, strong) UIView *selDot;
+@property (nonatomic, strong) UIScrollView *ratioStrip;
+@property (nonatomic, strong) UIButton *orientBtn;
+@property (nonatomic, strong) UILabel *toastLabel;
+@property (nonatomic, assign) NSInteger selTool;
+@property (nonatomic, assign) NSInteger rulerMode; // 0 straighten 1 vertical 2 horizontal
+@property (nonatomic, assign) CGFloat vertTilt;
+@property (nonatomic, assign) CGFloat horizTilt;
+@property (nonatomic, assign) CGFloat rulerStartVal;
+@property (nonatomic, assign) BOOL ratioOpen;
+@property (nonatomic, assign) BOOL adjusting;
 @end
 
 @implementation LAEditorViewController
@@ -42,7 +62,7 @@
     if ((self = [super init])) {
         _sourceURL = url; _isVideo = isVideo;
         _cropNorm = CGRectMake(0, 0, 1, 1);
-        _toolBtns = [NSMutableArray array];
+        _toolBtns = [NSMutableArray array]; _modeBtns = [NSMutableArray array]; _selTool = isVideo ? 1 : 2;
         self.modalPresentationStyle = UIModalPresentationFullScreen;
     }
     return self;
@@ -67,6 +87,16 @@
 - (void)viewDidLoad {
     [super viewDidLoad];
     self.view.backgroundColor = [UIColor systemBackgroundColor];
+    self.ambientView = [[UIImageView alloc] init];
+    self.ambientView.contentMode = UIViewContentModeScaleAspectFill;
+    self.ambientView.clipsToBounds = YES;
+    [self.view addSubview:self.ambientView];
+    UIVisualEffectView *frost = [[UIVisualEffectView alloc] initWithEffect:
+        [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemThinMaterialLight]];
+    frost.tag = 99; [self.view addSubview:frost];
+    UIView *wash = [[UIView alloc] init];
+    wash.backgroundColor = [UIColor colorWithWhite:1 alpha:0.32];
+    wash.tag = 98; [self.view addSubview:wash];
     self.mediaWrap = [[UIView alloc] init];
     self.mediaWrap.clipsToBounds = NO;
     [self.view addSubview:self.mediaWrap];
@@ -99,6 +129,7 @@
         self.imageView.clipsToBounds = YES;
         [self.mediaWrap addSubview:self.imageView];
     }
+    [self loadAmbient];
     self.cropOverlay = [[UIView alloc] init];
     self.cropOverlay.backgroundColor = [UIColor clearColor];
     [self.view addSubview:self.cropOverlay];
@@ -117,18 +148,47 @@
     autoBtn.tintColor = [UIColor secondaryLabelColor];
     [autoBtn setTitleColor:[UIColor secondaryLabelColor] forState:UIControlStateNormal];
     autoBtn.titleLabel.font = [UIFont systemFontOfSize:14 weight:UIFontWeightMedium];
+    autoBtn.backgroundColor = [UIColor clearColor];
     [self.view addSubview:autoBtn];
+    // Left island: flip + rotate. Right island: ratio + dots.
+    UIVisualEffectView *leftPill = LAGlassView(23, YES); leftPill.tag = 105;
+    [self.view addSubview:leftPill];
+    UIVisualEffectView *rightPill = LAGlassView(23, YES); rightPill.tag = 106;
+    [self.view addSubview:rightPill];
+    NSArray *leftIcons = @[@"arrow.left.and.right.righttriangle.left.righttriangle.right",
+                           @"rotate.right"];
+    for (NSInteger i = 0; i < 2; i++) {
+        UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
+        b.tag = 130 + i; b.tintColor = [UIColor labelColor];
+        UIImageSymbolConfiguration *cfg = [UIImageSymbolConfiguration
+            configurationWithPointSize:20 weight:UIImageSymbolWeightRegular];
+        [b setImage:[UIImage systemImageNamed:leftIcons[i] withConfiguration:cfg]
+           forState:UIControlStateNormal];
+        [b addTarget:self action:(i == 0 ? @selector(flip) : @selector(rotate))
+    forControlEvents:UIControlEventTouchUpInside];
+        [leftPill.contentView addSubview:b];
+    }
+    UIButton *ratioBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    ratioBtn.tag = 132; ratioBtn.tintColor = [UIColor labelColor];
+    [ratioBtn setImage:[UIImage systemImageNamed:@"rectangle.on.rectangle"
+        withConfiguration:[UIImageSymbolConfiguration
+            configurationWithPointSize:20 weight:UIImageSymbolWeightRegular]]
+        forState:UIControlStateNormal];
+    [ratioBtn addTarget:self action:@selector(toggleRatio)
+        forControlEvents:UIControlEventTouchUpInside];
+    ratioBtn.hidden = self.isVideo;
+    [rightPill.contentView addSubview:ratioBtn];
     UIButton *dots = [UIButton buttonWithType:UIButtonTypeSystem];
-    dots.tag = 104;
-    [dots setImage:[UIImage systemImageNamed:@"ellipsis"] forState:UIControlStateNormal];
-    dots.tintColor = [UIColor labelColor];
-    dots.backgroundColor = [UIColor secondarySystemBackgroundColor];
-    dots.layer.cornerRadius = 25; dots.layer.cornerCurve = kCACornerCurveContinuous;
+    dots.tag = 104; dots.tintColor = [UIColor labelColor];
+    [dots setImage:[UIImage systemImageNamed:@"ellipsis"
+        withConfiguration:[UIImageSymbolConfiguration
+            configurationWithPointSize:17 weight:UIImageSymbolWeightSemibold]]
+        forState:UIControlStateNormal];
     dots.menu = [UIMenu menuWithTitle:@"" children:@[
         [UIAction actionWithTitle:@"还原" image:[UIImage systemImageNamed:@"arrow.counterclockwise"]
                        identifier:nil handler:^(__kindof UIAction *a) { [self resetAll]; }]]];
     dots.showsMenuAsPrimaryAction = YES;
-    [self.view addSubview:dots];
+    [rightPill.contentView addSubview:dots];
 
     // Straighten ruler (image) / trim sliders (video).
     self.rulerBox = [[UIView alloc] init]; self.rulerBox.tag = 110;
@@ -140,11 +200,33 @@
     self.angleLabel.text = @"0°";
     [self.rulerBox addSubview:self.angleLabel];
     self.angleSlider = [[UISlider alloc] init];
-    self.angleSlider.minimumValue = -45; self.angleSlider.maximumValue = 45;
-    self.angleSlider.tintColor = [UIColor systemYellowColor];
-    [self.angleSlider addTarget:self action:@selector(angleChanged)
-               forControlEvents:UIControlEventValueChanged];
+    self.angleSlider.hidden = YES;
     [self.rulerBox addSubview:self.angleSlider];
+    UIPanGestureRecognizer *rpan = [[UIPanGestureRecognizer alloc]
+        initWithTarget:self action:@selector(rulerPan:)];
+    [self.rulerBox addGestureRecognizer:rpan];
+    NSArray *modeIcons = @[@"circle.lefthalf.filled",
+        @"arrow.up.and.down.righttriangle.up.righttriangle.down",
+        @"arrow.left.and.right.righttriangle.left.righttriangle.right"];
+    for (NSInteger i = 0; i < 3; i++) {
+        UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
+        b.tag = i; b.tintColor = [UIColor labelColor];
+        b.layer.cornerRadius = 26; b.layer.cornerCurve = kCACornerCurveContinuous;
+        b.layer.borderWidth = 1.2;
+        b.layer.borderColor = [UIColor colorWithWhite:0 alpha:0.35].CGColor;
+        b.backgroundColor = [UIColor colorWithWhite:1 alpha:0.25];
+        b.titleLabel.font = [UIFont monospacedDigitSystemFontOfSize:14
+            weight:UIFontWeightMedium];
+        [b setTitleColor:[UIColor labelColor] forState:UIControlStateNormal];
+        [b setImage:[UIImage systemImageNamed:modeIcons[i]
+            withConfiguration:[UIImageSymbolConfiguration
+                configurationWithPointSize:19 weight:UIImageSymbolWeightRegular]]
+            forState:UIControlStateNormal];
+        [b addTarget:self action:@selector(modeTapped:)
+            forControlEvents:UIControlEventTouchUpInside];
+        [self.view addSubview:b];
+        [self.modeBtns addObject:b];
+    }
     for (int i = 0; i <= 40; i++) {
         UIView *tick = [[UIView alloc] init];
         tick.backgroundColor = i == 20 ? [UIColor systemYellowColor]
@@ -153,6 +235,7 @@
         [self.rulerBox addSubview:tick];
     }
     self.rulerBox.hidden = self.isVideo;
+    for (UIButton *b in self.modeBtns) b.hidden = self.isVideo;
 
     self.trimBox = [[UIView alloc] init]; self.trimBox.tag = 111;
     [self.view addSubview:self.trimBox];
@@ -206,11 +289,33 @@
         [pill.contentView addSubview:b];
         [self.toolBtns addObject:b];
     }
+    self.selDot = [[UIView alloc] init];
+    self.selDot.backgroundColor = [UIColor systemYellowColor];
+    self.selDot.layer.cornerRadius = 2.5;
+    [pill.contentView addSubview:self.selDot];
+    [self buildRatioStrip];
+    self.toastLabel = [[UILabel alloc] init];
+    self.toastLabel.font = [UIFont systemFontOfSize:13 weight:UIFontWeightMedium];
+    self.toastLabel.textColor = [UIColor labelColor];
+    self.toastLabel.textAlignment = NSTextAlignmentCenter;
+    self.toastLabel.backgroundColor = [UIColor colorWithWhite:1 alpha:0.85];
+    self.toastLabel.layer.cornerRadius = 12;
+    self.toastLabel.layer.cornerCurve = kCACornerCurveContinuous;
+    self.toastLabel.clipsToBounds = YES;
+    self.toastLabel.alpha = 0;
+    [self.view addSubview:self.toastLabel];
+    [self refreshToolSelection];
     [self markDirty:NO];
 }
 - (void)viewDidAppear:(BOOL)animated {
     [super viewDidAppear:animated];
     if (self.isVideo) [self.player play];
+    UIVisualEffectView *pill = [self.view viewWithTag:120];
+    pill.transform = CGAffineTransformMakeTranslation(0, 26);
+    [UIView animateWithDuration:0.45 delay:0 usingSpringWithDamping:0.86
+          initialSpringVelocity:0.4 options:0 animations:^{
+        pill.transform = CGAffineTransformIdentity;
+    } completion:nil];
 }
 - (CGSize)mediaSize {
     if (self.isVideo) {
@@ -230,33 +335,64 @@
     CGFloat bottom = self.view.safeAreaInsets.bottom;
     [self.view viewWithTag:101].frame = CGRectMake(20, top + 8, 86, 34);
     [self.view viewWithTag:102].frame = CGRectMake(b.size.width - 106, top + 8, 86, 34);
+    self.ambientView.frame = b;
+    [self.view viewWithTag:99].frame = b;
+    [self.view viewWithTag:98].frame = b;
     [self.view viewWithTag:103].frame =
         CGRectMake((b.size.width - 76) / 2, top + 58, 76, 28);
-    [self.view viewWithTag:104].frame =
-        CGRectMake(b.size.width - 70, top + 48, 50, 50);
-    CGFloat pillW = MIN(300, b.size.width - 80);
+    UIVisualEffectView *lp = [self.view viewWithTag:105];
+    UIVisualEffectView *rp = [self.view viewWithTag:106];
+    lp.frame = CGRectMake(16, top + 50, 110, 46);
+    rp.frame = CGRectMake(b.size.width - 126, top + 50, 110, 46);
+    [lp.contentView viewWithTag:130].frame = CGRectMake(0, 0, 55, 46);
+    [lp.contentView viewWithTag:131].frame = CGRectMake(55, 0, 55, 46);
+    [rp.contentView viewWithTag:132].frame = CGRectMake(0, 0, 55, 46);
+    [rp.contentView viewWithTag:104].frame =
+        CGRectMake(self.isVideo ? 27 : 55, 0, 55, 46);
+    CGFloat pillW = MIN(232, b.size.width - 120);
     UIVisualEffectView *pill = [self.view viewWithTag:120];
     pill.frame = CGRectMake((b.size.width - pillW) / 2,
-                            b.size.height - bottom - 76, pillW, 64);
+                            b.size.height - bottom - 66, pillW, 64);
+    pill.layer.shadowColor = [UIColor blackColor].CGColor;
+    pill.layer.shadowOpacity = 0.18; pill.layer.shadowRadius = 18;
+    pill.layer.shadowOffset = CGSizeMake(0, 6);
     CGFloat tw = pillW / MAX(1, (NSInteger)self.toolBtns.count);
     for (NSInteger i = 0; i < (NSInteger)self.toolBtns.count; i++)
         self.toolBtns[i].frame = CGRectMake(i * tw, 0, tw, 64);
-    CGFloat rulerY = pill.frame.origin.y - 74;
+    CGFloat rulerY = pill.frame.origin.y - 66;
     self.rulerBox.frame = CGRectMake(24, rulerY, b.size.width - 48, 58);
-    self.angleLabel.frame = CGRectMake(0, 0, self.rulerBox.bounds.size.width, 16);
-    self.angleSlider.frame = CGRectMake(0, 34, self.rulerBox.bounds.size.width, 24);
+    self.angleLabel.hidden = YES;
     for (int i = 0; i <= 40; i++) {
         UIView *tick = [self.rulerBox viewWithTag:200 + i];
         CGFloat x = self.rulerBox.bounds.size.width * i / 40.0;
-        tick.frame = CGRectMake(x - 0.75, 20, 1.5, i % 5 == 0 ? 14 : 9);
+        tick.frame = CGRectMake(x - 0.75, 14, 1.5, i % 5 == 0 ? 20 : 13);
+    }
+    // Mode circles: selected centred above ruler, others beside it.
+    for (NSInteger i = 0; i < (NSInteger)self.modeBtns.count; i++) {
+        NSInteger rel = i - self.rulerMode;
+        CGFloat cx = b.size.width / 2 + rel * 72;
+        self.modeBtns[i].frame = CGRectMake(cx - 26, rulerY - 66, 52, 52);
+        self.modeBtns[i].alpha = self.ratioOpen ? 0 : 1;
+        self.modeBtns[i].userInteractionEnabled = !self.ratioOpen;
+    }
+    self.rulerBox.alpha = self.ratioOpen ? 0 : 1;
+    self.rulerBox.userInteractionEnabled = !self.ratioOpen;
+    self.ratioStrip.frame = CGRectMake(0, pill.frame.origin.y - 58,
+                                       b.size.width, 44);
+    self.orientBtn.frame = CGRectMake((b.size.width - 92) / 2,
+                                      pill.frame.origin.y - 112, 92, 40);
+    self.toastLabel.frame = CGRectMake((b.size.width - 150) / 2, top + 112, 150, 30);
+    if (self.toolBtns.count) {
+        CGFloat tw2 = pillW / self.toolBtns.count;
+        self.selDot.frame = CGRectMake(self.selTool * tw2 + tw2 / 2 - 2.5, 5, 5, 5);
     }
     self.trimBox.frame = CGRectMake(24, rulerY - 14, b.size.width - 48, 72);
     self.trimLabel.frame = CGRectMake(0, 0, self.trimBox.bounds.size.width, 16);
     self.startSlider.frame = CGRectMake(0, 18, self.trimBox.bounds.size.width, 24);
     self.endSlider.frame = CGRectMake(0, 44, self.trimBox.bounds.size.width, 24);
     // Media fits between auto row and ruler, never under bars.
-    CGRect avail = CGRectMake(12, top + 106, b.size.width - 24,
-                              rulerY - top - 118);
+    CGRect avail = CGRectMake(12, top + 108, b.size.width - 24,
+                              (self.isVideo ? rulerY - 16 : rulerY - 72) - top - 118);
     CGSize ms = [self mediaSize];
     if (self.quarterTurns % 2) ms = CGSizeMake(ms.height, ms.width);
     CGFloat k = MIN(avail.size.width / ms.width, avail.size.height / ms.height);
@@ -266,10 +402,19 @@
     self.mediaWrap.frame = self.mediaRect;
     self.imageView.frame = self.mediaWrap.bounds;
     self.playerLayer.frame = self.mediaWrap.bounds;
+    CGFloat cover = 1 + fabs(self.straighten) / 110.0;
     CGAffineTransform t = CGAffineTransformMakeRotation(
         self.quarterTurns * M_PI_2 + self.straighten * M_PI / 180.0);
-    if (self.flipped) t = CGAffineTransformScale(t, -1, 1);
-    self.mediaWrap.transform = t;
+    t = CGAffineTransformScale(t, cover * (self.flipped ? -1 : 1), cover);
+    CATransform3D t3 = CATransform3DMakeAffineTransform(t);
+    if (!self.isVideo && (self.vertTilt != 0 || self.horizTilt != 0)) {
+        CATransform3D persp = CATransform3DIdentity;
+        persp.m34 = -1.0 / 700.0;
+        persp = CATransform3DRotate(persp, self.vertTilt * M_PI / 360.0, 1, 0, 0);
+        persp = CATransform3DRotate(persp, self.horizTilt * M_PI / 360.0, 0, 1, 0);
+        t3 = CATransform3DConcat(t3, persp);
+    }
+    self.mediaWrap.layer.transform = t3;
     self.cropOverlay.frame = self.mediaRect;
     [self drawCrop];
 }
@@ -293,7 +438,7 @@
     [self.cropOverlay.layer addSublayer:mask];
     CAShapeLayer *border = [CAShapeLayer layer];
     border.path = [UIBezierPath bezierPathWithRect:c].CGPath;
-    border.strokeColor = [UIColor whiteColor].CGColor;
+    border.strokeColor = [UIColor labelColor].CGColor;
     border.fillColor = nil; border.lineWidth = 1.5;
     [self.cropOverlay.layer addSublayer:border];
     // thirds
@@ -308,7 +453,7 @@
                                      c.origin.y + c.size.height * i / 3)];
     }
     grid.path = g.CGPath;
-    grid.strokeColor = [UIColor colorWithWhite:1 alpha:0.5].CGColor;
+    grid.strokeColor = [UIColor colorWithWhite:1 alpha:self.adjusting ? 0.65 : 0.35].CGColor;
     grid.lineWidth = 0.5;
     [self.cropOverlay.layer addSublayer:grid];
     // corner handles
@@ -321,14 +466,41 @@
         [p moveToPoint:CGPointMake(corners[i].x + sx * 18, corners[i].y)];
         [p addLineToPoint:corners[i]];
         [p addLineToPoint:CGPointMake(corners[i].x, corners[i].y + sy * 18)];
-        h.path = p.CGPath; h.strokeColor = [UIColor whiteColor].CGColor;
+        h.path = p.CGPath; h.strokeColor = [UIColor labelColor].CGColor;
         h.fillColor = nil; h.lineWidth = 3;
         [self.cropOverlay.layer addSublayer:h];
+    }
+    CGPoint mids[4] = {{CGRectGetMidX(c), c.origin.y}, {CGRectGetMidX(c), CGRectGetMaxY(c)},
+        {c.origin.x, CGRectGetMidY(c)}, {CGRectGetMaxX(c), CGRectGetMidY(c)}};
+    for (int i = 0; i < 4; i++) {
+        CAShapeLayer *h = [CAShapeLayer layer];
+        UIBezierPath *p = [UIBezierPath bezierPath];
+        if (i < 2) {
+            [p moveToPoint:CGPointMake(mids[i].x - 12, mids[i].y)];
+            [p addLineToPoint:CGPointMake(mids[i].x + 12, mids[i].y)];
+        } else {
+            [p moveToPoint:CGPointMake(mids[i].x, mids[i].y - 12)];
+            [p addLineToPoint:CGPointMake(mids[i].x, mids[i].y + 12)];
+        }
+        h.path = p.CGPath; h.strokeColor = [UIColor labelColor].CGColor;
+        h.fillColor = nil; h.lineWidth = 3;
+        [self.cropOverlay.layer addSublayer:h];
+    }
+    if (self.aspect > 0) {
+        CATextLayer *lock = [CATextLayer layer];
+        lock.string = @"🔒"; lock.fontSize = 13;
+        lock.frame = CGRectMake(CGRectGetMaxX(c) - 24, c.origin.y + 6, 18, 18);
+        lock.contentsScale = UIScreen.mainScreen.scale;
+        [self.cropOverlay.layer addSublayer:lock];
     }
 }
 - (void)markDirty:(BOOL)d {
     self.dirty = d;
     self.doneBtn.enabled = d;
+    self.doneBtn.backgroundColor = d ? [UIColor systemYellowColor]
+                                     : [UIColor secondarySystemBackgroundColor];
+    [self.doneBtn setTitleColor:d ? [UIColor blackColor] : [UIColor labelColor]
+                       forState:UIControlStateNormal];
 }
 - (void)cropPan:(UIPanGestureRecognizer *)g {
     CGPoint p = [g locationInView:self.cropOverlay];
@@ -341,12 +513,37 @@
         for (int i = 0; i < 4; i++)
             if (hypot(p.x - corners[i].x, p.y - corners[i].y) < 36)
                 self.dragMode = 2 + i;
+        CGPoint mids[4] = {{CGRectGetMidX(c), c.origin.y}, {CGRectGetMidX(c), CGRectGetMaxY(c)},
+            {c.origin.x, CGRectGetMidY(c)}, {CGRectGetMaxX(c), CGRectGetMidY(c)}};
+        for (int i = 0; i < 4; i++)
+            if (self.dragMode < 2 && hypot(p.x - mids[i].x, p.y - mids[i].y) < 32)
+                self.dragMode = 6 + i;
+        self.adjusting = self.dragMode != 0;
+        [self drawCrop];
     } else if (g.state == UIGestureRecognizerStateChanged && self.dragMode) {
         CGFloat dx = (p.x - self.dragStart.x) / MAX(1, self.cropOverlay.bounds.size.width);
         CGFloat dy = (p.y - self.dragStart.y) / MAX(1, self.cropOverlay.bounds.size.height);
         CGRect n = self.dragCrop;
         if (self.dragMode == 1) {
             n.origin.x += dx; n.origin.y += dy;
+        } else if (self.dragMode >= 6) {
+            NSInteger i = self.dragMode - 6;
+            if (i == 0) { n.origin.y += dy; n.size.height -= dy; }
+            if (i == 1) n.size.height += dy;
+            if (i == 2) { n.origin.x += dx; n.size.width -= dx; }
+            if (i == 3) n.size.width += dx;
+            if (self.aspect > 0) {
+                CGSize ms = [self mediaSize];
+                if (i < 2) {
+                    CGFloat wantW = n.size.height * ms.height * self.aspect / ms.width;
+                    n.origin.x = CGRectGetMidX(self.dragCrop) - wantW / 2;
+                    n.size.width = wantW;
+                } else {
+                    CGFloat wantH = n.size.width * ms.width / self.aspect / ms.height;
+                    n.origin.y = CGRectGetMidY(self.dragCrop) - wantH / 2;
+                    n.size.height = wantH;
+                }
+            }
         } else {
             NSInteger i = self.dragMode - 2;
             if (i % 2 == 0) { n.origin.x += dx; n.size.width -= dx; }
@@ -370,6 +567,10 @@
         self.cropNorm = n;
         [self drawCrop];
         [self markDirty:YES];
+    } else if (g.state == UIGestureRecognizerStateEnded ||
+               g.state == UIGestureRecognizerStateCancelled) {
+        self.adjusting = NO; self.dragMode = 0;
+        [self drawCrop];
     }
 }
 - (void)angleChanged {
@@ -402,19 +603,17 @@
     [fb impactOccurred];
     NSInteger i = b.tag;
     if (self.isVideo) {
-        if (i == 0) { // 时长
-            self.trimBox.hidden = NO;
-            return;
-        }
-        if (i == 1) { self.trimBox.hidden = YES; return; } // 裁切: drag frame
+        if (i == 0) { self.trimBox.hidden = NO; self.selTool = i; }
+        if (i == 1) { self.trimBox.hidden = YES; self.selTool = i; }
         if (i == 2) [self rotate];
         if (i == 3) [self flip];
     } else {
         if (i == 0) [self rotate];
         if (i == 1) [self flip];
-        if (i == 2) { /* crop frame already active */ }
-        if (i == 3) [self showAspectSheet];
+        if (i == 2) { self.selTool = i; [self setRatioOpen:NO]; }
+        if (i == 3) { self.selTool = i; [self setRatioOpen:!self.ratioOpen]; }
     }
+    [self refreshToolSelection];
 }
 - (void)rotate {
     self.quarterTurns = (self.quarterTurns + 1) % 4;
@@ -438,8 +637,9 @@
 - (void)resetAll {
     self.cropNorm = CGRectMake(0, 0, 1, 1);
     self.quarterTurns = 0; self.flipped = NO; self.aspect = 0;
-    self.straighten = 0; self.angleSlider.value = 0;
-    self.angleLabel.text = @"0°";
+    self.straighten = 0; self.vertTilt = 0; self.horizTilt = 0;
+    self.angleSlider.value = 0; self.angleLabel.text = @"0°";
+    [self setRatioOpen:NO]; [self refreshModeCircles];
     if (self.isVideo) { self.startSlider.value = 0; self.endSlider.value = 1;
         [self updateTrimLabel]; }
     [self.view setNeedsLayout];
@@ -449,14 +649,14 @@
 - (void)cancelTapped {
     if (!self.dirty) { [self dismissViewControllerAnimated:YES completion:nil]; return; }
     UIAlertController *a = [UIAlertController
-        alertControllerWithTitle:@"放弃编辑？" message:nil
+        alertControllerWithTitle:@"确定要放弃更改吗？" message:nil
         preferredStyle:UIAlertControllerStyleActionSheet];
-    [a addAction:[UIAlertAction actionWithTitle:@"放弃" style:UIAlertActionStyleDestructive
+    [a addAction:[UIAlertAction actionWithTitle:@"放弃更改" style:UIAlertActionStyleDestructive
         handler:^(UIAlertAction *x) { [self dismissViewControllerAnimated:YES completion:nil]; }]];
-    [a addAction:[UIAlertAction actionWithTitle:@"继续编辑" style:UIAlertActionStyleCancel handler:nil]];
+    [a addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
     a.popoverPresentationController.sourceView = self.view;
     a.popoverPresentationController.sourceRect =
-        CGRectMake(self.view.bounds.size.width / 2, self.view.bounds.size.height / 2, 1, 1);
+        CGRectMake(60, self.view.safeAreaInsets.top + 44, 1, 1);
     [self presentViewController:a animated:YES completion:nil];
 }
 - (void)applyAspect:(CGFloat)aspect {
@@ -469,6 +669,7 @@
         self.cropNorm = CGRectMake((1 - w) / 2, (1 - h) / 2, w, h);
     }
     [UIView animateWithDuration:0.3 animations:^{ [self drawCrop]; }];
+    if (aspect > 0) [self showToast:@"宽高比已锁定"];
     [self markDirty:YES];
 }
 - (void)showAspectSheet {
@@ -545,6 +746,195 @@
     });
     [self presentViewController:sheet animated:YES completion:nil];
 }
+
+- (void)loadAmbient {
+    __weak typeof(self) ws = self;
+    void (^setImg)(UIImage *) = ^(UIImage *img) {
+        if (!img) return;
+        UIGraphicsBeginImageContextWithOptions(CGSizeMake(32, 32), NO, 1);
+        [img drawInRect:CGRectMake(0, 0, 32, 32)];
+        UIImage *tiny = UIGraphicsGetImageFromCurrentImageContext();
+        UIGraphicsEndImageContext();
+        dispatch_async(dispatch_get_main_queue(), ^{ ws.ambientView.image = tiny; });
+    };
+    if (!self.isVideo) { setImg(self.imageView.image); return; }
+    AVAssetImageGenerator *gen = [AVAssetImageGenerator
+        assetImageGeneratorWithAsset:[AVURLAsset URLAssetWithURL:self.sourceURL options:nil]];
+    gen.appliesPreferredTrackTransform = YES;
+    [gen generateCGImagesAsynchronouslyForTimes:
+        @[[NSValue valueWithCMTime:CMTimeMakeWithSeconds(0.1, 600)]]
+        completionHandler:^(CMTime t, CGImageRef cg, CMTime a,
+                            AVAssetImageGeneratorResult r, NSError *e) {
+            if (cg) setImg([UIImage imageWithCGImage:cg]);
+        }];
+}
+- (void)refreshToolSelection {
+    for (NSInteger i = 0; i < (NSInteger)self.toolBtns.count; i++) {
+        BOOL sel = i == self.selTool;
+        UIColor *c = sel ? [UIColor labelColor] : [UIColor secondaryLabelColor];
+        self.toolBtns[i].tintColor = c;
+        [self.toolBtns[i] setTitleColor:c forState:UIControlStateNormal];
+        self.toolBtns[i].titleLabel.font = [UIFont systemFontOfSize:11
+            weight:sel ? UIFontWeightBold : UIFontWeightMedium];
+    }
+    [self.view setNeedsLayout];
+}
+- (CGFloat)currentRulerValue {
+    return self.rulerMode == 0 ? self.straighten
+         : self.rulerMode == 1 ? self.vertTilt : self.horizTilt;
+}
+- (void)refreshModeCircles {
+    NSArray *icons = @[@"circle.lefthalf.filled",
+        @"arrow.up.and.down.righttriangle.up.righttriangle.down",
+        @"arrow.left.and.right.righttriangle.left.righttriangle.right"];
+    for (NSInteger i = 0; i < (NSInteger)self.modeBtns.count; i++) {
+        UIButton *b = self.modeBtns[i];
+        if (i == self.rulerMode) {
+            [b setImage:nil forState:UIControlStateNormal];
+            [b setTitle:[NSString stringWithFormat:@"%.0f", [self currentRulerValue]]
+               forState:UIControlStateNormal];
+            b.layer.borderColor = [UIColor systemYellowColor].CGColor;
+        } else {
+            [b setTitle:nil forState:UIControlStateNormal];
+            [b setImage:[UIImage systemImageNamed:icons[i]
+                withConfiguration:[UIImageSymbolConfiguration
+                    configurationWithPointSize:19 weight:UIImageSymbolWeightRegular]]
+                forState:UIControlStateNormal];
+            b.layer.borderColor = [UIColor colorWithWhite:0 alpha:0.35].CGColor;
+        }
+    }
+}
+- (void)modeTapped:(UIButton *)b {
+    if (b.tag == self.rulerMode) return;
+    self.rulerMode = b.tag;
+    [self refreshModeCircles];
+    [UIView animateWithDuration:0.4 delay:0 usingSpringWithDamping:0.86
+          initialSpringVelocity:0.3 options:0 animations:^{
+        [self.view layoutIfNeeded];
+    } completion:nil];
+    [self.view setNeedsLayout];
+}
+- (void)rulerPan:(UIPanGestureRecognizer *)g {
+    if (g.state == UIGestureRecognizerStateBegan) {
+        self.rulerStartVal = [self currentRulerValue];
+        self.adjusting = YES; [self drawCrop];
+    } else if (g.state == UIGestureRecognizerStateChanged) {
+        CGFloat dx = [g translationInView:self.rulerBox].x;
+        CGFloat v = MAX(-45, MIN(45, round(self.rulerStartVal + dx / 6.0)));
+        if (v == 0 && [self currentRulerValue] != 0) {
+            UISelectionFeedbackGenerator *fb = [[UISelectionFeedbackGenerator alloc] init];
+            [fb selectionChanged];
+        }
+        if (self.rulerMode == 0) self.straighten = v;
+        else if (self.rulerMode == 1) self.vertTilt = v;
+        else self.horizTilt = v;
+        [self refreshModeCircles];
+        [self.view setNeedsLayout];
+        [self markDirty:YES];
+    } else if (g.state == UIGestureRecognizerStateEnded ||
+               g.state == UIGestureRecognizerStateCancelled) {
+        self.adjusting = NO; [self drawCrop];
+    }
+}
+- (void)buildRatioStrip {
+    self.ratioStrip = [[UIScrollView alloc] init];
+    self.ratioStrip.showsHorizontalScrollIndicator = NO;
+    self.ratioStrip.alpha = 0; self.ratioStrip.userInteractionEnabled = NO;
+    [self.view addSubview:self.ratioStrip];
+    self.orientBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    self.orientBtn.tintColor = [UIColor labelColor];
+    self.orientBtn.backgroundColor = [UIColor colorWithWhite:0.55 alpha:0.55];
+    self.orientBtn.layer.cornerRadius = 8;
+    self.orientBtn.layer.cornerCurve = kCACornerCurveContinuous;
+    [self.orientBtn setImage:[UIImage systemImageNamed:@"rectangle.portrait"
+        withConfiguration:[UIImageSymbolConfiguration
+            configurationWithPointSize:17 weight:UIImageSymbolWeightRegular]]
+        forState:UIControlStateNormal];
+    [self.orientBtn setTitle:@"  ⇄" forState:UIControlStateNormal];
+    [self.orientBtn setTitleColor:[UIColor labelColor] forState:UIControlStateNormal];
+    [self.orientBtn addTarget:self action:@selector(orientTapped)
+        forControlEvents:UIControlEventTouchUpInside];
+    self.orientBtn.alpha = 0; self.orientBtn.userInteractionEnabled = NO;
+    [self.view addSubview:self.orientBtn];
+    NSArray *names = @[@"原始比例", @"自由", @"正方形", @"墙纸", @"9:16", @"4:5",
+                       @"5:7", @"3:4", @"2:3", @"16:9", @"5:4", @"7:5", @"4:3", @"3:2"];
+    CGSize ms = [self mediaSize];
+    NSArray *vals = @[@(ms.width / MAX(1, ms.height)), @0, @1, @(9.0/19.5),
+                      @(9.0/16), @(4.0/5), @(5.0/7), @(3.0/4), @(2.0/3),
+                      @(16.0/9), @(5.0/4), @(7.0/5), @(4.0/3), @(3.0/2)];
+    CGFloat x = 24;
+    __weak typeof(self) ws = self;
+    for (NSInteger i = 0; i < (NSInteger)names.count; i++) {
+        UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
+        [b setTitle:names[i] forState:UIControlStateNormal];
+        b.titleLabel.font = [UIFont systemFontOfSize:15 weight:UIFontWeightMedium];
+        [b setTitleColor:[UIColor secondaryLabelColor] forState:UIControlStateNormal];
+        b.layer.cornerRadius = 14; b.layer.cornerCurve = kCACornerCurveContinuous;
+        b.tag = 300 + i;
+        CGSize sz = [names[i] sizeWithAttributes:
+            @{NSFontAttributeName: b.titleLabel.font}];
+        CGFloat w = sz.width + 26;
+        b.frame = CGRectMake(x, 6, w, 32);
+        x += w + 14;
+        CGFloat v = [vals[i] doubleValue];
+        [b addAction:[UIAction actionWithHandler:^(__kindof UIAction *a) {
+            [ws applyAspect:v];
+            [ws refreshRatioSelection];
+        }] forControlEvents:UIControlEventTouchUpInside];
+        [self.ratioStrip addSubview:b];
+    }
+    self.ratioStrip.contentSize = CGSizeMake(x + 10, 44);
+}
+- (void)refreshRatioSelection {
+    // vals duplicated for matching only
+    CGSize ms = [self mediaSize];
+    NSArray *vals = @[@(ms.width / MAX(1, ms.height)), @0, @1, @(9.0/19.5),
+                      @(9.0/16), @(4.0/5), @(5.0/7), @(3.0/4), @(2.0/3),
+                      @(16.0/9), @(5.0/4), @(7.0/5), @(4.0/3), @(3.0/2)];
+    for (NSInteger i = 0; i < (NSInteger)vals.count; i++) {
+        UIButton *b = [self.ratioStrip viewWithTag:300 + i];
+        CGFloat v = [vals[i] doubleValue];
+        BOOL sel = (v == 0 && self.aspect == 0) ||
+                   (v > 0 && fabs(v - self.aspect) < 0.01);
+        b.backgroundColor = sel ? [UIColor colorWithWhite:0.55 alpha:0.55]
+                                : [UIColor clearColor];
+        [b setTitleColor:sel ? [UIColor labelColor] : [UIColor secondaryLabelColor]
+                forState:UIControlStateNormal];
+        b.titleLabel.font = [UIFont systemFontOfSize:15
+            weight:sel ? UIFontWeightSemibold : UIFontWeightMedium];
+    }
+}
+- (void)setRatioOpen:(BOOL)open {
+    if (self.isVideo) open = NO;
+    self.ratioOpen = open;
+    [self refreshRatioSelection];
+    [UIView animateWithDuration:0.35 delay:0 usingSpringWithDamping:0.9
+          initialSpringVelocity:0.2 options:0 animations:^{
+        self.ratioStrip.alpha = open ? 1 : 0;
+        self.orientBtn.alpha = open ? 1 : 0;
+        [self.view layoutIfNeeded];
+    } completion:nil];
+    self.ratioStrip.userInteractionEnabled = open;
+    self.orientBtn.userInteractionEnabled = open;
+    [self.view setNeedsLayout];
+}
+- (void)toggleRatio {
+    self.selTool = 3;
+    [self setRatioOpen:!self.ratioOpen];
+    [self refreshToolSelection];
+}
+- (void)orientTapped {
+    if (self.aspect > 0) [self applyAspect:1.0 / self.aspect];
+    [self refreshRatioSelection];
+}
+- (void)showToast:(NSString *)text {
+    self.toastLabel.text = text;
+    [UIView animateWithDuration:0.25 animations:^{ self.toastLabel.alpha = 1; }];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.4 * NSEC_PER_SEC)),
+        dispatch_get_main_queue(), ^{
+            [UIView animateWithDuration:0.3 animations:^{ self.toastLabel.alpha = 0; }];
+        });
+}
 - (NSURL *)tempURL:(NSString *)ext {
     return [NSURL fileURLWithPath:[NSTemporaryDirectory()
         stringByAppendingPathComponent:[NSString stringWithFormat:
@@ -567,6 +957,7 @@
     NSInteger turns = self.quarterTurns;
     BOOL flipped = self.flipped;
     CGFloat straighten = self.straighten;
+    CGFloat vert = self.vertTilt, horiz = self.horizTilt;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         UIImage *img = [UIImage imageWithContentsOfFile:src.path];
         if (!img) { [self finishSave:nil]; return; }
@@ -591,6 +982,26 @@
                                        s.width, s.height)];
             img = UIGraphicsGetImageFromCurrentImageContext();
             UIGraphicsEndImageContext();
+        }
+        if (vert != 0 || horiz != 0) {
+            CIImage *ci = [CIImage imageWithCGImage:img.CGImage];
+            CGFloat W = img.size.width * img.scale, H = img.size.height * img.scale;
+            CGFloat vx = vert * 0.004 * W, hy = horiz * 0.004 * H;
+            CIFilter *f = [CIFilter filterWithName:@"CIPerspectiveTransform"];
+            [f setValue:ci forKey:kCIInputImageKey];
+            [f setValue:[CIVector vectorWithX:vx Y:H] forKey:@"inputTopLeft"];
+            [f setValue:[CIVector vectorWithX:W - vx Y:H] forKey:@"inputTopRight"];
+            [f setValue:[CIVector vectorWithX:-vx Y:0] forKey:@"inputBottomLeft"];
+            [f setValue:[CIVector vectorWithX:W + vx Y:0] forKey:@"inputBottomRight"];
+            CIContext *ctx = [CIContext contextWithOptions:nil];
+            CGImageRef outCG = [ctx createCGImage:f.outputImage
+                fromRect:CGRectMake(0, 0, W, H)];
+            if (outCG) {
+                img = [UIImage imageWithCGImage:outCG scale:img.scale
+                                    orientation:UIImageOrientationUp];
+                CGImageRelease(outCG);
+            }
+            (void)hy;
         }
         CGRect px = CGRectMake(img.size.width * crop.origin.x * img.scale,
                                img.size.height * crop.origin.y * img.scale,
