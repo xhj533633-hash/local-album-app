@@ -12,6 +12,218 @@
 // icon glyph ~20-24pt, label native caption size, selected
 // black semibold + yellow dot, others grey. Editing behaviour
 // unchanged from v4.03 (crop on entry, pinch, ratio strip).
+
+// v4.13 multi-segment video trim (preview-approved): thumbnail
+// strip, yellow segment frames with end handles, white playhead.
+// Empty selection = whole video. Touch routing: handles/segment/
+// playhead are handled here (scroll pan disabled on touch-down);
+// empty strip falls through to the scroll view for long videos,
+// a short tap there moves the playhead. Pinch zoom lives on the
+// panel in the editor.
+@interface LATimelineContentView : UIView
+@property (nonatomic, strong) NSArray *segments; // dicts s/e seconds
+@property (nonatomic, strong) NSArray *thumbs;   // UIImage or NSNull
+@property (nonatomic, assign) double duration;
+@property (nonatomic, assign) double pxPerSec;
+@property (nonatomic, assign) double playhead;
+@property (nonatomic, assign) NSInteger selectedIndex;
+@property (nonatomic, weak) UIScrollView *scrollView;
+@property (nonatomic, copy) void (^onSelect)(NSInteger idx);
+@property (nonatomic, copy) void (^onEdge)(NSInteger idx, BOOL isStart,
+                                           double target, NSInteger state);
+@property (nonatomic, copy) void (^onMove)(NSInteger idx, double delta,
+                                           NSInteger state);
+@property (nonatomic, copy) void (^onScrub)(double time, NSInteger state);
+@property (nonatomic, copy) void (^onTapEmpty)(double time);
+@property (nonatomic, assign) NSInteger dragMode; //0 empty 1 start 2 end 3 move 4 scrub
+@property (nonatomic, assign) NSInteger dragIndex;
+@property (nonatomic, assign) CGPoint dragStartPt;
+@property (nonatomic, assign) double dragOrigS;
+@property (nonatomic, assign) double dragOrigE;
+@property (nonatomic, assign) NSTimeInterval touchStart;
+@end
+@implementation LATimelineContentView
+- (instancetype)init {
+    if ((self = [super init])) {
+        self.backgroundColor = [UIColor clearColor];
+        self.selectedIndex = -1;
+    }
+    return self;
+}
+- (double)timeAtX:(CGFloat)x {
+    return MAX(0, MIN(self.duration, x / MAX(0.01, self.pxPerSec)));
+}
+- (void)touchesBegan:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    CGPoint pt = [touches.anyObject locationInView:self];
+    self.dragStartPt = pt; self.touchStart = [NSDate timeIntervalSinceReferenceDate];
+    self.dragMode = 0; self.dragIndex = -1;
+    if (touches.count > 1) { self.dragMode = 0; return; }
+    if (pt.y < 60) {
+        // handles first, selected segment wins ties
+        for (NSInteger pass = 0; pass < 2 && self.dragMode == 0; pass++) {
+            for (NSInteger i = 0; i < (NSInteger)self.segments.count; i++) {
+                if (pass == 0 && i != self.selectedIndex) continue;
+                if (pass == 1 && i == self.selectedIndex) continue;
+                NSDictionary *g = self.segments[i];
+                CGFloat sx = [g[@"s"] doubleValue] * self.pxPerSec;
+                CGFloat ex = [g[@"e"] doubleValue] * self.pxPerSec;
+                if (fabs(pt.x - sx) < 22) { self.dragMode = 1; self.dragIndex = i; }
+                else if (fabs(pt.x - ex) < 22) { self.dragMode = 2; self.dragIndex = i; }
+                if (self.dragMode) {
+                    self.dragOrigS = [g[@"s"] doubleValue];
+                    self.dragOrigE = [g[@"e"] doubleValue];
+                    break;
+                }
+            }
+        }
+        if (self.dragMode == 0) {
+            for (NSInteger i = 0; i < (NSInteger)self.segments.count; i++) {
+                NSDictionary *g = self.segments[i];
+                CGFloat sx = [g[@"s"] doubleValue] * self.pxPerSec;
+                CGFloat ex = [g[@"e"] doubleValue] * self.pxPerSec;
+                if (pt.x > sx && pt.x < ex) {
+                    self.dragMode = 3; self.dragIndex = i;
+                    self.dragOrigS = [g[@"s"] doubleValue];
+                    self.dragOrigE = [g[@"e"] doubleValue];
+                    break;
+                }
+            }
+        }
+        if (self.dragMode == 0 &&
+            fabs(pt.x - self.playhead * self.pxPerSec) < 16)
+            self.dragMode = 4;
+    }
+    if (self.dragMode != 0) {
+        self.scrollView.panGestureRecognizer.enabled = NO;
+        if (self.dragMode == 3 && self.onSelect) self.onSelect(self.dragIndex);
+        if ((self.dragMode == 1 || self.dragMode == 2) && self.onEdge)
+            self.onEdge(self.dragIndex, self.dragMode == 1,
+                        self.dragMode == 1 ? self.dragOrigS : self.dragOrigE, 0);
+        if (self.dragMode == 3 && self.onMove) self.onMove(self.dragIndex, 0, 0);
+        if (self.dragMode == 4 && self.onScrub)
+            self.onScrub([self timeAtX:pt.x], 0);
+    }
+}
+- (void)touchesMoved:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    if (self.dragMode == 0) return;
+    CGPoint pt = [touches.anyObject locationInView:self];
+    double dt = (pt.x - self.dragStartPt.x) / MAX(0.01, self.pxPerSec);
+    if (self.dragMode == 1 && self.onEdge)
+        self.onEdge(self.dragIndex, YES, self.dragOrigS + dt, 1);
+    else if (self.dragMode == 2 && self.onEdge)
+        self.onEdge(self.dragIndex, NO, self.dragOrigE + dt, 1);
+    else if (self.dragMode == 3 && self.onMove)
+        self.onMove(self.dragIndex, dt, 1);
+    else if (self.dragMode == 4 && self.onScrub)
+        self.onScrub([self timeAtX:pt.x], 1);
+}
+- (void)endTouch:(NSSet<UITouch *> *)touches cancelled:(BOOL)cancelled {
+    CGPoint pt = [touches.anyObject locationInView:self];
+    if (self.dragMode == 1 || self.dragMode == 2) {
+        if (self.onEdge) self.onEdge(self.dragIndex, self.dragMode == 1, 0, 2);
+    } else if (self.dragMode == 3) {
+        if (self.onMove) self.onMove(self.dragIndex, 0, 2);
+    } else if (self.dragMode == 4) {
+        if (self.onScrub) self.onScrub([self timeAtX:pt.x], 2);
+    } else if (!cancelled && pt.y < 60 &&
+               hypot(pt.x - self.dragStartPt.x, pt.y - self.dragStartPt.y) < 10 &&
+               [NSDate timeIntervalSinceReferenceDate] - self.touchStart < 0.4) {
+        if (self.onTapEmpty) self.onTapEmpty([self timeAtX:pt.x]);
+    }
+    self.dragMode = 0;
+    self.scrollView.panGestureRecognizer.enabled = YES;
+}
+- (void)touchesEnded:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    [self endTouch:touches cancelled:NO];
+}
+- (void)touchesCancelled:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    [self endTouch:touches cancelled:YES];
+}
+- (void)drawRect:(CGRect)rect {
+    CGContextRef ctx = UIGraphicsGetCurrentContext();
+    CGFloat W = self.bounds.size.width;
+    CGRect strip = CGRectMake(0, 10, W, 44);
+    [[UIColor colorWithWhite:0.45 alpha:0.35] setFill];
+    CGContextFillRect(ctx, strip);
+    NSInteger n = self.thumbs.count;
+    if (n > 0) {
+        CGFloat tw = W / n;
+        for (NSInteger i = 0; i < n; i++) {
+            CGRect cell = CGRectMake(i * tw, 10, tw + 1, 44);
+            if (!CGRectIntersectsRect(cell, rect)) continue;
+            id obj = self.thumbs[i];
+            if (![obj isKindOfClass:[UIImage class]]) continue;
+            UIImage *img = obj;
+            CGContextSaveGState(ctx);
+            CGContextClipToRect(ctx, cell);
+            CGFloat k = MAX(cell.size.width / MAX(1, img.size.width),
+                            cell.size.height / MAX(1, img.size.height));
+            CGSize ds = CGSizeMake(img.size.width * k, img.size.height * k);
+            [img drawInRect:CGRectMake(CGRectGetMidX(cell) - ds.width / 2,
+                                       CGRectGetMidY(cell) - ds.height / 2,
+                                       ds.width, ds.height)];
+            CGContextRestoreGState(ctx);
+        }
+    }
+    // dim everything outside the chosen segments
+    if (self.segments.count) {
+        [[UIColor colorWithWhite:0 alpha:0.38] setFill];
+        double cursor = 0;
+        for (NSDictionary *g in self.segments) {
+            double gs = [g[@"s"] doubleValue], ge = [g[@"e"] doubleValue];
+            if (gs > cursor)
+                CGContextFillRect(ctx, CGRectMake(cursor * self.pxPerSec, 10,
+                    (gs - cursor) * self.pxPerSec, 44));
+            cursor = MAX(cursor, ge);
+        }
+        if (cursor < self.duration)
+            CGContextFillRect(ctx, CGRectMake(cursor * self.pxPerSec, 10,
+                (self.duration - cursor) * self.pxPerSec, 44));
+    }
+    for (NSInteger i = 0; i < (NSInteger)self.segments.count; i++) {
+        NSDictionary *g = self.segments[i];
+        double gs = [g[@"s"] doubleValue], ge = [g[@"e"] doubleValue];
+        CGFloat x = gs * self.pxPerSec, w = MAX(4, (ge - gs) * self.pxPerSec);
+        BOOL sel = i == self.selectedIndex;
+        UIBezierPath *frame = [UIBezierPath bezierPathWithRoundedRect:
+            CGRectMake(x, 8, w, 48) cornerRadius:8];
+        [[UIColor systemYellowColor] setStroke];
+        frame.lineWidth = sel ? 3 : 2;
+        [frame stroke];
+        for (int e = 0; e < 2; e++) {
+            CGFloat cx = e == 0 ? x : x + w;
+            UIBezierPath *h = [UIBezierPath bezierPathWithRoundedRect:
+                CGRectMake(cx - 7, 13, 14, 38) cornerRadius:7];
+            [[UIColor systemYellowColor] setFill];
+            [h fill];
+            [[UIColor colorWithWhite:0 alpha:0.55] setStroke];
+            UIBezierPath *tick = [UIBezierPath bezierPath];
+            [tick moveToPoint:CGPointMake(cx, 26)];
+            [tick addLineToPoint:CGPointMake(cx, 38)];
+            tick.lineWidth = 1.6;
+            [tick stroke];
+        }
+        if (w >= 30 || sel) {
+            NSString *txt = [NSString stringWithFormat:@"%.1fs", ge - gs];
+            NSDictionary *attr = @{
+                NSFontAttributeName: [UIFont monospacedDigitSystemFontOfSize:11
+                    weight:sel ? UIFontWeightSemibold : UIFontWeightRegular],
+                NSForegroundColorAttributeName: sel ? [UIColor labelColor]
+                                                    : [UIColor secondaryLabelColor]};
+            CGSize ts = [txt sizeWithAttributes:attr];
+            [txt drawAtPoint:CGPointMake(x + (w - ts.width) / 2, 58)
+              withAttributes:attr];
+        }
+    }
+    CGFloat px = self.playhead * self.pxPerSec;
+    [[UIColor whiteColor] setFill];
+    CGContextFillRect(ctx, CGRectMake(px - 1, 4, 2, 54));
+    CGContextSetShadowWithColor(ctx, CGSizeMake(0, 1), 3,
+        [UIColor colorWithWhite:0 alpha:0.35].CGColor);
+    CGContextFillEllipseInRect(ctx, CGRectMake(px - 6, 0, 12, 12));
+}
+@end
+
 @interface LAEditorViewController ()
 @property (nonatomic, strong) NSURL *sourceURL;
 @property (nonatomic, assign) BOOL isVideo;
@@ -24,9 +236,21 @@
 @property (nonatomic, strong) UIButton *doneBtn;
 @property (nonatomic, strong) UILabel *angleLabel;
 @property (nonatomic, strong) UISlider *angleSlider;
-@property (nonatomic, strong) UISlider *startSlider;
-@property (nonatomic, strong) UISlider *endSlider;
-@property (nonatomic, strong) UILabel *trimLabel;
+@property (nonatomic, strong) UILabel *trimTimeLabel;
+@property (nonatomic, strong) UILabel *trimSummaryLabel;
+@property (nonatomic, strong) UIButton *addSegmentBtn;
+@property (nonatomic, strong) UIButton *deleteSegmentBtn;
+@property (nonatomic, strong) UILabel *bubbleLabel;
+@property (nonatomic, strong) UIScrollView *timelineScroll;
+@property (nonatomic, strong) LATimelineContentView *timelineContent;
+@property (nonatomic, strong) NSMutableArray *segments;
+@property (nonatomic, assign) NSInteger selectedSegment;
+@property (nonatomic, assign) double playheadTime;
+@property (nonatomic, assign) double lastPlayTime;
+@property (nonatomic, assign) double pxPerSec;
+@property (nonatomic, assign) double pinchStartPPS;
+@property (nonatomic, assign) BOOL timelineDragging;
+@property (nonatomic, assign) double lastDrawnPlayhead;
 @property (nonatomic, strong) UIView *trimBox;
 @property (nonatomic, strong) UIView *rulerBox;
 @property (nonatomic, strong) NSMutableArray<UIButton *> *toolBtns;
@@ -72,7 +296,8 @@
     if ((self = [super init])) {
         _sourceURL = url; _isVideo = isVideo;
         _cropNorm = CGRectMake(0, 0, 1, 1); _contentScale = 1;
-        _toolBtns = [NSMutableArray array]; _modeBtns = [NSMutableArray array]; _selTool = isVideo ? 1 : 2;
+        _toolBtns = [NSMutableArray array]; _modeBtns = [NSMutableArray array]; _selTool = isVideo ? 0 : 2;
+        _segments = [NSMutableArray array]; _selectedSegment = -1;
         self.modalPresentationStyle = UIModalPresentationFullScreen;
     }
     return self;
@@ -203,17 +428,8 @@
         [self.mediaWrap.layer addSublayer:self.playerLayer];
         __weak typeof(self) ws = self;
         self.timeObserver = [self.player addPeriodicTimeObserverForInterval:
-            CMTimeMake(1, 10) queue:dispatch_get_main_queue()
-            usingBlock:^(CMTime t) {
-                double s = CMTimeGetSeconds(t);
-                double end = ws.endSlider.value * ws.duration;
-                if (s >= end - 0.05) {
-                    [ws.player seekToTime:CMTimeMakeWithSeconds(
-                        ws.startSlider.value * ws.duration, 600)
-                        toleranceBefore:kCMTimeZero toleranceAfter:kCMTimeZero];
-                }
-                [ws updateTrimLabel];
-            }];
+            CMTimeMake(1, 20) queue:dispatch_get_main_queue()
+            usingBlock:^(CMTime t) { [ws playbackTick:CMTimeGetSeconds(t)]; }];
     } else {
         UIImage *full = [UIImage imageWithContentsOfFile:self.sourceURL.path];
         self.origMediaSize = full.size;
@@ -298,30 +514,101 @@
 
     self.trimBox = [[UIView alloc] init]; self.trimBox.tag = 111;
     [self.view addSubview:self.trimBox];
-    UIVisualEffectView *trimGlass = LAGlassView(16, NO);
+    UIVisualEffectView *trimGlass = LAGlassView(24, NO);
     trimGlass.tag = 112; trimGlass.userInteractionEnabled = NO;
     trimGlass.autoresizingMask = UIViewAutoresizingFlexibleWidth |
                                  UIViewAutoresizingFlexibleHeight;
     [self.trimBox addSubview:trimGlass];
-    self.trimLabel = [[UILabel alloc] init];
-    self.trimLabel.font = [UIFont monospacedDigitSystemFontOfSize:12 weight:UIFontWeightMedium];
-    self.trimLabel.textColor = [UIColor secondaryLabelColor];
-    self.trimLabel.textAlignment = NSTextAlignmentCenter;
-    [self.trimBox addSubview:self.trimLabel];
-    self.startSlider = [[UISlider alloc] init];
-    self.startSlider.minimumValue = 0; self.startSlider.maximumValue = 1;
-    self.startSlider.value = 0; self.startSlider.tintColor = [UIColor systemYellowColor];
-    self.endSlider = [[UISlider alloc] init];
-    self.endSlider.minimumValue = 0; self.endSlider.maximumValue = 1;
-    self.endSlider.value = 1; self.endSlider.tintColor = [UIColor systemYellowColor];
-    [self.startSlider addTarget:self action:@selector(trimChanged:)
-               forControlEvents:UIControlEventValueChanged];
-    [self.endSlider addTarget:self action:@selector(trimChanged:)
-             forControlEvents:UIControlEventValueChanged];
-    [self.trimBox addSubview:self.startSlider];
-    [self.trimBox addSubview:self.endSlider];
+    self.trimTimeLabel = [[UILabel alloc] init];
+    self.trimTimeLabel.font = [UIFont monospacedDigitSystemFontOfSize:13
+        weight:UIFontWeightMedium];
+    self.trimTimeLabel.textColor = [UIColor secondaryLabelColor];
+    [self.trimBox addSubview:self.trimTimeLabel];
+    self.trimSummaryLabel = [[UILabel alloc] init];
+    self.trimSummaryLabel.font = [UIFont systemFontOfSize:13
+        weight:UIFontWeightMedium];
+    self.trimSummaryLabel.textColor = [UIColor secondaryLabelColor];
+    self.trimSummaryLabel.textAlignment = NSTextAlignmentCenter;
+    [self.trimBox addSubview:self.trimSummaryLabel];
+    self.addSegmentBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    [self.addSegmentBtn setTitle:@"+ 片段" forState:UIControlStateNormal];
+    self.addSegmentBtn.titleLabel.font = [UIFont systemFontOfSize:14
+        weight:UIFontWeightSemibold];
+    [self.addSegmentBtn setTitleColor:[UIColor whiteColor]
+        forState:UIControlStateNormal];
+    self.addSegmentBtn.backgroundColor = [UIColor blackColor];
+    self.addSegmentBtn.layer.cornerRadius = 16;
+    self.addSegmentBtn.layer.cornerCurve = kCACornerCurveContinuous;
+    self.addSegmentBtn.accessibilityLabel = @"添加片段";
+    [self.addSegmentBtn addTarget:self action:@selector(addSegmentTapped)
+        forControlEvents:UIControlEventTouchUpInside];
+    [self.trimBox addSubview:self.addSegmentBtn];
+    self.timelineScroll = [[UIScrollView alloc] init];
+    self.timelineScroll.showsHorizontalScrollIndicator = NO;
+    self.timelineScroll.delaysContentTouches = NO;
+    self.timelineScroll.panGestureRecognizer.maximumNumberOfTouches = 1;
+    [self.trimBox addSubview:self.timelineScroll];
+    self.timelineContent = [[LATimelineContentView alloc] init];
+    self.timelineContent.scrollView = self.timelineScroll;
+    self.timelineContent.duration = self.duration;
+    [self.timelineScroll addSubview:self.timelineContent];
+    __weak typeof(self) weakSelf = self;
+    self.timelineContent.onSelect = ^(NSInteger idx) {
+        [weakSelf selectSegment:idx seek:YES];
+    };
+    self.timelineContent.onEdge = ^(NSInteger idx, BOOL isStart,
+                                     double target, NSInteger state) {
+        [weakSelf segmentEdge:idx isStart:isStart target:target state:state];
+    };
+    self.timelineContent.onMove = ^(NSInteger idx, double delta, NSInteger state) {
+        [weakSelf segmentMove:idx delta:delta state:state];
+    };
+    self.timelineContent.onScrub = ^(double time, NSInteger state) {
+        [weakSelf timelineScrub:time state:state];
+    };
+    self.timelineContent.onTapEmpty = ^(double time) {
+        weakSelf.selectedSegment = -1;
+        [weakSelf seekPlayhead:time exact:YES];
+        [weakSelf updateTimelineUI];
+    };
+    UILabel *hint = [[UILabel alloc] init];
+    hint.tag = 113;
+    hint.text = @"拖黄框两端改起止 · 点片段选中";
+    hint.font = [UIFont systemFontOfSize:11];
+    hint.textColor = [UIColor tertiaryLabelColor];
+    hint.textAlignment = NSTextAlignmentCenter;
+    [self.trimBox addSubview:hint];
+    self.bubbleLabel = [[UILabel alloc] init];
+    self.bubbleLabel.font = [UIFont monospacedDigitSystemFontOfSize:12
+        weight:UIFontWeightMedium];
+    self.bubbleLabel.textColor = [UIColor whiteColor];
+    self.bubbleLabel.textAlignment = NSTextAlignmentCenter;
+    self.bubbleLabel.backgroundColor = [UIColor colorWithWhite:0 alpha:0.85];
+    self.bubbleLabel.layer.cornerRadius = 12;
+    self.bubbleLabel.layer.cornerCurve = kCACornerCurveContinuous;
+    self.bubbleLabel.clipsToBounds = YES;
+    self.bubbleLabel.hidden = YES;
+    [self.trimBox addSubview:self.bubbleLabel];
+    UIPinchGestureRecognizer *tpinch = [[UIPinchGestureRecognizer alloc]
+        initWithTarget:self action:@selector(timelinePinch:)];
+    [self.trimBox addGestureRecognizer:tpinch];
+    self.deleteSegmentBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    [self.deleteSegmentBtn setTitle:@"删除" forState:UIControlStateNormal];
+    self.deleteSegmentBtn.titleLabel.font = [UIFont systemFontOfSize:15
+        weight:UIFontWeightSemibold];
+    [self.deleteSegmentBtn setTitleColor:[UIColor whiteColor]
+        forState:UIControlStateNormal];
+    self.deleteSegmentBtn.backgroundColor = [UIColor systemRedColor];
+    self.deleteSegmentBtn.layer.cornerRadius = 18;
+    self.deleteSegmentBtn.layer.cornerCurve = kCACornerCurveContinuous;
+    self.deleteSegmentBtn.accessibilityLabel = @"删除片段";
+    self.deleteSegmentBtn.hidden = YES;
+    [self.deleteSegmentBtn addTarget:self action:@selector(deleteSegmentTapped)
+        forControlEvents:UIControlEventTouchUpInside];
+    [self.view addSubview:self.deleteSegmentBtn];
     self.trimBox.hidden = !self.isVideo;
-    [self updateTrimLabel];
+    if (self.isVideo) [self loadTimelineThumbs];
+    [self updateTimelineUI];
 
     // Bottom tool pill on native glass.
     UIVisualEffectView *pill = LAGlassView(31, YES);
@@ -467,13 +754,23 @@
         CGFloat tw2 = (pillW - 73) / MAX(1, (NSInteger)self.toolBtns.count - 1);
         self.selDot.frame = CGRectMake(36.5 + self.selTool * tw2 - 4.5, 4, 9, 6);
     }
-    self.trimBox.frame = CGRectMake(24, rulerY - 14, b.size.width - 48, 72);
-    self.trimLabel.frame = CGRectMake(0, 0, self.trimBox.bounds.size.width, 16);
-    self.startSlider.frame = CGRectMake(0, 18, self.trimBox.bounds.size.width, 24);
-    self.endSlider.frame = CGRectMake(0, 44, self.trimBox.bounds.size.width, 24);
-    // Media fits between auto row and ruler, never under bars.
+    CGFloat trimH = 146;
+    self.trimBox.frame = CGRectMake(16, b.size.height - bottom - 68 - trimH,
+                                    b.size.width - 32, trimH);
+    CGFloat tw3 = self.trimBox.bounds.size.width;
+    self.trimTimeLabel.frame = CGRectMake(16, 12, 86, 20);
+    self.trimSummaryLabel.frame = CGRectMake(100, 12, tw3 - 196, 20);
+    self.addSegmentBtn.frame = CGRectMake(tw3 - 92, 6, 78, 32);
+    self.timelineScroll.frame = CGRectMake(12, 42, tw3 - 24, 72);
+    [self layoutTimelineContent];
+    [self.trimBox viewWithTag:113].frame = CGRectMake(0, 118, tw3, 16);
+    [self positionDeleteButton];
+    CGFloat mediaBottom = self.isVideo
+        ? (self.trimBox.hidden ? rulerY - 16
+                               : self.trimBox.frame.origin.y - 52)
+        : rulerY - 72;
     CGRect avail = CGRectMake(12, top + 56, b.size.width - 24,
-                              (self.isVideo ? rulerY - 16 : rulerY - 72) - top - 66);
+                              mediaBottom - top - 66);
     CGSize ms = [self mediaSize];
     if (self.quarterTurns % 2) ms = CGSizeMake(ms.height, ms.width);
     CGFloat k = MIN(avail.size.width / ms.width, avail.size.height / ms.height);
@@ -734,23 +1031,320 @@
     [self.view setNeedsLayout];
     [self markDirty:YES];
 }
-- (void)updateTrimLabel {
-    if (!self.isVideo) return;
-    double s = self.startSlider.value * self.duration;
-    double e = self.endSlider.value * self.duration;
-    self.trimLabel.text = [NSString stringWithFormat:
-        @"%.1fs – %.1fs · 时长 %.1fs", s, e, MAX(0, e - s)];
+- (NSString *)formatTime:(double)t {
+    NSInteger m = (NSInteger)(t / 60);
+    return [NSString stringWithFormat:@"%ld:%04.1f", (long)m, t - m * 60];
 }
-- (void)trimChanged:(UISlider *)s {
-    if (self.endSlider.value - self.startSlider.value < 0.02) {
-        if (s == self.startSlider) self.startSlider.value = self.endSlider.value - 0.02;
-        else self.endSlider.value = self.startSlider.value + 0.02;
+- (void)seekPlayhead:(double)t exact:(BOOL)exact {
+    t = MAX(0, MIN(self.duration, t));
+    self.playheadTime = t; self.lastPlayTime = t;
+    CMTime tol = exact ? kCMTimeZero : CMTimeMake(1, 10);
+    [self.player seekToTime:CMTimeMakeWithSeconds(t, 600)
+        toleranceBefore:tol toleranceAfter:tol];
+    [self updateTimelineUI];
+}
+- (void)playbackTick:(double)s {
+    if (!self.isVideo) return;
+    if (self.timelineDragging) { self.playheadTime = s; return; }
+    if (self.segments.count) {
+        // Jump only when playback crosses a segment end; a manual
+        // seek into a gap plays through so a new segment can be
+        // added there with +片段.
+        for (NSInteger i = 0; i < (NSInteger)self.segments.count; i++) {
+            NSDictionary *g = self.segments[i];
+            double gs = [g[@"s"] doubleValue], ge = [g[@"e"] doubleValue];
+            if (self.lastPlayTime >= gs - 0.05 &&
+                self.lastPlayTime < ge - 0.03 &&
+                s >= ge - 0.03 && s < ge + 0.6) {
+                NSInteger nxt = (i + 1) % (NSInteger)self.segments.count;
+                double target = [self.segments[nxt][@"s"] doubleValue];
+                self.selectedSegment = nxt;
+                [self seekPlayhead:target exact:YES];
+                return;
+            }
+        }
+        if (s >= self.duration - 0.05) {
+            [self seekPlayhead:[self.segments[0][@"s"] doubleValue] exact:YES];
+            return;
+        }
+    } else if (s >= self.duration - 0.05) {
+        [self seekPlayhead:0 exact:YES];
+        return;
     }
-    [self updateTrimLabel];
-    [self.player seekToTime:CMTimeMakeWithSeconds(
-        self.startSlider.value * self.duration, 600)
-        toleranceBefore:kCMTimeZero toleranceAfter:kCMTimeZero];
+    self.lastPlayTime = s;
+    self.playheadTime = s;
+    [self updateTimelineUI:NO];
+    // keep the playhead on screen while playing a long video
+    if (!self.trimBox.hidden && self.player.rate > 0) {
+        CGFloat x = s * self.pxPerSec;
+        CGFloat off = self.timelineScroll.contentOffset.x;
+        CGFloat vw = self.timelineScroll.bounds.size.width;
+        if (x < off + 16 || x > off + vw - 16) {
+            CGFloat maxOff = MAX(0, self.timelineScroll.contentSize.width - vw);
+            [self.timelineScroll setContentOffset:
+                CGPointMake(MAX(0, MIN(maxOff, x - vw * 0.3)), 0) animated:NO];
+        }
+    }
+}
+- (void)layoutTimelineContent {
+    if (!self.isVideo) return;
+    CGFloat vw = self.timelineScroll.bounds.size.width;
+    if (vw <= 0 || self.duration <= 0) return;
+    double fit = vw / self.duration;
+    if (self.pxPerSec < fit) self.pxPerSec = fit;
+    // cap content width: a huge backing layer for a long video
+    // at high zoom would waste memory; 8000pt is plenty precise
+    double cap = 8000 / self.duration;
+    if (cap > fit && self.pxPerSec > cap) self.pxPerSec = cap;
+    CGFloat cw = MAX(vw, self.duration * self.pxPerSec);
+    self.timelineContent.frame = CGRectMake(0, 0, cw, 72);
+    self.timelineScroll.contentSize = CGSizeMake(cw, 72);
+    self.timelineContent.pxPerSec = self.pxPerSec;
+    self.timelineContent.duration = self.duration;
+}
+- (void)positionDeleteButton {
+    if (self.isVideo && !self.trimBox.hidden &&
+        self.selectedSegment >= 0 &&
+        self.selectedSegment < (NSInteger)self.segments.count) {
+        NSDictionary *g = self.segments[self.selectedSegment];
+        double mid = ([g[@"s"] doubleValue] + [g[@"e"] doubleValue]) / 2;
+        CGFloat cx = self.trimBox.frame.origin.x + 12 +
+            mid * self.pxPerSec - self.timelineScroll.contentOffset.x;
+        cx = MAX(54, MIN(self.view.bounds.size.width - 54, cx));
+        self.deleteSegmentBtn.frame = CGRectMake(cx - 38,
+            self.trimBox.frame.origin.y - 44, 76, 36);
+        self.deleteSegmentBtn.hidden = NO;
+    } else {
+        self.deleteSegmentBtn.hidden = YES;
+    }
+}
+- (void)updateTimelineUI { [self updateTimelineUI:YES]; }
+- (void)updateTimelineUI:(BOOL)force {
+    if (!self.isVideo) return;
+    self.trimTimeLabel.text = [self formatTime:self.playheadTime];
+    double total = 0;
+    for (NSDictionary *g in self.segments)
+        total += [g[@"e"] doubleValue] - [g[@"s"] doubleValue];
+    self.trimSummaryLabel.text = self.segments.count
+        ? [NSString stringWithFormat:@"%ld 段 · 共 %.1fs",
+              (long)self.segments.count, total]
+        : [NSString stringWithFormat:@"未选片段 · 整段 %.1fs", self.duration];
+    self.timelineContent.segments = self.segments;
+    self.timelineContent.selectedIndex = self.selectedSegment;
+    self.timelineContent.playhead = self.playheadTime;
+    self.timelineContent.pxPerSec = self.pxPerSec;
+    if (force || fabs(self.playheadTime - self.lastDrawnPlayhead) *
+                     self.pxPerSec >= 1) {
+        self.lastDrawnPlayhead = self.playheadTime;
+        [self.timelineContent setNeedsDisplay];
+    }
+    [self positionDeleteButton];
+}
+- (void)sortSegments {
+    id sel = (self.selectedSegment >= 0 &&
+              self.selectedSegment < (NSInteger)self.segments.count)
+        ? self.segments[self.selectedSegment] : nil;
+    [self.segments sortUsingComparator:^NSComparisonResult(id a, id b) {
+        double d = [a[@"s"] doubleValue] - [b[@"s"] doubleValue];
+        return d < 0 ? NSOrderedAscending : d > 0 ? NSOrderedDescending
+                                                  : NSOrderedSame;
+    }];
+    if (sel) self.selectedSegment = [self.segments indexOfObject:sel];
+}
+- (void)selectSegment:(NSInteger)idx seek:(BOOL)seek {
+    if (idx < 0 || idx >= (NSInteger)self.segments.count) return;
+    self.selectedSegment = idx;
+    if (seek) [self seekPlayhead:[self.segments[idx][@"s"] doubleValue]
+                           exact:YES];
+    [self updateTimelineUI];
+}
+- (void)showBubbleForSegment:(NSInteger)idx {
+    if (idx < 0 || idx >= (NSInteger)self.segments.count) return;
+    NSDictionary *g = self.segments[idx];
+    self.bubbleLabel.text = [NSString stringWithFormat:@"%.1fs – %.1fs",
+        [g[@"s"] doubleValue], [g[@"e"] doubleValue]];
+    CGFloat x = 12 + [g[@"s"] doubleValue] * self.pxPerSec -
+                self.timelineScroll.contentOffset.x;
+    x = MAX(8, MIN(self.trimBox.bounds.size.width - 96, x));
+    self.bubbleLabel.frame = CGRectMake(x, 12, 88, 24);
+    self.bubbleLabel.hidden = NO;
+}
+- (void)segmentEdge:(NSInteger)idx isStart:(BOOL)isStart
+             target:(double)target state:(NSInteger)state {
+    if (idx < 0 || idx >= (NSInteger)self.segments.count) return;
+    self.selectedSegment = idx;
+    NSMutableDictionary *g = self.segments[idx];
+    if (state == 0) {
+        self.timelineDragging = YES;
+        [self showBubbleForSegment:idx];
+        return;
+    }
+    if (state == 2) {
+        self.timelineDragging = NO;
+        self.bubbleLabel.hidden = YES;
+        [self sortSegments];
+        [self seekPlayhead:[g[@"s"] doubleValue] exact:YES];
+        [self.player play];
+        [self updateTimelineUI];
+        return;
+    }
+    double prevEnd = idx > 0 ? [self.segments[idx - 1][@"e"] doubleValue] : 0;
+    double nextStart = idx + 1 < (NSInteger)self.segments.count
+        ? [self.segments[idx + 1][@"s"] doubleValue] : self.duration;
+    double gs = [g[@"s"] doubleValue], ge = [g[@"e"] doubleValue];
+    if (isStart) gs = MAX(prevEnd, MIN(target, ge - 0.3));
+    else ge = MIN(nextStart, MAX(target, gs + 0.3));
+    g[@"s"] = @(gs); g[@"e"] = @(ge);
+    [self showBubbleForSegment:idx];
+    [self seekPlayhead:isStart ? gs : MAX(gs, ge - 0.1) exact:NO];
     [self markDirty:YES];
+    [self updateTimelineUI];
+}
+- (void)segmentMove:(NSInteger)idx delta:(double)delta state:(NSInteger)state {
+    if (idx < 0 || idx >= (NSInteger)self.segments.count) return;
+    self.selectedSegment = idx;
+    NSMutableDictionary *g = self.segments[idx];
+    if (state == 0) {
+        self.timelineDragging = YES;
+        g[@"os"] = g[@"s"]; g[@"oe"] = g[@"e"];
+        [self showBubbleForSegment:idx];
+        return;
+    }
+    if (state == 2) {
+        self.timelineDragging = NO;
+        self.bubbleLabel.hidden = YES;
+        [g removeObjectForKey:@"os"]; [g removeObjectForKey:@"oe"];
+        [self sortSegments];
+        [self seekPlayhead:[g[@"s"] doubleValue] exact:YES];
+        [self.player play];
+        [self updateTimelineUI];
+        return;
+    }
+    double os = [g[@"os"] doubleValue], oe = [g[@"oe"] doubleValue];
+    double prevEnd = idx > 0 ? [self.segments[idx - 1][@"e"] doubleValue] : 0;
+    double nextStart = idx + 1 < (NSInteger)self.segments.count
+        ? [self.segments[idx + 1][@"s"] doubleValue] : self.duration;
+    double d = MAX(prevEnd - os, MIN(nextStart - oe, delta));
+    g[@"s"] = @(os + d); g[@"e"] = @(oe + d);
+    [self showBubbleForSegment:idx];
+    [self seekPlayhead:os + d exact:NO];
+    [self markDirty:YES];
+    [self updateTimelineUI];
+}
+- (void)timelineScrub:(double)time state:(NSInteger)state {
+    if (state == 0) { self.timelineDragging = YES; [self.player pause]; }
+    [self seekPlayhead:time exact:state == 2];
+    if (state == 2) { self.timelineDragging = NO; [self.player play]; }
+}
+- (void)addSegmentTapped {
+    double t = self.playheadTime;
+    // free intervals between existing segments
+    NSMutableArray *gaps = [NSMutableArray array];
+    double cursor = 0;
+    for (NSDictionary *g in self.segments) {
+        if ([g[@"s"] doubleValue] > cursor)
+            [gaps addObject:@[@(cursor), g[@"s"]]];
+        cursor = MAX(cursor, [g[@"e"] doubleValue]);
+    }
+    if (cursor < self.duration) [gaps addObject:@[@(cursor), @(self.duration)]];
+    NSArray *chosen = nil;
+    for (NSArray *gap in gaps) {
+        if (t >= [gap[0] doubleValue] - 0.01 && t < [gap[1] doubleValue]) {
+            chosen = gap; break;
+        }
+    }
+    if (!chosen) {
+        for (NSArray *gap in gaps)
+            if ([gap[0] doubleValue] > t) { chosen = gap; break; }
+    }
+    if (!chosen && gaps.count) chosen = gaps.lastObject;
+    if (!chosen || [chosen[1] doubleValue] - [chosen[0] doubleValue] < 0.3) {
+        [self showToast:@"没有空位了"];
+        return;
+    }
+    double gs = MAX(t, [chosen[0] doubleValue]);
+    if ([chosen[1] doubleValue] - gs < 0.3)
+        gs = [chosen[1] doubleValue] - 0.3;
+    double ge = MIN(gs + 3, [chosen[1] doubleValue]);
+    NSMutableDictionary *g = [@{@"s": @(gs), @"e": @(ge)} mutableCopy];
+    [self.segments addObject:g];
+    self.selectedSegment = self.segments.count - 1;
+    [self sortSegments];
+    UIImpactFeedbackGenerator *fb = [[UIImpactFeedbackGenerator alloc]
+        initWithStyle:UIImpactFeedbackStyleLight];
+    [fb impactOccurred];
+    [self markDirty:YES];
+    [self seekPlayhead:gs exact:YES];
+    [self.player play];
+    // scroll the new segment into view
+    CGFloat vw = self.timelineScroll.bounds.size.width;
+    CGFloat x = gs * self.pxPerSec;
+    CGFloat maxOff = MAX(0, self.timelineScroll.contentSize.width - vw);
+    [self.timelineScroll setContentOffset:
+        CGPointMake(MAX(0, MIN(maxOff, x - vw * 0.3)), 0) animated:YES];
+    [self updateTimelineUI];
+}
+- (void)deleteSegmentTapped {
+    if (self.selectedSegment < 0 ||
+        self.selectedSegment >= (NSInteger)self.segments.count) return;
+    [self.segments removeObjectAtIndex:self.selectedSegment];
+    self.selectedSegment = -1;
+    [self markDirty:YES];
+    [self updateTimelineUI];
+}
+- (void)timelinePinch:(UIPinchGestureRecognizer *)g {
+    if (g.state == UIGestureRecognizerStateBegan) {
+        self.pinchStartPPS = self.pxPerSec;
+    } else if (g.state == UIGestureRecognizerStateChanged) {
+        CGFloat vw = self.timelineScroll.bounds.size.width;
+        double fit = vw / MAX(0.01, self.duration);
+        double maxPPS = MIN(MAX(fit * 10, 80), MAX(fit, 8000 / self.duration));
+        double centerTime = (self.timelineScroll.contentOffset.x + vw / 2) /
+                            MAX(0.01, self.pxPerSec);
+        self.pxPerSec = MAX(fit, MIN(maxPPS, self.pinchStartPPS * g.scale));
+        [self layoutTimelineContent];
+        CGFloat maxOff = MAX(0, self.timelineScroll.contentSize.width - vw);
+        [self.timelineScroll setContentOffset:CGPointMake(
+            MAX(0, MIN(maxOff, centerTime * self.pxPerSec - vw / 2)), 0)
+            animated:NO];
+        [self updateTimelineUI];
+    }
+}
+- (void)loadTimelineThumbs {
+    NSInteger count = self.duration <= 30 ? 24
+                    : self.duration <= 120 ? 48 : 96;
+    NSMutableArray *slots = [NSMutableArray array];
+    for (NSInteger i = 0; i < count; i++) [slots addObject:[NSNull null]];
+    self.timelineContent.thumbs = slots;
+    NSMutableArray *times = [NSMutableArray array];
+    for (NSInteger i = 0; i < count; i++)
+        [times addObject:[NSValue valueWithCMTime:CMTimeMakeWithSeconds(
+            self.duration * (i + 0.5) / count, 600)]];
+    AVAssetImageGenerator *gen = [AVAssetImageGenerator
+        assetImageGeneratorWithAsset:[AVURLAsset URLAssetWithURL:self.sourceURL
+                                                          options:nil]];
+    gen.appliesPreferredTrackTransform = YES;
+    gen.maximumSize = CGSizeMake(160, 160);
+    gen.requestedTimeToleranceBefore = CMTimeMake(1, 2);
+    gen.requestedTimeToleranceAfter = CMTimeMake(1, 2);
+    __weak typeof(self) ws = self;
+    __block NSInteger received = 0;
+    [gen generateCGImagesAsynchronouslyForTimes:times
+        completionHandler:^(CMTime t, CGImageRef cg, CMTime a,
+                            AVAssetImageGeneratorResult r, NSError *e) {
+            if (!cg) return;
+            UIImage *img = [UIImage imageWithCGImage:cg];
+            double sec = CMTimeGetSeconds(t);
+            NSInteger idx = (NSInteger)(sec / MAX(0.01, ws.duration) * count);
+            idx = MAX(0, MIN(count - 1, idx));
+            dispatch_async(dispatch_get_main_queue(), ^{
+                NSMutableArray *cur = [ws.timelineContent.thumbs mutableCopy];
+                if (idx < (NSInteger)cur.count) cur[idx] = img;
+                ws.timelineContent.thumbs = cur;
+                if (++received % 6 == 0 || received >= count)
+                    [ws.timelineContent setNeedsDisplay];
+            });
+        }];
 }
 - (void)toolTapped:(UIButton *)b {
     [LADiagnostics log:[NSString stringWithFormat:
@@ -769,6 +1363,13 @@
     if (self.isVideo) {
         if (i == 0) { self.trimBox.hidden = NO; self.selTool = i; }
         if (i == 1) { self.trimBox.hidden = YES; self.selTool = i; }
+        if (i == 0 || i == 1) {
+            [self.view setNeedsLayout];
+            [UIView animateWithDuration:0.35 delay:0
+                usingSpringWithDamping:0.86 initialSpringVelocity:0.2
+                options:0 animations:^{ [self.view layoutIfNeeded]; }
+                completion:nil];
+        }
         if (i == 2) [self rotate];
         if (i == 3) [self flip];
     } else {
@@ -795,7 +1396,10 @@
     self.clipView.clipsToBounds = NO;
     self.cropOverlay.userInteractionEnabled = NO;
     NSMutableArray<UIView *> *fade = [NSMutableArray arrayWithObject:self.cropOverlay];
-    if (self.isVideo) { if (!self.trimBox.hidden) [fade addObject:self.trimBox]; }
+    if (self.isVideo) {
+        if (!self.trimBox.hidden) [fade addObject:self.trimBox];
+        if (!self.deleteSegmentBtn.hidden) [fade addObject:self.deleteSegmentBtn];
+    }
     else {
         [fade addObject:self.rulerBox];
         [fade addObjectsFromArray:self.modeBtns];
@@ -834,8 +1438,12 @@
     self.contentScale = 1; self.contentOffset = CGPointZero;
     self.angleSlider.value = 0; self.angleLabel.text = @"0°";
     [self applyRatioOpen:NO]; [self refreshModeCircles];
-    if (self.isVideo) { self.startSlider.value = 0; self.endSlider.value = 1;
-        [self updateTrimLabel]; }
+    if (self.isVideo) {
+        [self.segments removeAllObjects];
+        self.selectedSegment = -1;
+        [self seekPlayhead:0 exact:YES];
+        [self updateTimelineUI];
+    }
     [self.view setNeedsLayout];
     [self markDirty:NO];
 }
@@ -1159,6 +1767,7 @@
 }
 - (void)doneTapped {
     self.doneBtn.enabled = NO;
+    [self.player pause];
     if (self.isVideo) [self exportVideo];
     else [self exportImage];
 }
@@ -1252,18 +1861,38 @@
     render.width = MAX(2, floor(render.width / 2) * 2);
     render.height = MAX(2, floor(render.height / 2) * 2);
     AVMutableComposition *comp = [AVMutableComposition composition];
-    double start = self.startSlider.value * self.duration;
-    double end = self.endSlider.value * self.duration;
-    CMTimeRange range = CMTimeRangeMake(CMTimeMakeWithSeconds(start, 600),
-        CMTimeMakeWithSeconds(MAX(0.1, end - start), 600));
+    // v4.13: chosen segments concatenated in order; no segments
+    // means the whole video. Original file is never touched.
+    NSArray *ranges = self.segments.count ? self.segments
+        : @[@{@"s": @0, @"e": @(self.duration)}];
     AVMutableCompositionTrack *vt = [comp addMutableTrackWithMediaType:AVMediaTypeVideo
         preferredTrackID:kCMPersistentTrackID_Invalid];
-    [vt insertTimeRange:range ofTrack:track atTime:kCMTimeZero error:nil];
     AVAssetTrack *at = [asset tracksWithMediaType:AVMediaTypeAudio].firstObject;
-    if (at) {
-        AVMutableCompositionTrack *ct = [comp addMutableTrackWithMediaType:AVMediaTypeAudio
-            preferredTrackID:kCMPersistentTrackID_Invalid];
-        [ct insertTimeRange:range ofTrack:at atTime:kCMTimeZero error:nil];
+    AVMutableCompositionTrack *ct = at
+        ? [comp addMutableTrackWithMediaType:AVMediaTypeAudio
+            preferredTrackID:kCMPersistentTrackID_Invalid] : nil;
+    CMTime cursor = kCMTimeZero;
+    for (NSDictionary *g in ranges) {
+        double start = [g[@"s"] doubleValue];
+        double end = [g[@"e"] doubleValue];
+        CMTimeRange range = CMTimeRangeMake(
+            CMTimeMakeWithSeconds(start, 600),
+            CMTimeMakeWithSeconds(MAX(0.1, end - start), 600));
+        NSError *err = nil;
+        if (![vt insertTimeRange:range ofTrack:track atTime:cursor error:&err]) {
+            [LADiagnostics log:[NSString stringWithFormat:
+                @"editor export segment insert failed %@", err]];
+            [self finishSave:nil];
+            return;
+        }
+        if (ct) {
+            CMTimeRange arange = CMTimeRangeGetIntersection(range, at.timeRange);
+            if (CMTimeCompare(arange.duration, kCMTimeZero) > 0)
+                [ct insertTimeRange:arange ofTrack:at
+                    atTime:CMTimeAdd(cursor,
+                        CMTimeSubtract(arange.start, range.start)) error:nil];
+        }
+        cursor = CMTimeAdd(cursor, range.duration);
     }
     AVMutableVideoComposition *vc = [AVMutableVideoComposition videoComposition];
     vc.renderSize = render;
