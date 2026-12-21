@@ -167,6 +167,17 @@ NSString * const LAAppSettingsDidChangeNotification = @"LAAppSettingsDidChange";
                       forKey:@"la_album_view_overrides"];
     [self changed];
 }
+// v4.39: pinch column count is per-album only. Unset albums
+// follow the global default （设置·默认列数）; pinching writes an
+// override for the current scope and never touches the global.
+- (NSInteger)columnsForScopeKey:(NSString *)key {
+    id v = [self overrideValue:@"columns" forScopeKey:key];
+    return v ? MAX(1, MIN(8, [v integerValue])) : self.columns;
+}
+- (void)setColumns:(NSInteger)v forScopeKey:(NSString *)key {
+    [self setOverrideValue:@(MAX(1, MIN(8, v)))
+                     field:@"columns" forScopeKey:key];
+}
 - (NSInteger)layoutStyleForScopeKey:(NSString *)key {
     id v = [self overrideValue:@"layoutStyle" forScopeKey:key];
     return v ? MAX(0, MIN(3, [v integerValue])) : self.layoutStyle;

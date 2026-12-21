@@ -98,6 +98,8 @@ extern NSString * const LAAppSettingsDidChangeNotification;
 // settings centre edits the globals above; the in-album … menu
 // writes an override for that scope key only. Unset keys follow
 // the global value.
+- (NSInteger)columnsForScopeKey:(nullable NSString *)key;
+- (void)setColumns:(NSInteger)v forScopeKey:(NSString *)key;
 - (NSInteger)layoutStyleForScopeKey:(nullable NSString *)key;
 - (BOOL)squareViewForScopeKey:(nullable NSString *)key;
 - (NSInteger)thumbInfoForScopeKey:(nullable NSString *)key;

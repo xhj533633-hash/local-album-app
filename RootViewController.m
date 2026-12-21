@@ -1623,7 +1623,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     self.collapsedSections = [NSMutableSet set];
     self.unlockMode = LAUnlockLocked;
     LAAppSettings *settings = [LAAppSettings sharedSettings];
-    self.columns = settings.columns;
+    self.columns = [self effColumns];
     // v2.25 placement: oldest top, newest bottom (benchmark).
     if (![[NSUserDefaults standardUserDefaults] boolForKey:@"la_sort_v225"]) {
         settings.sortKey = @"dateAsc";
@@ -1748,7 +1748,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
             else anchorItem = -1;
         }
     }
-    self.columns = settings.columns;
+    self.columns = [self effColumns];
     [self syncEffectiveSortKey];
     [settings applyAppearanceToWindow:self.view.window];
     [self setNeedsStatusBarAppearanceUpdate];
@@ -2060,6 +2060,11 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 - (NSInteger)effLayoutStyle {
     return [[LAAppSettings sharedSettings]
         layoutStyleForScopeKey:[self scopeViewKey]];
+}
+// v4.39: pinch columns per album; unset follows global default.
+- (NSInteger)effColumns {
+    return [[LAAppSettings sharedSettings]
+        columnsForScopeKey:[self scopeViewKey]];
 }
 - (BOOL)effSquareView {
     return [[LAAppSettings sharedSettings]
@@ -2437,6 +2442,10 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 }
 - (void)applyGridSpacing {
     LAAppSettings *settings = [LAAppSettings sharedSettings];
+    // v4.39: entering an album picks up its own pinch columns
+    // (or the global default when never pinched there). Never
+    // stomp the live pinch columns mid-gesture/settle.
+    if (!self.pinchActive) self.columns = [self effColumns];
     self.gridLayout.columns = self.columns;
     self.gridLayout.style = [self effLayoutStyle];
     self.gridLayout.square = [self effSquareView];
@@ -2572,11 +2581,15 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     // Non-visual work one runloop turn later, off the
     // animation's final frame entirely.
     NSInteger cols = self.pinchFinalColumns;
+    NSString *pinchScopeKey = [self scopeViewKey];
     void (^pending)(void) = self.deferredGridRefresh;
     self.deferredGridRefresh = nil;
     dispatch_async(dispatch_get_main_queue(), ^{
         self.applyingLocalChange = YES;
-        [LAAppSettings sharedSettings].columns = cols;
+        // v4.39: only the album pinched in; global default and
+        // every other album keep their own column count.
+        [[LAAppSettings sharedSettings] setColumns:cols
+                                      forScopeKey:pinchScopeKey];
         self.applyingLocalChange = NO;
         self.collection.showsVerticalScrollIndicator = YES;
         self.collection.showsHorizontalScrollIndicator = YES;
@@ -4474,8 +4487,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
             [self systemMenuElementsForLevel:@"root"]]);
 }
 - (void)applyViewSettingChange {
-    LAAppSettings *settings = [LAAppSettings sharedSettings];
-    self.columns = settings.columns;
+    self.columns = [self effColumns];
     [self syncEffectiveSortKey];
     [self applyGridSpacing];
     [self syncLayoutAspects];
