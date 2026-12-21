@@ -6,6 +6,70 @@
 #import <CommonCrypto/CommonDigest.h>
 #import <ImageIO/ImageIO.h>
 
+// v4.23: preview and export share one geometry. The image is
+// rotated into its bounding box (white corners kept, no cover
+// zoom), then the vertical/horizontal circles map that box to
+// the quadrilateral below. Export feeds the same quadrilateral
+// to CIPerspectiveTransform; preview applies the identical
+// homography as a layer transform, so the angle seen while
+// adjusting is the angle saved, white border included.
+// Quadrilateral (UIKit coords, canvas W x H):
+//   TL (vx,-hy)  TR (W-vx,hy)  BR (W+vx,H-hy)  BL (-vx,H+hy)
+// with vx = vert*0.004*W, hy = horiz*0.004*H. Positive vert
+// narrows the top, positive horiz narrows the right, matching
+// the circles' previous direction.
+static CATransform3D LAPerspectiveTransform(CGSize size,
+                                            CGFloat vert,
+                                            CGFloat horiz) {
+    if ((vert == 0 && horiz == 0) || size.width <= 0 || size.height <= 0)
+        return CATransform3DIdentity;
+    CGFloat W = size.width, H = size.height;
+    CGFloat vx = vert * 0.004 * W, hy = horiz * 0.004 * H;
+    // Source corners and destination quad, both centred on the
+    // layer anchor point.
+    double sx[4] = {-W / 2, W / 2, W / 2, -W / 2};
+    double sy[4] = {-H / 2, -H / 2, H / 2, H / 2};
+    double dx[4] = {vx - W / 2, W - vx - W / 2,
+                    W + vx - W / 2, -vx - W / 2};
+    double dy[4] = {-hy - H / 2, hy - H / 2,
+                    H - hy - H / 2, H + hy - H / 2};
+    // Solve the 8 homography coefficients (h33 = 1) by
+    // Gauss-Jordan elimination with partial pivoting.
+    double a[8][9];
+    for (int i = 0; i < 4; i++) {
+        double x = sx[i], y = sy[i], X = dx[i], Y = dy[i];
+        double r0[9] = {x, y, 1, 0, 0, 0, -X * x, -X * y, X};
+        double r1[9] = {0, 0, 0, x, y, 1, -Y * x, -Y * y, Y};
+        for (int j = 0; j < 9; j++) { a[2 * i][j] = r0[j]; a[2 * i + 1][j] = r1[j]; }
+    }
+    for (int c = 0; c < 8; c++) {
+        int piv = c;
+        for (int r = c + 1; r < 8; r++)
+            if (fabs(a[r][c]) > fabs(a[piv][c])) piv = r;
+        if (fabs(a[piv][c]) < 1e-12) return CATransform3DIdentity;
+        if (piv != c)
+            for (int j = 0; j < 9; j++) {
+                double tmp = a[c][j]; a[c][j] = a[piv][j]; a[piv][j] = tmp;
+            }
+        double d = a[c][c];
+        for (int j = 0; j < 9; j++) a[c][j] /= d;
+        for (int r = 0; r < 8; r++) {
+            if (r == c) continue;
+            double f = a[r][c];
+            for (int j = 0; j < 9; j++) a[r][j] -= f * a[c][j];
+        }
+    }
+    double h[8];
+    for (int i = 0; i < 8; i++) h[i] = a[i][8];
+    // CATransform3D is row-vector: x' = x*m11 + y*m21 + m41,
+    // y' = x*m12 + y*m22 + m42, w' = x*m14 + y*m24 + m44.
+    CATransform3D t = CATransform3DIdentity;
+    t.m11 = h[0]; t.m12 = h[3]; t.m14 = h[6];
+    t.m21 = h[1]; t.m22 = h[4]; t.m24 = h[7];
+    t.m41 = h[2]; t.m42 = h[5]; t.m44 = 1;
+    return t;
+}
+
 // v4.20 instant thumbnail strip. The old path generated up to
 // 96 frames one generator at a time with +-0.5s tolerance
 // (near-exact seeks into long-GOP video), copied the slot
@@ -459,6 +523,13 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
 @property (nonatomic, assign) BOOL isVideo;
 @property (nonatomic, strong) UIView *mediaWrap;
 @property (nonatomic, strong) UIView *clipView;
+// v4.23 canvas stack: clipView (output rect, white) >
+// canvasView (pinch zoom of the whole final canvas, image) >
+// whiteView (white border) + perspView (homography, clips to
+// the quad) > mediaWrap (quarter/straighten/flip).
+@property (nonatomic, strong) UIView *canvasView;
+@property (nonatomic, strong) UIView *whiteView;
+@property (nonatomic, strong) UIView *perspView;
 @property (nonatomic, strong) UIImageView *imageView;
 @property (nonatomic, strong) AVPlayer *player;
 @property (nonatomic, strong) AVPlayerLayer *playerLayer;
@@ -693,10 +764,23 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
     [self.view addSubview:wash];
     self.clipView = [[UIView alloc] init];
     self.clipView.clipsToBounds = YES;
+    self.clipView.backgroundColor = [UIColor whiteColor];
     [self.view addSubview:self.clipView];
+    self.canvasView = [[UIView alloc] init];
+    self.canvasView.backgroundColor = [UIColor clearColor];
+    self.canvasView.clipsToBounds = NO;
+    [self.clipView addSubview:self.canvasView];
+    self.whiteView = [[UIView alloc] init];
+    self.whiteView.backgroundColor = [UIColor whiteColor];
+    self.whiteView.userInteractionEnabled = NO;
+    [self.canvasView addSubview:self.whiteView];
+    self.perspView = [[UIView alloc] init];
+    self.perspView.backgroundColor = [UIColor clearColor];
+    self.perspView.clipsToBounds = YES;
+    [self.canvasView addSubview:self.perspView];
     self.mediaWrap = [[UIView alloc] init];
     self.mediaWrap.clipsToBounds = NO;
-    [self.clipView addSubview:self.mediaWrap];
+    [self.perspView addSubview:self.mediaWrap];
     if (self.isVideo) {
         AVURLAsset *asset = [AVURLAsset URLAssetWithURL:self.sourceURL options:nil];
         self.duration = CMTimeGetSeconds(asset.duration);
@@ -1139,6 +1223,19 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
     CGSize s = self.imageView.image.size;
     return s.width > 0 ? s : CGSizeMake(3, 4);
 }
+// v4.23: output canvas = bounding box of the media rotated by
+// quarter turns + straighten. Preview fits this box on screen
+// and cropNorm is a fraction of it; export renders the same
+// box at full resolution and crops the same fraction, so the
+// white corners and angles match exactly.
+- (CGSize)canvasSize {
+    CGSize ms = [self mediaSize];
+    CGFloat angle = (self.quarterTurns * 90.0 +
+        (self.isVideo ? 0 : self.straighten)) * M_PI / 180.0;
+    CGFloat c = fabs(cos(angle)), s = fabs(sin(angle));
+    return CGSizeMake(ms.width * c + ms.height * s,
+                      ms.width * s + ms.height * c);
+}
 - (void)viewDidLayoutSubviews {
     [super viewDidLayoutSubviews];
     CGRect b = self.view.bounds;
@@ -1217,47 +1314,75 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
         : rulerY - 72;
     CGRect avail = CGRectMake(12, top + 56, b.size.width - 24,
                               mediaBottom - top - 66);
+    // v4.23: fit the rotated bounding-box canvas, not the
+    // media rect. No cover zoom: straightening shows the same
+    // white corners inside the crop frame that export saves.
     CGSize ms = [self mediaSize];
-    if (self.quarterTurns % 2) ms = CGSizeMake(ms.height, ms.width);
-    CGFloat k = MIN(avail.size.width / ms.width, avail.size.height / ms.height);
-    CGSize fit = CGSizeMake(ms.width * k, ms.height * k);
+    CGSize canvas = [self canvasSize];
+    CGFloat k = MIN(avail.size.width / MAX(1, canvas.width),
+                    avail.size.height / MAX(1, canvas.height));
+    CGSize fit = CGSizeMake(canvas.width * k, canvas.height * k);
     self.mediaRect = CGRectMake((b.size.width - fit.width) / 2,
         avail.origin.y + (avail.size.height - fit.height) / 2, fit.width, fit.height);
     self.clipView.frame = self.mediaRect;
-    // Never set frame under the rotation/perspective transform:
-    // bounds inflated a little more on every layout pass, the
-    // image drifted off the crop frame and eventually crashed.
-    // Wrap bounds stay in the media's own orientation: on odd
-    // quarter turns the unrotated rect is fit swapped, so the
-    // 90-degree rotation lands exactly on fit. (v4.10 set bounds
-    // to fit itself, so the image was aspect-filled into the
-    // swapped rect, rotated, then clipped by clipView -- it
-    // looked zoomed/cropped instead of turning as a whole.)
-    CGSize wrapSize = (self.quarterTurns % 2)
-        ? CGSizeMake(fit.height, fit.width) : fit;
+    // Clamp pan so the crop frame always stays inside the
+    // zoomed canvas; effectiveCropNorm then never has to clamp
+    // (which would shift the saved crop away from the preview).
+    if (self.contentScale > 1.01) {
+        CGFloat s = self.contentScale;
+        CGRect c = self.cropNorm;
+        CGFloat minOx = (-(1 - c.origin.x - c.size.width) - (s - 1) / 2) * fit.width;
+        CGFloat maxOx = (c.origin.x + (s - 1) / 2) * fit.width;
+        CGFloat minOy = (-(1 - c.origin.y - c.size.height) - (s - 1) / 2) * fit.height;
+        CGFloat maxOy = (c.origin.y + (s - 1) / 2) * fit.height;
+        self.contentOffset = CGPointMake(
+            MAX(minOx, MIN(maxOx, self.contentOffset.x)),
+            MAX(minOy, MIN(maxOy, self.contentOffset.y)));
+    }
+    // Never set frame under a transform: bounds inflated a
+    // little more on every layout pass, the image drifted off
+    // the crop frame and eventually crashed. Bounds+centre
+    // everywhere a transform is applied.
+    self.canvasView.bounds = CGRectMake(0, 0, fit.width, fit.height);
+    self.canvasView.center = CGPointMake(fit.width / 2, fit.height / 2);
+    if (self.isVideo) {
+        self.canvasView.transform = CGAffineTransformIdentity;
+    } else {
+        // Pinch zooms the whole final canvas (white border and
+        // perspective included), so export is a plain crop of
+        // that canvas -- exact at any zoom/offset.
+        CGAffineTransform zoom = CGAffineTransformMakeScale(
+            self.contentScale, self.contentScale);
+        self.canvasView.transform = CGAffineTransformConcat(zoom,
+            CGAffineTransformMakeTranslation(self.contentOffset.x,
+                                             self.contentOffset.y));
+    }
+    self.whiteView.frame = CGRectMake(0, 0, fit.width, fit.height);
+    self.perspView.bounds = CGRectMake(0, 0, fit.width, fit.height);
+    self.perspView.center = CGPointMake(fit.width / 2, fit.height / 2);
+    self.perspView.layer.transform = self.isVideo
+        ? CATransform3DIdentity
+        : LAPerspectiveTransform(fit, self.vertTilt, self.horizTilt);
+    // Wrap bounds stay in the media's own orientation, scaled
+    // by the canvas fit factor, so quarter+straighten rotation
+    // lands its corners exactly on the canvas edges.
+    CGSize wrapSize = CGSizeMake(ms.width * k, ms.height * k);
     self.mediaWrap.bounds = CGRectMake(0, 0, wrapSize.width, wrapSize.height);
     self.mediaWrap.center = CGPointMake(fit.width / 2, fit.height / 2);
     self.imageView.frame = self.mediaWrap.bounds;
     self.playerLayer.frame = self.mediaWrap.bounds;
-    CGFloat rad = fabs(self.straighten) * M_PI / 180.0;
-    CGFloat ar = fit.height / MAX(1, fit.width);
-    CGFloat cover = MAX(cos(rad) + ar * sin(rad),
-                        cos(rad) + sin(rad) / MAX(0.01, ar));
     CGAffineTransform t = CGAffineTransformMakeRotation(
-        self.quarterTurns * M_PI_2 + self.straighten * M_PI / 180.0);
-    CGFloat cs = cover * self.contentScale;
-    t = CGAffineTransformScale(t, cs * (self.flipped ? -1 : 1), cs);
-    t = CGAffineTransformConcat(t, CGAffineTransformMakeTranslation(
-        self.contentOffset.x, self.contentOffset.y));
-    CATransform3D t3 = CATransform3DMakeAffineTransform(t);
-    if (!self.isVideo && (self.vertTilt != 0 || self.horizTilt != 0)) {
-        CATransform3D persp = CATransform3DIdentity;
-        persp.m34 = -1.0 / 700.0;
-        persp = CATransform3DRotate(persp, self.vertTilt * M_PI / 360.0, 1, 0, 0);
-        persp = CATransform3DRotate(persp, self.horizTilt * M_PI / 360.0, 0, 1, 0);
-        t3 = CATransform3DConcat(t3, persp);
+        self.quarterTurns * M_PI_2 +
+        (self.isVideo ? 0 : self.straighten * M_PI / 180.0));
+    if (self.isVideo) {
+        CGFloat cs = self.contentScale;
+        t = CGAffineTransformScale(t, cs * (self.flipped ? -1 : 1), cs);
+        t = CGAffineTransformConcat(t, CGAffineTransformMakeTranslation(
+            self.contentOffset.x, self.contentOffset.y));
+    } else {
+        t = CGAffineTransformScale(t, self.flipped ? -1 : 1, 1);
     }
-    self.mediaWrap.layer.transform = t3;
+    self.mediaWrap.layer.transform = CATransform3DMakeAffineTransform(t);
     self.cropOverlay.frame = self.mediaRect;
     if (!CGSizeEqualToSize(self.lastDrawnSize, self.cropOverlay.bounds.size) ||
         !CGRectEqualToRect(self.lastDrawnCrop, self.cropNorm) ||
@@ -1402,11 +1527,21 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
         CGFloat dy = (p.y - self.dragStart.y) / MAX(1, self.cropOverlay.bounds.size.height);
         CGRect n = self.dragCrop;
         if (self.dragMode == 1 && self.contentScale > 1.01) {
-            CGFloat mx = (self.contentScale - 1) * self.mediaRect.size.width / 2 + 40;
-            CGFloat my = (self.contentScale - 1) * self.mediaRect.size.height / 2 + 40;
+            // Exact pan bounds: crop frame stays inside the
+            // zoomed canvas, so saved crop == preview crop.
+            CGFloat sc = self.contentScale;
+            CGRect dc = self.dragCrop;
+            CGFloat minOx = (-(1 - dc.origin.x - dc.size.width) - (sc - 1) / 2)
+                * self.mediaRect.size.width;
+            CGFloat maxOx = (dc.origin.x + (sc - 1) / 2)
+                * self.mediaRect.size.width;
+            CGFloat minOy = (-(1 - dc.origin.y - dc.size.height) - (sc - 1) / 2)
+                * self.mediaRect.size.height;
+            CGFloat maxOy = (dc.origin.y + (sc - 1) / 2)
+                * self.mediaRect.size.height;
             self.contentOffset = CGPointMake(
-                MAX(-mx, MIN(mx, self.dragOffset.x + p.x - self.dragStart.x)),
-                MAX(-my, MIN(my, self.dragOffset.y + p.y - self.dragStart.y)));
+                MAX(minOx, MIN(maxOx, self.dragOffset.x + p.x - self.dragStart.x)),
+                MAX(minOy, MIN(maxOy, self.dragOffset.y + p.y - self.dragStart.y)));
             [self.view setNeedsLayout];
             [self markDirty:YES];
             return;
@@ -1420,7 +1555,7 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
             if (i == 2) { n.origin.x += dx; n.size.width -= dx; }
             if (i == 3) n.size.width += dx;
             if (self.aspect > 0) {
-                CGSize ms = [self mediaSize];
+                CGSize ms = [self canvasSize];
                 if (i < 2) {
                     CGFloat wantW = n.size.height * ms.height * self.aspect / ms.width;
                     n.origin.x = CGRectGetMidX(self.dragCrop) - wantW / 2;
@@ -1438,8 +1573,8 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
             if (i < 2) { n.origin.y += dy; n.size.height -= dy; }
             else n.size.height += dy;
             if (self.aspect > 0) {
-                // keep aspect in media pixels
-                CGSize ms = [self mediaSize];
+                // keep aspect in canvas pixels
+                CGSize ms = [self canvasSize];
                 CGFloat wantH = n.size.width * ms.width / self.aspect / ms.height;
                 if (i < 2) n.origin.y = CGRectGetMaxY(self.dragCrop) - wantH;
                 n.size.height = wantH;
@@ -1453,6 +1588,7 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
         n.size.height = MIN(n.size.height, 1 - n.origin.y);
         self.cropNorm = n;
         [self drawCrop];
+        [self.view setNeedsLayout];
         [self markDirty:YES];
     } else if (g.state == UIGestureRecognizerStateEnded ||
                g.state == UIGestureRecognizerStateCancelled) {
@@ -2350,6 +2486,11 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
     self.cropNorm = CGRectMake(0, 0, 1, 1); self.aspect = 0;
     self.contentScale = 1; self.contentOffset = CGPointZero;
     self.clipView.clipsToBounds = NO;
+    // v4.23: no white rectangle / quad clip mid-turn; both
+    // come back when the image lands.
+    self.clipView.backgroundColor = [UIColor clearColor];
+    self.whiteView.alpha = 0;
+    self.perspView.clipsToBounds = NO;
     self.cropOverlay.userInteractionEnabled = NO;
     NSMutableArray<UIView *> *fade = [NSMutableArray arrayWithObject:self.cropOverlay];
     if (self.isVideo) {
@@ -2369,7 +2510,10 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
         [self.view layoutIfNeeded];
     } completion:^(BOOL finished) {
         self.clipView.clipsToBounds = YES;
+        self.clipView.backgroundColor = [UIColor whiteColor];
+        self.perspView.clipsToBounds = YES;
         [UIView animateWithDuration:0.2 animations:^{
+            self.whiteView.alpha = 1;
             for (UIView *v in fade) v.alpha = 1;
         } completion:^(BOOL done) {
             self.cropOverlay.userInteractionEnabled = YES;
@@ -2409,15 +2553,40 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
     // v4.08 user: cancel mid-edit exits directly, no confirm.
     [self dismissViewControllerAnimated:YES completion:nil];
 }
+// v4.23: cropNorm is a fraction of the rotated canvas, so a
+// locked ratio must be computed against the canvas size and
+// re-derived when straightening changes that size -- otherwise
+// the saved output is not the selected ratio.
+- (void)maintainAspectCrop {
+    if (self.aspect <= 0) return;
+    CGSize canvas = [self canvasSize];
+    CGRect c = self.cropNorm;
+    CGFloat wantH = c.size.width * canvas.width /
+        (self.aspect * MAX(1, canvas.height));
+    if (wantH <= 1) {
+        c.origin.y += (c.size.height - wantH) / 2;
+        c.size.height = wantH;
+    } else {
+        CGFloat wantW = self.aspect * canvas.height / MAX(1, canvas.width);
+        c.origin.x += (c.size.width - wantW) / 2;
+        c.size.width = wantW;
+        c.origin.y += (c.size.height - 1) / 2;
+        c.size.height = 1;
+    }
+    c.origin.x = MAX(0, MIN(c.origin.x, 1 - c.size.width));
+    c.origin.y = MAX(0, MIN(c.origin.y, 1 - c.size.height));
+    self.cropNorm = c;
+}
 - (void)applyAspect:(CGFloat)aspect {
     self.aspect = aspect;
     if (aspect <= 0) { self.cropNorm = CGRectMake(0, 0, 1, 1); }
     else {
-        CGSize ms = [self mediaSize];
+        CGSize ms = [self canvasSize];
         CGFloat w = 1, h = ms.width / aspect / ms.height;
         if (h > 1) { h = 1; w = aspect * ms.height / ms.width; }
         self.cropNorm = CGRectMake((1 - w) / 2, (1 - h) / 2, w, h);
     }
+    [self.view setNeedsLayout];
     [UIView animateWithDuration:0.3 animations:^{ [self drawCrop]; }];
     if (aspect > 0) [self showToast:@"宽高比已锁定"];
     [self markDirty:YES];
@@ -2589,7 +2758,10 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
             UISelectionFeedbackGenerator *fb = [[UISelectionFeedbackGenerator alloc] init];
             [fb selectionChanged];
         }
-        if (self.rulerMode == 0) self.straighten = v;
+        if (self.rulerMode == 0) {
+            self.straighten = v;
+            [self maintainAspectCrop];
+        }
         else if (self.rulerMode == 1) self.vertTilt = v;
         else self.horizTilt = v;
         [self refreshModeCircles];
@@ -2757,8 +2929,12 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         UIImage *img = [UIImage imageWithContentsOfFile:src.path];
         if (!img) { [self finishSave:nil]; return; }
-        // normalize orientation
-        UIGraphicsBeginImageContextWithOptions(img.size, NO, img.scale);
+        // Normalize orientation onto white (preview shows the
+        // image over a white canvas, so transparent pixels and
+        // the rotated corners save white, not black/transparent).
+        UIGraphicsBeginImageContextWithOptions(img.size, YES, img.scale);
+        [[UIColor whiteColor] setFill];
+        UIRectFill(CGRectMake(0, 0, img.size.width, img.size.height));
         [img drawInRect:CGRectMake(0, 0, img.size.width, img.size.height)];
         img = UIGraphicsGetImageFromCurrentImageContext();
         UIGraphicsEndImageContext();
@@ -2769,7 +2945,9 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
                 CGRectMake(0, 0, s.width, s.height),
                 CGAffineTransformMakeRotation(angle));
             CGSize out = CGSizeMake(fabs(box.size.width), fabs(box.size.height));
-            UIGraphicsBeginImageContextWithOptions(out, NO, img.scale);
+            UIGraphicsBeginImageContextWithOptions(out, YES, img.scale);
+            [[UIColor whiteColor] setFill];
+            UIRectFill(CGRectMake(0, 0, out.width, out.height));
             CGContextRef ctx = UIGraphicsGetCurrentContext();
             CGContextTranslateCTM(ctx, out.width / 2, out.height / 2);
             CGContextRotateCTM(ctx, angle);
@@ -2780,24 +2958,31 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
             UIGraphicsEndImageContext();
         }
         if (vert != 0 || horiz != 0) {
+            // Same quadrilateral as the preview homography
+            // (LAPerspectiveTransform), converted to Core Image
+            // bottom-left coordinates. Horizontal now applies
+            // too (it was computed and discarded before v4.23).
             CIImage *ci = [CIImage imageWithCGImage:img.CGImage];
             CGFloat W = img.size.width * img.scale, H = img.size.height * img.scale;
             CGFloat vx = vert * 0.004 * W, hy = horiz * 0.004 * H;
             CIFilter *f = [CIFilter filterWithName:@"CIPerspectiveTransform"];
             [f setValue:ci forKey:kCIInputImageKey];
-            [f setValue:[CIVector vectorWithX:vx Y:H] forKey:@"inputTopLeft"];
-            [f setValue:[CIVector vectorWithX:W - vx Y:H] forKey:@"inputTopRight"];
-            [f setValue:[CIVector vectorWithX:-vx Y:0] forKey:@"inputBottomLeft"];
-            [f setValue:[CIVector vectorWithX:W + vx Y:0] forKey:@"inputBottomRight"];
+            [f setValue:[CIVector vectorWithX:vx Y:H + hy] forKey:@"inputTopLeft"];
+            [f setValue:[CIVector vectorWithX:W - vx Y:H - hy] forKey:@"inputTopRight"];
+            [f setValue:[CIVector vectorWithX:-vx Y:-hy] forKey:@"inputBottomLeft"];
+            [f setValue:[CIVector vectorWithX:W + vx Y:hy] forKey:@"inputBottomRight"];
+            // White outside the quad, matching the preview canvas.
+            CIImage *white = [[CIImage imageWithColor:[CIColor whiteColor]]
+                imageByCroppingToRect:CGRectMake(0, 0, W, H)];
+            CIImage *comp = [f.outputImage imageByCompositingOverImage:white];
             CIContext *ctx = [CIContext contextWithOptions:nil];
-            CGImageRef outCG = [ctx createCGImage:f.outputImage
+            CGImageRef outCG = [ctx createCGImage:comp
                 fromRect:CGRectMake(0, 0, W, H)];
             if (outCG) {
                 img = [UIImage imageWithCGImage:outCG scale:img.scale
                                     orientation:UIImageOrientationUp];
                 CGImageRelease(outCG);
             }
-            (void)hy;
         }
         CGRect px = CGRectMake(img.size.width * crop.origin.x * img.scale,
                                img.size.height * crop.origin.y * img.scale,
