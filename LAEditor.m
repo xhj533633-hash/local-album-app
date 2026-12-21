@@ -300,6 +300,14 @@
 @property (nonatomic, strong) UIButton *playPauseBtn;
 @property (nonatomic, assign) BOOL userPaused; // v4.15 explicit pause
 @property (nonatomic, strong) UIButton *startEndBtn;
+// v4.18: glyphs live in overlays ABOVE the glass. A UIButton's
+// own imageView is refracted by the glass subview (pause bars /
+// record circle blown up into distorted blobs, screenshot
+// 2026-12-21); foreground overlays are not.
+@property (nonatomic, strong) UIImageView *playPauseIcon;
+@property (nonatomic, strong) UIStackView *startEndStack;
+@property (nonatomic, strong) UIImageView *startEndIcon;
+@property (nonatomic, strong) UILabel *startEndLabel;
 @property (nonatomic, strong) UIButton *deleteSegmentBtn;
 @property (nonatomic, assign) BOOL marking; // v4.14 开始 tapped, awaiting 结束
 @property (nonatomic, assign) double markStart;
@@ -636,30 +644,66 @@
         forControlEvents:UIControlEventTouchUpInside];
     [self.trimBox addSubview:self.exportBtn];
     self.startEndBtn = [UIButton buttonWithType:UIButtonTypeSystem];
-    [self.startEndBtn setTitle:@"开始" forState:UIControlStateNormal];
-    self.startEndBtn.titleLabel.font = [UIFont systemFontOfSize:15
-        weight:UIFontWeightSemibold];
-    [self.startEndBtn setTitleColor:[UIColor labelColor]
-        forState:UIControlStateNormal];
-    self.startEndBtn.tintColor = [UIColor labelColor];
-    [self.startEndBtn setImage:[UIImage systemImageNamed:@"record.circle"
-        withConfiguration:[UIImageSymbolConfiguration
-            configurationWithPointSize:15 weight:UIImageSymbolWeightSemibold]]
-        forState:UIControlStateNormal];
     [self addGlassToButton:self.startEndBtn radius:22];
+    self.startEndIcon = [[UIImageView alloc] init];
+    self.startEndIcon.contentMode = UIViewContentModeCenter;
+    self.startEndIcon.tintColor = [UIColor labelColor];
+    [self.startEndIcon.widthAnchor constraintEqualToConstant:20].active = YES;
+    [self.startEndIcon.heightAnchor constraintEqualToConstant:20].active = YES;
+    self.startEndLabel = [[UILabel alloc] init];
+    self.startEndLabel.text = @"开始";
+    self.startEndLabel.font = [UIFont systemFontOfSize:15
+        weight:UIFontWeightSemibold];
+    self.startEndLabel.textColor = [UIColor labelColor];
+    self.startEndStack = [[UIStackView alloc]
+        initWithArrangedSubviews:@[self.startEndIcon, self.startEndLabel]];
+    self.startEndStack.axis = UILayoutConstraintAxisHorizontal;
+    self.startEndStack.alignment = UIStackViewAlignmentCenter;
+    self.startEndStack.spacing = 6;
+    self.startEndStack.userInteractionEnabled = NO;
+    self.startEndStack.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.startEndBtn addSubview:self.startEndStack];
+    [self.startEndStack.centerXAnchor
+        constraintEqualToAnchor:self.startEndBtn.centerXAnchor].active = YES;
+    [self.startEndStack.centerYAnchor
+        constraintEqualToAnchor:self.startEndBtn.centerYAnchor].active = YES;
     self.startEndBtn.accessibilityLabel = @"开始选段";
     self.startEndBtn.hidden = !self.isVideo;
     [self.startEndBtn addTarget:self action:@selector(startEndTapped)
         forControlEvents:UIControlEventTouchUpInside];
+    [self.startEndBtn addTarget:self action:@selector(glassBtnDown:)
+        forControlEvents:UIControlEventTouchDown];
+    [self.startEndBtn addTarget:self action:@selector(glassBtnUp:)
+        forControlEvents:UIControlEventTouchUpInside |
+                         UIControlEventTouchUpOutside |
+                         UIControlEventTouchCancel];
     [self.trimBox addSubview:self.startEndBtn];
+    [self refreshStartEndBtn];
     // v4.15: play/pause round button left of 开始/结束, same
     // black style; the pair is centred as one group in layout.
     self.playPauseBtn = [UIButton buttonWithType:UIButtonTypeSystem];
-    self.playPauseBtn.tintColor = [UIColor labelColor];
     [self addGlassToButton:self.playPauseBtn radius:22];
+    self.playPauseIcon = [[UIImageView alloc] init];
+    self.playPauseIcon.contentMode = UIViewContentModeCenter;
+    self.playPauseIcon.tintColor = [UIColor labelColor];
+    self.playPauseIcon.userInteractionEnabled = NO;
+    self.playPauseIcon.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.playPauseBtn addSubview:self.playPauseIcon];
+    [self.playPauseIcon.centerXAnchor
+        constraintEqualToAnchor:self.playPauseBtn.centerXAnchor].active = YES;
+    [self.playPauseIcon.centerYAnchor
+        constraintEqualToAnchor:self.playPauseBtn.centerYAnchor].active = YES;
+    [self.playPauseIcon.widthAnchor constraintEqualToConstant:22].active = YES;
+    [self.playPauseIcon.heightAnchor constraintEqualToConstant:22].active = YES;
     self.playPauseBtn.hidden = !self.isVideo;
     [self.playPauseBtn addTarget:self action:@selector(playPauseTapped)
         forControlEvents:UIControlEventTouchUpInside];
+    [self.playPauseBtn addTarget:self action:@selector(glassBtnDown:)
+        forControlEvents:UIControlEventTouchDown];
+    [self.playPauseBtn addTarget:self action:@selector(glassBtnUp:)
+        forControlEvents:UIControlEventTouchUpInside |
+                         UIControlEventTouchUpOutside |
+                         UIControlEventTouchCancel];
     [self.trimBox addSubview:self.playPauseBtn];
     [self refreshPlayPauseBtn];
     self.timelineScroll = [[UIScrollView alloc] init];
@@ -1538,12 +1582,22 @@
 // segment edits and exporting pause the player temporarily and
 // resume through here, so an explicit pause is never undone
 // behind the user's back.
+- (void)glassBtnDown:(UIButton *)b {
+    UIView *o = (b == self.playPauseBtn) ? self.playPauseIcon
+                                         : self.startEndStack;
+    o.alpha = 0.55;
+}
+- (void)glassBtnUp:(UIButton *)b {
+    UIView *o = (b == self.playPauseBtn) ? self.playPauseIcon
+                                         : self.startEndStack;
+    o.alpha = b.enabled ? 1.0 : 0.35;
+}
 - (void)refreshPlayPauseBtn {
-    [self.playPauseBtn setImage:[UIImage systemImageNamed:
+    self.playPauseIcon.image = [UIImage systemImageNamed:
         self.userPaused ? @"play.fill" : @"pause.fill"
         withConfiguration:[UIImageSymbolConfiguration
-            configurationWithPointSize:17 weight:UIImageSymbolWeightSemibold]]
-        forState:UIControlStateNormal];
+            configurationWithPointSize:16 weight:UIImageSymbolWeightSemibold]];
+    [self.playPauseBtn bringSubviewToFront:self.playPauseIcon];
     self.playPauseBtn.accessibilityLabel = self.userPaused ? @"播放" : @"暂停";
 }
 - (void)resumePlaybackIfWanted {
@@ -1560,22 +1614,20 @@
     [self refreshPlayPauseBtn];
 }
 - (void)refreshStartEndBtn {
-    [self.startEndBtn setTitle:self.marking ? @"结束" : @"开始"
-        forState:UIControlStateNormal];
-    [self.startEndBtn setImage:[UIImage systemImageNamed:
+    self.startEndLabel.text = self.marking ? @"结束" : @"开始";
+    self.startEndIcon.image = [UIImage systemImageNamed:
         self.marking ? @"stop.fill" : @"record.circle"
         withConfiguration:[UIImageSymbolConfiguration
-            configurationWithPointSize:15 weight:UIImageSymbolWeightSemibold]]
-        forState:UIControlStateNormal];
+            configurationWithPointSize:15 weight:UIImageSymbolWeightSemibold]];
     // Glass stays; marking tints it red with white text.
     self.startEndBtn.backgroundColor = self.marking
         ? [[UIColor systemRedColor] colorWithAlphaComponent:0.9]
         : [UIColor clearColor];
-    [self.startEndBtn setTitleColor:self.marking ? [UIColor whiteColor]
-                                                 : [UIColor labelColor]
-        forState:UIControlStateNormal];
-    self.startEndBtn.tintColor = self.marking ? [UIColor whiteColor]
-                                              : [UIColor labelColor];
+    UIColor *fg = self.marking ? [UIColor whiteColor]
+                               : [UIColor labelColor];
+    self.startEndLabel.textColor = fg;
+    self.startEndIcon.tintColor = fg;
+    [self.startEndBtn bringSubviewToFront:self.startEndStack];
     self.startEndBtn.accessibilityLabel = self.marking ? @"结束选段" : @"开始选段";
 }
 - (void)startEndTapped {
@@ -1658,6 +1710,8 @@
     self.exportBtn.enabled = !on;
     self.startEndBtn.enabled = !on;
     self.playPauseBtn.enabled = !on;
+    self.startEndStack.alpha = on ? 0.35 : 1.0;
+    self.playPauseIcon.alpha = on ? 0.35 : 1.0;
     self.doneBtn.enabled = !on && self.dirty;
     [self.exportBtn setTitle:on ? @"导出中…" : @"导出"
         forState:UIControlStateNormal];
