@@ -86,10 +86,15 @@
     b.titleLabel.font = [UIFont systemFontOfSize:15 weight:UIFontWeightSemibold];
     [b setTitleColor:[UIColor labelColor] forState:UIControlStateNormal];
     [b setTitleColor:[UIColor tertiaryLabelColor] forState:UIControlStateDisabled];
-    b.backgroundColor = [UIColor secondarySystemBackgroundColor];
+    // v4.08 audit: every floating control sits on glass from
+    // the global factory (clear/regular follows la_glass_style).
+    b.backgroundColor = [UIColor clearColor];
     b.layer.cornerRadius = 17; b.layer.cornerCurve = kCACornerCurveContinuous;
-    b.layer.borderWidth = 0.5;
-    b.layer.borderColor = [UIColor separatorColor].CGColor;
+    UIVisualEffectView *g = LAGlassView(17, YES);
+    g.userInteractionEnabled = NO;
+    g.autoresizingMask = UIViewAutoresizingFlexibleWidth |
+                         UIViewAutoresizingFlexibleHeight;
+    [b insertSubview:g atIndex:0];
     [b addTarget:self action:sel forControlEvents:UIControlEventTouchUpInside];
     return b;
 }
@@ -243,7 +248,12 @@
         b.layer.cornerRadius = 25; b.layer.cornerCurve = kCACornerCurveContinuous;
         b.layer.borderWidth = 1.5;
         b.layer.borderColor = [UIColor colorWithWhite:0 alpha:0.33].CGColor;
-        b.backgroundColor = [UIColor colorWithWhite:1 alpha:0.35];
+        b.backgroundColor = [UIColor clearColor];
+        UIVisualEffectView *mg = LAGlassView(25, YES);
+        mg.userInteractionEnabled = NO;
+        mg.autoresizingMask = UIViewAutoresizingFlexibleWidth |
+                              UIViewAutoresizingFlexibleHeight;
+        [b insertSubview:mg atIndex:0];
         b.titleLabel.font = [UIFont monospacedDigitSystemFontOfSize:15
             weight:UIFontWeightMedium];
         [b setTitleColor:[UIColor labelColor] forState:UIControlStateNormal];
@@ -265,6 +275,11 @@
 
     self.trimBox = [[UIView alloc] init]; self.trimBox.tag = 111;
     [self.view addSubview:self.trimBox];
+    UIVisualEffectView *trimGlass = LAGlassView(16, NO);
+    trimGlass.tag = 112; trimGlass.userInteractionEnabled = NO;
+    trimGlass.autoresizingMask = UIViewAutoresizingFlexibleWidth |
+                                 UIViewAutoresizingFlexibleHeight;
+    [self.trimBox addSubview:trimGlass];
     self.trimLabel = [[UILabel alloc] init];
     self.trimLabel.font = [UIFont monospacedDigitSystemFontOfSize:12 weight:UIFontWeightMedium];
     self.trimLabel.textColor = [UIColor secondaryLabelColor];
@@ -325,12 +340,17 @@
     self.selDot.backgroundColor = [UIColor systemYellowColor];
     self.selDot.layer.cornerRadius = 2.5;
     [pill.contentView addSubview:self.selDot];
-    [self buildRatioStrip];
+    // v4.08: ratio opens the fig2 sheet; the old ratio strip is
+    // no longer built/shown.
+    UIVisualEffectView *toastGlass = LAGlassView(15, NO);
+    toastGlass.tag = 121; toastGlass.alpha = 0;
+    toastGlass.userInteractionEnabled = NO;
+    [self.view addSubview:toastGlass];
     self.toastLabel = [[UILabel alloc] init];
     self.toastLabel.font = [UIFont systemFontOfSize:13 weight:UIFontWeightMedium];
     self.toastLabel.textColor = [UIColor labelColor];
     self.toastLabel.textAlignment = NSTextAlignmentCenter;
-    self.toastLabel.backgroundColor = [UIColor colorWithWhite:1 alpha:0.85];
+    self.toastLabel.backgroundColor = [UIColor clearColor];
     self.toastLabel.layer.cornerRadius = 12;
     self.toastLabel.layer.cornerCurve = kCACornerCurveContinuous;
     self.toastLabel.clipsToBounds = YES;
@@ -409,6 +429,7 @@
     self.orientBtn.frame = CGRectMake((b.size.width - 92) / 2,
                                       b.size.height - bottom - 60 - 112, 92, 40);
     self.toastLabel.frame = CGRectMake((b.size.width - 150) / 2, top + 112, 150, 30);
+    [self.view viewWithTag:121].frame = self.toastLabel.frame;
     if (self.toolBtns.count) {
         CGFloat tw2 = pillW / self.toolBtns.count;
         self.selDot.frame = CGRectMake(self.selTool * tw2 + tw2 / 2 - 2.5, 4, 5, 5);
@@ -546,8 +567,9 @@
 - (void)markDirty:(BOOL)d {
     self.dirty = d;
     self.doneBtn.enabled = d;
-    self.doneBtn.backgroundColor = d ? [UIColor systemYellowColor]
-                                     : [UIColor secondarySystemBackgroundColor];
+    self.doneBtn.backgroundColor = d
+        ? [[UIColor systemYellowColor] colorWithAlphaComponent:0.88]
+        : [UIColor clearColor];
     [self.doneBtn setTitleColor:d ? [UIColor blackColor] : [UIColor labelColor]
                        forState:UIControlStateNormal];
 }
@@ -711,8 +733,8 @@
     } else {
         if (i == 0) [self rotate];
         if (i == 1) [self flip];
-        if (i == 2) { self.selTool = i; [self applyRatioOpen:NO]; }
-        if (i == 3) { self.selTool = i; [self applyRatioOpen:!self.ratioOpen]; }
+        if (i == 2) { self.selTool = i; }
+        if (i == 3) { self.selTool = i; [self showAspectSheet]; }
     }
     [self refreshToolSelection];
 }
@@ -750,17 +772,8 @@
 }
 - (void)autoTapped { [self resetAll]; }
 - (void)cancelTapped {
-    if (!self.dirty) { [self dismissViewControllerAnimated:YES completion:nil]; return; }
-    UIAlertController *a = [UIAlertController
-        alertControllerWithTitle:@"确定要放弃更改吗？" message:nil
-        preferredStyle:UIAlertControllerStyleActionSheet];
-    [a addAction:[UIAlertAction actionWithTitle:@"放弃更改" style:UIAlertActionStyleDestructive
-        handler:^(UIAlertAction *x) { [self dismissViewControllerAnimated:YES completion:nil]; }]];
-    [a addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
-    a.popoverPresentationController.sourceView = self.view;
-    a.popoverPresentationController.sourceRect =
-        CGRectMake(60, self.view.safeAreaInsets.top + 44, 1, 1);
-    [self presentViewController:a animated:YES completion:nil];
+    // v4.08 user: cancel mid-edit exits directly, no confirm.
+    [self dismissViewControllerAnimated:YES completion:nil];
 }
 - (void)applyAspect:(CGFloat)aspect {
     self.aspect = aspect;
@@ -777,7 +790,9 @@
 }
 - (void)showAspectSheet {
     UIViewController *sheet = [[UIViewController alloc] init];
-    sheet.view.backgroundColor = [UIColor systemBackgroundColor];
+    // Clear so the native sheet glass material shows through
+    // (fig2 bottom panel); follows system appearance.
+    sheet.view.backgroundColor = [UIColor clearColor];
     UILabel *title = [[UILabel alloc] init];
     title.text = @"设置图片比例";
     title.font = [UIFont systemFontOfSize:17 weight:UIFontWeightSemibold];
@@ -786,6 +801,11 @@
     UIButton *close = [UIButton buttonWithType:UIButtonTypeSystem];
     [close setImage:[UIImage systemImageNamed:@"xmark"] forState:UIControlStateNormal];
     close.tintColor = [UIColor labelColor]; close.tag = 2;
+    UIVisualEffectView *cg = LAGlassView(18, YES);
+    cg.userInteractionEnabled = NO;
+    cg.autoresizingMask = UIViewAutoresizingFlexibleWidth |
+                          UIViewAutoresizingFlexibleHeight;
+    [close insertSubview:cg atIndex:0];
     [close addTarget:sheet action:@selector(dismissViewControllerAnimated:completion:)
     forControlEvents:UIControlEventTouchUpInside];
     // target above needs args; use block via action below instead
@@ -1049,10 +1069,14 @@
 }
 - (void)showToast:(NSString *)text {
     self.toastLabel.text = text;
-    [UIView animateWithDuration:0.25 animations:^{ self.toastLabel.alpha = 1; }];
+    UIView *tg = [self.view viewWithTag:121];
+    [UIView animateWithDuration:0.25 animations:^{
+        self.toastLabel.alpha = 1; tg.alpha = 1; }];
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.4 * NSEC_PER_SEC)),
         dispatch_get_main_queue(), ^{
-            [UIView animateWithDuration:0.3 animations:^{ self.toastLabel.alpha = 0; }];
+            UIView *tg2 = [self.view viewWithTag:121];
+            [UIView animateWithDuration:0.3 animations:^{
+                self.toastLabel.alpha = 0; tg2.alpha = 0; }];
         });
 }
 - (NSURL *)tempURL:(NSString *)ext {
