@@ -41,41 +41,6 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     return CGRectMake(x, y, fitW, fitH);
 }
 
-// v4.36 横版图片左右留空: stills (image/Live/GIF) open at the
-// editor position -- same vertical centre as LAEditor's avail
-// rect (top+56 .. height-bottom-208) -- with side margins
-// (reference screenshot 16pt each side; v4.37 halved to 8pt,
-// black border removed).
-static BOOL LAEditorFrameEnabled(NSDictionary *item) {
-    return item && ![item[@"kind"] isEqualToString:@"video"] &&
-        [LAAppSettings sharedSettings].viewerEditorFrame;
-}
-static UIEdgeInsets LAViewerSafeInsets(UIView *view) {
-    UIEdgeInsets safe = view.safeAreaInsets;
-    if (safe.top <= 0 && safe.bottom <= 0) {
-        UIWindow *win = view.window;
-        if (!win) {
-            for (UIWindow *w in [UIApplication sharedApplication].windows)
-                if (w.isKeyWindow) { win = w; break; }
-        }
-        if (win) safe = win.safeAreaInsets;
-    }
-    return safe;
-}
-static CGRect LAEditorFrameRect(CGRect b, UIEdgeInsets safe,
-                                double mw, double mh) {
-    CGFloat availY = safe.top + 56;
-    CGFloat availH = b.size.height - safe.bottom - 208 - availY;
-    CGRect avail = CGRectMake(8, availY, b.size.width - 16,
-                              MAX(1, availH));
-    CGFloat k = MIN(avail.size.width / MAX(1, mw),
-                    avail.size.height / MAX(1, mh));
-    CGSize fit = CGSizeMake(mw * k, mh * k);
-    return CGRectMake((b.size.width - fit.width) / 2,
-                      availY + (avail.size.height - fit.height) / 2,
-                      fit.width, fit.height);
-}
-
 #pragma mark - Viewer cell
 
 @interface LAViewerCell : UICollectionViewCell <UIScrollViewDelegate,
@@ -482,9 +447,7 @@ static CGRect LAEditorFrameRect(CGRect b, UIEdgeInsets safe,
     double mw = [self.item[@"width"] doubleValue];
     double mh = [self.item[@"height"] doubleValue];
     if (b.size.width <= 0 || mw <= 0 || mh <= 0) return;
-    self.mediaRect = LAEditorFrameEnabled(self.item)
-        ? LAEditorFrameRect(b, LAViewerSafeInsets(self), mw, mh)
-        : LAMediaFitRect(b, avail, mw, mh, [self isVideo]);
+    self.mediaRect = LAMediaFitRect(b, avail, mw, mh, [self isVideo]);
     self.mediaBottomY = CGRectGetMaxY(self.mediaRect);
     self.scrollView.transform = CGAffineTransformIdentity;
     // v2.73: fill modes for every kind (image/Live/GIF/video).
@@ -529,13 +492,7 @@ static CGRect LAEditorFrameRect(CGRect b, UIEdgeInsets safe,
     // takes the same formulas (mode 0 width-full top-snapped,
     // mode 1 height-full side-cropped centred).
     CGFloat scale, offsetX, offsetY;
-    if (self.fillMode == 0 && LAEditorFrameEnabled(self.item)) {
-        // v4.36 framed rest state: mediaRect IS the on-screen
-        // rect (editor position, 8pt side margins), zoom 1.
-        scale = 1;
-        offsetX = -self.mediaRect.origin.x;
-        offsetY = -self.mediaRect.origin.y;
-    } else if (self.fillMode == 1) { // 上下铺满: height fills, sides crop
+    if (self.fillMode == 1) { // 上下铺满: height fills, sides crop
         scale = H / mh;
         offsetX = (mw * scale - W) / 2; // centred horizontally
         // v2.73: double-tap anchor -- the tapped media point
@@ -842,7 +799,6 @@ static CGRect LAEditorFrameRect(CGRect b, UIEdgeInsets safe,
     if (mw <= 0 || mh <= 0 || self.bounds.size.width <= 0) return 0;
     CGFloat fillScale = self.fillMode == 1
         ? self.bounds.size.height / mh
-        : LAEditorFrameEnabled(self.item) ? 1
         : self.bounds.size.width / mw;
     CGFloat z = self.scrollView.zoomScale;
     if (z > fillScale * 1.01) return 1; // enlarged: drag moves
@@ -2414,9 +2370,6 @@ static CGRect LAEditorFrameRect(CGRect b, UIEdgeInsets safe,
     [self.ambientWrap.layer displayIfNeeded];
     [CATransaction flush];
 }
-- (BOOL)currentUsesEditorFrame {
-    return LAEditorFrameEnabled(self.currentItem);
-}
 - (void)updateAmbientMask {
     BOOL on = [LAAppSettings sharedSettings].viewerAmbientMask;
     self.ambientWrap.hidden = !on;
@@ -2519,10 +2472,6 @@ static CGRect LAEditorFrameRect(CGRect b, UIEdgeInsets safe,
     double mh = [item[@"height"] doubleValue];
     if (mw <= 0 || mh <= 0) return b;
     BOOL isVideo = [item[@"kind"] isEqualToString:@"video"];
-    // v4.36: framed stills land exactly at the editor rect.
-    if (LAEditorFrameEnabled(item))
-        return LAEditorFrameRect(b, LAViewerSafeInsets(self.view),
-                                 mw, mh);
     CGRect r = LAMediaFitRect(b, [self chromeAvailRect], mw, mh, isVideo);
     // v3.23: the flyer must land on the cell's ACTUAL display
     // rect (applyFillModeAnimated), not the shrunk fit rect.

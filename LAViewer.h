@@ -39,7 +39,6 @@ NS_ASSUME_NONNULL_BEGIN
 // v4.36: render the ambient mask synchronously from the grid
 // thumbnail before the fly-in first frame.
 - (void)prepareAmbientMaskWithImage:(nullable UIImage *)image;
-- (BOOL)currentUsesEditorFrame;
 - (void)fadeChromeForDismiss:(void (^)(void))completion;
 @end
 
