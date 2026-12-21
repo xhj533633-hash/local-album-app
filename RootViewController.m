@@ -1806,17 +1806,28 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     // v3.29: match viewer share circle (measured fig1: 50pt,
     // x=20, bottom flush on safe area) -- was 48pt at x=16,
     // bottom 12 above safe area (fig2: bigger/lower look).
-    self.moreGlass.frame = CGRectMake(20, b.size.height - safe.bottom - 50, 50, 50);
+    // bounds+center, never frame: both carry the slide
+    // translation transform during the select swap, and
+    // setting frame under a transform shifts center to
+    // compensate -- the async cell reload after tapping
+    // 取消选择 triggered a layout pass mid-slide that
+    // dragged the bar up before it slid down (v4.29
+    // recording). Same rule as the sidebar / select-all.
+    self.moreGlass.bounds = CGRectMake(0, 0, 50, 50);
+    self.moreGlass.center = CGPointMake(45,
+        b.size.height - safe.bottom - 25);
     // v2.51: multi-select bar = viewer bottom bar geometry:
     // 50 tall flush on safe-area bottom, margins 16.
-    self.selectBar.frame = CGRectMake(16, b.size.height - safe.bottom - 50,
-                                      b.size.width - 32, 50);
+    self.selectBar.bounds = CGRectMake(0, 0, b.size.width - 32, 50);
+    self.selectBar.center = CGPointMake(b.size.width / 2,
+        b.size.height - safe.bottom - 25);
     [self layoutSelectBar];
     self.searchBarGlass.frame = CGRectMake(16, bottomY - 64, b.size.width - 32, 52);
     self.searchBarGlass.hidden = !self.searchVisible;
     self.searchBar.frame = self.searchBarGlass.bounds;
     self.importButton.frame = self.importGlass.frame;
-    self.moreButton.frame = self.moreGlass.frame;
+    self.moreButton.bounds = self.moreGlass.bounds;
+    self.moreButton.center = self.moreGlass.center;
     // v2.54: both arrows bottom-centre, same row as ... circle.
     CGFloat arrowX = (b.size.width - 50) / 2;
     self.scrollTopGlass.frame = CGRectMake(arrowX, b.size.height - safe.bottom - 50, 50, 50);
@@ -3943,30 +3954,16 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         (void)def[3];
         [self.selectBar addSubview:b];
     }
-    // v4.28: 取消选择 in the centre of the middle capsule
-    // (复制 returns to the top of the ... menu), icon + 10pt
-    // caption like the editor tool pill; tag 25 keeps 21-24
-    // stable.
+    // v4.29: 取消选择 in the centre of the middle capsule,
+    // X only (no caption), same 20pt symbol spec as the
+    // share/trash icons so it centres and aligns with them;
+    // tag 25 keeps 21-24 stable.
     UIButton *dup = [[LAFeedbackButton alloc] initWithFrame:CGRectZero];
     dup.tag = 25;
     dup.tintColor = [UIColor labelColor];
     dup.accessibilityLabel = @"取消选择";
-    UIImageView *dupIcon = [[UIImageView alloc] initWithImage:
-        LASymbolImage(@"xmark", 16)];
-    dupIcon.tag = 401;
-    dupIcon.contentMode = UIViewContentModeCenter;
-    dupIcon.tintColor = [UIColor labelColor];
-    dupIcon.userInteractionEnabled = NO;
-    [dup addSubview:dupIcon];
-    UILabel *dupLabel = [[UILabel alloc] init];
-    dupLabel.tag = 402;
-    dupLabel.text = @"取消选择";
-    dupLabel.font = [UIFont systemFontOfSize:10];
-    dupLabel.textColor = [UIColor labelColor];
-    dupLabel.textAlignment = NSTextAlignmentCenter;
-    dupLabel.numberOfLines = 1;
-    dupLabel.userInteractionEnabled = NO;
-    [dup addSubview:dupLabel];
+    [dup setImage:LASymbolImage(@"xmark", 20)
+         forState:UIControlStateNormal];
     [dup addTarget:self action:@selector(exitSelectTapped)
         forControlEvents:UIControlEventTouchUpInside];
     [self.selectBar addSubview:dup];
@@ -3996,10 +3993,8 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     CGFloat midX = (bw - midW) / 2;
     [[self.selectBar viewWithTag:21] setFrame:CGRectMake(1, 1, 48, 48)];
     [[self.selectBar viewWithTag:22] setFrame:CGRectMake(midX + 12.5, 1, 48, 48)];
-    UIButton *dup = [self.selectBar viewWithTag:25];
-    dup.frame = CGRectMake(midX + 71, 1, 48, 48);
-    [dup viewWithTag:401].frame = CGRectMake(0, 3, 48, 24);
-    [dup viewWithTag:402].frame = CGRectMake(0, 29, 48, 14);
+    [[self.selectBar viewWithTag:25]
+        setFrame:CGRectMake(midX + 71, 1, 48, 48)];
     [[self.selectBar viewWithTag:23] setFrame:CGRectMake(midX + 129.5, 1, 48, 48)];
     [[self.selectBar viewWithTag:24] setFrame:CGRectMake(bw - 49, 1, 48, 48)];
 }
