@@ -169,6 +169,17 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
 // overlay in the editor, not drawn here. A short tap on empty
 // strip moves the bar there and deselects. Pinch zoom lives
 // on the panel in the editor.
+// v4.22: tiled backing. At max precision the strip is up to
+// 8000pt wide; as one plain layer that is a single huge
+// backing store (24000px at 3x) composited on every scroll /
+// playback frame -- the strip juddered while playing and
+// while sliding. Tiles bound the backing to the visible
+// region and only visible tiles redraw on invalidation.
+@interface LATimelineTiledLayer : CATiledLayer
+@end
+@implementation LATimelineTiledLayer
++ (CFTimeInterval)fadeDuration { return 0; }
+@end
 @interface LATimelineContentView : UIView
 @property (nonatomic, strong) NSArray *segments; // dicts s/e seconds
 @property (nonatomic, strong) NSArray *thumbs;   // UIImage or NSNull
@@ -198,13 +209,30 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
 @property (nonatomic, assign) CGFloat lastViewportX;
 @end
 @implementation LATimelineContentView
++ (Class)layerClass { return [LATimelineTiledLayer class]; }
 - (instancetype)init {
     if ((self = [super init])) {
         self.backgroundColor = [UIColor clearColor];
         self.selectedIndex = -1;
         self.pendingStart = -1;
+        // Resize (precision slider / pinch) redraws instead of
+        // stretching the old bitmap; with tiles only the
+        // visible ones actually draw.
+        self.contentMode = UIViewContentModeRedraw;
+        CATiledLayer *tl = (CATiledLayer *)self.layer;
+        tl.tileSize = CGSizeMake(256, 128);
+        tl.levelsOfDetail = 1;
+        tl.levelsOfDetailBias = 0;
+        tl.contentsScale = [UIScreen mainScreen].scale;
     }
     return self;
+}
+- (void)didMoveToWindow {
+    [super didMoveToWindow];
+    if (self.window) {
+        self.layer.contentsScale = self.window.screen.scale;
+        [self setNeedsDisplay];
+    }
 }
 - (double)timeAtX:(CGFloat)x {
     return MAX(0, MIN(self.duration, x / MAX(0.01, self.pxPerSec)));
@@ -482,6 +510,11 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
 @property (nonatomic, assign) double pinchStartPPS;
 @property (nonatomic, assign) BOOL timelineDragging;
 @property (nonatomic, assign) double lastDrawnPlayhead;
+@property (nonatomic, assign) BOOL precisionDefaulted; // v4.22 slider starts far right
+@property (nonatomic, strong) CADisplayLink *stripLink; // v4.22 per-frame strip sync
+@property (nonatomic, assign) double tickPlayhead; // interpolation base
+@property (nonatomic, assign) NSTimeInterval tickTimestamp;
+@property (nonatomic, assign) NSInteger lastLabelTenth;
 @property (nonatomic, strong) UIView *trimBox;
 @property (nonatomic, strong) UIView *rulerBox;
 @property (nonatomic, strong) NSMutableArray<UIButton *> *toolBtns;
@@ -529,12 +562,13 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
         _cropNorm = CGRectMake(0, 0, 1, 1); _contentScale = 1;
         _toolBtns = [NSMutableArray array]; _modeBtns = [NSMutableArray array]; _selTool = isVideo ? 0 : 2;
         _segments = [NSMutableArray array]; _selectedSegment = -1;
-        _barX = -1;
+        _barX = -1; _lastLabelTenth = -1;
         self.modalPresentationStyle = UIModalPresentationFullScreen;
     }
     return self;
 }
 - (void)dealloc {
+    [_stripLink invalidate];
     if (_timeObserver) [_player removeTimeObserver:_timeObserver];
     [_player pause];
     for (AVAssetImageGenerator *gen in _thumbGenerators)
@@ -775,6 +809,7 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
     self.precisionSlider = [[UISlider alloc] init];
     self.precisionSlider.minimumValue = 0;
     self.precisionSlider.maximumValue = 1;
+    self.precisionSlider.value = 1; // v4.22: default far right
     self.precisionSlider.continuous = YES;
     self.precisionSlider.minimumTrackTintColor = [UIColor systemYellowColor];
     self.precisionSlider.accessibilityLabel = @"视频精度";
@@ -1023,13 +1058,69 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
 }
 - (void)viewDidAppear:(BOOL)animated {
     [super viewDidAppear:animated];
-    if (self.isVideo) [self resumePlaybackIfWanted];
+    if (self.isVideo) {
+        [self resumePlaybackIfWanted];
+        [self startStripLink];
+    }
     UIVisualEffectView *pill = [self.view viewWithTag:120];
     pill.transform = CGAffineTransformMakeTranslation(0, 26);
     [UIView animateWithDuration:0.45 delay:0 usingSpringWithDamping:0.86
           initialSpringVelocity:0.4 options:0 animations:^{
         pill.transform = CGAffineTransformIdentity;
     } completion:nil];
+}
+
+- (void)viewWillDisappear:(BOOL)animated {
+    [super viewWillDisappear:animated];
+    // The link retains its target; stop it so the editor can
+    // deallocate on dismiss. Restarted in viewDidAppear.
+    [self.stripLink invalidate];
+    self.stripLink = nil;
+}
+// v4.22: the strip used to move only on the 20Hz time
+// observer, i.e. in ~2.4pt steps at max precision -- visibly
+// juddery next to the 120Hz video. A display link now
+// interpolates the playhead between observer ticks and
+// scrolls the strip every frame; the observer still owns
+// segment-end jumping and re-bases the interpolation.
+- (void)startStripLink {
+    if (self.stripLink || !self.isVideo) return;
+    self.stripLink = [CADisplayLink displayLinkWithTarget:self
+        selector:@selector(stripLinkTick:)];
+    if (@available(iOS 15.0, *))
+        self.stripLink.preferredFrameRateRange =
+            CAFrameRateRangeMake(60, 120, 120);
+    [self.stripLink addToRunLoop:[NSRunLoop mainRunLoop]
+                         forMode:NSRunLoopCommonModes];
+}
+- (void)rebaseTick:(double)t {
+    self.tickPlayhead = t;
+    self.tickTimestamp = CACurrentMediaTime();
+}
+- (void)stripLinkTick:(CADisplayLink *)link {
+    if (!self.isVideo || self.trimBox.hidden || self.userPaused ||
+        self.timelineDragging || self.stripScrubbing ||
+        self.barDragging || self.player.rate <= 0) return;
+    NSTimeInterval now = CACurrentMediaTime();
+    if (self.tickTimestamp <= 0) { [self rebaseTick:self.playheadTime]; return; }
+    double t = self.tickPlayhead +
+        (now - self.tickTimestamp) * self.player.rate;
+    // Stale base (long pause / seek the observer has not
+    // reported yet): re-base instead of jumping ahead.
+    if (t - self.playheadTime > 0.25) { [self rebaseTick:self.playheadTime]; return; }
+    if (t < self.playheadTime) t = self.playheadTime;
+    t = MIN(self.duration, t);
+    // Hold at a segment end until the observer jumps to the
+    // next segment, instead of overshooting and snapping back.
+    if (!self.marking) {
+        for (NSDictionary *g in self.segments) {
+            double gs = [g[@"s"] doubleValue], ge = [g[@"e"] doubleValue];
+            if (self.playheadTime >= gs - 0.05 &&
+                self.playheadTime < ge && t >= ge) t = ge;
+        }
+    }
+    self.playheadTime = t;
+    [self updateTimelineUI:NO];
 }
 - (CGSize)mediaSize {
     // v4.20: cache after first read -- layout calls this every
@@ -1414,6 +1505,7 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
 - (void)seekPlayhead:(double)t exact:(BOOL)exact {
     t = MAX(0, MIN(self.duration, t));
     self.playheadTime = t; self.lastPlayTime = t;
+    [self rebaseTick:t];
     CMTime tol = exact ? kCMTimeZero : CMTimeMake(1, 10);
     [self.player seekToTime:CMTimeMakeWithSeconds(t, 600)
         toleranceBefore:tol toleranceAfter:tol];
@@ -1421,6 +1513,7 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
 }
 - (void)playbackTick:(double)s {
     if (!self.isVideo) return;
+    [self rebaseTick:s];
     if (self.timelineDragging) { self.playheadTime = s; return; }
     if (self.userPaused) { // no segment jumping while paused
         self.lastPlayTime = s;
@@ -1471,6 +1564,13 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
     CGFloat vw = self.timelineScroll.bounds.size.width;
     if (vw <= 0 || self.duration <= 0) return;
     double fit = vw / self.duration;
+    if (!self.precisionDefaulted) {
+        // v4.22: precision slider defaults to the far right
+        // (max px/sec) on first layout.
+        double mn, mx; [self precisionRangeMin:&mn max:&mx];
+        self.pxPerSec = mx;
+        self.precisionDefaulted = YES;
+    }
     if (self.pxPerSec < fit) self.pxPerSec = fit;
     // cap content width: a huge backing layer for a long video
     // at high zoom would waste memory; 8000pt is plenty precise
@@ -1497,32 +1597,51 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
             self.timelineScroll.bounds.size.width / 2 +
             mid * self.pxPerSec - self.timelineScroll.contentOffset.x;
         cx = MAX(54, MIN(self.view.bounds.size.width - 54, cx));
-        self.deleteSegmentBtn.frame = CGRectMake(cx - 38,
+        CGRect f = CGRectMake(cx - 38,
             self.trimBox.frame.origin.y - 44, 76, 36);
+        if (!CGRectEqualToRect(f, self.deleteSegmentBtn.frame))
+            self.deleteSegmentBtn.frame = f;
         self.deleteSegmentBtn.hidden = NO;
-    } else {
+    } else if (!self.deleteSegmentBtn.hidden) {
         self.deleteSegmentBtn.hidden = YES;
     }
 }
 - (void)updateTimelineUI { [self updateTimelineUI:YES]; }
+- (void)invalidateTimelineFrom:(double)a to:(double)b {
+    CGFloat x = MIN(a, b) * self.pxPerSec - 16;
+    CGFloat w = fabs(b - a) * self.pxPerSec + 32;
+    [self.timelineContent setNeedsDisplayInRect:
+        CGRectMake(x, 0, w, 72)];
+}
 - (void)updateTimelineUI:(BOOL)force {
     if (!self.isVideo) return;
-    // Position 4: current seconds / total duration.
-    self.trimTimeLabel.text = [NSString stringWithFormat:@"%@ / %@",
-        [self formatTime:self.playheadTime],
-        [self formatTime:self.duration]];
+    // Position 4: current seconds / total duration. The label
+    // shows tenths, so only touch it when the tenth changes
+    // (this runs every display frame while playing).
+    NSInteger tenth = (NSInteger)floor(self.playheadTime * 10);
+    if (tenth != self.lastLabelTenth) {
+        self.lastLabelTenth = tenth;
+        self.trimTimeLabel.text = [NSString stringWithFormat:@"%@ / %@",
+            [self formatTime:self.playheadTime],
+            [self formatTime:self.duration]];
+    }
     self.timelineContent.pendingStart = self.marking ? self.markStart : -1;
     self.timelineContent.pendingEnd = self.playheadTime;
     self.timelineContent.segments = self.segments;
     self.timelineContent.selectedIndex = self.selectedSegment;
     self.timelineContent.playhead = self.playheadTime;
     self.timelineContent.pxPerSec = self.pxPerSec;
-    // v4.20: playback ticks (20/sec) must not redraw the whole
-    // strip -- the white bar is a separate overlay and segment
-    // frames are static; only the pending span grows while
-    // marking. This also frees the main thread while the
-    // thumbnails are still arriving.
-    if (force || self.marking) {
+    // v4.20: playback ticks must not redraw the whole strip --
+    // the white bar is a separate overlay and segment frames
+    // are static; only the pending span grows while marking.
+    // v4.22: while marking invalidate only the band between
+    // the last drawn playhead and the current one (the span
+    // edge), not the full strip every frame.
+    if (self.marking) {
+        [self invalidateTimelineFrom:self.lastDrawnPlayhead
+                                  to:self.playheadTime];
+        self.lastDrawnPlayhead = self.playheadTime;
+    } else if (force) {
         self.lastDrawnPlayhead = self.playheadTime;
         [self.timelineContent setNeedsDisplay];
     }
@@ -1543,8 +1662,16 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
     self.playheadBar.frame = CGRectMake(
         self.timelineScroll.frame.origin.x + self.barX - 22,
         self.timelineScroll.frame.origin.y, 44, 72);
-    [self.playheadBar viewWithTag:301].frame = CGRectMake(21, 4, 2, 54);
-    [self.playheadBar viewWithTag:302].frame = CGRectMake(16, 0, 12, 12);
+    UIView *barLine = [self.playheadBar viewWithTag:301];
+    UIView *barDot = [self.playheadBar viewWithTag:302];
+    barLine.frame = CGRectMake(21, 4, 2, 54);
+    barDot.frame = CGRectMake(16, 0, 12, 12);
+    // Explicit shadow paths: without them the bar's shadows
+    // force an offscreen pass over the scrolling strip.
+    barLine.layer.shadowPath = [UIBezierPath
+        bezierPathWithRect:barLine.bounds].CGPath;
+    barDot.layer.shadowPath = [UIBezierPath
+        bezierPathWithOvalInRect:barDot.bounds].CGPath;
     self.playheadBar.hidden = !self.isVideo || self.trimBox.hidden;
 }
 - (double)timeUnderBar {
@@ -1565,7 +1692,7 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
     CGFloat desired = vw / 2 + self.playheadTime * self.pxPerSec - self.barX;
     CGFloat maxOff = MAX(0, self.timelineScroll.contentSize.width - vw);
     desired = MAX(0, MIN(maxOff, desired));
-    if (fabs(desired - self.timelineScroll.contentOffset.x) > 0.5)
+    if (fabs(desired - self.timelineScroll.contentOffset.x) > 0.01)
         [self.timelineScroll setContentOffset:CGPointMake(desired, 0)
                                      animated:NO];
 }
@@ -1653,11 +1780,21 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
 - (void)segmentEdge:(NSInteger)idx isStart:(BOOL)isStart
              target:(double)target state:(NSInteger)state {
     if (idx < 0 || idx >= (NSInteger)self.segments.count) return;
+    NSInteger prevSelected = self.selectedSegment;
     self.selectedSegment = idx;
     NSMutableDictionary *g = self.segments[idx];
     if (state == 0) {
         self.timelineDragging = YES;
         [self showBubbleForSegment:idx];
+        [self invalidateTimelineFrom:[g[@"s"] doubleValue]
+                                  to:[g[@"e"] doubleValue]];
+        if (prevSelected >= 0 && prevSelected != idx &&
+            prevSelected < (NSInteger)self.segments.count) {
+            NSDictionary *pg = self.segments[prevSelected];
+            [self invalidateTimelineFrom:[pg[@"s"] doubleValue]
+                                      to:[pg[@"e"] doubleValue]];
+        }
+        [self updateTimelineUI:NO];
         return;
     }
     if (state == 2) {
@@ -1673,13 +1810,15 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
     double nextStart = idx + 1 < (NSInteger)self.segments.count
         ? [self.segments[idx + 1][@"s"] doubleValue] : self.duration;
     double gs = [g[@"s"] doubleValue], ge = [g[@"e"] doubleValue];
+    double os = gs, oe = ge;
     if (isStart) gs = MAX(prevEnd, MIN(target, ge - 0.3));
     else ge = MIN(nextStart, MAX(target, gs + 0.3));
     g[@"s"] = @(gs); g[@"e"] = @(ge);
     [self showBubbleForSegment:idx];
     [self smoothSeek:isStart ? gs : MAX(gs, ge - 0.1)];
     [self markDirty:YES];
-    [self updateTimelineUI];
+    [self invalidateTimelineFrom:MIN(os, gs) to:MAX(oe, ge)];
+    [self updateTimelineUI:NO];
 }
 - (void)segmentMove:(NSInteger)idx delta:(double)delta state:(NSInteger)state {
     if (idx < 0 || idx >= (NSInteger)self.segments.count) return;
@@ -1706,11 +1845,14 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
     double nextStart = idx + 1 < (NSInteger)self.segments.count
         ? [self.segments[idx + 1][@"s"] doubleValue] : self.duration;
     double d = MAX(prevEnd - os, MIN(nextStart - oe, delta));
+    double ps = [g[@"s"] doubleValue], pe = [g[@"e"] doubleValue];
     g[@"s"] = @(os + d); g[@"e"] = @(oe + d);
     [self showBubbleForSegment:idx];
     [self smoothSeek:os + d];
     [self markDirty:YES];
-    [self updateTimelineUI];
+    [self invalidateTimelineFrom:MIN(ps, os + d)
+                              to:MAX(pe, oe + d)];
+    [self updateTimelineUI:NO];
 }
 - (void)timelineScrub:(double)time state:(NSInteger)state {
     if (state == 0) { self.timelineDragging = YES; [self.player pause]; }
@@ -1724,8 +1866,14 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
 - (void)smoothSeek:(double)t {
     t = MAX(0, MIN(self.duration, t));
     self.playheadTime = t; self.lastPlayTime = t;
+    [self rebaseTick:t];
     self.scrubLatest = t;
-    [self updateTimelineUI];
+    // v4.22: no forced redraw while sliding -- nothing in the
+    // strip changes except the growing pending span while
+    // marking, which updateTimelineUI:NO invalidates locally.
+    // The old forced full-strip redraw on every scroll event
+    // was the sliding judder.
+    [self updateTimelineUI:NO];
     if (self.scrubInFlight) { self.scrubPending = YES; return; }
     self.scrubInFlight = YES;
     __weak typeof(self) ws = self;
@@ -1762,6 +1910,7 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
     self.playPauseBtn.accessibilityLabel = self.userPaused ? @"播放" : @"暂停";
 }
 - (void)resumePlaybackIfWanted {
+    [self rebaseTick:self.playheadTime];
     if (self.isVideo && !self.userPaused) [self.player play];
     [self refreshPlayPauseBtn];
 }
@@ -1770,6 +1919,7 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
         initWithStyle:UIImpactFeedbackStyleLight];
     [fb impactOccurred];
     self.userPaused = !self.userPaused;
+    [self rebaseTick:self.playheadTime];
     if (self.userPaused) [self.player pause];
     else [self.player play];
     [self refreshPlayPauseBtn];
@@ -1800,8 +1950,12 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
         double t = self.playheadTime;
         self.marking = YES;
         self.markStart = MAX(0, MIN(self.duration, t));
+        self.lastDrawnPlayhead = self.markStart;
         self.selectedSegment = -1;
         [self refreshStartEndBtn];
+        // Deselection changes a segment frame; the marking
+        // band invalidation alone would not redraw it.
+        [self.timelineContent setNeedsDisplay];
         [self updateTimelineUI];
     } else {
         [self finishMarking:self.playheadTime];
@@ -1942,7 +2096,7 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
 - (void)syncPrecisionSlider {
     if (!self.isVideo || !self.precisionSlider) return;
     double mn, mx; [self precisionRangeMin:&mn max:&mx];
-    if (mx <= mn || self.pxPerSec <= 0) { self.precisionSlider.value = 0; return; }
+    if (mx <= mn || self.pxPerSec <= 0) { self.precisionSlider.value = 1; return; }
     double v = log(MAX(mn, MIN(mx, self.pxPerSec)) / mn) / log(mx / mn);
     self.precisionSlider.value = (float)MAX(0, MIN(1, v));
 }
@@ -1952,7 +2106,7 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
     double mn, mx; [self precisionRangeMin:&mn max:&mx];
     self.pxPerSec = mn * pow(mx / mn, slider.value);
     [self layoutTimelineContent];
-    [self updateTimelineUI];
+    [self updateTimelineUI:NO]; // resize redraws visible tiles
 }
 - (void)timelinePinch:(UIPinchGestureRecognizer *)g {
     if (g.state == UIGestureRecognizerStateBegan) {
@@ -1965,7 +2119,7 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
         self.pxPerSec = MAX(fit, MIN(maxPPS, self.pinchStartPPS * g.scale));
         [self layoutTimelineContent];
         [self syncPrecisionSlider];
-        [self updateTimelineUI];
+        [self updateTimelineUI:NO]; // resize redraws visible tiles
     }
 }
 - (void)loadTimelineThumbs {
