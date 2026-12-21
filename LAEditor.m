@@ -128,14 +128,24 @@
 }
 - (void)viewDidLoad {
     [super viewDidLoad];
+    // Clear stale crash file so next-launch popup = fresh crash.
+    NSString *docs = NSSearchPathForDirectoriesInDomains(
+        NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
+    [[NSFileManager defaultManager] removeItemAtPath:
+        [docs stringByAppendingPathComponent:@"last-crash.txt"] error:nil];
+    [LADiagnostics log:@"editor entered"];
     self.view.backgroundColor = [UIColor systemBackgroundColor];
     self.ambientView = [[UIImageView alloc] init];
     self.ambientView.contentMode = UIViewContentModeScaleAspectFill;
     self.ambientView.clipsToBounds = YES;
     [self.view addSubview:self.ambientView];
-    UIVisualEffectView *frost = [[UIVisualEffectView alloc] initWithEffect:
-        [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemThinMaterialLight]];
-    frost.tag = 99; [self.view addSubview:frost];
+    // v4.05: no full-screen live frost effect view. The ambient
+    // backdrop is already a 32px image scaled up (inherently
+    // blurred); a live UIVisualEffectView over the whole screen
+    // plus the glass pill forced a full-screen backdrop
+    // re-render on every alpha/layout change in the ratio/crop
+    // path, which flash-exited on device in v4.02-v4.04 despite
+    // @try/@catch (not an NSException). Wash only.
     UIView *wash = [[UIView alloc] init];
     wash.backgroundColor = [UIColor colorWithWhite:1 alpha:0.32];
     wash.tag = 98; [self.view addSubview:wash];
@@ -361,7 +371,6 @@
     [self.view viewWithTag:101].frame = CGRectMake(20, top + 8, 86, 34);
     [self.view viewWithTag:102].frame = CGRectMake(b.size.width - 106, top + 8, 86, 34);
     self.ambientView.frame = b;
-    [self.view viewWithTag:99].frame = b;
     [self.view viewWithTag:98].frame = b;
     [self.view viewWithTag:103].frame =
         CGRectMake((b.size.width - 76) / 2, top + 58, 76, 28);
@@ -682,6 +691,8 @@
     [self markDirty:YES];
 }
 - (void)toolTapped:(UIButton *)b {
+    [LADiagnostics log:[NSString stringWithFormat:
+        @"DANGER editor tool %ld tap", (long)b.tag]];
     @try { [self toolTappedInner:b]; }
     @catch (NSException *e) {
         [LADiagnostics log:[NSString stringWithFormat:
@@ -929,7 +940,7 @@
 - (void)buildRatioStrip {
     self.ratioStrip = [[UIScrollView alloc] init];
     self.ratioStrip.showsHorizontalScrollIndicator = NO;
-    self.ratioStrip.alpha = 0; self.ratioStrip.userInteractionEnabled = NO;
+    self.ratioStrip.hidden = YES; self.ratioStrip.userInteractionEnabled = NO;
     [self.view addSubview:self.ratioStrip];
     self.orientBtn = [UIButton buttonWithType:UIButtonTypeSystem];
     self.orientBtn.tintColor = [UIColor labelColor];
@@ -944,7 +955,7 @@
     [self.orientBtn setTitleColor:[UIColor labelColor] forState:UIControlStateNormal];
     [self.orientBtn addTarget:self action:@selector(orientTapped)
         forControlEvents:UIControlEventTouchUpInside];
-    self.orientBtn.alpha = 0; self.orientBtn.userInteractionEnabled = NO;
+    self.orientBtn.hidden = YES; self.orientBtn.userInteractionEnabled = NO;
     [self.view addSubview:self.orientBtn];
     NSArray *names = @[@"原始比例", @"自由", @"正方形", @"墙纸", @"9:16", @"4:5",
                        @"5:7", @"3:4", @"2:3", @"16:9", @"5:4", @"7:5", @"4:3", @"3:2"];
@@ -1003,19 +1014,26 @@
 }
 - (void)setRatioOpenInner:(BOOL)open {
     if (self.isVideo) open = NO;
+    [LADiagnostics log:[NSString stringWithFormat:
+        @"DANGER editor ratio %@ start", open ? @"open" : @"close"]];
     self.ratioOpen = open;
     [self refreshRatioSelection];
-    [UIView animateWithDuration:0.35 delay:0 usingSpringWithDamping:0.9
-          initialSpringVelocity:0.2 options:0 animations:^{
-        self.ratioStrip.alpha = open ? 1 : 0;
-        self.orientBtn.alpha = open ? 1 : 0;
-        for (UIButton *mb in self.modeBtns) mb.alpha = open ? 0 : 1;
-        self.rulerBox.alpha = open ? 0 : 1;
-    } completion:nil];
+    // v4.05: hidden toggles, no spring alpha animation. The
+    // v4.02-v4.04 crash was on exactly this path (crop tap also
+    // lands here with open=NO) and survived @try/@catch, so it
+    // was not an NSException; animating alpha of the ruler box
+    // (slider + 41 ticks), mode circles and ratio strip over a
+    // full-screen live frost + glass pill is the suspect chain
+    // removed here. Restore a fade only after device confirms.
+    self.ratioStrip.hidden = !open;
+    self.orientBtn.hidden = !open;
+    for (UIButton *mb in self.modeBtns) mb.hidden = open || self.isVideo;
+    self.rulerBox.hidden = open || self.isVideo;
     self.ratioStrip.userInteractionEnabled = open;
     self.orientBtn.userInteractionEnabled = open;
     for (UIButton *mb in self.modeBtns) mb.userInteractionEnabled = !open;
     self.rulerBox.userInteractionEnabled = !open;
+    [LADiagnostics log:@"editor ratio done"];
 }
 - (void)toggleRatio {
     self.selTool = 3;
