@@ -1430,6 +1430,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 @property (nonatomic, strong) UIVisualEffectView *exitSelectGlass;
 @property (nonatomic, strong) UIButton *exitSelectButton;
 - (void)refreshSelectionMenu:(UIButton *)button;
+- (BOOL)allItemsSelected;
 @property (nonatomic, strong) UILabel *emptyLabel;
 @property (nonatomic, weak, nullable) LAGridFooterView *countFooter;
 @property (nonatomic, strong) UIButton *moreButton;
@@ -4091,11 +4092,14 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         LADetachSystemMenu(move);
     del.tintColor = trash ? [UIColor systemRedColor] : [UIColor labelColor];
     // v4.24: select-all filled once everything is selected.
-    BOOL allSelected = self.items.count > 0 &&
-        self.selectedIDs.count >= self.items.count;
+    // v4.25: it toggles -- tap again deselects all (staying in
+    // selection mode; the top-right X is the exit).
+    BOOL allSelected = [self allItemsSelected];
     [self.selectAllButton setImage:LASymbolImage(
         allSelected ? @"checkmark.circle.fill" : @"checkmark.circle", 20)
         forState:UIControlStateNormal];
+    LAIconButtonSetLabel(self.selectAllButton,
+        allSelected ? @"取消全选" : @"全选");
     self.selectAllButton.enabled = self.items.count > 0;
     self.selectAllButton.alpha = self.items.count > 0 ? 1 : 0.3;
     self.countFooter.label.text = [self countText];
@@ -4627,10 +4631,24 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     [self setSelecting:!self.selecting];
 }
 // v4.24: top-left select-all / top-right exit while selecting.
+// v4.25: select-all toggles. Deselecting all keeps selection
+// mode (bottom bar greys out, corners stay); only the X -- or
+// tapping/dragging down to zero by hand -- exits.
+- (BOOL)allItemsSelected {
+    if (self.items.count == 0) return NO;
+    for (NSDictionary *item in self.items)
+        if (item[@"id"] && ![self.selectedIDs containsObject:item[@"id"]])
+            return NO;
+    return YES;
+}
 - (void)selectAllTapped {
     if (!self.selecting || self.items.count == 0) return;
-    for (NSDictionary *item in self.items)
-        if (item[@"id"]) [self.selectedIDs addObject:item[@"id"]];
+    if ([self allItemsSelected]) {
+        [self.selectedIDs removeAllObjects];
+    } else {
+        for (NSDictionary *item in self.items)
+            if (item[@"id"]) [self.selectedIDs addObject:item[@"id"]];
+    }
     [self.selectionFeedback prepare];
     [self.selectionFeedback selectionChanged];
     NSArray *visible = [self.collection indexPathsForVisibleItems];
