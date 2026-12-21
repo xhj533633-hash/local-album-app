@@ -17,11 +17,14 @@
 // strip, yellow segment frames with end handles, white playhead.
 // Empty selection = whole video. Touch routing: handles/segment
 // are handled here (scroll pan disabled on touch-down).
-// v4.15: the thumbnail strip itself is the slider -- dragging
-// anywhere on empty strip scrubs the playhead steplessly (edge
-// auto-scroll carries long videos past the viewport); a short
-// tap there still moves the playhead and deselects. Pinch zoom
-// lives on the panel in the editor.
+// v4.16: the white bar is stationary in the panel (default
+// centred, manually draggable to any position); the thumbnail
+// strip scrolls underneath it during playback, and dragging
+// the strip scrubs steplessly -- the time under the bar is the
+// current time and where 开始/结束 cut. The bar itself is an
+// overlay in the editor, not drawn here. A short tap on empty
+// strip moves the bar there and deselects. Pinch zoom lives
+// on the panel in the editor.
 @interface LATimelineContentView : UIView
 @property (nonatomic, strong) NSArray *segments; // dicts s/e seconds
 @property (nonatomic, strong) NSArray *thumbs;   // UIImage or NSNull
@@ -38,7 +41,7 @@
 @property (nonatomic, copy) void (^onMove)(NSInteger idx, double delta,
                                            NSInteger state);
 @property (nonatomic, copy) void (^onScrub)(double time, NSInteger state);
-@property (nonatomic, copy) void (^onTapEmpty)(double time);
+@property (nonatomic, copy) void (^onTapEmpty)(double time, CGFloat viewportX);
 @property (nonatomic, assign) NSInteger dragMode; //0 empty 1 start 2 end 3 move 4 scrub
 @property (nonatomic, assign) NSInteger dragIndex;
 @property (nonatomic, assign) CGPoint dragStartPt;
@@ -124,13 +127,9 @@
                 }
             }
         }
-        if (self.dragMode == 0) {
-            // v4.15 thumbnail slider: any empty strip drag scrubs,
-            // not just grabbing the playhead line.
-            self.dragMode = 4;
-            self.scrubFromEmpty =
-                fabs(pt.x - self.playhead * self.pxPerSec) >= 16;
-        }
+        // v4.16: empty strip keeps the scroll pan enabled --
+        // dragging the thumbnail strip scrolls it under the
+        // stationary white bar and scrubs (editor delegate).
     }
     if (self.dragMode != 0) {
         self.scrollView.panGestureRecognizer.enabled = NO;
@@ -139,8 +138,6 @@
             self.onEdge(self.dragIndex, self.dragMode == 1,
                         self.dragMode == 1 ? self.dragOrigS : self.dragOrigE, 0);
         if (self.dragMode == 3 && self.onMove) self.onMove(self.dragIndex, 0, 0);
-        if (self.dragMode == 4 && self.onScrub)
-            self.onScrub([self timeAtX:pt.x], 0);
     }
 }
 - (void)touchesMoved:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
@@ -153,29 +150,6 @@
         self.onEdge(self.dragIndex, NO, self.dragOrigE + dt, 1);
     else if (self.dragMode == 3 && self.onMove)
         self.onMove(self.dragIndex, dt, 1);
-    else if (self.dragMode == 4 && self.onScrub) {
-        // Edge auto-scroll: holding the slider drag near either
-        // viewport edge scrolls a long timeline under the finger.
-        CGFloat vw = self.scrollView.bounds.size.width;
-        CGFloat vx = pt.x - self.scrollView.contentOffset.x;
-        self.lastViewportX = vx;
-        CGFloat vel = 0;
-        if (vw > 0 && self.scrollView.contentSize.width > vw + 1) {
-            if (vx < 28) vel = -(28 - vx) * 0.35;
-            else if (vx > vw - 28) vel = (vx - (vw - 28)) * 0.35;
-        }
-        self.edgeVelocity = vel;
-        if (vel != 0 && !self.edgeTimer) {
-            self.edgeTimer = [NSTimer timerWithTimeInterval:1.0 / 60
-                target:self selector:@selector(edgeTick)
-                userInfo:nil repeats:YES];
-            [[NSRunLoop mainRunLoop] addTimer:self.edgeTimer
-                forMode:NSRunLoopCommonModes];
-        } else if (vel == 0) {
-            [self stopEdgeTimer];
-        }
-        self.onScrub([self timeAtX:pt.x], 1);
-    }
 }
 - (void)endTouch:(NSSet<UITouch *> *)touches cancelled:(BOOL)cancelled {
     CGPoint pt = [touches.anyObject locationInView:self];
@@ -184,15 +158,19 @@
         if (self.onEdge) self.onEdge(self.dragIndex, self.dragMode == 1, 0, 2);
     } else if (self.dragMode == 3) {
         if (self.onMove) self.onMove(self.dragIndex, 0, 2);
-    } else if (self.dragMode == 4) {
-        if (self.onScrub) self.onScrub([self timeAtX:pt.x], 2);
-        // A short tap on empty strip keeps the old behaviour:
-        // move the playhead there and deselect the segment.
-        if (!cancelled && self.scrubFromEmpty &&
+    } else if (self.dragMode == 0) {
+        // Short tap on empty strip: move the white bar to the
+        // tapped position (its time becomes current) and
+        // deselect. A real drag is taken over by the scroll
+        // pan and arrives here as cancelled, so no tap fires.
+        if (!cancelled && pt.y < 60 &&
             hypot(pt.x - self.dragStartPt.x, pt.y - self.dragStartPt.y) < 10 &&
             [NSDate timeIntervalSinceReferenceDate] - self.touchStart < 0.4 &&
-            self.onTapEmpty)
-            self.onTapEmpty([self timeAtX:pt.x]);
+            self.onTapEmpty) {
+            CGFloat pad = self.scrollView.bounds.size.width / 2;
+            self.onTapEmpty([self timeAtX:pt.x],
+                pad + pt.x - self.scrollView.contentOffset.x);
+        }
     }
     self.dragMode = 0;
     self.scrubFromEmpty = NO;
@@ -300,16 +278,11 @@
         [[UIColor systemYellowColor] setFill];
         [h fill];
     }
-    CGFloat px = self.playhead * self.pxPerSec;
-    [[UIColor whiteColor] setFill];
-    CGContextFillRect(ctx, CGRectMake(px - 1, 4, 2, 54));
-    CGContextSetShadowWithColor(ctx, CGSizeMake(0, 1), 3,
-        [UIColor colorWithWhite:0 alpha:0.35].CGColor);
-    CGContextFillEllipseInRect(ctx, CGRectMake(px - 6, 0, 12, 12));
+    // White bar drawn by the editor as a stationary overlay.
 }
 @end
 
-@interface LAEditorViewController ()
+@interface LAEditorViewController () <UIScrollViewDelegate>
 @property (nonatomic, strong) NSURL *sourceURL;
 @property (nonatomic, assign) BOOL isVideo;
 @property (nonatomic, strong) UIView *mediaWrap;
@@ -337,6 +310,11 @@
 @property (nonatomic, assign) BOOL scrubPending;
 @property (nonatomic, strong) UILabel *bubbleLabel;
 @property (nonatomic, strong) UIScrollView *timelineScroll;
+@property (nonatomic, strong) UIView *playheadBar; // v4.16 stationary white bar
+@property (nonatomic, assign) CGFloat barX; // bar centre in scroll viewport, -1 unset
+@property (nonatomic, assign) CGFloat barDragStartX;
+@property (nonatomic, assign) BOOL barDragging;
+@property (nonatomic, assign) BOOL stripScrubbing; // dragging thumbnail strip
 @property (nonatomic, strong) LATimelineContentView *timelineContent;
 @property (nonatomic, strong) NSMutableArray *segments;
 @property (nonatomic, assign) NSInteger selectedSegment;
@@ -393,6 +371,7 @@
         _cropNorm = CGRectMake(0, 0, 1, 1); _contentScale = 1;
         _toolBtns = [NSMutableArray array]; _modeBtns = [NSMutableArray array]; _selTool = isVideo ? 0 : 2;
         _segments = [NSMutableArray array]; _selectedSegment = -1;
+        _barX = -1;
         self.modalPresentationStyle = UIModalPresentationFullScreen;
     }
     return self;
@@ -683,8 +662,39 @@
     self.timelineScroll = [[UIScrollView alloc] init];
     self.timelineScroll.showsHorizontalScrollIndicator = NO;
     self.timelineScroll.delaysContentTouches = NO;
+    self.timelineScroll.bounces = NO;
+    self.timelineScroll.delegate = self;
     self.timelineScroll.panGestureRecognizer.maximumNumberOfTouches = 1;
     [self.trimBox addSubview:self.timelineScroll];
+    // v4.16 stationary white bar: fixed in the panel while the
+    // strip scrolls under it; drag it to move its position.
+    // 44pt wide hit area, 2pt white line + 12pt dot on top.
+    self.playheadBar = [[UIView alloc] init];
+    self.playheadBar.backgroundColor = [UIColor clearColor];
+    self.playheadBar.accessibilityLabel = @"播放位置白条，可拖动";
+    UIView *barLine = [[UIView alloc] init];
+    barLine.tag = 301;
+    barLine.backgroundColor = [UIColor whiteColor];
+    barLine.layer.shadowColor = [UIColor blackColor].CGColor;
+    barLine.layer.shadowOpacity = 0.35;
+    barLine.layer.shadowRadius = 3;
+    barLine.layer.shadowOffset = CGSizeMake(0, 1);
+    barLine.userInteractionEnabled = NO;
+    [self.playheadBar addSubview:barLine];
+    UIView *barDot = [[UIView alloc] init];
+    barDot.tag = 302;
+    barDot.backgroundColor = [UIColor whiteColor];
+    barDot.layer.cornerRadius = 6;
+    barDot.layer.shadowColor = [UIColor blackColor].CGColor;
+    barDot.layer.shadowOpacity = 0.35;
+    barDot.layer.shadowRadius = 3;
+    barDot.layer.shadowOffset = CGSizeMake(0, 1);
+    barDot.userInteractionEnabled = NO;
+    [self.playheadBar addSubview:barDot];
+    UIPanGestureRecognizer *barPan = [[UIPanGestureRecognizer alloc]
+        initWithTarget:self action:@selector(playheadBarPan:)];
+    [self.playheadBar addGestureRecognizer:barPan];
+    [self.trimBox addSubview:self.playheadBar];
     self.timelineContent = [[LATimelineContentView alloc] init];
     self.timelineContent.scrollView = self.timelineScroll;
     self.timelineContent.duration = self.duration;
@@ -703,15 +713,18 @@
     self.timelineContent.onScrub = ^(double time, NSInteger state) {
         [weakSelf timelineScrub:time state:state];
     };
-    self.timelineContent.onTapEmpty = ^(double time) {
+    self.timelineContent.onTapEmpty = ^(double time, CGFloat viewportX) {
         weakSelf.selectedSegment = -1;
+        CGFloat vw = weakSelf.timelineScroll.bounds.size.width;
+        weakSelf.barX = MAX(0, MIN(vw, viewportX));
+        [weakSelf layoutPlayheadBar];
         [weakSelf seekPlayhead:time exact:YES];
         [weakSelf resumePlaybackIfWanted];
         [weakSelf updateTimelineUI];
     };
     UILabel *hint = [[UILabel alloc] init];
     hint.tag = 113;
-    hint.text = @"点开始，拖动缩略图条或视频，再点结束";
+    hint.text = @"白条处点开始，拖动缩略图条，再点结束";
     hint.font = [UIFont systemFontOfSize:11];
     hint.textColor = [UIColor tertiaryLabelColor];
     hint.textAlignment = NSTextAlignmentCenter;
@@ -912,6 +925,8 @@
         self.trimBox.frame.origin.y - 46, 104, 40);
     self.timelineScroll.frame = CGRectMake(12, 42, tw3 - 24, 72);
     [self layoutTimelineContent];
+    [self layoutPlayheadBar];
+    [self syncStripToPlayhead];
     [self.trimBox viewWithTag:113].frame = CGRectMake(0, 118, tw3, 16);
     [self positionDeleteButton];
     CGFloat mediaBottom = self.isVideo
@@ -1259,17 +1274,6 @@
     self.lastPlayTime = s;
     self.playheadTime = s;
     [self updateTimelineUI:NO];
-    // keep the playhead on screen while playing a long video
-    if (!self.trimBox.hidden && self.player.rate > 0) {
-        CGFloat x = s * self.pxPerSec;
-        CGFloat off = self.timelineScroll.contentOffset.x;
-        CGFloat vw = self.timelineScroll.bounds.size.width;
-        if (x < off + 16 || x > off + vw - 16) {
-            CGFloat maxOff = MAX(0, self.timelineScroll.contentSize.width - vw);
-            [self.timelineScroll setContentOffset:
-                CGPointMake(MAX(0, MIN(maxOff, x - vw * 0.3)), 0) animated:NO];
-        }
-    }
 }
 - (void)layoutTimelineContent {
     if (!self.isVideo) return;
@@ -1281,9 +1285,14 @@
     // at high zoom would waste memory; 8000pt is plenty precise
     double cap = 8000 / self.duration;
     if (cap > fit && self.pxPerSec > cap) self.pxPerSec = cap;
-    CGFloat cw = MAX(vw, self.duration * self.pxPerSec);
-    self.timelineContent.frame = CGRectMake(0, 0, cw, 72);
-    self.timelineScroll.contentSize = CGSizeMake(cw, 72);
+    // Side padding of half the viewport each end lets the
+    // strip scroll under the stationary bar for the whole
+    // duration, short videos included: offset 0 puts t=0
+    // under a centred bar, max offset puts t=duration there.
+    CGFloat cw = self.duration * self.pxPerSec;
+    CGFloat pad = vw / 2;
+    self.timelineContent.frame = CGRectMake(pad, 0, cw, 72);
+    self.timelineScroll.contentSize = CGSizeMake(cw + pad * 2, 72);
     self.timelineContent.pxPerSec = self.pxPerSec;
     self.timelineContent.duration = self.duration;
 }
@@ -1294,6 +1303,7 @@
         NSDictionary *g = self.segments[self.selectedSegment];
         double mid = ([g[@"s"] doubleValue] + [g[@"e"] doubleValue]) / 2;
         CGFloat cx = self.trimBox.frame.origin.x + 12 +
+            self.timelineScroll.bounds.size.width / 2 +
             mid * self.pxPerSec - self.timelineScroll.contentOffset.x;
         cx = MAX(54, MIN(self.view.bounds.size.width - 54, cx));
         // keep clear of the centred play/pause + 开始/结束 group
@@ -1334,7 +1344,99 @@
         self.lastDrawnPlayhead = self.playheadTime;
         [self.timelineContent setNeedsDisplay];
     }
+    [self syncStripToPlayhead];
     [self positionDeleteButton];
+}
+// v4.16 stationary white bar. barX is its centre in the
+// scroll viewport; the strip is offset so playheadTime sits
+// exactly under it. Dragging the strip or the bar itself
+// suppresses the sync (the finger drives the time instead),
+// as does dragging a segment handle/body (the handle must
+// stay under the finger).
+- (void)layoutPlayheadBar {
+    CGFloat vw = self.timelineScroll.bounds.size.width;
+    if (vw <= 0) return;
+    if (self.barX < 0) self.barX = vw / 2;
+    self.barX = MAX(0, MIN(vw, self.barX));
+    self.playheadBar.frame = CGRectMake(
+        self.timelineScroll.frame.origin.x + self.barX - 22,
+        self.timelineScroll.frame.origin.y, 44, 72);
+    [self.playheadBar viewWithTag:301].frame = CGRectMake(21, 4, 2, 54);
+    [self.playheadBar viewWithTag:302].frame = CGRectMake(16, 0, 12, 12);
+    self.playheadBar.hidden = !self.isVideo || self.trimBox.hidden;
+}
+- (double)timeUnderBar {
+    CGFloat vw = self.timelineScroll.bounds.size.width;
+    if (vw <= 0 || self.pxPerSec <= 0) return self.playheadTime;
+    CGFloat barX = self.barX < 0 ? vw / 2 : self.barX;
+    double t = (self.timelineScroll.contentOffset.x + barX - vw / 2) /
+               self.pxPerSec;
+    return MAX(0, MIN(self.duration, t));
+}
+- (void)syncStripToPlayhead {
+    if (!self.isVideo || self.stripScrubbing || self.barDragging) return;
+    NSInteger dm = self.timelineContent.dragMode;
+    if (dm >= 1 && dm <= 3) return;
+    CGFloat vw = self.timelineScroll.bounds.size.width;
+    if (vw <= 0 || self.pxPerSec <= 0) return;
+    if (self.barX < 0) self.barX = vw / 2;
+    CGFloat desired = vw / 2 + self.playheadTime * self.pxPerSec - self.barX;
+    CGFloat maxOff = MAX(0, self.timelineScroll.contentSize.width - vw);
+    desired = MAX(0, MIN(maxOff, desired));
+    if (fabs(desired - self.timelineScroll.contentOffset.x) > 0.5)
+        [self.timelineScroll setContentOffset:CGPointMake(desired, 0)
+                                     animated:NO];
+}
+- (void)playheadBarPan:(UIPanGestureRecognizer *)g {
+    CGFloat vw = self.timelineScroll.bounds.size.width;
+    if (g.state == UIGestureRecognizerStateBegan) {
+        self.barDragging = YES;
+        self.timelineDragging = YES;
+        self.barDragStartX = self.barX < 0 ? vw / 2 : self.barX;
+        [self.player pause];
+    } else if (g.state == UIGestureRecognizerStateChanged) {
+        // Bar moves, strip stays: time under the bar scrubs
+        // steplessly as it is dragged.
+        self.barX = MAX(0, MIN(vw,
+            self.barDragStartX + [g translationInView:self.trimBox].x));
+        [self layoutPlayheadBar];
+        [self smoothSeek:[self timeUnderBar]];
+    } else if (g.state == UIGestureRecognizerStateEnded ||
+               g.state == UIGestureRecognizerStateCancelled) {
+        self.barDragging = NO;
+        self.timelineDragging = NO;
+        [self seekPlayhead:[self timeUnderBar] exact:YES];
+        [self resumePlaybackIfWanted];
+        [self updateTimelineUI];
+    }
+}
+// Dragging the thumbnail strip scrolls it under the fixed
+// bar; the time under the bar scrubs steplessly, including
+// through deceleration after a flick.
+- (void)scrollViewWillBeginDragging:(UIScrollView *)sv {
+    if (sv != self.timelineScroll) return;
+    self.stripScrubbing = YES;
+    self.timelineDragging = YES;
+    [self.player pause];
+}
+- (void)scrollViewDidScroll:(UIScrollView *)sv {
+    if (sv != self.timelineScroll || !self.stripScrubbing) return;
+    [self smoothSeek:[self timeUnderBar]];
+}
+- (void)endStripScrub {
+    if (!self.stripScrubbing) return;
+    self.stripScrubbing = NO;
+    self.timelineDragging = NO;
+    [self seekPlayhead:[self timeUnderBar] exact:YES];
+    [self resumePlaybackIfWanted];
+    [self updateTimelineUI];
+}
+- (void)scrollViewDidEndDragging:(UIScrollView *)sv
+                  willDecelerate:(BOOL)decelerate {
+    if (sv == self.timelineScroll && !decelerate) [self endStripScrub];
+}
+- (void)scrollViewDidEndDecelerating:(UIScrollView *)sv {
+    if (sv == self.timelineScroll) [self endStripScrub];
 }
 - (void)sortSegments {
     id sel = (self.selectedSegment >= 0 &&
@@ -1359,7 +1461,8 @@
     NSDictionary *g = self.segments[idx];
     self.bubbleLabel.text = [NSString stringWithFormat:@"%.1fs – %.1fs",
         [g[@"s"] doubleValue], [g[@"e"] doubleValue]];
-    CGFloat x = 12 + [g[@"s"] doubleValue] * self.pxPerSec -
+    CGFloat x = 12 + self.timelineScroll.bounds.size.width / 2 +
+                [g[@"s"] doubleValue] * self.pxPerSec -
                 self.timelineScroll.contentOffset.x;
     x = MAX(8, MIN(self.trimBox.bounds.size.width - 96, x));
     self.bubbleLabel.frame = CGRectMake(x, 12, 88, 24);
@@ -1491,25 +1594,23 @@
         ? [UIColor systemRedColor] : [UIColor blackColor];
     self.startEndBtn.accessibilityLabel = self.marking ? @"结束选段" : @"开始选段";
     UILabel *hint = (UILabel *)[self.trimBox viewWithTag:113];
-    hint.text = self.marking ? @"拖动到结束位置，点结束完成片段"
-                             : @"点开始，拖动缩略图条或视频，再点结束";
+    hint.text = self.marking ? @"拖动缩略图条到结束位置，点结束完成片段"
+                             : @"白条处点开始，拖动缩略图条，再点结束";
 }
 - (void)startEndTapped {
     UIImpactFeedbackGenerator *fb = [[UIImpactFeedbackGenerator alloc]
         initWithStyle:UIImpactFeedbackStyleLight];
     [fb impactOccurred];
     if (!self.marking) {
-        double t = CMTimeGetSeconds(self.player.currentTime);
-        if (!isfinite(t)) t = self.playheadTime;
+        // Cut point is where the white bar stands.
+        double t = self.playheadTime;
         self.marking = YES;
         self.markStart = MAX(0, MIN(self.duration, t));
         self.selectedSegment = -1;
         [self refreshStartEndBtn];
         [self updateTimelineUI];
     } else {
-        double t = CMTimeGetSeconds(self.player.currentTime);
-        if (!isfinite(t)) t = self.playheadTime;
-        [self finishMarking:t];
+        [self finishMarking:self.playheadTime];
     }
 }
 - (void)cancelMarking {
@@ -1547,11 +1648,6 @@
     [self markDirty:YES];
     [self seekPlayhead:s exact:YES];
     [self resumePlaybackIfWanted];
-    CGFloat vw = self.timelineScroll.bounds.size.width;
-    CGFloat x = s * self.pxPerSec;
-    CGFloat maxOff = MAX(0, self.timelineScroll.contentSize.width - vw);
-    [self.timelineScroll setContentOffset:
-        CGPointMake(MAX(0, MIN(maxOff, x - vw * 0.3)), 0) animated:YES];
     [self updateTimelineUI];
 }
 - (void)exportTapped {
@@ -1641,14 +1737,9 @@
         CGFloat vw = self.timelineScroll.bounds.size.width;
         double fit = vw / MAX(0.01, self.duration);
         double maxPPS = MIN(MAX(fit * 10, 80), MAX(fit, 8000 / self.duration));
-        double centerTime = (self.timelineScroll.contentOffset.x + vw / 2) /
-                            MAX(0.01, self.pxPerSec);
+        // Zoom around the time under the stationary bar.
         self.pxPerSec = MAX(fit, MIN(maxPPS, self.pinchStartPPS * g.scale));
         [self layoutTimelineContent];
-        CGFloat maxOff = MAX(0, self.timelineScroll.contentSize.width - vw);
-        [self.timelineScroll setContentOffset:CGPointMake(
-            MAX(0, MIN(maxOff, centerTime * self.pxPerSec - vw / 2)), 0)
-            animated:NO];
         [self updateTimelineUI];
     }
 }
