@@ -86,4 +86,4 @@ base64 分片发布到 `dist` 分支（`ipa.b64.*` + `sha256.txt` + `list.txt`�
 
 <!-- v4.32 retrigger after runner queue -->
 
-<!-- v4.38 retrigger after runner queue -->
+<!-- v4.38 retrigger 2 after runner queue -->
