@@ -403,7 +403,7 @@
             [self switchRow:@"打开媒体显示编辑遮罩" key:@"viewerAmbientMask"
                      detail:@"图片/视频/Live/GIF 打开时背景用与进入编辑时一样的模糊遮罩，覆盖背景颜色"],
             [self switchRow:@"横版图片左右留空" key:@"viewerEditorFrame"
-                     detail:@"图片左右各留 16pt、四周 0.5pt 黑边，打开位置与进入编辑时一致"],
+                     detail:@"图片左右各留 8pt，打开位置与进入编辑时一致"],
             [self switchRow:@"胶片预览条" key:@"showFilmstrip"
                      detail:@"大图底部胶片条，关则不显示"],
             [self switchRow:@"捏合关闭" key:@"pinchClose"

@@ -43,10 +43,9 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
 
 // v4.36 横版图片左右留空: stills (image/Live/GIF) open at the
 // editor position -- same vertical centre as LAEditor's avail
-// rect (top+56 .. height-bottom-208) -- with the reference
-// screenshot's 16pt side margins (media x 48..1271px on a
-// 1320px screen = 16pt each side) and a 0.5pt black border
-// (the thinnest line in the editor crop frame: thirds grid).
+// rect (top+56 .. height-bottom-208) -- with side margins
+// (reference screenshot 16pt each side; v4.37 halved to 8pt,
+// black border removed).
 static BOOL LAEditorFrameEnabled(NSDictionary *item) {
     return item && ![item[@"kind"] isEqualToString:@"video"] &&
         [LAAppSettings sharedSettings].viewerEditorFrame;
@@ -67,7 +66,7 @@ static CGRect LAEditorFrameRect(CGRect b, UIEdgeInsets safe,
                                 double mw, double mh) {
     CGFloat availY = safe.top + 56;
     CGFloat availH = b.size.height - safe.bottom - 208 - availY;
-    CGRect avail = CGRectMake(16, availY, b.size.width - 32,
+    CGRect avail = CGRectMake(8, availY, b.size.width - 16,
                               MAX(1, availH));
     CGFloat k = MIN(avail.size.width / MAX(1, mw),
                     avail.size.height / MAX(1, mh));
@@ -180,7 +179,6 @@ static CGRect LAEditorFrameRect(CGRect b, UIEdgeInsets safe,
 // Long media: shrink the whole canvas into the chrome-free rect
 // while controls show; identity (full-screen fit) in immersive.
 - (void)applyChromeFitAvailRect:(CGRect)avail;
-- (void)updateEditorBorder; // v4.36
 @end
 
 @implementation LAViewerCell
@@ -533,7 +531,7 @@ static CGRect LAEditorFrameRect(CGRect b, UIEdgeInsets safe,
     CGFloat scale, offsetX, offsetY;
     if (self.fillMode == 0 && LAEditorFrameEnabled(self.item)) {
         // v4.36 framed rest state: mediaRect IS the on-screen
-        // rect (editor position, 16pt side margins), zoom 1.
+        // rect (editor position, 8pt side margins), zoom 1.
         scale = 1;
         offsetX = -self.mediaRect.origin.x;
         offsetY = -self.mediaRect.origin.y;
@@ -631,17 +629,6 @@ static CGRect LAEditorFrameRect(CGRect b, UIEdgeInsets safe,
     // horizontal drags move the video (v2.68). Enlarging via
     // pinch re-enables it in scrollViewDidZoom (mode 1).
     self.scrollView.panGestureRecognizer.enabled = heightFillPan;
-    [self updateEditorBorder]; // v4.36
-}
-- (void)updateEditorBorder {
-    if (LAEditorFrameEnabled(self.item)) {
-        self.imageView.layer.borderColor = [UIColor blackColor].CGColor;
-        // Constant 0.5pt on screen at any zoom/fill scale.
-        self.imageView.layer.borderWidth =
-            0.5 / MAX(0.01, self.scrollView.zoomScale);
-    } else {
-        self.imageView.layer.borderWidth = 0;
-    }
 }
 // v3.32 Live Text: still images in all three libraries, Live
 // stills included; video posters and GIF frames are not
@@ -709,7 +696,6 @@ static CGRect LAEditorFrameRect(CGRect b, UIEdgeInsets safe,
     // paging; v2.65 arbitrates by enabled state, no delegate).
     NSInteger vm = [self videoPanMode];
     scrollView.panGestureRecognizer.enabled = vm == 1 || vm == 3;
-    [self updateEditorBorder]; // v4.36 constant 0.5pt
     if (s > 1.05) [self loadFullResolutionIfNeeded];
     [self syncLiveTextHostFrame]; // v3.40
 }
@@ -1388,7 +1374,6 @@ static CGRect LAEditorFrameRect(CGRect b, UIEdgeInsets safe,
     self.preloadedItem = nil;
     self.fillMode = [self isVideo]
         ? [LAAppSettings sharedSettings].videoFillDefault : 0;
-    [self updateEditorBorder]; // v4.36
     self.appliedFillMode = -1;
     self.manualZoom = NO;
     self.chromeAvailRect = CGRectZero;
@@ -1970,7 +1955,6 @@ static CGRect LAEditorFrameRect(CGRect b, UIEdgeInsets safe,
     self.item = nil;
     self.preloadedItem = nil;
     self.imageView.image = nil;
-    self.imageView.layer.borderWidth = 0; // v4.36
     self.displayedImagePixelArea = 0; // v2.83
     self.displayedImageIsFinal = NO;
     self.livePhotoIsFinal = NO;
@@ -5522,10 +5506,6 @@ static CGRect LAAspectFitRect(CGSize imageSize, CGRect bounds) {
     UIImageView *flyer = [[UIImageView alloc] initWithImage:image];
     flyer.contentMode = UIViewContentModeScaleAspectFill;
     flyer.clipsToBounds = YES;
-    if ([viewer currentUsesEditorFrame]) { // v4.36 black border
-        flyer.layer.borderColor = [UIColor blackColor].CGColor;
-        flyer.layer.borderWidth = 0.5;
-    }
     flyer.layer.cornerCurve = kCACornerCurveContinuous;
 
     if (self.presenting) {
