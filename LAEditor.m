@@ -15,11 +15,13 @@
 
 // v4.13 multi-segment video trim (preview-approved): thumbnail
 // strip, yellow segment frames with end handles, white playhead.
-// Empty selection = whole video. Touch routing: handles/segment/
-// playhead are handled here (scroll pan disabled on touch-down);
-// empty strip falls through to the scroll view for long videos,
-// a short tap there moves the playhead. Pinch zoom lives on the
-// panel in the editor.
+// Empty selection = whole video. Touch routing: handles/segment
+// are handled here (scroll pan disabled on touch-down).
+// v4.15: the thumbnail strip itself is the slider -- dragging
+// anywhere on empty strip scrubs the playhead steplessly (edge
+// auto-scroll carries long videos past the viewport); a short
+// tap there still moves the playhead and deselects. Pinch zoom
+// lives on the panel in the editor.
 @interface LATimelineContentView : UIView
 @property (nonatomic, strong) NSArray *segments; // dicts s/e seconds
 @property (nonatomic, strong) NSArray *thumbs;   // UIImage or NSNull
@@ -43,6 +45,10 @@
 @property (nonatomic, assign) double dragOrigS;
 @property (nonatomic, assign) double dragOrigE;
 @property (nonatomic, assign) NSTimeInterval touchStart;
+@property (nonatomic, assign) BOOL scrubFromEmpty; // v4.15 slider drag
+@property (nonatomic, strong) NSTimer *edgeTimer;
+@property (nonatomic, assign) CGFloat edgeVelocity;
+@property (nonatomic, assign) CGFloat lastViewportX;
 @end
 @implementation LATimelineContentView
 - (instancetype)init {
@@ -56,11 +62,37 @@
 - (double)timeAtX:(CGFloat)x {
     return MAX(0, MIN(self.duration, x / MAX(0.01, self.pxPerSec)));
 }
+- (void)stopEdgeTimer {
+    [self.edgeTimer invalidate];
+    self.edgeTimer = nil;
+    self.edgeVelocity = 0;
+}
+- (void)willMoveToWindow:(UIWindow *)newWindow {
+    [super willMoveToWindow:newWindow];
+    if (!newWindow) [self stopEdgeTimer]; // timer retains target
+}
+- (void)edgeTick {
+    if (self.dragMode != 4 || !self.scrollView) { [self stopEdgeTimer]; return; }
+    CGFloat vw = self.scrollView.bounds.size.width;
+    CGFloat maxOff = MAX(0, self.scrollView.contentSize.width - vw);
+    CGFloat off = MAX(0, MIN(maxOff,
+        self.scrollView.contentOffset.x + self.edgeVelocity));
+    [self.scrollView setContentOffset:CGPointMake(off, 0) animated:NO];
+    if (self.onScrub)
+        self.onScrub([self timeAtX:off + self.lastViewportX], 1);
+}
 - (void)touchesBegan:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
     CGPoint pt = [touches.anyObject locationInView:self];
+    if (touches.count > 1) { // second finger: pinch takes over
+        if (self.dragMode == 4 && self.onScrub)
+            self.onScrub([self timeAtX:pt.x], 2);
+        [self stopEdgeTimer];
+        self.dragMode = 0;
+        self.scrollView.panGestureRecognizer.enabled = YES;
+        return;
+    }
     self.dragStartPt = pt; self.touchStart = [NSDate timeIntervalSinceReferenceDate];
-    self.dragMode = 0; self.dragIndex = -1;
-    if (touches.count > 1) { self.dragMode = 0; return; }
+    self.dragMode = 0; self.dragIndex = -1; self.scrubFromEmpty = NO;
     if (pt.y < 60) {
         // handles first, selected segment wins ties
         for (NSInteger pass = 0; pass < 2 && self.dragMode == 0; pass++) {
@@ -92,9 +124,13 @@
                 }
             }
         }
-        if (self.dragMode == 0 &&
-            fabs(pt.x - self.playhead * self.pxPerSec) < 16)
+        if (self.dragMode == 0) {
+            // v4.15 thumbnail slider: any empty strip drag scrubs,
+            // not just grabbing the playhead line.
             self.dragMode = 4;
+            self.scrubFromEmpty =
+                fabs(pt.x - self.playhead * self.pxPerSec) >= 16;
+        }
     }
     if (self.dragMode != 0) {
         self.scrollView.panGestureRecognizer.enabled = NO;
@@ -117,23 +153,49 @@
         self.onEdge(self.dragIndex, NO, self.dragOrigE + dt, 1);
     else if (self.dragMode == 3 && self.onMove)
         self.onMove(self.dragIndex, dt, 1);
-    else if (self.dragMode == 4 && self.onScrub)
+    else if (self.dragMode == 4 && self.onScrub) {
+        // Edge auto-scroll: holding the slider drag near either
+        // viewport edge scrolls a long timeline under the finger.
+        CGFloat vw = self.scrollView.bounds.size.width;
+        CGFloat vx = pt.x - self.scrollView.contentOffset.x;
+        self.lastViewportX = vx;
+        CGFloat vel = 0;
+        if (vw > 0 && self.scrollView.contentSize.width > vw + 1) {
+            if (vx < 28) vel = -(28 - vx) * 0.35;
+            else if (vx > vw - 28) vel = (vx - (vw - 28)) * 0.35;
+        }
+        self.edgeVelocity = vel;
+        if (vel != 0 && !self.edgeTimer) {
+            self.edgeTimer = [NSTimer timerWithTimeInterval:1.0 / 60
+                target:self selector:@selector(edgeTick)
+                userInfo:nil repeats:YES];
+            [[NSRunLoop mainRunLoop] addTimer:self.edgeTimer
+                forMode:NSRunLoopCommonModes];
+        } else if (vel == 0) {
+            [self stopEdgeTimer];
+        }
         self.onScrub([self timeAtX:pt.x], 1);
+    }
 }
 - (void)endTouch:(NSSet<UITouch *> *)touches cancelled:(BOOL)cancelled {
     CGPoint pt = [touches.anyObject locationInView:self];
+    [self stopEdgeTimer];
     if (self.dragMode == 1 || self.dragMode == 2) {
         if (self.onEdge) self.onEdge(self.dragIndex, self.dragMode == 1, 0, 2);
     } else if (self.dragMode == 3) {
         if (self.onMove) self.onMove(self.dragIndex, 0, 2);
     } else if (self.dragMode == 4) {
         if (self.onScrub) self.onScrub([self timeAtX:pt.x], 2);
-    } else if (!cancelled && pt.y < 60 &&
-               hypot(pt.x - self.dragStartPt.x, pt.y - self.dragStartPt.y) < 10 &&
-               [NSDate timeIntervalSinceReferenceDate] - self.touchStart < 0.4) {
-        if (self.onTapEmpty) self.onTapEmpty([self timeAtX:pt.x]);
+        // A short tap on empty strip keeps the old behaviour:
+        // move the playhead there and deselect the segment.
+        if (!cancelled && self.scrubFromEmpty &&
+            hypot(pt.x - self.dragStartPt.x, pt.y - self.dragStartPt.y) < 10 &&
+            [NSDate timeIntervalSinceReferenceDate] - self.touchStart < 0.4 &&
+            self.onTapEmpty)
+            self.onTapEmpty([self timeAtX:pt.x]);
     }
     self.dragMode = 0;
+    self.scrubFromEmpty = NO;
     self.scrollView.panGestureRecognizer.enabled = YES;
 }
 - (void)touchesEnded:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
@@ -262,6 +324,8 @@
 @property (nonatomic, strong) UILabel *trimTimeLabel;
 @property (nonatomic, strong) UILabel *trimSummaryLabel;
 @property (nonatomic, strong) UIButton *exportBtn;
+@property (nonatomic, strong) UIButton *playPauseBtn;
+@property (nonatomic, assign) BOOL userPaused; // v4.15 explicit pause
 @property (nonatomic, strong) UIButton *startEndBtn;
 @property (nonatomic, strong) UIButton *deleteSegmentBtn;
 @property (nonatomic, assign) BOOL marking; // v4.14 开始 tapped, awaiting 结束
@@ -600,6 +664,22 @@
     [self.startEndBtn addTarget:self action:@selector(startEndTapped)
         forControlEvents:UIControlEventTouchUpInside];
     [self.view addSubview:self.startEndBtn];
+    // v4.15: play/pause round button left of 开始/结束, same
+    // black style; the pair is centred as one group in layout.
+    self.playPauseBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    self.playPauseBtn.tintColor = [UIColor whiteColor];
+    self.playPauseBtn.backgroundColor = [UIColor blackColor];
+    self.playPauseBtn.layer.cornerRadius = 20;
+    self.playPauseBtn.layer.cornerCurve = kCACornerCurveContinuous;
+    self.playPauseBtn.layer.shadowColor = [UIColor blackColor].CGColor;
+    self.playPauseBtn.layer.shadowOpacity = 0.18;
+    self.playPauseBtn.layer.shadowRadius = 12;
+    self.playPauseBtn.layer.shadowOffset = CGSizeMake(0, 4);
+    self.playPauseBtn.hidden = !self.isVideo;
+    [self.playPauseBtn addTarget:self action:@selector(playPauseTapped)
+        forControlEvents:UIControlEventTouchUpInside];
+    [self.view addSubview:self.playPauseBtn];
+    [self refreshPlayPauseBtn];
     self.timelineScroll = [[UIScrollView alloc] init];
     self.timelineScroll.showsHorizontalScrollIndicator = NO;
     self.timelineScroll.delaysContentTouches = NO;
@@ -626,11 +706,12 @@
     self.timelineContent.onTapEmpty = ^(double time) {
         weakSelf.selectedSegment = -1;
         [weakSelf seekPlayhead:time exact:YES];
+        [weakSelf resumePlaybackIfWanted];
         [weakSelf updateTimelineUI];
     };
     UILabel *hint = [[UILabel alloc] init];
     hint.tag = 113;
-    hint.text = @"点开始，拖动视频或进度条，再点结束";
+    hint.text = @"点开始，拖动缩略图条或视频，再点结束";
     hint.font = [UIFont systemFontOfSize:11];
     hint.textColor = [UIColor tertiaryLabelColor];
     hint.textAlignment = NSTextAlignmentCenter;
@@ -737,7 +818,7 @@
 }
 - (void)viewDidAppear:(BOOL)animated {
     [super viewDidAppear:animated];
-    if (self.isVideo) [self.player play];
+    if (self.isVideo) [self resumePlaybackIfWanted];
     UIVisualEffectView *pill = [self.view viewWithTag:120];
     pill.transform = CGAffineTransformMakeTranslation(0, 26);
     [UIView animateWithDuration:0.45 delay:0 usingSpringWithDamping:0.86
@@ -820,8 +901,14 @@
     self.exportBtn.frame = CGRectMake(tw3 - 92, 6, 78, 32);
     // 开始/结束 centred in the gap below the video frame,
     // above the trim panel; only with the duration tool.
+    // v4.15: play/pause (40) + 10 gap + 开始/结束 (104) centred
+    // as one 154-wide group.
     self.startEndBtn.hidden = !self.isVideo || self.trimBox.hidden;
-    self.startEndBtn.frame = CGRectMake((b.size.width - 104) / 2,
+    self.playPauseBtn.hidden = self.startEndBtn.hidden;
+    CGFloat groupX = (b.size.width - 154) / 2;
+    self.playPauseBtn.frame = CGRectMake(groupX,
+        self.trimBox.frame.origin.y - 46, 40, 40);
+    self.startEndBtn.frame = CGRectMake(groupX + 50,
         self.trimBox.frame.origin.y - 46, 104, 40);
     self.timelineScroll.frame = CGRectMake(12, 42, tw3 - 24, 72);
     [self layoutTimelineContent];
@@ -1076,7 +1163,7 @@
         if (self.scrubDrag) {
             self.scrubDrag = NO;
             self.timelineDragging = NO;
-            [self.player play];
+            [self resumePlaybackIfWanted];
         }
         [self drawCrop];
     }
@@ -1129,6 +1216,12 @@
 - (void)playbackTick:(double)s {
     if (!self.isVideo) return;
     if (self.timelineDragging) { self.playheadTime = s; return; }
+    if (self.userPaused) { // no segment jumping while paused
+        self.lastPlayTime = s;
+        self.playheadTime = s;
+        [self updateTimelineUI:NO];
+        return;
+    }
     if (self.marking) {
         // No segment jumping while marking; reaching the end
         // closes the segment there.
@@ -1203,10 +1296,11 @@
         CGFloat cx = self.trimBox.frame.origin.x + 12 +
             mid * self.pxPerSec - self.timelineScroll.contentOffset.x;
         cx = MAX(54, MIN(self.view.bounds.size.width - 54, cx));
-        // keep clear of the centred 开始/结束 button (104 wide)
+        // keep clear of the centred play/pause + 开始/结束 group
+        // (154 wide, half 77; delete button half 38 + 5 gap)
         CGFloat centre = self.view.bounds.size.width / 2;
-        if (fabs(cx - centre) < 96)
-            cx = centre + (cx < centre ? -96 : 96);
+        if (fabs(cx - centre) < 120)
+            cx = centre + (cx < centre ? -120 : 120);
         self.deleteSegmentBtn.frame = CGRectMake(cx - 38,
             self.trimBox.frame.origin.y - 44, 76, 36);
         self.deleteSegmentBtn.hidden = NO;
@@ -1286,7 +1380,7 @@
         self.bubbleLabel.hidden = YES;
         [self sortSegments];
         [self seekPlayhead:[g[@"s"] doubleValue] exact:YES];
-        [self.player play];
+        [self resumePlaybackIfWanted];
         [self updateTimelineUI];
         return;
     }
@@ -1318,7 +1412,7 @@
         [g removeObjectForKey:@"os"]; [g removeObjectForKey:@"oe"];
         [self sortSegments];
         [self seekPlayhead:[g[@"s"] doubleValue] exact:YES];
-        [self.player play];
+        [self resumePlaybackIfWanted];
         [self updateTimelineUI];
         return;
     }
@@ -1336,7 +1430,7 @@
 - (void)timelineScrub:(double)time state:(NSInteger)state {
     if (state == 0) { self.timelineDragging = YES; [self.player pause]; }
     [self smoothSeek:time];
-    if (state == 2) { self.timelineDragging = NO; [self.player play]; }
+    if (state == 2) { self.timelineDragging = NO; [self resumePlaybackIfWanted]; }
 }
 // v4.14 stepless scrub: zero-tolerance seeks, coalesced so
 // only one is in flight and the latest target wins -- the
@@ -1360,6 +1454,31 @@
             }
         }];
 }
+// v4.15 play/pause: userPaused is the desired state. Scrubbing,
+// segment edits and exporting pause the player temporarily and
+// resume through here, so an explicit pause is never undone
+// behind the user's back.
+- (void)refreshPlayPauseBtn {
+    [self.playPauseBtn setImage:[UIImage systemImageNamed:
+        self.userPaused ? @"play.fill" : @"pause.fill"
+        withConfiguration:[UIImageSymbolConfiguration
+            configurationWithPointSize:17 weight:UIImageSymbolWeightSemibold]]
+        forState:UIControlStateNormal];
+    self.playPauseBtn.accessibilityLabel = self.userPaused ? @"播放" : @"暂停";
+}
+- (void)resumePlaybackIfWanted {
+    if (self.isVideo && !self.userPaused) [self.player play];
+    [self refreshPlayPauseBtn];
+}
+- (void)playPauseTapped {
+    UIImpactFeedbackGenerator *fb = [[UIImpactFeedbackGenerator alloc]
+        initWithStyle:UIImpactFeedbackStyleLight];
+    [fb impactOccurred];
+    self.userPaused = !self.userPaused;
+    if (self.userPaused) [self.player pause];
+    else [self.player play];
+    [self refreshPlayPauseBtn];
+}
 - (void)refreshStartEndBtn {
     [self.startEndBtn setTitle:self.marking ? @"结束" : @"开始"
         forState:UIControlStateNormal];
@@ -1373,7 +1492,7 @@
     self.startEndBtn.accessibilityLabel = self.marking ? @"结束选段" : @"开始选段";
     UILabel *hint = (UILabel *)[self.trimBox viewWithTag:113];
     hint.text = self.marking ? @"拖动到结束位置，点结束完成片段"
-                             : @"点开始，拖动视频或进度条，再点结束";
+                             : @"点开始，拖动缩略图条或视频，再点结束";
 }
 - (void)startEndTapped {
     UIImpactFeedbackGenerator *fb = [[UIImpactFeedbackGenerator alloc]
@@ -1427,7 +1546,7 @@
     [fb impactOccurred];
     [self markDirty:YES];
     [self seekPlayhead:s exact:YES];
-    [self.player play];
+    [self resumePlaybackIfWanted];
     CGFloat vw = self.timelineScroll.bounds.size.width;
     CGFloat x = s * self.pxPerSec;
     CGFloat maxOff = MAX(0, self.timelineScroll.contentSize.width - vw);
@@ -1461,10 +1580,12 @@
 - (void)setExporting:(BOOL)on {
     self.exportBtn.enabled = !on;
     self.startEndBtn.enabled = !on;
+    self.playPauseBtn.enabled = !on;
     self.doneBtn.enabled = !on && self.dirty;
     [self.exportBtn setTitle:on ? @"导出中…" : @"导出"
         forState:UIControlStateNormal];
     if (on) [self.player pause];
+    else [self resumePlaybackIfWanted];
 }
 - (void)exportSpliced {
     [self setExporting:YES];
@@ -1623,6 +1744,7 @@
     if (self.isVideo) {
         if (!self.trimBox.hidden) [fade addObject:self.trimBox];
         if (!self.startEndBtn.hidden) [fade addObject:self.startEndBtn];
+        if (!self.playPauseBtn.hidden) [fade addObject:self.playPauseBtn];
         if (!self.deleteSegmentBtn.hidden) [fade addObject:self.deleteSegmentBtn];
     }
     else {
