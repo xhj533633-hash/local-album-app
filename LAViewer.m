@@ -3261,6 +3261,127 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     }
 }
 
+
+// v4.33: after an overwrite the viewer's snapshot dict and
+// cells still show the pre-edit media; refresh in place.
+- (void)refreshCurrentAfterOverwrite {
+    NSDictionary *item = self.currentItem;
+    if (!item) return;
+    [LAStore evictCachesForItemID:item[@"id"]];
+    NSDictionary *fresh = nil;
+    if ([item[@"phAssetID"] length]) {
+        PHAsset *a = [PHAsset fetchAssetsWithLocalIdentifiers:
+            @[item[@"phAssetID"]] options:nil].firstObject;
+        if (a) {
+            NSMutableDictionary *m = [item mutableCopy];
+            m[@"width"] = @(a.pixelWidth);
+            m[@"height"] = @(a.pixelHeight);
+            m[@"duration"] = @(a.duration);
+            fresh = m;
+        }
+    } else {
+        fresh = [[LAStore sharedStore] itemWithID:item[@"id"]];
+    }
+    if (fresh && self.index < (NSInteger)self.items.count)
+        self.items[self.index] = fresh;
+    [self.collection reloadData];
+    [self.collection layoutIfNeeded];
+    [self.collection setContentOffset:
+        CGPointMake(self.index * self.view.bounds.size.width, 0)
+                             animated:NO];
+    [self.filmStrip reloadData];
+    [self refreshChrome];
+    [self activateCurrentCell];
+}
+
+// v4.33 system-library 保存: write the edited file back as a
+// PhotoKit content-editing output. Photos keeps the original
+// plus our adjustment data, so 还原 in the system album
+// restores the pre-edit media (same channel HashPhotos uses).
+- (void)overwriteSystemItem:(NSDictionary *)item
+                  editedURL:(NSURL *)edited
+                    isVideo:(BOOL)isVideo {
+    __weak typeof(self) weakSelf = self;
+    PHAsset *asset = [PHAsset fetchAssetsWithLocalIdentifiers:
+        @[item[@"phAssetID"] ?: @""] options:nil].firstObject;
+    if (!asset) { LAShowToast(self.view, @"保存失败"); return; }
+    PHContentEditingInputRequestOptions *opts =
+        [[PHContentEditingInputRequestOptions alloc] init];
+    opts.networkAccessAllowed = YES;
+    opts.canHandleAdjustmentData = ^BOOL(PHAdjustmentData *d) {
+        (void)d; return YES;
+    };
+    [asset requestContentEditingInputWithOptions:opts
+        completionHandler:^(PHContentEditingInput *input,
+                            NSDictionary *info) {
+        (void)info;
+        if (!input) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                LAShowToast(weakSelf.view, @"保存失败");
+            });
+            return;
+        }
+        PHContentEditingOutput *output = [[PHContentEditingOutput alloc]
+            initWithContentEditingInput:input];
+        output.adjustmentData = [[PHAdjustmentData alloc]
+            initWithFormatIdentifier:@"app.celery2320.parsnip828.edit"
+                       formatVersion:@"1.0"
+                                data:[@"edit" dataUsingEncoding:
+                                      NSUTF8StringEncoding]];
+        NSURL *rendered = output.renderedContentURL;
+        dispatch_async(dispatch_get_global_queue(
+            QOS_CLASS_USER_INITIATED, 0), ^{
+            NSFileManager *fm = [NSFileManager defaultManager];
+            [fm removeItemAtURL:rendered error:nil];
+            BOOL ok = NO;
+            NSString *ext = rendered.pathExtension.lowercaseString;
+            if (!isVideo && ([ext isEqualToString:@"heic"] ||
+                             [ext isEqualToString:@"heif"] ||
+                             [ext isEqualToString:@"png"])) {
+                // Placeholder format must match its extension:
+                // transcode the edited JPEG into it.
+                UIImage *img = [UIImage imageWithContentsOfFile:edited.path];
+                if (img) {
+                    NSString *type = [ext isEqualToString:@"png"]
+                        ? @"public.png" : @"public.heic";
+                    CGImageDestinationRef dest =
+                        CGImageDestinationCreateWithURL(
+                            (__bridge CFURLRef)rendered,
+                            (__bridge CFStringRef)type, 1, NULL);
+                    if (dest) {
+                        CGImageDestinationAddImage(dest, img.CGImage, NULL);
+                        ok = CGImageDestinationFinalize(dest);
+                        CFRelease(dest);
+                    }
+                }
+            } else {
+                // jpg placeholder, or mp4 bytes in a .mov/.mp4
+                // placeholder (same container family).
+                ok = [fm copyItemAtURL:edited toURL:rendered error:nil];
+            }
+            if (!ok) {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    LAShowToast(weakSelf.view, @"保存失败");
+                });
+                return;
+            }
+            [[PHPhotoLibrary sharedPhotoLibrary] performChanges:^{
+                PHAssetChangeRequest *req = [PHAssetChangeRequest
+                    changeRequestForAsset:asset];
+                req.contentEditingOutput = output;
+            } completionHandler:^(BOOL done, NSError *e) {
+                (void)e;
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    if (done) [weakSelf refreshCurrentAfterOverwrite];
+                    LAShowToast(weakSelf.view, done
+                        ? @"已保存，系统相册可还原" : @"保存失败");
+                    if (done && weakSelf.onChange) weakSelf.onChange();
+                });
+            }];
+        });
+    }];
+}
+
 - (void)editTapped {
     NSDictionary *item = self.currentItem;
     if (!item) return;
@@ -3311,6 +3432,31 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
         };
         ed.onSave = ^(NSURL *edited) { saveEdited(@[edited]); };
         ed.onSaveMultiple = ^(NSArray<NSURL *> *files) { saveEdited(files); };
+        // v4.33: 完成 menu. 保存 overwrites (system: PhotoKit
+        // content-editing output, revertible in Photos; local:
+        // in-place file replace). External is read-only and a
+        // system Live Photo has no still-only overwrite, so
+        // 保存 greys out there and only 保存为拷贝 works.
+        BOOL systemLive = weakSelf.systemLibrary &&
+            [item[@"pairedVideoName"] length] > 0;
+        ed.overwriteEnabled = !weakSelf.readOnly && !systemLive;
+        ed.overwriteNote = weakSelf.readOnly
+            ? @"外部只读，只能保存为拷贝"
+            : @"实况照片只能保存为拷贝";
+        ed.onSaveOverwrite = ^(NSURL *edited) {
+            if (weakSelf.systemLibrary)
+                [weakSelf overwriteSystemItem:item editedURL:edited
+                                      isVideo:isVideo];
+            else if (weakSelf.readOnly)
+                saveEdited(@[edited]); // unreachable: menu disabled
+            else {
+                BOOL ok = [[LAStore sharedStore]
+                    replaceItemID:item[@"id"] withFileAtURL:edited];
+                if (ok) [weakSelf refreshCurrentAfterOverwrite];
+                LAShowToast(weakSelf.view, ok ? @"已保存" : @"保存失败");
+                if (ok && weakSelf.onChange) weakSelf.onChange();
+            }
+        };
         [weakSelf presentViewController:ed animated:YES completion:nil];
     };
     if ([item[@"phAssetID"] length]) {

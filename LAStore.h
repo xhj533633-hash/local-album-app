@@ -120,6 +120,13 @@ extern NSString * const LAUncategorizedAlbumID; // legacy v1 pseudo-id, migratio
 // Cache the reverse-geocoded place name (viewer title) on the record.
 - (void)setItemID:(NSString *)itemID placeName:(nullable NSString *)placeName;
 
+// v4.33 editor 保存: replace the item's file in place (same
+// id/album/favorite/date), refresh dimensions/thumb, drop the
+// paired Live video (edited still is no longer Live).
+- (BOOL)replaceItemID:(NSString *)itemID withFileAtURL:(NSURL *)srcURL;
+// Drop id-keyed thumb/viewer caches after an overwrite so the
+// grid and viewer stop showing the pre-edit image.
++ (void)evictCachesForItemID:(NSString *)itemID;
 - (NSURL *)fileURLForItem:(NSDictionary *)item;
 - (NSURL *)thumbURLForItem:(NSDictionary *)item;
 - (nullable UIImage *)thumbnailForItem:(NSDictionary *)item;

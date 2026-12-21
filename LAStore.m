@@ -865,6 +865,100 @@ static NSDictionary *LAAppGroupDiagnostics(void) {
     }];
 }
 
+
++ (void)evictCachesForItemID:(NSString *)itemID {
+    if (!itemID.length) return;
+    [[LAStore thumbCache] removeObjectForKey:itemID];
+    [[LAStore viewerImageCache] removeObjectForKey:itemID];
+}
+
+- (BOOL)replaceItemID:(NSString *)itemID withFileAtURL:(NSURL *)srcURL {
+    NSMutableDictionary *item = [self mutableItemWithID:itemID];
+    if (!item || !srcURL) return NO;
+    NSString *ext = srcURL.pathExtension.lowercaseString;
+    if (!ext.length) ext = @"jpg";
+    BOOL isVideo = [self isVideoExtension:ext];
+    NSString *newName = [NSString stringWithFormat:@"%@.%@", itemID, ext];
+    NSURL *dest = [self.mediaURL URLByAppendingPathComponent:newName];
+    NSFileManager *fm = [NSFileManager defaultManager];
+    // Stage beside the destination, then swap: a failed copy
+    // must never leave the original half-overwritten.
+    NSURL *stage = [self.mediaURL URLByAppendingPathComponent:
+        [NSString stringWithFormat:@".replace-%@.%@",
+            NSUUID.UUID.UUIDString, ext]];
+    NSError *err = nil;
+    if (![fm copyItemAtURL:srcURL toURL:stage error:&err]) return NO;
+    NSString *oldName = item[@"fileName"];
+    if ([oldName isEqualToString:newName]) {
+        [fm removeItemAtURL:dest error:nil];
+        if (![fm moveItemAtURL:stage toURL:dest error:&err]) return NO;
+    } else {
+        if (![fm moveItemAtURL:stage toURL:dest error:&err]) {
+            [fm removeItemAtURL:stage error:nil];
+            return NO;
+        }
+        if (oldName.length)
+            [fm removeItemAtURL:[self.mediaURL
+                URLByAppendingPathComponent:oldName] error:nil];
+    }
+    // Edited still replaces a Live item as a plain still.
+    NSString *paired = item[@"pairedVideoName"];
+    if (paired.length) {
+        [fm removeItemAtURL:[self.mediaURL
+            URLByAppendingPathComponent:paired] error:nil];
+        [item removeObjectForKey:@"pairedVideoName"];
+        [item removeObjectForKey:@"pairedVideoSize"];
+    }
+    item[@"fileName"] = newName;
+    item[@"kind"] = isVideo ? @"video" : @"image";
+    NSDictionary *attrs = [fm attributesOfItemAtPath:dest.path error:nil];
+    item[@"fileSize"] = @([attrs[NSFileSize] longLongValue]);
+    CGFloat w = 0, h = 0; double duration = 0;
+    UIImage *thumbSource = nil;
+    if (isVideo) {
+        AVURLAsset *asset = [AVURLAsset URLAssetWithURL:dest options:nil];
+        duration = CMTimeGetSeconds(asset.duration);
+        if (!isfinite(duration)) duration = 0;
+        AVAssetTrack *track =
+            [asset tracksWithMediaType:AVMediaTypeVideo].firstObject;
+        if (track) {
+            CGSize s = CGSizeApplyAffineTransform(track.naturalSize,
+                                                  track.preferredTransform);
+            w = fabs(s.width); h = fabs(s.height);
+        }
+        AVAssetImageGenerator *gen =
+            [AVAssetImageGenerator assetImageGeneratorWithAsset:asset];
+        gen.appliesPreferredTrackTransform = YES;
+        gen.maximumSize = CGSizeMake(800, 800);
+        CGImageRef cg = [gen copyCGImageAtTime:
+            CMTimeMakeWithSeconds(MIN(0.5, duration / 2), 600)
+            actualTime:nil error:nil];
+        if (cg) { thumbSource = [UIImage imageWithCGImage:cg]; CGImageRelease(cg); }
+    } else {
+        UIImage *img = [UIImage imageWithContentsOfFile:dest.path];
+        if (img) {
+            w = img.size.width * img.scale;
+            h = img.size.height * img.scale;
+            thumbSource = img;
+        }
+    }
+    item[@"width"] = @(w); item[@"height"] = @(h);
+    item[@"duration"] = @(duration);
+    if (thumbSource) {
+        UIImage *thumb = [self scaledImage:thumbSource maxSide:LAThumbMaxPixel];
+        NSData *jpeg = UIImageJPEGRepresentation(thumb, 0.9);
+        if (jpeg) {
+            NSString *thumbName = [itemID stringByAppendingPathExtension:@"jpg"];
+            [jpeg writeToURL:[self.thumbURL
+                URLByAppendingPathComponent:thumbName] atomically:YES];
+            item[@"thumbName"] = thumbName;
+        }
+    }
+    [LAStore evictCachesForItemID:itemID];
+    [self save];
+    return YES;
+}
+
 - (NSURL *)fileURLForItem:(NSDictionary *)item {
     // v2.24 external library: item points at the original file in
     // the user-picked folder (security scope kept open by

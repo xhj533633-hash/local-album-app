@@ -710,6 +710,7 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
 @property (nonatomic, assign) CGFloat straighten; // degrees
 @property (nonatomic, assign) CGFloat aspect; // w/h, 0 free
 @property (nonatomic, assign) BOOL dirty;
+@property (nonatomic, assign) BOOL pendingOverwrite; // v4.33
 @property (nonatomic, assign) double duration;
 @property (nonatomic, assign) NSInteger dragMode; // 0 none 1 move 2..5 corners
 @property (nonatomic, assign) CGPoint dragStart;
@@ -744,7 +745,7 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
 @implementation LAEditorViewController
 - (instancetype)initWithSourceURL:(NSURL *)url isVideo:(BOOL)isVideo {
     if ((self = [super init])) {
-        _sourceURL = url; _isVideo = isVideo;
+        _sourceURL = url; _isVideo = isVideo; _overwriteEnabled = YES;
         _cropNorm = CGRectMake(0, 0, 1, 1); _contentScale = 1;
         _toolBtns = [NSMutableArray array]; _modeBtns = [NSMutableArray array]; _selTool = isVideo ? 0 : 1; // v4.30 image order: ratio/crop/flip/rotate
         _segments = [NSMutableArray array]; _selectedSegment = -1;
@@ -950,6 +951,30 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
     self.doneBtn = [self capsule:@"完成" action:@selector(doneTapped)];
     self.doneBtn.tag = 102; self.doneBtn.enabled = NO;
     [self.view addSubview:self.doneBtn];
+    // v4.33: 完成 opens 保存 / 保存为拷贝 (system menu, clear
+    // glass follows the global switch via LAAttachSystemMenu).
+    // The capsule target must go or it would fire alongside
+    // the menu presenter in clear mode.
+    [self.doneBtn removeTarget:self action:@selector(doneTapped)
+              forControlEvents:UIControlEventTouchUpInside];
+    __weak typeof(self) weakDone = self;
+    UIAction *saveAct = [UIAction actionWithTitle:@"保存"
+        image:[UIImage systemImageNamed:@"square.and.arrow.down"]
+        identifier:nil handler:^(__kindof UIAction *a) {
+            (void)a; [weakDone startSaveOverwrite:YES];
+        }];
+    saveAct.subtitle = self.overwriteEnabled
+        ? @"覆盖原媒体" : (self.overwriteNote ?: @"覆盖原媒体");
+    if (!self.overwriteEnabled)
+        saveAct.attributes = UIMenuElementAttributesDisabled;
+    UIAction *copyAct = [UIAction actionWithTitle:@"保存为拷贝"
+        image:[UIImage systemImageNamed:@"doc.on.doc"]
+        identifier:nil handler:^(__kindof UIAction *a) {
+            (void)a; [weakDone startSaveOverwrite:NO];
+        }];
+    copyAct.subtitle = @"原媒体保留";
+    LAAttachSystemMenu(self.doneBtn,
+        [UIMenu menuWithTitle:@"" children:@[saveAct, copyAct]]);
     // Straighten ruler (image) / trim sliders (video).
     self.rulerBox = [[UIView alloc] init]; self.rulerBox.tag = 110;
     [self.view addSubview:self.rulerBox];
@@ -2303,6 +2328,7 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
     else [self resumePlaybackIfWanted];
 }
 - (void)exportSpliced {
+    self.pendingOverwrite = NO; // 导出 always saves a copy
     [self setExporting:YES];
     __weak typeof(self) ws = self;
     [self exportVideoRanges:self.segments completion:^(NSURL *url) {
@@ -2313,6 +2339,7 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
     }];
 }
 - (void)exportSeparate {
+    self.pendingOverwrite = NO;
     [self setExporting:YES];
     NSMutableArray *urls = [NSMutableArray array];
     [self exportSeparateAt:0 urls:urls];
@@ -3072,7 +3099,8 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
         stringByAppendingPathComponent:[NSString stringWithFormat:
             @"edited-%@.%@", NSUUID.UUID.UUIDString, ext]]];
 }
-- (void)doneTapped {
+- (void)startSaveOverwrite:(BOOL)overwrite {
+    self.pendingOverwrite = overwrite;
     self.doneBtn.enabled = NO;
     [self.player pause];
     if (self.isVideo) {
@@ -3087,7 +3115,16 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
 }
 - (void)finishSave:(NSURL *)url {
     dispatch_async(dispatch_get_main_queue(), ^{
-        if (url && self.onSave) self.onSave(url);
+        if (!url) {
+            // Export failed: stay in the editor, let them retry
+            // instead of dismissing silently (pre-v4.33 did).
+            self.doneBtn.enabled = self.dirty;
+            [self showToast:@"导出失败"];
+            return;
+        }
+        if (self.pendingOverwrite && self.onSaveOverwrite)
+            self.onSaveOverwrite(url);
+        else if (self.onSave) self.onSave(url);
         [self dismissViewControllerAnimated:YES completion:nil];
     });
 }
