@@ -41,6 +41,21 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     return CGRectMake(x, y, fitW, fitH);
 }
 
+// v4.45: 设置「打开视频默认铺满」选上下铺满时，只对竖屏且
+// 宽高比 9:16 及更竖（宽/高 <= 9/16）的视频生效；其余视频
+// （横屏、方形、3:4/4:5 等不够竖的竖屏）一律按左右铺满打开。
+// 左右铺满选项不变。尺寸未探明时先左右铺满，探明后由
+// configure 的 probe 回调按此规则纠正（仅限仍是默认模式时）。
+// 双击手动切换不受此规则限制。
+static NSInteger LADefaultFillModeForItem(NSDictionary *item) {
+    if (![item[@"kind"] isEqualToString:@"video"]) return 0;
+    if ([LAAppSettings sharedSettings].videoFillDefault != 1) return 0;
+    double mw = [item[@"width"] doubleValue];
+    double mh = [item[@"height"] doubleValue];
+    if (mw <= 0 || mh <= 0) return 0;
+    return mw / mh <= 9.0 / 16.0 + 1e-9 ? 1 : 0;
+}
+
 #pragma mark - Viewer cell
 
 @interface LAViewerCell : UICollectionViewCell <UIScrollViewDelegate,
@@ -108,6 +123,7 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
 @property (nonatomic, assign) BOOL fullResLoaded;
 @property (nonatomic, assign) BOOL fullResLoading;
 @property (nonatomic, assign) NSInteger fillMode; // 0左右铺满吸附顶部 1上下铺满
+@property (nonatomic, assign) BOOL fillModeFromDefault; // v4.45: NO after double-tap
 @property (nonatomic, assign) NSInteger appliedFillMode;
 @property (nonatomic, assign) CGSize appliedFillBoundsSize;
 @property (nonatomic, assign) CGRect appliedFillMediaRect;
@@ -855,6 +871,7 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     self.tapAnchorScreenX = screenPt.x;
     self.hasTapAnchor = self.fillMode != 1;
     self.fillMode = self.fillMode == 1 ? 0 : 1;
+    self.fillModeFromDefault = NO; // v4.45: manual choice wins
     self.manualZoom = NO;
     self.appliedFillMode = -1;
     [self applyFillModeAnimated:YES];
@@ -1439,8 +1456,8 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     self.fullResLoaded = NO;
     self.fullResLoading = NO;
     self.preloadedItem = nil;
-    self.fillMode = [self isVideo]
-        ? [LAAppSettings sharedSettings].videoFillDefault : 0;
+    self.fillMode = LADefaultFillModeForItem(item); // v4.45
+    self.fillModeFromDefault = YES;
     self.appliedFillMode = -1;
     self.manualZoom = NO;
     self.pinchZooming = NO;
@@ -1529,6 +1546,17 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
                     ![weakProbe.item[@"id"] isEqual:probeItem[@"id"]])
                     return;
                 weakProbe.item = m;
+                // v4.45: dims just landed -- re-derive the
+                // default fill mode (9:16 rule) unless the
+                // user already double-tapped / pinched.
+                if (weakProbe.fillModeFromDefault &&
+                    !weakProbe.manualZoom) {
+                    NSInteger mode = LADefaultFillModeForItem(m);
+                    if (mode != weakProbe.fillMode) {
+                        weakProbe.fillMode = mode;
+                        weakProbe.appliedFillMode = -1;
+                    }
+                }
                 [weakProbe setNeedsLayout];
                 [weakProbe layoutIfNeeded];
             });
@@ -2032,6 +2060,7 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     [self.scrollView setZoomScale:1.0 animated:NO];
     self.programmaticZoom = NO;
     self.manualZoom = NO;
+    self.fillModeFromDefault = NO; // v4.45
     self.pinchZooming = NO;
     self.pinchReleaseGeneration++;
     self.scrollView.panGestureRecognizer.enabled = NO;
@@ -2597,8 +2626,7 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     // the cell sits -- no intermediate blank, no jump. Same
     // for height-fill video (full height, sides cropped).
     CGFloat W = b.size.width, H = b.size.height;
-    NSInteger fillMode = isVideo
-        ? [LAAppSettings sharedSettings].videoFillDefault : 0;
+    NSInteger fillMode = LADefaultFillModeForItem(item); // v4.45
     if (fillMode == 1) { // 上下铺满
         CGFloat scale = H / r.size.height;
         CGFloat w = r.size.width * scale;
