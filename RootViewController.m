@@ -1572,6 +1572,13 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 @property (nonatomic, strong) NSMutableArray<NSMutableDictionary *> *librarySessions;
 @property (nonatomic, assign) BOOL systemLibraryDirty;
 @property (nonatomic, strong, nullable) NSNumber *pendingRestoreOffset;
+// v4.42: move-to-local delete anchor. Raw offset restore
+// clamped to the top when the post-delete reload ran on an
+// invalidated (empty) system cache; anchor on a surviving
+// neighbour item + its screen Y instead.
+@property (nonatomic, copy, nullable) NSString *pendingAnchorID;
+@property (nonatomic, assign) CGFloat pendingAnchorScreenY;
+@property (nonatomic, strong, nullable) NSDictionary *lastGridScope;
 @property (nonatomic, strong) NSMutableDictionary<NSString *, NSUUID *> *prefetchTokens;
 @property (nonatomic, assign) NSUInteger viewerPreloadToken;
 @property (nonatomic, assign) NSUInteger thumbPlayToken;
@@ -3118,6 +3125,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 }
 - (void)switchToScope:(NSDictionary *)scope {
     self.pendingRestoreMode = -1;
+    self.pendingAnchorID = nil; // v4.42 anchor is scope-local
     if ([scope isEqual:self.scope]) {
         // v3.98: re-entering the current external source must
         // re-trigger its scan; the old early return left an
@@ -3698,6 +3706,23 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         CGPointMake(0, MIN(MAX(y, -self.collection.contentInset.top), maxY))
                                 animated:NO];
 }
+// v4.42: put the anchored survivor back at its captured
+// screen Y. Returns YES when the anchor was found/applied.
+- (BOOL)applyPendingAnchor {
+    if (!self.pendingAnchorID.length) return NO;
+    NSInteger idx = -1;
+    for (NSInteger i = 0; i < (NSInteger)self.items.count; i++) {
+        if ([self.items[i][@"id"] isEqualToString:self.pendingAnchorID]) {
+            idx = i; break;
+        }
+    }
+    if (idx < 0) return NO;
+    [self.gridLayout prepareLayout];
+    CGRect f = [self.gridLayout frameForItem:idx];
+    if (f.size.height <= 0) return NO;
+    [self restoreGridOffsetY:f.origin.y - self.pendingAnchorScreenY];
+    return YES;
+}
 - (void)reloadGrid {
     [self refreshEffCache]; // v4.31 eff snapshot per reload
     [self syncEffectiveSortKey]; // v3.25 per-album sort
@@ -3707,12 +3732,23 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     // unless a scope change explicitly wants bottom/restore.
     CGFloat keepY = self.collection.contentOffset.y;
     BOOL keepOffset = self.items.count > 0 &&
-        !self.pendingScrollBottom && !self.pendingRestoreOffset;
+        !self.pendingScrollBottom && !self.pendingRestoreOffset &&
+        !self.pendingAnchorID.length;
     NSString *search = self.searchVisible ? self.searchBar.text : nil;
+    NSDictionary *prevGridScope = self.lastGridScope;
+    self.lastGridScope = [self.scope copy];
     if ([self scopeReadOnly]) {
         // v2.25: show cache instantly, refresh in background;
         // never fetch/scan on the main thread (switch stall).
-        self.items = [self sortedItems:[LALibraries cachedItemsForScope:self.scope]];
+        NSArray *cached = [LALibraries cachedItemsForScope:self.scope];
+        // v4.42: a system change invalidates the cache, so the
+        // post-delete reload read an empty cache, emptied the
+        // grid and clamped the offset to the top before the
+        // background refresh landed. Same scope: keep showing
+        // current items until fresh ones arrive.
+        if (cached.count || ![self.scope isEqual:prevGridScope] ||
+            !self.items.count)
+            self.items = [self sortedItems:cached];
         NSUInteger token = ++self.gridLoadToken;
         NSDictionary *scopeCopy = [self.scope copy];
         __weak typeof(self) weakSelf = self;
@@ -3789,7 +3825,14 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
                         [weakSelf countText];
                 }
                 // Settle pending flags or the next reload jumps.
-                if (weakSelf.pendingRestoreOffset) {
+                if (weakSelf.pendingAnchorID.length) {
+                    if (![weakSelf applyPendingAnchor] &&
+                        weakSelf.pendingRestoreOffset)
+                        [weakSelf restoreGridOffsetY:
+                            weakSelf.pendingRestoreOffset.doubleValue];
+                    weakSelf.pendingAnchorID = nil;
+                    weakSelf.pendingRestoreOffset = nil;
+                } else if (weakSelf.pendingRestoreOffset) {
                     CGFloat y = weakSelf.pendingRestoreOffset.doubleValue;
                     weakSelf.pendingRestoreOffset = nil;
                     [weakSelf restoreGridOffsetY:y];
@@ -3800,7 +3843,8 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
             CGFloat asyncKeepY = weakSelf.collection.contentOffset.y;
             BOOL asyncKeep = weakSelf.items.count > 0 &&
                 !weakSelf.pendingScrollBottom &&
-                !weakSelf.pendingRestoreOffset;
+                !weakSelf.pendingRestoreOffset &&
+                !weakSelf.pendingAnchorID.length;
             weakSelf.items = filtered;
             [weakSelf applyGridSpacing];
             [weakSelf syncLayoutAspects];
@@ -3808,7 +3852,14 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
             if (asyncKeep) [weakSelf restoreGridOffsetY:asyncKeepY];
             weakSelf.countFooter.label.text = [weakSelf countText];
             weakSelf.emptyLabel.hidden = filtered.count > 0;
-            if (weakSelf.pendingRestoreOffset) {
+            if (weakSelf.pendingAnchorID.length) {
+                BOOL anchored = [weakSelf applyPendingAnchor];
+                NSNumber *fallback = weakSelf.pendingRestoreOffset;
+                weakSelf.pendingAnchorID = nil;
+                weakSelf.pendingRestoreOffset = nil;
+                if (!anchored && fallback)
+                    [weakSelf restoreGridOffsetY:fallback.doubleValue];
+            } else if (weakSelf.pendingRestoreOffset) {
                 CGFloat y = weakSelf.pendingRestoreOffset.doubleValue;
                 weakSelf.pendingRestoreOffset = nil;
                 [weakSelf.collection layoutIfNeeded];
@@ -3881,6 +3932,19 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     [self refreshBottomBar];
     if (self.pendingScrollBottom && self.items.count) {
         [self scrollGridToBottom]; // pending cleared on settle/drag
+    } else if (self.pendingAnchorID.length) {
+        // Apply now if the survivor is already listed, but
+        // read-only scopes refresh again in the background
+        // (deleted rows leaving shifts everything), so keep
+        // the anchor pinned until that completion re-applies.
+        BOOL anchored = [self applyPendingAnchor];
+        if (![self scopeReadOnly]) {
+            if (!anchored && self.pendingRestoreOffset)
+                [self restoreGridOffsetY:
+                    self.pendingRestoreOffset.doubleValue];
+            self.pendingAnchorID = nil;
+            self.pendingRestoreOffset = nil;
+        }
     } else if (self.pendingRestoreOffset) {
         CGFloat y = self.pendingRestoreOffset.doubleValue;
         // Read-only scopes reload again when the background
@@ -5471,6 +5535,30 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
                               name:(NSString *)name {
     NSArray<NSString *> *ids = [self selectedArray];
     if (!ids.count) return;
+    // v4.42: anchor on the first surviving item at/after the
+    // visible area so deleting the originals (which empties
+    // the system cache and reflows the grid) lands back at
+    // the same place instead of jumping to the top.
+    {
+        NSSet *moving = [NSSet setWithArray:ids];
+        [self.gridLayout prepareLayout];
+        CGFloat offsetY = self.collection.contentOffset.y;
+        NSInteger best = -1;
+        for (NSInteger i = 0; i < (NSInteger)self.items.count; i++) {
+            if ([moving containsObject:self.items[i][@"id"]]) continue;
+            CGRect f = [self.gridLayout frameForItem:i];
+            if (CGRectGetMaxY(f) <= offsetY) continue;
+            best = i; break;
+        }
+        if (best >= 0) {
+            CGRect f = [self.gridLayout frameForItem:best];
+            self.pendingAnchorID = self.items[best][@"id"];
+            self.pendingAnchorScreenY = f.origin.y - offsetY;
+        } else {
+            self.pendingAnchorID = nil;
+        }
+        self.pendingRestoreOffset = @(offsetY);
+    }
     LAShowToast(self.view, @"正在移动…");
     __weak typeof(self) weakSelf = self;
     [LALibraries exportSystemAssetGroupsForIDs:ids
@@ -5494,6 +5582,8 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
             [imported addObject:g[@"id"]];
         }
         if (!imported.count) {
+            weakSelf.pendingAnchorID = nil;
+            weakSelf.pendingRestoreOffset = nil;
             LAShowToast(weakSelf.view,
                 @"移动失败，请检查网络后重试");
             return;
@@ -5506,8 +5596,6 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         [recent removeObject:albumID ?: @""];
         [recent addObject:albumID ?: @""];
         [defs setObject:recent forKey:@"la_move_local_recent"];
-        weakSelf.pendingRestoreOffset =
-            @(weakSelf.collection.contentOffset.y);
         [LALibraries deleteSystemAssetIDs:imported
             completion:^(BOOL ok, NSString *err) {
             if (ok) {
@@ -7250,10 +7338,10 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     NSMutableArray *libraryRows = [NSMutableArray arrayWithArray:@[
         @{@"kind": @"scope", @"scopeType": @"all", @"name": @"所有照片",
           @"symbol": @"photo.on.rectangle"},
-        // v2.0: 未分类/收藏夹 rows removed from the sidebar only.
-        // Uncategorized data, share-import landing and album-delete
-        // fallback are unchanged (visible under 所有照片; picker
-        // still offers 未分类); favorite hearts stay in the viewer.
+        // v4.42: 未分类 back in the sidebar under 所有照片
+        // (user request; scope/count/title already existed).
+        @{@"kind": @"scope", @"scopeType": @"uncategorized",
+          @"name": @"未分类", @"symbol": @"rectangle.stack.badge.minus"},
     ]];
     if (settings.showTrash) {
         // Settings 资料库·显示最近删除 off hides the entry only;

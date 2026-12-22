@@ -442,6 +442,10 @@ static NSDictionary *LAAppGroupDiagnostics(void) {
     if ([type isEqualToString:@"trash"]) return [st[@"trash"] unsignedIntegerValue];
     if ([type isEqualToString:@"hidden"]) return [st[@"hidden"] unsignedIntegerValue];
     if ([type isEqualToString:@"favorites"]) return [st[@"favorites"] unsignedIntegerValue];
+    // v4.42: sidebar 未分类 row count = empty-albumId items
+    // (stats counts already exclude trashed/hidden).
+    if ([type isEqualToString:@"uncategorized"])
+        return [[st[@"counts"] objectForKey:@""] unsignedIntegerValue];
     return [st[@"all"] unsignedIntegerValue];
 }
 - (NSUInteger)countForHiddenUnlockMode:(LAUnlockMode)mode {
