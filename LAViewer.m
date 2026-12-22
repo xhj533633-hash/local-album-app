@@ -67,6 +67,10 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
 @property (nonatomic, assign) CGFloat liveTextPinchStartZoom; // v3.40
 @property (nonatomic, assign) CGPoint liveTextPinchAnchor; // v3.40 content pt
 @property (nonatomic, assign) CGPoint liveTextPanLast; // v3.40
+@property (nonatomic, assign) CGPoint liveTextPinchLastPoint; // v4.43 last two-finger centre
+@property (nonatomic, assign) BOOL pinchZooming; // v4.43
+@property (nonatomic, assign) NSUInteger pinchReleaseGeneration; // v4.43
+@property (nonatomic, assign) NSTimeInterval pinchGuardUntil; // v4.43
 @property (nonatomic, strong, nullable) NSArray<UIImage *> *gifFrames;
 @property (nonatomic, strong, nullable) NSArray<NSNumber *> *gifDelays;
 @property (nonatomic, strong, nullable) NSTimer *gifTimer;
@@ -141,6 +145,7 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
 - (void)requireDismissPanToFail:(UIPanGestureRecognizer *)pan;
 - (void)setScrollPanEnabled:(BOOL)enabled;
 - (void)restoreScrollPanEnabled;
+- (BOOL)pinchReleaseGuardActive; // v4.43
 // Long media: shrink the whole canvas into the chrome-free rect
 // while controls show; identity (full-screen fit) in immersive.
 - (void)applyChromeFitAvailRect:(CGRect)avail;
@@ -163,6 +168,10 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
         // lets go it stays, down to 0.3x; double-tap restores fit.
         self.scrollView.minimumZoomScale = 0.3;
         self.scrollView.maximumZoomScale = 10.0; // 上下铺满宽屏需 >5
+        // v4.43: no zoom bounce. A fast pinch past either limit
+        // used to overshoot and spring back after release, so the
+        // picture never landed exactly where the fingers let go.
+        self.scrollView.bouncesZoom = NO;
         // v3.22: full-screen media must never take the safe-area
         // inset. With automatic adjustment UIKit shifted
         // contentOffset by -safeTop (62pt) when the cell entered
@@ -286,8 +295,7 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     // pushed the picture offscreen (whole screen blank).
     if (!self.liveText.layoutFrozen &&
         !self.liveText.hasActiveSelection &&
-        (self.scrollView.zoomScale == 1.0 ||
-        (!self.manualZoom && !self.programmaticZoom))) {
+        !self.manualZoom && !self.programmaticZoom) {
         // Explicit media rect (v2.19): bottom-anchored above the
         // chrome stack, full width growing upward; super-long
         // media shrink to fit. No transform on the scroll view,
@@ -352,10 +360,29 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
 // v3.40: pinch/pan forwarding for touches the host eats
 // (see init). Pinch anchors the content point under the
 // fingers, exactly what the scrollView pinch does.
+// v4.43: arm the generous inset BEFORE the first zoom frame.
+// Expanding it only after scrollViewDidZoom crossed 1x let
+// UIKit clamp the offset first (height-fill starts at zero
+// inset), losing the pinch anchor -- worst on a fast pinch,
+// where the first frame's delta is largest. Offset is
+// restored verbatim if the inset write nudges it.
+- (void)armPinchInset {
+    if (self.scrollView.contentInset.top >= 1000) return;
+    CGPoint keep = self.scrollView.contentOffset;
+    self.scrollView.contentInset =
+        UIEdgeInsetsMake(1200, 1200, 1200, 1200);
+    if (!CGPointEqualToPoint(self.scrollView.contentOffset, keep))
+        self.scrollView.contentOffset = keep;
+}
 - (void)liveTextPinched:(UIPinchGestureRecognizer *)pinch {
     CGPoint pt = [pinch locationInView:self.contentView];
     if (pinch.state == UIGestureRecognizerStateBegan) {
         self.manualZoom = YES;
+        self.pinchZooming = YES;
+        self.pinchReleaseGeneration++;
+        self.scrollView.panGestureRecognizer.enabled = NO;
+        [self armPinchInset];
+        self.liveTextPinchLastPoint = pt;
         self.liveTextPinchStartZoom = self.scrollView.zoomScale;
         CGFloat z = MAX(0.01, self.scrollView.zoomScale);
         self.liveTextPinchAnchor = CGPointMake(
@@ -363,16 +390,26 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
             (pt.y + self.scrollView.contentOffset.y) / z);
         return;
     }
-    if (pinch.state == UIGestureRecognizerStateChanged) {
+    if (pinch.state == UIGestureRecognizerStateChanged ||
+        pinch.state == UIGestureRecognizerStateEnded) {
+        // v4.43: apply the Ended frame too -- a fast release
+        // moves scale between the last Changed and Ended, and
+        // dropping it left the picture short of the release
+        // point. The centre stays the last two-finger centre:
+        // at Ended one finger may already be up, so the
+        // recognizer centroid jumps toward the remaining one.
+        if (pinch.state == UIGestureRecognizerStateChanged)
+            self.liveTextPinchLastPoint = pt;
+        CGPoint centre = self.liveTextPinchLastPoint;
         CGFloat z = MAX(self.scrollView.minimumZoomScale,
                     MIN(self.scrollView.maximumZoomScale,
                         self.liveTextPinchStartZoom * pinch.scale));
         self.scrollView.zoomScale = z;
         self.scrollView.contentOffset = CGPointMake(
-            self.liveTextPinchAnchor.x * z - pt.x,
-            self.liveTextPinchAnchor.y * z - pt.y);
+            self.liveTextPinchAnchor.x * z - centre.x,
+            self.liveTextPinchAnchor.y * z - centre.y);
         [self syncLiveTextHostFrame];
-        return;
+        if (pinch.state == UIGestureRecognizerStateChanged) return;
     }
     if (pinch.state == UIGestureRecognizerStateEnded ||
         pinch.state == UIGestureRecognizerStateCancelled ||
@@ -622,8 +659,18 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
 - (void)scrollViewWillBeginZooming:(UIScrollView *)scrollView
                             withView:(UIView *)view {
     (void)scrollView; (void)view;
-    if (!self.programmaticZoom)
+    if (!self.programmaticZoom) {
         self.manualZoom = YES; // pinch placement wins over fill mode
+        // v4.43: pan stays off for the whole pinch. It used to
+        // re-enable mid-pinch in scrollViewDidZoom, so on a
+        // fast release the remaining finger took over as a pan
+        // flick and the picture slid/decelerated away from the
+        // release point.
+        self.pinchZooming = YES;
+        self.pinchReleaseGeneration++;
+        self.scrollView.panGestureRecognizer.enabled = NO;
+        [self armPinchInset];
+    }
 }
 - (void)scrollViewDidZoom:(UIScrollView *)scrollView {
     // Zoom position is free (v2.21): no centre/top/bottom
@@ -652,7 +699,8 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     // (v2.63 horizontal swipe moved the video instead of
     // paging; v2.65 arbitrates by enabled state, no delegate).
     NSInteger vm = [self videoPanMode];
-    scrollView.panGestureRecognizer.enabled = vm == 1 || vm == 3;
+    scrollView.panGestureRecognizer.enabled =
+        !self.pinchZooming && (vm == 1 || vm == 3);
     if (s > 1.05) [self loadFullResolutionIfNeeded];
     [self syncLiveTextHostFrame]; // v3.40
 }
@@ -739,6 +787,26 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
 - (void)scrollViewDidEndZooming:(UIScrollView *)scrollView
                        withView:(UIView *)view atScale:(CGFloat)scale {
     (void)view;
+    BOOL wasPinching = self.pinchZooming;
+    self.pinchZooming = NO;
+    if (wasPinching) {
+        // v4.43: brief guard before pan returns, so the finger
+        // that lifts last cannot start a pan/deceleration from
+        // the release point. A deliberate drag after the guard
+        // behaves exactly as before.
+        self.pinchGuardUntil =
+            [NSDate timeIntervalSinceReferenceDate] + 0.12;
+        NSUInteger gen = ++self.pinchReleaseGeneration;
+        __weak typeof(self) weakSelf = self;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                     (int64_t)(0.12 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            if (!weakSelf || weakSelf.pinchZooming ||
+                weakSelf.pinchReleaseGeneration != gen) return;
+            weakSelf.pinchGuardUntil = 0;
+            [weakSelf restoreScrollPanEnabled];
+        });
+    }
     if (self.liveText.layoutFrozen) return; // v3.38
     if (fabs(scale - 1.0) <= 0.01 && self.manualZoom) {
         if (!CGRectIsEmpty(self.chromeAvailRect) && self.item)
@@ -813,12 +881,14 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     if (gesture == self.liveTextPinch)
         return !self.liveText.layoutFrozen;
     if (gesture == self.liveTextPan) {
-        if (self.liveText.layoutFrozen ||
+        if ([self pinchReleaseGuardActive] ||
+            self.liveText.layoutFrozen ||
             self.liveText.hasActiveSelection) return NO;
         NSInteger m = [self videoPanMode];
         return m == 1 || m == 3;
     }
     if (gesture != self.scrollView.panGestureRecognizer) return YES;
+    if ([self pinchReleaseGuardActive]) return NO; // v4.43
     NSInteger mode = [self videoPanMode];
     if (mode == 1) return YES; // enlarged: drag moves
     if (mode == 0) return NO; // fill: paging + dismiss own it
@@ -838,7 +908,15 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
 - (void)setScrollPanEnabled:(BOOL)enabled {
     self.scrollView.panGestureRecognizer.enabled = enabled;
 }
+- (BOOL)pinchReleaseGuardActive {
+    return self.pinchZooming ||
+        [NSDate timeIntervalSinceReferenceDate] < self.pinchGuardUntil;
+}
 - (void)restoreScrollPanEnabled {
+    if ([self pinchReleaseGuardActive]) {
+        self.scrollView.panGestureRecognizer.enabled = NO;
+        return;
+    }
     NSInteger vm = [self videoPanMode];
     self.scrollView.panGestureRecognizer.enabled =
         vm == 1 || vm == 3;
@@ -1332,6 +1410,8 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
         ? [LAAppSettings sharedSettings].videoFillDefault : 0;
     self.appliedFillMode = -1;
     self.manualZoom = NO;
+    self.pinchZooming = NO;
+    self.pinchReleaseGeneration++;
     self.chromeAvailRect = CGRectZero;
     self.mediaRect = CGRectZero;
     self.mediaBottomY = 0;
@@ -1919,6 +1999,8 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     [self.scrollView setZoomScale:1.0 animated:NO];
     self.programmaticZoom = NO;
     self.manualZoom = NO;
+    self.pinchZooming = NO;
+    self.pinchReleaseGeneration++;
     self.scrollView.panGestureRecognizer.enabled = NO;
 }
 
@@ -2645,6 +2727,7 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
 - (BOOL)gestureRecognizerShouldBegin:(UIGestureRecognizer *)gesture {
     if (gesture != self.dismissPan) return YES;
     LAViewerCell *cell = [self currentCell];
+    if ([cell pinchReleaseGuardActive]) return NO; // v4.43 remaining finger
     CGPoint v = [self.dismissPan velocityInView:self.view];
     BOOL vertical = fabs(v.y) > fabs(v.x) * 1.3; // else paging wins
     // v2.71: swipe-up within 45 degrees of vertical (either

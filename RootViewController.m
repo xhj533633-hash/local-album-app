@@ -1506,6 +1506,8 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 @property (nonatomic, assign) CGPoint pinchAnchorFraction;
 @property (nonatomic, assign) CGPoint pinchStartOffset;
 @property (nonatomic, assign) CGPoint pinchStartLoc;
+@property (nonatomic, assign) CGPoint pinchCurrentLoc; // v4.43 last two-finger centre
+@property (nonatomic, assign) CGFloat pinchVelocity; // v4.43
 // v3.27 grid delete fill animation (pinch damping reused)
 @property (nonatomic, strong, nullable) NSSet *pendingGridDeleteIDs;
 @property (nonatomic, assign) BOOL gridDeleteAnimating;
@@ -2518,7 +2520,13 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     self.gridLayout.columnWidthOverride = w;
     [self.collection.collectionViewLayout invalidateLayout];
     [self.gridLayout prepareLayout];
-    [self restorePinchAnchorAtLocation:self.pinchStartLoc];
+    // v4.43: anchor under the CURRENT finger centre, not the
+    // start centre -- fingers drift while pinching, and pinning
+    // to the start point made the grid land offset from where
+    // the fingers actually let go (worst on a fast release).
+    [self restorePinchAnchorAtLocation:
+        CGPointEqualToPoint(self.pinchCurrentLoc, CGPointZero)
+            ? self.pinchStartLoc : self.pinchCurrentLoc];
     [self.collection layoutIfNeeded];
 }
 - (void)startPinchLink {
@@ -2558,7 +2566,16 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         [self stopPinchLink];
         return;
     }
-    CGFloat alpha = 1.0 - exp(-dt / 0.09);
+    // v4.43: catch up faster when the fingers move fast (or
+    // the lag is large), so the applied width is already at
+    // the release width instead of travelling after release.
+    // Slow pinches keep the accepted tau=0.09 feel.
+    CGFloat tau = 0.09;
+    CGFloat speed = fabs(self.pinchVelocity);
+    if (speed > 0.5) tau = MAX(0.03, 0.09 / (1.0 + speed * 0.9));
+    if (fabs(diff) > 24) tau = MIN(tau, 0.04);
+    else if (fabs(diff) > 12) tau = MIN(tau, 0.06);
+    CGFloat alpha = 1.0 - exp(-dt / tau);
     [self applyPinchWidth:self.pinchAppliedWidth + diff * alpha];
 }
 - (void)finishPinchSettle {
@@ -2600,6 +2617,8 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     self.pinchAnchorID = nil;
     self.pinchAppliedWidth = 0;
     self.pinchTargetWidth = 0;
+    self.pinchCurrentLoc = CGPointZero;
+    self.pinchVelocity = 0;
     self.pinchActive = NO;
     // Non-visual work one runloop turn later, off the
     // animation's final frame entirely.
@@ -2635,6 +2654,8 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         self.collection.scrollEnabled = NO;
         self.pinchStartOffset = self.collection.contentOffset;
         self.pinchStartLoc = loc;
+        self.pinchCurrentLoc = loc;
+        self.pinchVelocity = 0;
         self.collection.showsVerticalScrollIndicator = NO;
         self.collection.showsHorizontalScrollIndicator = NO;
         self.pinchStartColumns = self.columns;
@@ -2667,11 +2688,30 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         CGFloat maxS = [self columnWidthForColumns:1] / MAX(1, self.pinchStartColW);
         CGFloat sc = MIN(MAX(pinch.scale, minS), maxS);
         self.pinchTargetWidth = self.pinchStartColW * sc;
+        self.pinchCurrentLoc = loc;
+        self.pinchVelocity = pinch.velocity;
         [self startPinchLink];
     } else if (pinch.state == UIGestureRecognizerStateEnded ||
                pinch.state == UIGestureRecognizerStateCancelled ||
                pinch.state == UIGestureRecognizerStateFailed) {
         if (!self.pinchActive || self.pinchSettling) return;
+        // v4.43: settle from the FINAL scale, not the last
+        // Changed frame -- a fast release moves scale between
+        // Changed and Ended, and the stale target landed the
+        // grid short of (then jumping past) the release point.
+        // Anchor centre stays the last two-finger centre: at
+        // Ended one finger may be up and the centroid jumps.
+        // Cancelled/Failed keep the last Changed target.
+        if (pinch.state == UIGestureRecognizerStateEnded &&
+            pinch.scale > 0) {
+            CGFloat minS = [self columnWidthForColumns:8] /
+                           MAX(1, self.pinchStartColW);
+            CGFloat maxS = [self columnWidthForColumns:1] /
+                           MAX(1, self.pinchStartColW);
+            CGFloat sc = MIN(MAX(pinch.scale, minS), maxS);
+            self.pinchTargetWidth = self.pinchStartColW * sc;
+            self.pinchVelocity = pinch.velocity;
+        }
         CGFloat w = self.pinchTargetWidth > 0
             ? self.pinchTargetWidth : self.pinchStartColW;
         CGFloat width = self.collection.bounds.size.width;

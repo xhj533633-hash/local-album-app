@@ -1789,13 +1789,16 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
     if (g.state == UIGestureRecognizerStateBegan) {
         self.pinchStartScale = self.contentScale;
         self.adjusting = YES; [self drawCrop];
-    } else if (g.state == UIGestureRecognizerStateChanged) {
+    } else if (g.state == UIGestureRecognizerStateChanged ||
+               g.state == UIGestureRecognizerStateEnded) {
+        // v4.43: apply the Ended frame too (fast release).
         self.contentScale = MAX(1, MIN(5, self.pinchStartScale * g.scale));
         if (self.contentScale <= 1.01) self.contentOffset = CGPointZero;
         [self.view setNeedsLayout];
         [self markDirty:YES];
-    } else if (g.state == UIGestureRecognizerStateEnded ||
-               g.state == UIGestureRecognizerStateCancelled) {
+        if (g.state == UIGestureRecognizerStateChanged) return;
+        self.adjusting = NO; [self drawCrop];
+    } else if (g.state == UIGestureRecognizerStateCancelled) {
         self.adjusting = NO; [self drawCrop];
     }
 }
@@ -2443,7 +2446,9 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
 - (void)timelinePinch:(UIPinchGestureRecognizer *)g {
     if (g.state == UIGestureRecognizerStateBegan) {
         self.pinchStartPPS = self.pxPerSec;
-    } else if (g.state == UIGestureRecognizerStateChanged) {
+    } else if (g.state == UIGestureRecognizerStateChanged ||
+               g.state == UIGestureRecognizerStateEnded) {
+        // v4.43: apply the Ended frame too (fast release).
         CGFloat vw = self.timelineScroll.bounds.size.width;
         double fit = vw / MAX(0.01, self.duration);
         double maxPPS = MIN(MAX(fit * 10, 80), MAX(fit, 8000 / self.duration));
