@@ -62,12 +62,12 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
 @property (nonatomic, assign) BOOL liveTextDone; // v3.32 analysed this activation
 @property (nonatomic, strong) UILongPressGestureRecognizer *longPress; // v3.33
 @property (nonatomic, strong) UIView *liveTextHost; // v3.40 sibling host
-@property (nonatomic, strong) UIPinchGestureRecognizer *liveTextPinch; // v3.40
+@property (nonatomic, strong) UIPinchGestureRecognizer *mediaPinch; // v4.44 all media
 @property (nonatomic, strong) UIPanGestureRecognizer *liveTextPan; // v3.40
-@property (nonatomic, assign) CGFloat liveTextPinchStartZoom; // v3.40
-@property (nonatomic, assign) CGPoint liveTextPinchAnchor; // v3.40 content pt
+@property (nonatomic, assign) CGFloat pinchStartZoom; // v4.44
+@property (nonatomic, assign) CGPoint pinchAnchor; // v4.44 content pt
 @property (nonatomic, assign) CGPoint liveTextPanLast; // v3.40
-@property (nonatomic, assign) CGPoint liveTextPinchLastPoint; // v4.43 last two-finger centre
+@property (nonatomic, assign) CGPoint pinchLastCentre; // v4.43 last two-finger centre
 @property (nonatomic, assign) BOOL pinchZooming; // v4.43
 @property (nonatomic, assign) NSUInteger pinchReleaseGeneration; // v4.43
 @property (nonatomic, assign) NSTimeInterval pinchGuardUntil; // v4.43
@@ -172,6 +172,21 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
         // used to overshoot and spring back after release, so the
         // picture never landed exactly where the fingers let go.
         self.scrollView.bouncesZoom = NO;
+        // v4.44: the scroll view's own pinch is disabled and
+        // replaced by mediaPinch below for every media kind.
+        // Native pinch re-anchors on the recognizer centroid;
+        // when the first of two fingers lifts, that centroid
+        // jumps to the remaining finger and the final zoom
+        // frame drags the picture toward that last finger --
+        // the shrink/drag/release jump. The custom recognizer
+        // anchors the content point under the two-finger
+        // centre and, on Ended with one finger already up,
+        // keeps the last two-finger centre, so the picture
+        // lands exactly where the two fingers left it. This
+        // was already the Live Text path (v3.40/v4.43); v4.44
+        // makes it the only pinch path (image/video/Live/GIF,
+        // all three libraries share this cell).
+        self.scrollView.pinchGestureRecognizer.enabled = NO;
         // v3.22: full-screen media must never take the safe-area
         // inset. With automatic adjustment UIKit shifted
         // contentOffset by -safeTop (62pt) when the cell entered
@@ -208,15 +223,16 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
         [self.contentView addSubview:self.liveTextHost];
         self.liveText = [[LALiveTextController alloc]
             initWithHostView:self.liveTextHost];
-        // The host covers the picture while text exists, so
-        // pinch / enlarged-pan touches land on it instead of
-        // the scrollView: forward both, same arbitration as
-        // the scrollView's own recognizers (gestureRecognizer
-        // ShouldBegin), so zoom/pan feel is unchanged.
-        self.liveTextPinch = [[UIPinchGestureRecognizer alloc]
-            initWithTarget:self action:@selector(liveTextPinched:)];
-        self.liveTextPinch.delegate = self;
-        [self.liveTextHost addGestureRecognizer:self.liveTextPinch];
+        // v4.44: one pinch recognizer on contentView covers
+        // the scrollView and the Live Text host (both are
+        // descendants), so text and non-text media zoom
+        // through the identical anchored path. The host
+        // still forwards enlarged-pan touches (liveTextPan),
+        // same arbitration as the scrollView's own pan.
+        self.mediaPinch = [[UIPinchGestureRecognizer alloc]
+            initWithTarget:self action:@selector(mediaPinched:)];
+        self.mediaPinch.delegate = self;
+        [self.contentView addGestureRecognizer:self.mediaPinch];
         self.liveTextPan = [[UIPanGestureRecognizer alloc]
             initWithTarget:self action:@selector(liveTextPanned:)];
         self.liveTextPan.delegate = self;
@@ -357,9 +373,10 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
         [self.imageView convertRect:pic toView:self.contentView];
 }
 
-// v3.40: pinch/pan forwarding for touches the host eats
-// (see init). Pinch anchors the content point under the
-// fingers, exactly what the scrollView pinch does.
+// v4.44: the only pinch path (see init). Anchors the
+// content point under the two-finger centre; dragging the
+// centre drags that point with it, so two-finger position
+// drags land where the fingers leave them.
 // v4.43: arm the generous inset BEFORE the first zoom frame.
 // Expanding it only after scrollViewDidZoom crossed 1x let
 // UIKit clamp the offset first (height-fill starts at zero
@@ -374,7 +391,7 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     if (!CGPointEqualToPoint(self.scrollView.contentOffset, keep))
         self.scrollView.contentOffset = keep;
 }
-- (void)liveTextPinched:(UIPinchGestureRecognizer *)pinch {
+- (void)mediaPinched:(UIPinchGestureRecognizer *)pinch {
     CGPoint pt = [pinch locationInView:self.contentView];
     if (pinch.state == UIGestureRecognizerStateBegan) {
         self.manualZoom = YES;
@@ -382,32 +399,37 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
         self.pinchReleaseGeneration++;
         self.scrollView.panGestureRecognizer.enabled = NO;
         [self armPinchInset];
-        self.liveTextPinchLastPoint = pt;
-        self.liveTextPinchStartZoom = self.scrollView.zoomScale;
+        self.pinchLastCentre = pt;
+        self.pinchStartZoom = self.scrollView.zoomScale;
         CGFloat z = MAX(0.01, self.scrollView.zoomScale);
-        self.liveTextPinchAnchor = CGPointMake(
+        self.pinchAnchor = CGPointMake(
             (pt.x + self.scrollView.contentOffset.x) / z,
             (pt.y + self.scrollView.contentOffset.y) / z);
         return;
     }
     if (pinch.state == UIGestureRecognizerStateChanged ||
         pinch.state == UIGestureRecognizerStateEnded) {
-        // v4.43: apply the Ended frame too -- a fast release
-        // moves scale between the last Changed and Ended, and
-        // dropping it left the picture short of the release
-        // point. The centre stays the last two-finger centre:
-        // at Ended one finger may already be up, so the
-        // recognizer centroid jumps toward the remaining one.
-        if (pinch.state == UIGestureRecognizerStateChanged)
-            self.liveTextPinchLastPoint = pt;
-        CGPoint centre = self.liveTextPinchLastPoint;
+        // v4.43/v4.44: apply the Ended frame too -- a fast
+        // release moves scale between the last Changed and
+        // Ended, and dropping it left the picture short of
+        // the release point. The centre only ever updates
+        // from a genuine two-finger centroid: at Ended one
+        // finger is usually already up and the recognizer
+        // location is that remaining finger, which is
+        // exactly the jump being fixed. If both fingers
+        // lift in the same event (numberOfTouches >= 2),
+        // that centroid is real and is used.
+        if (pinch.numberOfTouches >= 2)
+            self.pinchLastCentre = pt;
+        CGPoint centre = self.pinchLastCentre;
         CGFloat z = MAX(self.scrollView.minimumZoomScale,
                     MIN(self.scrollView.maximumZoomScale,
-                        self.liveTextPinchStartZoom * pinch.scale));
+                        self.pinchStartZoom * pinch.scale));
         self.scrollView.zoomScale = z;
         self.scrollView.contentOffset = CGPointMake(
-            self.liveTextPinchAnchor.x * z - centre.x,
-            self.liveTextPinchAnchor.y * z - centre.y);
+            self.pinchAnchor.x * z - centre.x,
+            self.pinchAnchor.y * z - centre.y);
+        if (z > 1.05) [self loadFullResolutionIfNeeded];
         [self syncLiveTextHostFrame];
         if (pinch.state == UIGestureRecognizerStateChanged) return;
     }
@@ -873,12 +895,23 @@ static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
     if (z < fillScale * 0.99) return 2; // shrunk: direction lock
     return 0; // back at fill scale: swipe down closes
 }
+// v4.44: mediaPinch may run alongside the viewer's
+// pinch-close recognizer (both are pinches; pinch-close
+// only engages at the 0.3x floor, where mediaPinch is
+// clamped and merely follows the centre). Every other
+// recognizer stays exclusive, as with native pinch.
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)gesture
+    shouldRecognizeSimultaneouslyWithGestureRecognizer:
+        (UIGestureRecognizer *)other {
+    return gesture == self.mediaPinch &&
+        [other isKindOfClass:[UIPinchGestureRecognizer class]];
+}
 - (BOOL)gestureRecognizerShouldBegin:(UIGestureRecognizer *)gesture {
-    // v3.40: host forwarding recognizers. Pinch always
-    // (except mid-selection); pan only in the states the
+    // v4.44: mediaPinch always (except mid-selection);
+    // host pan forwarding only in the states the
     // scrollView pan itself would own, never mid-selection
     // (selection drag owns the finger then).
-    if (gesture == self.liveTextPinch)
+    if (gesture == self.mediaPinch)
         return !self.liveText.layoutFrozen;
     if (gesture == self.liveTextPan) {
         if ([self pinchReleaseGuardActive] ||
