@@ -1231,10 +1231,12 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
     UIVisualEffectView *pill = LAGlassView(31, YES);
     pill.tag = 120;
     [self.view addSubview:pill];
-    // v4.30 user order: video duration/crop/flip/rotate;
-    // image ratio/crop/flip/rotate.
+    // v4.30 user order: image ratio/crop/flip/rotate.
+    // v4.46: video duration/crop/ratio/flip/rotate -- ratio
+    // sits in the middle of the pill, same sheet as image.
     NSArray *tools = self.isVideo
         ? @[@[@"时长", @"timeline.selection"], @[@"裁切", @"crop"],
+            @[@"比例", @"rectangle.on.rectangle"],
             @[@"翻转", @"arrow.left.and.right.righttriangle.left.righttriangle.right"],
             @[@"旋转", @"rotate.left"]]
         : @[@[@"比例", @"rectangle.on.rectangle"], @[@"裁切", @"crop"],
@@ -1403,7 +1405,10 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
     [self.view viewWithTag:102].frame = CGRectMake(b.size.width - 106, top + 8, 86, 34);
     self.ambientView.frame = b;
     [self.view viewWithTag:98].frame = b;
-    CGFloat pillW = MIN(218, b.size.width - 120);
+    // v4.46: video pill carries five tools; widen it so the
+    // measured 36.5pt inset / 48.3pt spacing stay unchanged
+    // (73 + 4*48.3 = 266.2). Image pill stays 218.
+    CGFloat pillW = MIN(self.isVideo ? 266 : 218, b.size.width - 120);
     UIVisualEffectView *pill = [self.view viewWithTag:120];
     // bounds+center: pill carries entrance transform, frame is
     // undefined under a non-identity transform.
@@ -1766,10 +1771,20 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
         }
         n.size.width = MAX(0.08, n.size.width);
         n.size.height = MAX(0.08, n.size.height);
-        n.origin.x = MAX(0, MIN(n.origin.x, 1 - n.size.width));
-        n.origin.y = MAX(0, MIN(n.origin.y, 1 - n.size.height));
-        n.size.width = MIN(n.size.width, 1 - n.origin.x);
-        n.size.height = MIN(n.size.height, 1 - n.origin.y);
+        if (self.aspect > 0) {
+            // v4.46: dragging past an edge must not truncate
+            // one side only and break the locked ratio --
+            // scale both sides down together, then shift in.
+            CGFloat f = MIN(1, MIN(1 / n.size.width, 1 / n.size.height));
+            n.size.width *= f; n.size.height *= f;
+            n.origin.x = MAX(0, MIN(n.origin.x, 1 - n.size.width));
+            n.origin.y = MAX(0, MIN(n.origin.y, 1 - n.size.height));
+        } else {
+            n.origin.x = MAX(0, MIN(n.origin.x, 1 - n.size.width));
+            n.origin.y = MAX(0, MIN(n.origin.y, 1 - n.size.height));
+            n.size.width = MIN(n.size.width, 1 - n.origin.x);
+            n.size.height = MIN(n.size.height, 1 - n.origin.y);
+        }
         self.cropNorm = n;
         [self drawCrop];
         [self.view setNeedsLayout];
@@ -2651,12 +2666,13 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
     [fb impactOccurred];
     NSInteger i = b.tag;
     if (self.isVideo) {
+        // v4.46 order: duration/crop/ratio/flip/rotate.
         if (i == 0) { self.trimBox.hidden = NO; self.selTool = i; }
-        if (i == 1) {
+        if (i == 1 || i == 2) {
             [self cancelMarking];
             self.trimBox.hidden = YES; self.selTool = i;
         }
-        if (i == 0 || i == 1) {
+        if (i == 0 || i == 1 || i == 2) {
             [self updateAngleControlsVisibility];
             [self.view setNeedsLayout];
             [UIView animateWithDuration:0.35 delay:0
@@ -2664,8 +2680,9 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
                 options:0 animations:^{ [self.view layoutIfNeeded]; }
                 completion:nil];
         }
-        if (i == 2) [self flip];
-        if (i == 3) [self rotate];
+        if (i == 2) [self showAspectSheet];
+        if (i == 3) [self flip];
+        if (i == 4) [self rotate];
     } else {
         if (i == 0) { self.selTool = i; [self showAspectSheet]; }
         if (i == 1) { self.selTool = i; }
@@ -2807,7 +2824,7 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
     // (fig2 bottom panel); follows system appearance.
     sheet.view.backgroundColor = [UIColor clearColor];
     UILabel *title = [[UILabel alloc] init];
-    title.text = @"设置图片比例";
+    title.text = self.isVideo ? @"设置视频比例" : @"设置图片比例";
     title.font = [UIFont systemFontOfSize:17 weight:UIFontWeightSemibold];
     title.textAlignment = NSTextAlignmentCenter;
     title.tag = 1; [sheet.view addSubview:title];
@@ -3307,8 +3324,14 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
     }
     AVMutableVideoComposition *vc = [AVMutableVideoComposition videoComposition];
     vc.frameDuration = CMTimeMake(1, 30);
-    if (self.straighten != 0 || self.vertTilt != 0 || self.horizTilt != 0) {
+    if (self.straighten != 0 || self.vertTilt != 0 || self.horizTilt != 0 ||
+        self.flipped || self.quarterTurns % 4 != 0) {
         // v4.31 angle path: same canvas geometry as preview.
+        // v4.46: flip/quarter-turns take it too -- cropNorm is
+        // a fraction of the displayed canvas, so a ratio crop
+        // chosen after flipping/rotating must crop the canvas,
+        // not the unrotated source rect (wrong side / swapped
+        // axes on the affine path).
         CGSize canvas = [self canvasSize];
         CGRect ec = [self effectiveCropNorm];
         CGRect cropRect = CGRectMake(canvas.width * ec.origin.x,
