@@ -1213,6 +1213,8 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 @property (nonatomic, strong) UILabel *nameLabel;
 @property (nonatomic, strong) UILabel *countLabel;
 @property (nonatomic, strong) UIImageView *chevView;
+@property (nonatomic, strong) UIButton *chevButton; // v4.41 external collapse tap
+@property (nonatomic, copy) void (^onChevTap)(void);
 @property (nonatomic, assign) BOOL indentRow;
 @property (nonatomic, assign) NSInteger indentLevel; // v3.98 external nesting
 @property (nonatomic, assign) BOOL rowSelected;
@@ -1260,9 +1262,18 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         self.chevView.tintColor = [UIColor tertiaryLabelColor];
         self.chevView.contentMode = UIViewContentModeCenter;
         [self.contentView addSubview:self.chevView];
+        // v4.41: transparent 44pt tap target over the chevron
+        // (external folders collapse from here; the row itself
+        // still enters the folder grid).
+        self.chevButton = [UIButton buttonWithType:UIButtonTypeCustom];
+        self.chevButton.hidden = YES;
+        [self.chevButton addTarget:self action:@selector(chevTapped)
+                  forControlEvents:UIControlEventTouchUpInside];
+        [self.contentView addSubview:self.chevButton];
     }
     return self;
 }
+- (void)chevTapped { if (self.onChevTap) self.onChevTap(); }
 - (void)layoutSubviews {
     [super layoutSubviews];
     CGRect b = self.contentView.bounds;
@@ -1276,11 +1287,16 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     self.iconView.clipsToBounds =
         self.iconView.contentMode == UIViewContentModeScaleAspectFill;
     self.chevView.frame = CGRectMake(b.size.width - 40, (b.size.height - 24) / 2, 24, 24);
-    self.countLabel.frame = CGRectMake(b.size.width - 98, 0, 76, b.size.height);
+    self.chevButton.frame = CGRectMake(b.size.width - 48, 0, 44, b.size.height);
+    // v4.41: chevron + count together (external folders) --
+    // count shifts left clear of the chevron; folder rows
+    // (count hidden) keep their exact old layout.
+    BOOL chevCount = !self.chevView.hidden && !self.countLabel.hidden;
+    self.countLabel.frame = CGRectMake(b.size.width - (chevCount ? 122 : 98), 0, 76, b.size.height);
     // v3.80 benchmark fig2: cover right edge to name gap
     // ~35px/3 = 12pt (was 4pt, name too close to cover).
     self.nameLabel.frame = CGRectMake(x + 40, 0,
-                                      b.size.width - (x + 40) - 104, b.size.height);
+                                      b.size.width - (x + 40) - (chevCount ? 128 : 104), b.size.height);
     self.selCapsule.frame = CGRectMake(7, (b.size.height - 37) / 2,
                                        b.size.width - 14, 37);
     self.selCapsule.backgroundColor = self.rowSelected
@@ -6529,8 +6545,9 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         [sig appendFormat:@"%@:%d;", sec[@"key"],
             [self.collapsedSections containsObject:sec[@"key"]]];
         for (NSDictionary *row in sec[@"rows"]) {
-            [sig appendFormat:@"%@/%@/%@/%@/%@,", row[@"kind"], row[@"id"],
-                row[@"name"], row[@"count"], row[@"subpath"] ?: @""];
+            [sig appendFormat:@"%@/%@/%@/%@/%@/%d,", row[@"kind"], row[@"id"],
+                row[@"name"], row[@"count"], row[@"subpath"] ?: @"",
+                [row[@"collapsed"] boolValue]];
             if ([row[@"kind"] isEqualToString:@"album"]) {
                 [sig appendFormat:@"%lu:%@,",
                     (unsigned long)[store countForAlbumID:row[@"id"]],
@@ -6864,11 +6881,22 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     return rows;
 }
 
-- (void)applyExternalSections {
+// v4.41: external subfolders collapse from their chevron
+// (row tap still enters the grid). Collapsed keys persist as
+// "sourceId|subpath" (root subpath is ""); default expanded,
+// so existing sidebars look unchanged until a chevron is hit.
+- (NSString *)externalCollapseKey:(NSString *)sourceID
+                          subpath:(NSString *)subpath {
+    return [NSString stringWithFormat:@"%@|%@", sourceID, subpath ?: @""];
+}
+- (NSArray *)buildExternalSections {
     // v2.98 benchmark flow: each source is a sidebar section
     // (e.g. Documents); its immediate subfolders are album rows
     // with media-only counts, tap enters that subfolder grid.
     NSMutableArray *sections = [NSMutableArray array];
+    NSSet *collapsedExt = [NSSet setWithArray:
+        [[NSUserDefaults standardUserDefaults]
+            arrayForKey:@"la_extfolder_collapsed"] ?: @[]];
     for (NSDictionary *src in [LALibraries externalSources]) {
         NSArray *items = [LALibraries cachedItemsForScope:
             @{@"type": @"external", @"sourceId": src[@"id"]}];
@@ -6926,6 +6954,13 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
             }
         }
         NSMutableArray *rows = [NSMutableArray array];
+        // v4.41: which folders have subfolders (parent set),
+        // and hide rows under a collapsed ancestor.
+        NSMutableSet *hasChild = [NSMutableSet set];
+        for (NSString *sub in subCounts.allKeys) {
+            NSString *parent = [sub stringByDeletingLastPathComponent];
+            [hasChild addObject:parent ?: @""];
+        }
         // v3.97: always show the source root row with the total
         // recursive count. It used to be omitted when the root
         // held only subfolders, leaving no row that enters the
@@ -6935,14 +6970,33 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
             [rows addObject:@{@"kind": @"externalSource", @"id": src[@"id"],
                 @"name": src[@"name"], @"symbol": @"folder",
                 @"subpath": @"", @"sourceName": src[@"name"],
+                @"hasChildren": @([hasChild containsObject:@""]),
+                @"collapsed": @([collapsedExt containsObject:
+                    [self externalCollapseKey:src[@"id"] subpath:@""]]),
                 @"count": @(items.count)}];
         }
         for (NSString *sub in [subCounts.allKeys
                  sortedArrayUsingSelector:@selector(localizedStandardCompare:)]) {
+            // Hidden while any ancestor (root included) is
+            // collapsed; the collapsed row itself stays.
+            BOOL hiddenByAncestor = [collapsedExt containsObject:
+                [self externalCollapseKey:src[@"id"] subpath:@""]];
+            NSString *ancestor = sub;
+            while (!hiddenByAncestor &&
+                   [ancestor stringByDeletingLastPathComponent].length) {
+                ancestor = [ancestor stringByDeletingLastPathComponent];
+                hiddenByAncestor = [collapsedExt containsObject:
+                    [self externalCollapseKey:src[@"id"]
+                                      subpath:ancestor]];
+            }
+            if (hiddenByAncestor) continue;
             NSUInteger depth = sub.pathComponents.count;
             [rows addObject:@{@"kind": @"externalSource", @"id": src[@"id"],
                 @"name": sub.lastPathComponent, @"symbol": @"folder",
                 @"subpath": sub, @"indentLevel": @(depth - 1),
+                @"hasChildren": @([hasChild containsObject:sub]),
+                @"collapsed": @([collapsedExt containsObject:
+                    [self externalCollapseKey:src[@"id"] subpath:sub]]),
                 @"sourceName": src[@"name"], @"count": subCounts[sub]}];
         }
         // v3.91: 已隐藏 recovery row per source, only while
@@ -6960,9 +7014,109 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
             @"sourceId": src[@"id"], @"sourceName": src[@"name"],
             @"rows": rows}];
     }
+    return sections;
+}
+- (void)applyExternalSections {
+    NSArray *sections = [self buildExternalSections];
     self.externalEmptyCached = sections.count == 0;
     [self applySidebarSections:sections];
     [self.view setNeedsLayout];
+}
+// v4.41: chevron tap toggles one external folder, animated
+// with the same incremental insert/delete as local/system
+// folders (v3.78). Row identity = source|subpath|hiddenOnly.
+- (void)toggleExternalFolderCollapsed:(NSDictionary *)row {
+    NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
+    NSMutableArray *arr = [[d arrayForKey:@"la_extfolder_collapsed"]
+        mutableCopy] ?: [NSMutableArray array];
+    NSString *key = [self externalCollapseKey:row[@"id"]
+                                      subpath:row[@"subpath"]];
+    BOOL collapsing = ![arr containsObject:key];
+    if (collapsing) [arr addObject:key]; else [arr removeObject:key];
+    [d setObject:arr forKey:@"la_extfolder_collapsed"];
+
+    UITableView *table = self.sidebarTables[2];
+    NSArray *oldSections = [self sectionsForTable:table];
+    NSArray *newSections = [self buildExternalSections];
+    self.externalEmptyCached = newSections.count == 0;
+    NSInteger secIdx = -1;
+    for (NSInteger i = 0; i < (NSInteger)oldSections.count; i++)
+        if ([oldSections[i][@"sourceId"] isEqualToString:row[@"id"]])
+            secIdx = i;
+    BOOL canAnimate = self.libraryMode == 2 && secIdx >= 0 &&
+        secIdx < (NSInteger)newSections.count &&
+        ![self.collapsedSections containsObject:
+            oldSections[secIdx][@"key"]];
+    if (!canAnimate) { [self applyExternalSections]; return; }
+    NSArray *oldRows = oldSections[secIdx][@"rows"];
+    NSArray *newRows = newSections[secIdx][@"rows"];
+    NSMutableSet *oldIDs = [NSMutableSet set], *newIDs = [NSMutableSet set];
+    for (NSDictionary *r in oldRows)
+        [oldIDs addObject:[NSString stringWithFormat:@"%@|%@|%d",
+            r[@"id"], r[@"subpath"] ?: @"", [r[@"hiddenOnly"] boolValue]]];
+    for (NSDictionary *r in newRows)
+        [newIDs addObject:[NSString stringWithFormat:@"%@|%@|%d",
+            r[@"id"], r[@"subpath"] ?: @"", [r[@"hiddenOnly"] boolValue]]];
+    NSMutableArray *deletes = [NSMutableArray array];
+    NSMutableArray *inserts = [NSMutableArray array];
+    for (NSUInteger i = 0; i < oldRows.count; i++) {
+        NSDictionary *r = oldRows[i];
+        NSString *rid = [NSString stringWithFormat:@"%@|%@|%d",
+            r[@"id"], r[@"subpath"] ?: @"", [r[@"hiddenOnly"] boolValue]];
+        if (![newIDs containsObject:rid])
+            [deletes addObject:[NSIndexPath indexPathForRow:i
+                                                  inSection:secIdx]];
+    }
+    for (NSUInteger i = 0; i < newRows.count; i++) {
+        NSDictionary *r = newRows[i];
+        NSString *rid = [NSString stringWithFormat:@"%@|%@|%d",
+            r[@"id"], r[@"subpath"] ?: @"", [r[@"hiddenOnly"] boolValue]];
+        if (![oldIDs containsObject:rid])
+            [inserts addObject:[NSIndexPath indexPathForRow:i
+                                                  inSection:secIdx]];
+    }
+    // Rotate the tapped chevron immediately.
+    for (NSUInteger i = 0; i < oldRows.count; i++) {
+        NSDictionary *r = oldRows[i];
+        if ([r[@"id"] isEqualToString:row[@"id"]] &&
+            [(r[@"subpath"] ?: @"") isEqualToString:(row[@"subpath"] ?: @"")] &&
+            ![r[@"hiddenOnly"] boolValue]) {
+            LASidebarCell *cell = (LASidebarCell *)[table
+                cellForRowAtIndexPath:
+                    [NSIndexPath indexPathForRow:i inSection:secIdx]];
+            if ([cell isKindOfClass:[LASidebarCell class]])
+                LAAnimateSpring(0.32, 0.9, 0, ^{
+                    cell.chevView.transform = collapsing
+                        ? CGAffineTransformIdentity
+                        : CGAffineTransformMakeRotation(M_PI_2);
+                }, nil);
+            break;
+        }
+    }
+    if (!self.sidebarCacheByMode) [self showCachedSidebarSections];
+    self.sidebarCacheByMode[2] = newSections;
+    self.sidebarLoadedByMode[2] = newSections;
+    self.sidebarSections = newSections;
+    self.sidebarSigByMode[2] =
+        [self sidebarSignatureForSections:newSections];
+    if (!deletes.count && !inserts.count) return;
+    NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
+    BOOL rapid = (now - self.lastCollapseToggle) < 0.38;
+    self.lastCollapseToggle = now;
+    void (^apply)(void) = ^{
+        [table beginUpdates];
+        if (deletes.count)
+            [table deleteRowsAtIndexPaths:deletes
+                withRowAnimation:UITableViewRowAnimationAutomatic];
+        if (inserts.count)
+            [table insertRowsAtIndexPaths:inserts
+                withRowAnimation:UITableViewRowAnimationAutomatic];
+        [table endUpdates];
+    };
+    if (rapid || UIAccessibilityIsReduceMotionEnabled())
+        [UIView performWithoutAnimation:apply];
+    else
+        apply();
 }
 
 // v2.98 benchmark external-source menu: 信息/重命名/刷新/移除文件夹.
@@ -7388,6 +7542,9 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     cell.indentLevel = [row[@"indentLevel"] integerValue];
     cell.rowSelected = NO;
     cell.chevView.hidden = YES;
+    cell.chevView.transform = CGAffineTransformIdentity;
+    cell.chevButton.hidden = YES;
+    cell.onChevTap = nil;
     cell.countLabel.hidden = NO;
     cell.iconView.backgroundColor = [UIColor clearColor];
     LASidebarSetText(cell.nameLabel, row[@"name"]);
@@ -7478,6 +7635,25 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
                 [(self.scope[@"subpath"] ?: @"") isEqualToString:(row[@"subpath"] ?: @"")] &&
                 [self.scope[@"hiddenOnly"] boolValue] ==
                     [row[@"hiddenOnly"] boolValue];
+            // v4.41: folders with subfolders get a collapse
+            // chevron (tap chevron = 收起/展开, tap row = 进入).
+            if ([row[@"hasChildren"] boolValue] &&
+                ![row[@"hiddenOnly"] boolValue]) {
+                BOOL collapsed = [row[@"collapsed"] boolValue];
+                cell.chevView.hidden = NO;
+                cell.chevView.image = LASymbolImage(@"chevron.right", 11);
+                cell.chevView.transform = collapsed
+                    ? CGAffineTransformIdentity
+                    : CGAffineTransformMakeRotation(M_PI_2);
+                cell.chevButton.hidden = NO;
+                cell.chevButton.accessibilityLabel =
+                    collapsed ? @"展开子文件夹" : @"收起子文件夹";
+                __weak typeof(self) weakSelf = self;
+                NSDictionary *tapRow = row;
+                cell.onChevTap = ^{
+                    [weakSelf toggleExternalFolderCollapsed:tapRow];
+                };
+            }
         }
     } else if ([kind isEqualToString:@"scope"]) {
         cell.iconView.image = LASymbolImage(row[@"symbol"], 15);
