@@ -22,7 +22,8 @@ extern NSString * const LAAppSettingsDidChangeNotification;
 @property (nonatomic, assign) BOOL thumbAutoPlay;       // 视频缩略图自动播放, default YES (v3.10, split v3.16)
 @property (nonatomic, assign) BOOL liveThumbAutoPlay;   // Live 图缩略图自动播放, default YES (v3.16)
 @property (nonatomic, assign) NSInteger thumbInfo;      // 0文件大小 1无 2日期 3文件名
-@property (nonatomic, copy) NSString *sortKey;          // dateDesc/dateAsc/name/size
+@property (nonatomic, copy) NSString *sortKey;          // dateAsc(日期)/name/size; legacy dateDesc normalized to dateAsc
+@property (nonatomic, assign) NSInteger browseOrder;    // v4.49 0 最新在底部(default) 1 最新在顶部; controls date direction only
 @property (nonatomic, assign) NSInteger gridSpacing;    // legacy档位
 @property (nonatomic, assign) CGFloat gridSpacingValue; // legacy 单边距 0..24pt
 @property (nonatomic, assign) CGFloat gridHorizontalSpacingValue; // v4.47 左右距离 0..24pt

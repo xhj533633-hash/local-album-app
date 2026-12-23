@@ -38,6 +38,16 @@ NSString * const LAAppSettingsDidChangeNotification = @"LAAppSettingsDidChange";
             [std stringForKey:@"la_sort"]) {
             [_defaults setObject:[std stringForKey:@"la_sort"] forKey:@"la_sort"];
         }
+        // v4.49: browse order takes over date direction. Seed it
+        // once from the legacy global sort so an existing
+        // newest-at-top user (dateDesc) stays that way; everyone
+        // else keeps the current newest-at-bottom default.
+        if (![_defaults objectForKey:@"la_browse_order"]) {
+            [_defaults setInteger:
+                [[_defaults stringForKey:@"la_sort"]
+                    isEqualToString:@"dateDesc"] ? 1 : 0
+                           forKey:@"la_browse_order"];
+        }
     }
     return self;
 }
@@ -138,11 +148,23 @@ NSString * const LAAppSettingsDidChangeNotification = @"LAAppSettingsDidChange";
 - (NSInteger)thumbInfo { return [self intForKey:@"la_thumb_info" default:0]; }
 - (void)setThumbInfo:(NSInteger)v { [self setInt:MAX(0, MIN(3, v)) forKey:@"la_thumb_info"]; }
 - (NSString *)sortKey {
-    return [self.defaults stringForKey:@"la_sort"] ?: @"dateDesc";
+    NSString *v = [self.defaults stringForKey:@"la_sort"];
+    // v4.49: dateAsc/dateDesc are now one 日期 criterion; the
+    // direction lives in browseOrder.
+    return (!v.length || [v isEqualToString:@"dateDesc"])
+        ? @"dateAsc" : v;
 }
 - (void)setSortKey:(NSString *)sortKey {
-    [self.defaults setObject:sortKey ?: @"dateDesc" forKey:@"la_sort"];
+    if (!sortKey.length || [sortKey isEqualToString:@"dateDesc"])
+        sortKey = @"dateAsc";
+    [self.defaults setObject:sortKey forKey:@"la_sort"];
     [self changed];
+}
+- (NSInteger)browseOrder {
+    return [self intForKey:@"la_browse_order" default:0] == 1 ? 1 : 0;
+}
+- (void)setBrowseOrder:(NSInteger)v {
+    [self setInt:(v == 1 ? 1 : 0) forKey:@"la_browse_order"];
 }
 // v3.25 per-album overrides: one dict in defaults,
 // {scopeKey: {layoutStyle/squareView/thumbInfo/sortKey}}.
@@ -281,8 +303,8 @@ NSString * const LAAppSettingsDidChangeNotification = @"LAAppSettingsDidChange";
     [self setOverrideValue:@(v) field:@"badgeDuration" forScopeKey:key];
 }
 - (void)setSortKey:(NSString *)v forScopeKey:(NSString *)key {
-    [self setOverrideValue:v ?: @"dateAsc"
-                     field:@"sortKey" forScopeKey:key];
+    if (!v.length || [v isEqualToString:@"dateDesc"]) v = @"dateAsc";
+    [self setOverrideValue:v field:@"sortKey" forScopeKey:key];
 }
 - (BOOL)hasViewOverrideForScopeKey:(NSString *)key {
     id o = key.length ? [self albumViewOverrides][key] : nil;

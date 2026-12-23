@@ -1566,7 +1566,8 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 @property (nonatomic, strong) UISelectionFeedbackGenerator *selectionFeedback;
 @property (nonatomic, assign) NSTimeInterval backgroundedAt;
 @property (nonatomic, assign) BOOL applyingLocalChange;
-@property (nonatomic, assign) BOOL pendingScrollBottom;
+@property (nonatomic, assign) BOOL pendingScrollPreferredEdge; // v4.49 browse-order edge
+@property (nonatomic, assign) NSInteger lastBrowseOrder; // v4.49 flip detection
 @property (nonatomic, assign) NSUInteger gridLoadToken;
 @property (nonatomic, assign) NSUInteger bottomBarToken;
 @property (nonatomic, strong) UIViewPropertyAnimator *bottomBarAnimator;
@@ -1656,6 +1657,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     self.collapsedSections = [NSMutableSet set];
     self.unlockMode = LAUnlockLocked;
     LAAppSettings *settings = [LAAppSettings sharedSettings];
+    self.lastBrowseOrder = settings.browseOrder;
     self.columns = [self effColumns];
     // v2.25 placement: oldest top, newest bottom (benchmark).
     if (![[NSUserDefaults standardUserDefaults] boolForKey:@"la_sort_v225"]) {
@@ -1697,7 +1699,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     [LALibraries consumePendingExternalFolders]; // v3.04 share queue
     [LALibraries recoverImportedExternalFiles]; // v3.06 restore imports
     [self reloadAll];
-    self.pendingScrollBottom = YES;
+    self.pendingScrollPreferredEdge = YES;
     // Prefetch system sections in background so the first
     // three-library switch is instant (v2.25).
     if ([LALibraries systemAuthorized])
@@ -1781,6 +1783,27 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
             else anchorItem = -1;
         }
     }
+    // v4.49: flipping 照片页浏览顺序 reverses date order in
+    // every library. Land on the new edge (top = newest,
+    // bottom = newest) instead of keeping a now-meaningless
+    // offset; name/size albums keep their position. Other
+    // libraries' saved offsets are stale too: mark unvisited
+    // so they open at the preferred edge. 记住滚动位置 keys
+    // carry the browse order, so no stale offset is restored.
+    BOOL browseFlipped = self.lastBrowseOrder != settings.browseOrder;
+    if (browseFlipped) {
+        self.lastBrowseOrder = settings.browseOrder;
+        for (NSMutableDictionary *session in self.librarySessions) {
+            [session removeObjectForKey:@"visited"];
+            [session removeObjectForKey:@"offsetY"];
+        }
+        if (![self.sortKey isEqualToString:@"name"] &&
+            ![self.sortKey isEqualToString:@"size"]) {
+            self.pendingRestoreOffset = nil;
+            self.pendingAnchorID = nil;
+            self.pendingScrollPreferredEdge = YES;
+        }
+    }
     self.columns = [self effColumns];
     [self syncEffectiveSortKey];
     [settings applyAppearanceToWindow:self.view.window];
@@ -1788,6 +1811,10 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     [self applyGridSpacing];
     [self.collection.collectionViewLayout invalidateLayout];
     [self reloadAll];
+    if (browseFlipped &&
+        ![self.sortKey isEqualToString:@"name"] &&
+        ![self.sortKey isEqualToString:@"size"])
+        [self scrollGridToPreferredEdge];
     if (anchorItem >= 0 && anchorItem < (NSInteger)self.items.count) {
         [self.gridLayout prepareLayout];
         CGRect f = [self.gridLayout frameForItem:anchorItem];
@@ -2075,8 +2102,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 // v3.25: stable per-album key for view overrides, all three
 // libraries. Local albums by id, system by collection/smart,
 // external by source+subpath, built-in scopes by type.
-- (NSString *)scopeViewKey {
-    NSDictionary *sc = self.scope;
+- (NSString *)scopeViewKeyForScope:(NSDictionary *)sc {
     NSString *type = sc[@"type"] ?: @"all";
     if ([type isEqualToString:@"album"])
         return [@"local:album:" stringByAppendingString:sc[@"albumId"] ?: @""];
@@ -2089,6 +2115,17 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         return [NSString stringWithFormat:@"external:%@:%@",
                 sc[@"sourceId"] ?: @"", sc[@"subpath"] ?: @""];
     return [@"local:" stringByAppendingString:type];
+}
+- (NSString *)scopeViewKey {
+    return [self scopeViewKeyForScope:self.scope];
+}
+// v4.49: remembered offsets are per scope AND per browse
+// order; an offset saved newest-at-bottom is meaningless
+// after flipping to newest-at-top (and vice versa).
+- (NSString *)scrollMemoryKeyForScope:(NSDictionary *)scope {
+    return [NSString stringWithFormat:@"la_scroll_v449_%@_%ld",
+        [self scopeViewKeyForScope:scope],
+        (long)[LAAppSettings sharedSettings].browseOrder];
 }
 - (NSInteger)effLayoutStyle {
     return [[LAAppSettings sharedSettings]
@@ -2671,7 +2708,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         self.pinchSettling = NO;
         self.pinchFinalFrameShown = NO;
         self.pinchActive = YES;
-        self.pendingScrollBottom = NO;
+        self.pendingScrollPreferredEdge = NO;
         self.collection.scrollEnabled = NO;
         self.pinchStartOffset = self.collection.contentOffset;
         self.pinchStartLoc = loc;
@@ -3196,13 +3233,12 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
             [self reloadGrid];
             return;
         }
-        [self scrollGridToBottom]; return;
+        [self scrollGridToPreferredEdge]; return;
     }
     if ([LAAppSettings sharedSettings].rememberScroll && self.scope) {
-        NSString *key = [NSString stringWithFormat:@"la_scroll_%@_%@",
-            self.scope[@"type"], self.scope[@"albumId"] ?: @""];
         [[NSUserDefaults standardUserDefaults]
-            setDouble:self.collection.contentOffset.y forKey:key];
+            setDouble:self.collection.contentOffset.y
+               forKey:[self scrollMemoryKeyForScope:self.scope]];
     }
     self.favFilter = NO; // switching albums leaves the filter
     // Settings 安全·离开私密相册自动锁： leaving a private album
@@ -3216,6 +3252,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         if ([from[@"private"] boolValue] && ![to[@"private"] boolValue]) {
             _scope = scope;
             [self syncEffectiveSortKey];
+            self.pendingScrollPreferredEdge = YES;
             [self lockNow]; // also reloads; scope is non-private now
             if (self.selecting) [self setSelecting:NO];
             [self refreshTopBar];
@@ -3227,9 +3264,9 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     __weak typeof(self) weakSelf = self;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
         (int64_t)(0.45 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        if (weakSelf.pendingScrollBottom) {
-            weakSelf.pendingScrollBottom = NO;
-            [weakSelf scrollGridToBottom];
+        if (weakSelf.pendingScrollPreferredEdge) {
+            weakSelf.pendingScrollPreferredEdge = NO;
+            [weakSelf scrollGridToPreferredEdge];
         }
     });
             return;
@@ -3241,16 +3278,15 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         [LAAppSettings sharedSettings].lastAlbumID = scope[@"albumId"];
     }
     if (self.selecting) [self setSelecting:NO];
-    // Every album opens at the bottom regardless of sort
-    // (user rule); 记住滚动位置 opt-in restores instead.
-    self.pendingScrollBottom = YES;
+    // v4.49: albums open on the browse-order edge （最新在顶部
+    // 落顶部 / 最新在底部落底部）; 记住滚动位置 opt-in restores
+    // the offset saved under the same browse order instead.
+    self.pendingScrollPreferredEdge = YES;
     if ([LAAppSettings sharedSettings].rememberScroll) {
-        NSString *key = [NSString stringWithFormat:@"la_scroll_%@_%@",
-            scope[@"type"], scope[@"albumId"] ?: @""];
         NSNumber *saved = [[NSUserDefaults standardUserDefaults]
-            objectForKey:key];
+            objectForKey:[self scrollMemoryKeyForScope:scope]];
         if (saved) {
-            self.pendingScrollBottom = NO;
+            self.pendingScrollPreferredEdge = NO;
             self.pendingRestoreOffset = saved;
         }
     }
@@ -3260,7 +3296,8 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     // no glass layer is scaled/faded.
     void (^applyScope)(void) = ^{
         [self reloadGrid];
-        [self scrollGridToBottom];
+        if (self.pendingScrollPreferredEdge)
+            [self scrollGridToPreferredEdge];
         [self refreshTopBar];
     };
     if (UIAccessibilityIsReduceMotionEnabled()) {
@@ -3279,7 +3316,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 
 - (void)scrollViewWillBeginDragging:(UIScrollView *)scrollView {
     if (scrollView != self.collection) return;
-    self.pendingScrollBottom = NO;
+    self.pendingScrollPreferredEdge = NO;
     // v3.81 opt-in: hide bottom-left ... while scrolling.
     if ([LAAppSettings sharedSettings].hideDotsOnScroll &&
         !self.selecting && !self.moreHiddenByScroll) {
@@ -3716,6 +3753,24 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
                        self.collection.contentInset.bottom);
     [self.collection setContentOffset:CGPointMake(0, maxY) animated:NO];
 }
+// v4.49: date criterion + 最新在顶部 lands at the top; every
+// other case keeps the long-standing bottom landing (name/size
+// order is untouched by browse order).
+- (BOOL)browseLatestAtTop {
+    return [LAAppSettings sharedSettings].browseOrder == 1 &&
+        ![self.sortKey isEqualToString:@"name"] &&
+        ![self.sortKey isEqualToString:@"size"];
+}
+- (void)scrollGridToPreferredEdge {
+    if ([self browseLatestAtTop]) {
+        [self.collection layoutIfNeeded];
+        [self.collection setContentOffset:
+            CGPointMake(0, -self.collection.contentInset.top)
+                                animated:NO];
+    } else {
+        [self scrollGridToBottom];
+    }
+}
 - (NSArray *)sortedItems:(NSArray *)items {
     // v2.30: sort applies to ALL libraries. System/external
     // items arrive date-ascending from their fetchers and used
@@ -3724,21 +3779,21 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     // Fast paths: fetchers deliver date-ascending; avoid an
     // O(n log n) boxed-comparator sort on the main thread for
     // multi-thousand-item system scopes.
+    // v4.49: per-album sort picks the criterion （日期/名称/大小）;
+    // 照片页浏览顺序 picks the date direction. Legacy dateDesc
+    // overrides are the same 日期 criterion. Name/size ignore it.
+    BOOL newestFirst =
+        [LAAppSettings sharedSettings].browseOrder == 1;
     if ([self scopeReadOnly]) {
         if (![self.sortKey isEqualToString:@"name"] &&
             ![self.sortKey isEqualToString:@"size"]) {
-            if ([self.sortKey isEqualToString:@"dateDesc"])
+            if (newestFirst)
                 return [[items reverseObjectEnumerator] allObjects];
             return items;
         }
     }
     NSComparator cmp;
-    if ([self.sortKey isEqualToString:@"dateDesc"]) {
-        cmp = ^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
-            return [@([b[@"createdAt"] doubleValue])
-                compare:@([a[@"createdAt"] doubleValue])];
-        };
-    } else if ([self.sortKey isEqualToString:@"name"]) {
+    if ([self.sortKey isEqualToString:@"name"]) {
         cmp = ^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
             return [(a[@"originalName"] ?: @"")
                 localizedStandardCompare:(b[@"originalName"] ?: @"")];
@@ -3748,10 +3803,13 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
             return [@([b[@"fileSize"] longLongValue])
                 compare:@([a[@"fileSize"] longLongValue])];
         };
-    } else { // dateAsc: oldest first, newest at bottom
+    } else { // 日期： browse order decides newest top vs bottom
         cmp = ^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
-            return [@([a[@"createdAt"] doubleValue])
-                compare:@([b[@"createdAt"] doubleValue])];
+            return newestFirst
+                ? [@([b[@"createdAt"] doubleValue])
+                      compare:@([a[@"createdAt"] doubleValue])]
+                : [@([a[@"createdAt"] doubleValue])
+                      compare:@([b[@"createdAt"] doubleValue])];
         };
     }
     return [items sortedArrayUsingComparator:cmp];
@@ -3793,7 +3851,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     // unless a scope change explicitly wants bottom/restore.
     CGFloat keepY = self.collection.contentOffset.y;
     BOOL keepOffset = self.items.count > 0 &&
-        !self.pendingScrollBottom && !self.pendingRestoreOffset &&
+        !self.pendingScrollPreferredEdge && !self.pendingRestoreOffset &&
         !self.pendingAnchorID.length;
     NSString *search = self.searchVisible ? self.searchBar.text : nil;
     NSDictionary *prevGridScope = self.lastGridScope;
@@ -3897,13 +3955,13 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
                     CGFloat y = weakSelf.pendingRestoreOffset.doubleValue;
                     weakSelf.pendingRestoreOffset = nil;
                     [weakSelf restoreGridOffsetY:y];
-                } else if (weakSelf.pendingScrollBottom)
-                    [weakSelf scrollGridToBottom];
+                } else if (weakSelf.pendingScrollPreferredEdge)
+                    [weakSelf scrollGridToPreferredEdge];
                 return; // unchanged
             }
             CGFloat asyncKeepY = weakSelf.collection.contentOffset.y;
             BOOL asyncKeep = weakSelf.items.count > 0 &&
-                !weakSelf.pendingScrollBottom &&
+                !weakSelf.pendingScrollPreferredEdge &&
                 !weakSelf.pendingRestoreOffset &&
                 !weakSelf.pendingAnchorID.length;
             weakSelf.items = filtered;
@@ -3932,8 +3990,8 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
                     CGPointMake(0, MIN(MAX(y,
                         -weakSelf.collection.contentInset.top), maxY))
                                             animated:NO];
-            } else if (weakSelf.pendingScrollBottom) {
-                [weakSelf scrollGridToBottom];
+            } else if (weakSelf.pendingScrollPreferredEdge) {
+                [weakSelf scrollGridToPreferredEdge];
             }
         }];
     } else {
@@ -3991,8 +4049,8 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         }
     }
     [self refreshBottomBar];
-    if (self.pendingScrollBottom && self.items.count) {
-        [self scrollGridToBottom]; // pending cleared on settle/drag
+    if (self.pendingScrollPreferredEdge && self.items.count) {
+        [self scrollGridToPreferredEdge]; // pending cleared on settle/drag
     } else if (self.pendingAnchorID.length) {
         // Apply now if the survivor is already listed, but
         // read-only scopes refresh again in the background
@@ -4467,13 +4525,12 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         MAX(0, MIN(3, [self effThumbInfo]))];
 }
 - (NSString *)sortName {
-    // v2.31: label semantics per user -- "新到旧" puts the
-    // newest at the BOTTOM (old top -> new bottom, anchored at
-    // the bottom); "旧到新" is the reverse. Internal keys keep
-    // their comparator meaning; only labels map to placement.
-    NSDictionary *names = @{@"dateAsc": @"日期（新到旧）", @"dateDesc": @"日期（旧到新）",
-                            @"name": @"名称", @"size": @"大小"};
-    return names[self.sortKey] ?: @"日期（新到旧）";
+    // v4.49: 日期 is one criterion; direction is the global
+    // 照片页浏览顺序 setting. Legacy dateDesc overrides read
+    // as 日期 too.
+    if ([self.sortKey isEqualToString:@"name"]) return @"名称";
+    if ([self.sortKey isEqualToString:@"size"]) return @"大小";
+    return @"日期";
 }
 
 - (NSArray<NSDictionary *> *)menuItemsForLevel:(NSString *)level {
@@ -4556,13 +4613,16 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
                 chevron:NO separator:NO]];
         }
     } else if ([level isEqualToString:@"sort"]) {
-        NSArray *opts = @[@[@"dateAsc", @"日期（新到旧）"],
-                          @[@"dateDesc", @"日期（旧到新）"],
+        NSArray *opts = @[@[@"dateAsc", @"日期"],
                           @[@"name", @"名称"], @[@"size", @"大小"]];
         for (NSArray *opt in opts) {
+            BOOL on = [opt[0] isEqualToString:@"dateAsc"]
+                ? ![self.sortKey isEqualToString:@"name"] &&
+                  ![self.sortKey isEqualToString:@"size"]
+                : [self.sortKey isEqualToString:opt[0]];
             [items addObject:[self menuItem:opt[1] icon:nil
                 key:[NSString stringWithFormat:@"sort:%@", opt[0]]
-                subtitle:nil check:[self.sortKey isEqualToString:opt[0]]
+                subtitle:nil check:on
                 chevron:NO separator:NO]];
         }
     }
@@ -4619,12 +4679,13 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     if (!self.moreButton) return;
     LAAppSettings *st = [LAAppSettings sharedSettings];
     NSString *sig = [NSString stringWithFormat:
-        @"%ld|%d|%@|%ld|%d|%@|%d|%d|%.2f|%.2f|%.2f",
+        @"%ld|%d|%@|%ld|%d|%@|%d|%d|%.2f|%.2f|%.2f|%ld",
         (long)[self effLayoutStyle], [self effSquareView], self.sortKey,
         (long)[self effThumbInfo], self.favFilter, [self scopeViewKey],
         [st hasViewOverrideForScopeKey:[self scopeViewKey]],
         [self effBadgeDuration], [self effHorizontalSpacing],
-        [self effVerticalSpacing], [self effThumbCornerValue]];
+        [self effVerticalSpacing], [self effThumbCornerValue],
+        (long)st.browseOrder];
     if ([sig isEqualToString:self.moreMenuSignature]) return;
     self.moreMenuSignature = sig;
     LAAttachSystemMenu(self.moreButton,
@@ -4744,13 +4805,13 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         LAHapticSelection();
         BOOL sortChange = [key hasPrefix:@"sort:"];
         if (sortChange)
-            self.pendingScrollBottom = YES; // always start at bottom
+            self.pendingScrollPreferredEdge = YES; // v4.49 land on browse edge
         [self reloadGrid];
         [self applyViewSettingChange];
         if (sortChange) {
-            // Every album starts at the bottom regardless of
-            // sort direction (user rule, v2.31).
-            [self scrollGridToBottom];
+            // v4.49: date lands on the browse-order edge;
+            // name/size keep the bottom landing (v2.31 rule).
+            [self scrollGridToPreferredEdge];
         }
         if (layoutAnchor && layoutAnchor.item < (NSInteger)self.items.count) {
             [self.collection layoutIfNeeded];
@@ -6093,7 +6154,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     self.gridDeleteAnimating = NO;
     self.pendingGridDeleteIDs = nil;
     self.collection.scrollEnabled = YES;
-    self.pendingScrollBottom = NO;
+    self.pendingScrollPreferredEdge = NO;
     self.pendingRestoreOffset = @(self.gridDeleteFinalOffsetY);
     [self reloadAll]; // counts/sidebar/empty state sync
     [self.collection layoutIfNeeded];
@@ -6108,7 +6169,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     if ([self scopeExternal]) return; // originals read-only
     // v2.52: deleting must not jump to the top. Pin the current
     // offset across the PhotoKit/store change reloads.
-    self.pendingScrollBottom = NO;
+    self.pendingScrollPreferredEdge = NO;
     self.pendingRestoreOffset = @(self.collection.contentOffset.y);
     if ([self scopeSystem]) {
         // PhotoKit shows the system delete confirmation itself;
@@ -6567,7 +6628,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     [self syncEffectiveSortKey];
     self.favFilter = [s[@"favFilter"] boolValue];
     BOOL visited = [s[@"visited"] boolValue];
-    self.pendingScrollBottom = !visited;
+    self.pendingScrollPreferredEdge = !visited;
     self.pendingRestoreOffset = visited ? s[@"offsetY"] : nil;
     [self reloadGrid]; // cache first, background refresh fills in
     if (self.pendingRestoreOffset) {
