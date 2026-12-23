@@ -2492,7 +2492,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     // inside the zones (see longPressed:/pressPreviewChanged:).
     self.zoneScrollPress = [[UILongPressGestureRecognizer alloc]
         initWithTarget:self action:@selector(zoneScrollPressed:)];
-    self.zoneScrollPress.minimumPressDuration = 0.225; // same as select
+    self.zoneScrollPress.minimumPressDuration = 0.2; // v4.52: beats select's 0.225
     self.zoneScrollPress.delegate = self;
     [self.view addGestureRecognizer:self.zoneScrollPress];
 
@@ -3026,10 +3026,12 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     CGFloat bottomCX = b.size.width * (232.0 / 440.0);
     CGFloat topCY = b.size.height * (93.0 / 956.0);
     CGFloat bottomCY = b.size.height * (910.0 / 956.0);
-    if (fabs(point.x - topCX) <= 40 &&
-        fabs(point.y - topCY) <= 30) return -1;
-    if (fabs(point.x - bottomCX) <= 40 &&
-        fabs(point.y - bottomCY) <= 30) return 1;
+    // v4.52: 140x100pt zones (was 80x60, too small to hit
+    // reliably); still centred, clear of ... / arrow.
+    if (fabs(point.x - topCX) <= 70 &&
+        fabs(point.y - topCY) <= 50) return -1;
+    if (fabs(point.x - bottomCX) <= 70 &&
+        fabs(point.y - bottomCY) <= 50) return 1;
     return 0;
 }
 - (BOOL)zoneScrollActiveAtPoint:(CGPoint)point {
@@ -3059,7 +3061,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     // User: starting the run hides the right scroll indicator.
     self.collection.showsVerticalScrollIndicator = NO;
     UIImpactFeedbackGenerator *light = [[UIImpactFeedbackGenerator alloc]
-        initWithStyle:UIImpactFeedbackStyleLight];
+        initWithStyle:UIImpactFeedbackStyleMedium]; // v4.52: clear trigger cue
     [light prepare];
     [light impactOccurred];
     if (self.zoneScrollLink) return; // direction flip reuses link
@@ -7179,6 +7181,16 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 - (BOOL)gestureRecognizer:(UIGestureRecognizer *)gesture
     shouldRecognizeSimultaneouslyWithGestureRecognizer:
         (UIGestureRecognizer *)other {
+    // v4.52: zone press must recognise alongside the select
+    // long-press. Both were 0.225s with simultaneous=NO, so
+    // the select recognizer (on the collection, nearer the
+    // touch) won the race, its handler yielded inside the
+    // zone, and the zone recognizer failed -- nothing ran.
+    if ((gesture == self.zoneScrollPress ||
+         other == self.zoneScrollPress) &&
+        [gesture isKindOfClass:[UILongPressGestureRecognizer class]] &&
+        [other isKindOfClass:[UILongPressGestureRecognizer class]])
+        return YES;
     // Press-progress preview rides along with scroll/long-press.
     if ([gesture isKindOfClass:[UILongPressGestureRecognizer class]] &&
         [(UILongPressGestureRecognizer *)gesture minimumPressDuration] < 0.1)
