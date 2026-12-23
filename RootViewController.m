@@ -13,6 +13,8 @@
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import <LocalAuthentication/LocalAuthentication.h>
 #import <AVFoundation/AVFoundation.h>
+#import <ReplayKit/ReplayKit.h>
+#import <CoreMedia/CoreMedia.h>
 #import <ImageIO/ImageIO.h>
 #import <objc/runtime.h>
 #import <os/log.h>
@@ -1573,6 +1575,18 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 @property (nonatomic, assign) NSInteger zoneScrollDirection;
 @property (nonatomic, assign) CFTimeInterval zoneScrollLastTick;
 @property (nonatomic, assign) NSInteger zoneScrollArrowWasShown; // v4.53: 0 none, 1 top, 2 bottom
+// v4.54: auto system recording tied to the zone-scroll session
+// (always on, no switch). Capture samples are written to a temp
+// MP4 and saved to Photos on stop; an externally started
+// recording is never started over or stopped by us.
+@property (nonatomic, strong, nullable) AVAssetWriter *zoneRecordWriter;
+@property (nonatomic, strong, nullable) AVAssetWriterInput *zoneRecordInput;
+@property (nonatomic, strong, nullable) NSURL *zoneRecordURL;
+@property (nonatomic, strong, nullable) dispatch_queue_t zoneRecordQueue;
+@property (nonatomic, assign) BOOL zoneRecordStarting; // consent/start in flight, scroll deferred
+@property (nonatomic, assign) BOOL zoneRecordActive;   // our capture is running
+@property (nonatomic, assign) BOOL zoneRecordWanted;   // scroll session still wants the recording
+@property (nonatomic, assign) BOOL zoneRecordWriterStarted;
 @property (nonatomic, strong) UISelectionFeedbackGenerator *selectionFeedback;
 @property (nonatomic, assign) NSTimeInterval backgroundedAt;
 @property (nonatomic, assign) BOOL applyingLocalChange;
@@ -3059,9 +3073,229 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     [self startZoneScrollDirection:
         [self zoneScrollDirectionAtPoint:point]];
 }
+- (void)beginZoneScrollLink {
+    if (self.zoneScrollLink || self.zoneScrollDirection == 0) return;
+    self.zoneScrollLastTick = 0;
+    self.zoneScrollLink = [CADisplayLink displayLinkWithTarget:self
+        selector:@selector(zoneScrollTick:)];
+    if (@available(iOS 15.0, *))
+        self.zoneScrollLink.preferredFrameRateRange =
+            CAFrameRateRangeMake(80, 120, 120);
+    [self.zoneScrollLink addToRunLoop:[NSRunLoop mainRunLoop]
+                              forMode:NSRunLoopCommonModes];
+}
+// v4.54: ReplayKit capture -> temp MP4 -> Photos on stop.
+// Always on (user: no switch; scrap the version if it fails).
+// The scroll link is deferred until the system consent/start
+// completes (success OR failure), so the grid does not run
+// away behind the consent dialog and a refusal still scrolls.
+- (dispatch_queue_t)zoneRecordSerialQueue {
+    if (!self.zoneRecordQueue)
+        self.zoneRecordQueue = dispatch_queue_create(
+            "la.zone-record", DISPATCH_QUEUE_SERIAL);
+    return self.zoneRecordQueue;
+}
+- (void)appendZoneRecordSample:(CMSampleBufferRef)sample {
+    // Runs on zoneRecordQueue only.
+    if (!CMSampleBufferIsValid(sample) ||
+        !CMSampleBufferDataIsReady(sample)) return;
+    if (!self.zoneRecordWriter) {
+        CMFormatDescriptionRef fmt =
+            CMSampleBufferGetFormatDescription(sample);
+        if (!fmt) return;
+        CMVideoDimensions dim =
+            CMVideoFormatDescriptionGetDimensions(fmt);
+        if (dim.width <= 0 || dim.height <= 0 || !self.zoneRecordURL)
+            return;
+        NSError *err = nil;
+        AVAssetWriter *writer = [[AVAssetWriter alloc]
+            initWithURL:self.zoneRecordURL
+               fileType:AVFileTypeMPEG4 error:&err];
+        if (!writer) return;
+        NSDictionary *settings = @{
+            AVVideoCodecKey: AVVideoCodecTypeHEVC,
+            AVVideoWidthKey: @(dim.width),
+            AVVideoHeightKey: @(dim.height),
+            AVVideoCompressionPropertiesKey: @{
+                AVVideoAverageBitRateKey: @16000000,
+                AVVideoExpectedSourceFrameRateKey: @60,
+            },
+        };
+        AVAssetWriterInput *input = [[AVAssetWriterInput alloc]
+            initWithMediaType:AVMediaTypeVideo
+               outputSettings:settings
+             sourceFormatHint:fmt];
+        input.expectsMediaDataInRealTime = YES;
+        if (![writer canAddInput:input]) return;
+        [writer addInput:input];
+        if (![writer startWriting]) return;
+        self.zoneRecordWriter = writer;
+        self.zoneRecordInput = input;
+        self.zoneRecordWriterStarted = NO;
+    }
+    if (self.zoneRecordWriter.status != AVAssetWriterStatusWriting)
+        return;
+    if (!self.zoneRecordWriterStarted) {
+        [self.zoneRecordWriter startSessionAtSourceTime:
+            CMSampleBufferGetPresentationTimeStamp(sample)];
+        self.zoneRecordWriterStarted = YES;
+    }
+    if (self.zoneRecordInput.isReadyForMoreMediaData)
+        [self.zoneRecordInput appendSampleBuffer:sample];
+}
+- (void)discardZoneRecordFile:(NSURL *)url {
+    if (url) [[NSFileManager defaultManager] removeItemAtURL:url
+                                                        error:nil];
+}
+- (void)saveZoneRecordFileToPhotos:(NSURL *)url {
+    if (!url) return;
+    void (^cleanup)(void) = ^{ [self discardZoneRecordFile:url]; };
+    [PHPhotoLibrary
+        requestAuthorizationForAccessLevel:PHAccessLevelAddOnly
+        handler:^(PHAuthorizationStatus status) {
+            if (status != PHAuthorizationStatusAuthorized &&
+                status != PHAuthorizationStatusLimited) {
+                cleanup();
+                return;
+            }
+            [[PHPhotoLibrary sharedPhotoLibrary] performChanges:^{
+                [PHAssetChangeRequest
+                    creationRequestForAssetFromVideoAtFileURL:url];
+            } completionHandler:^(BOOL ok, NSError *error) {
+                (void)ok; (void)error;
+                cleanup();
+            }];
+        }];
+}
+- (void)finishZoneRecordingSave:(BOOL)save expectedURL:(NSURL *)url {
+    // Capture has stopped; flush the writer on its queue, then
+    // save (or discard) the temp file. The URL is captured by
+    // the caller so a quickly restarted session (which replaces
+    // zoneRecordURL and queues its samples behind this block)
+    // cannot steal or lose this recording.
+    dispatch_async([self zoneRecordSerialQueue], ^{
+        AVAssetWriter *writer = self.zoneRecordWriter;
+        AVAssetWriterInput *input = self.zoneRecordInput;
+        BOOL started = self.zoneRecordWriterStarted;
+        self.zoneRecordWriter = nil;
+        self.zoneRecordInput = nil;
+        if (self.zoneRecordURL == url) self.zoneRecordURL = nil;
+        self.zoneRecordWriterStarted = NO;
+        if (!writer || !started ||
+            writer.status != AVAssetWriterStatusWriting) {
+            [writer cancelWriting];
+            [self discardZoneRecordFile:url];
+            return;
+        }
+        [input markAsFinished];
+        [writer finishWritingWithCompletionHandler:^{
+            NSNumber *size = nil;
+            [url getResourceValue:&size forKey:NSURLFileSizeKey
+                            error:nil];
+            if (save && writer.status == AVAssetWriterStatusCompleted &&
+                size.longLongValue > 0)
+                [self saveZoneRecordFileToPhotos:url];
+            else
+                [self discardZoneRecordFile:url];
+        }];
+    });
+}
+- (void)stopZoneRecordingSave:(BOOL)save {
+    self.zoneRecordWanted = NO;
+    if (self.zoneRecordStarting) return; // start completion stops+discards
+    if (!self.zoneRecordActive) return;
+    self.zoneRecordActive = NO;
+    NSURL *url = self.zoneRecordURL;
+    [[RPScreenRecorder sharedRecorder]
+        stopCaptureWithHandler:^(NSError *error) {
+            (void)error;
+            [self finishZoneRecordingSave:save expectedURL:url];
+        }];
+}
+// Returns YES when the scroll start is deferred behind the
+// recording consent/start; NO to scroll immediately (recorder
+// unavailable, or a recording we do not own is already running).
+- (BOOL)startZoneRecordingDeferringScroll {
+    RPScreenRecorder *recorder = [RPScreenRecorder sharedRecorder];
+    if (!recorder.isAvailable || recorder.isRecording ||
+        self.zoneRecordActive || self.zoneRecordStarting)
+        return NO;
+    NSString *name = [NSString stringWithFormat:
+        @"zone-scroll-%@.mp4", NSUUID.UUID.UUIDString];
+    self.zoneRecordURL = [NSURL fileURLWithPath:
+        [NSTemporaryDirectory() stringByAppendingPathComponent:name]];
+    [self discardZoneRecordFile:self.zoneRecordURL];
+    self.zoneRecordWanted = YES;
+    self.zoneRecordStarting = YES;
+    recorder.microphoneEnabled = NO;
+    __weak typeof(self) weakSelf = self;
+    [recorder startCaptureWithHandler:^(
+            CMSampleBufferRef sample, RPSampleBufferType type,
+            NSError *error) {
+        if (error || type != RPSampleBufferTypeVideo) return;
+        // Retain across the queue hop.
+        CFRetain(sample);
+        dispatch_async([weakSelf zoneRecordSerialQueue], ^{
+            [weakSelf appendZoneRecordSample:sample];
+            CFRelease(sample);
+        });
+    } completionHandler:^(NSError *error) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            __strong typeof(weakSelf) self = weakSelf;
+            if (!self) return;
+            self.zoneRecordStarting = NO;
+            if (error) {
+                // Refused/failed: scroll anyway, no recording.
+                self.zoneRecordActive = NO;
+                dispatch_async([self zoneRecordSerialQueue], ^{
+                    [self.zoneRecordWriter cancelWriting];
+                    self.zoneRecordWriter = nil;
+                    self.zoneRecordInput = nil;
+                    self.zoneRecordWriterStarted = NO;
+                    [self discardZoneRecordFile:self.zoneRecordURL];
+                    self.zoneRecordURL = nil;
+                });
+                if (self.zoneRecordWanted &&
+                    self.zoneScrollDirection != 0)
+                    [self beginZoneScrollLink];
+                return;
+            }
+            self.zoneRecordActive = YES;
+            if (self.zoneRecordWanted &&
+                self.zoneScrollDirection != 0) {
+                [self beginZoneScrollLink];
+            } else {
+                // Session was stopped behind the consent dialog.
+                [self stopZoneRecordingSave:NO];
+            }
+        });
+    }];
+    return YES;
+}
 - (void)startZoneScrollDirection:(NSInteger)direction {
     if (direction == 0) return;
-    BOOL wasRunning = self.zoneScrollLink != nil;
+    BOOL wasRunning = self.zoneScrollLink != nil ||
+                      self.zoneRecordStarting ||
+                      self.zoneScrollDirection != 0;
+    if (!wasRunning) {
+        // Already at the edge in that direction: nothing to
+        // scroll, so do not start a recording for a blank clip.
+        CGFloat minY = -self.collection.contentInset.top;
+        CGFloat maxY = self.collection.contentSize.height +
+                       self.collection.contentInset.bottom -
+                       self.collection.bounds.size.height;
+        CGFloat y = self.collection.contentOffset.y;
+        if (maxY <= minY ||
+            (direction < 0 && y <= minY + 0.5) ||
+            (direction > 0 && y >= maxY - 0.5)) {
+            UIImpactFeedbackGenerator *light =
+                [[UIImpactFeedbackGenerator alloc]
+                    initWithStyle:UIImpactFeedbackStyleMedium];
+            [light prepare];
+            [light impactOccurred];
+            return;
+        }
+    }
     self.zoneScrollDirection = direction;
     if (!wasRunning) {
         // v4.53: no floating chrome during the run -- hide the
@@ -3084,18 +3318,16 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         initWithStyle:UIImpactFeedbackStyleMedium]; // v4.52: clear trigger cue
     [light prepare];
     [light impactOccurred];
-    if (self.zoneScrollLink) return; // direction flip reuses link
-    self.zoneScrollLastTick = 0;
-    self.zoneScrollLink = [CADisplayLink displayLinkWithTarget:self
-        selector:@selector(zoneScrollTick:)];
-    if (@available(iOS 15.0, *))
-        self.zoneScrollLink.preferredFrameRateRange =
-            CAFrameRateRangeMake(80, 120, 120);
-    [self.zoneScrollLink addToRunLoop:[NSRunLoop mainRunLoop]
-                              forMode:NSRunLoopCommonModes];
+    if (wasRunning) return; // direction flip: link + recording continue
+    // v4.54: recording consent first, scroll after (either way).
+    if (![self startZoneRecordingDeferringScroll])
+        [self beginZoneScrollLink];
 }
 - (void)stopZoneScroll {
-    if (!self.zoneScrollLink && self.zoneScrollDirection == 0) return;
+    if (!self.zoneScrollLink && self.zoneScrollDirection == 0 &&
+        !self.zoneRecordStarting && !self.zoneRecordActive) return;
+    // v4.54: every stop path ends the recording and saves it.
+    [self stopZoneRecordingSave:YES];
     [self.zoneScrollLink invalidate];
     self.zoneScrollLink = nil;
     self.zoneScrollDirection = 0;

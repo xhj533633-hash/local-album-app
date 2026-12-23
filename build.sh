@@ -113,7 +113,7 @@ done
 "$SWIFTC" -target arm64-apple-ios15.0 -sdk "$SDK" \
   -Xlinker -platform_version -Xlinker ios \
   -Xlinker 15.0 -Xlinker "$SDK_VER" \
-  "${FRAMEWORKS[@]}" "${LDFLAGS[@]}" \
+  "${FRAMEWORKS[@]}" -framework ReplayKit "${LDFLAGS[@]}" \
   "${MAIN_OBJECTS[@]}" build-obj/LAFolderPicker.o build-obj/LALiveText.o \
   -o "$APP/LocalAlbum"
 
