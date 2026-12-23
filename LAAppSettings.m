@@ -217,27 +217,51 @@ NSString * const LAAppSettingsDidChangeNotification = @"LAAppSettingsDidChange";
 // every album come up non-default after reinstall/upgrade until
 // the user opened the sheet and tapped 恢复默认 per album.
 // Hand-adjusted per-album overrides are kept as-is.
-- (CGFloat)gridSpacingValueForScopeKey:(NSString *)key {
-    id v = [self overrideValue:@"gridSpacingValue" forScopeKey:key];
+- (CGFloat)gridHorizontalSpacingValueForScopeKey:(NSString *)key {
+    id v = [self overrideValue:@"gridHorizontalSpacingValue"
+                   forScopeKey:key];
+    if (!v) v = [self overrideValue:@"gridSpacingValue"
+                        forScopeKey:key]; // v4.47 legacy 单边距迁移
     return v ? MIN(24, MAX(0, [v doubleValue])) : 8;
+}
+- (CGFloat)gridVerticalSpacingValueForScopeKey:(NSString *)key {
+    id v = [self overrideValue:@"gridVerticalSpacingValue"
+                   forScopeKey:key];
+    if (!v) v = [self overrideValue:@"gridSpacingValue"
+                        forScopeKey:key]; // v4.47 legacy 单边距迁移
+    return v ? MIN(24, MAX(0, [v doubleValue])) : 8;
+}
+- (CGFloat)gridSpacingValueForScopeKey:(NSString *)key {
+    return [self gridHorizontalSpacingValueForScopeKey:key];
 }
 - (CGFloat)thumbCornerValueForScopeKey:(NSString *)key {
     id v = [self overrideValue:@"thumbCornerValue" forScopeKey:key];
     return v ? MIN(32, MAX(0, [v doubleValue])) : 8;
 }
-- (void)setGridSpacingValue:(CGFloat)spacing
-           thumbCornerValue:(CGFloat)corner
-                forScopeKey:(NSString *)key {
+- (void)setGridHorizontalSpacingValue:(CGFloat)horizontal
+             verticalSpacingValue:(CGFloat)vertical
+                 thumbCornerValue:(CGFloat)corner
+                      forScopeKey:(NSString *)key {
     if (!key.length) return;
     NSMutableDictionary *all = [[self albumViewOverrides] mutableCopy];
     NSMutableDictionary *o = [all[key] isKindOfClass:[NSDictionary class]]
         ? [all[key] mutableCopy] : [NSMutableDictionary dictionary];
-    o[@"gridSpacingValue"] = @(MIN(24, MAX(0, spacing)));
+    o[@"gridHorizontalSpacingValue"] = @(MIN(24, MAX(0, horizontal)));
+    o[@"gridVerticalSpacingValue"] = @(MIN(24, MAX(0, vertical)));
     o[@"thumbCornerValue"] = @(MIN(32, MAX(0, corner)));
+    [o removeObjectForKey:@"gridSpacingValue"]; // migrated
     all[key] = [o copy];
     [self.defaults setObject:[all copy]
                       forKey:@"la_album_view_overrides"];
     [self changed];
+}
+- (void)setGridSpacingValue:(CGFloat)spacing
+           thumbCornerValue:(CGFloat)corner
+                forScopeKey:(NSString *)key {
+    [self setGridHorizontalSpacingValue:spacing
+                   verticalSpacingValue:spacing
+                       thumbCornerValue:corner
+                            forScopeKey:key];
 }
 - (void)clearSpacingCornerOverrideForScopeKey:(NSString *)key {
     if (!key.length) return;
@@ -245,6 +269,8 @@ NSString * const LAAppSettingsDidChangeNotification = @"LAAppSettingsDidChange";
     NSMutableDictionary *o = [all[key] isKindOfClass:[NSDictionary class]]
         ? [all[key] mutableCopy] : [NSMutableDictionary dictionary];
     [o removeObjectForKey:@"gridSpacingValue"];
+    [o removeObjectForKey:@"gridHorizontalSpacingValue"];
+    [o removeObjectForKey:@"gridVerticalSpacingValue"];
     [o removeObjectForKey:@"thumbCornerValue"];
     if (o.count) all[key] = [o copy]; else [all removeObjectForKey:key];
     [self.defaults setObject:[all copy]
@@ -425,6 +451,18 @@ NSString * const LAAppSettingsDidChangeNotification = @"LAAppSettingsDidChange";
 
 #pragma mark Derived
 
+- (CGFloat)gridHorizontalSpacingValue { return 8; }
+- (void)setGridHorizontalSpacingValue:(CGFloat)v {
+    [self.defaults setDouble:MIN(24,MAX(0,v))
+                      forKey:@"la_grid_horizontal_spacing_value"];
+    [self changed];
+}
+- (CGFloat)gridVerticalSpacingValue { return 8; }
+- (void)setGridVerticalSpacingValue:(CGFloat)v {
+    [self.defaults setDouble:MIN(24,MAX(0,v))
+                      forKey:@"la_grid_vertical_spacing_value"];
+    [self changed];
+}
 - (CGFloat)gridSpacingValue {
     // v3.89: legacy global keys are ignored (see above); the
     // only spacing that counts is the per-album override, else 8.
@@ -443,9 +481,9 @@ NSString * const LAAppSettingsDidChangeNotification = @"LAAppSettingsDidChange";
     [self.defaults setDouble:MIN(32,MAX(0,v)) forKey:@"la_thumb_corner_value"];
     [self changed];
 }
-- (CGFloat)gridSpacingPoints { return self.gridSpacingValue; }
+- (CGFloat)gridSpacingPoints { return self.gridHorizontalSpacingValue; }
 - (CGFloat)gridInsetPoints {
-    return MIN(16,MAX(2,self.gridSpacingValue+4));
+    return MIN(16,MAX(2,self.gridHorizontalSpacingValue+4));
 }
 - (CGFloat)filmstripItemSide {
     switch (self.filmstripSize) {

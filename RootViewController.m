@@ -491,7 +491,8 @@ static void LASidebarSetText(UILabel *label, NSString *text) {
 @property (nonatomic, assign) NSInteger style;
 @property (nonatomic, assign) BOOL square;
 @property (nonatomic, assign) BOOL landscapeSpan2; // v3.08 横屏图占两列
-@property (nonatomic, assign) CGFloat spacing;
+@property (nonatomic, assign) CGFloat horizontalSpacing; // v4.47 左右距离
+@property (nonatomic, assign) CGFloat verticalSpacing; // v4.47 上下距离
 @property (nonatomic, assign) CGFloat inset;
 @property (nonatomic, assign) CGFloat columnWidthOverride; // pinch preview, 0=auto
 @property (nonatomic, strong) NSArray<NSNumber *> *aspects; // h/w
@@ -513,7 +514,7 @@ static void LASidebarSetText(UILabel *label, NSString *text) {
 @implementation LANaturalGridLayout
 - (instancetype)init {
     self = [super init];
-    if (self) { _columns = 4; _spacing = 8; _inset = 12; _aspects = @[]; }
+    if (self) { _columns = 4; _horizontalSpacing = 8; _verticalSpacing = 8; _inset = 12; _aspects = @[]; }
     return self;
 }
 - (void)setAspects:(NSArray<NSNumber *> *)aspects {
@@ -573,21 +574,24 @@ static void LASidebarSetText(UILabel *label, NSString *text) {
                 for (NSInteger c = 1; c + 1 < cols; c++)
                     if (MAX(colY[c], colY[c + 1]) <
                         MAX(colY[col], colY[col + 1])) col = c;
-                CGFloat w = colW * 2 + self.spacing;
+                CGFloat w = colW * 2 + self.horizontalSpacing;
                 CGFloat h = w * [self aspectAt:base + i];
                 CGFloat top = MAX(colY[col], colY[col + 1]);
                 frames[i] = CGRectMake(
-                    self.inset + col * (colW + self.spacing), top, w, h);
-                colY[col] = colY[col + 1] = top + h + self.spacing;
+                    self.inset + col * (colW + self.horizontalSpacing),
+                    top, w, h);
+                colY[col] = colY[col + 1] =
+                    top + h + self.verticalSpacing;
                 continue;
             }
             NSInteger col = 0;
             for (NSInteger c = 1; c < cols; c++)
                 if (colY[c] < colY[col]) col = c;
             CGFloat h = colW * [self aspectAt:base + i];
-            frames[i] = CGRectMake(self.inset + col * (colW + self.spacing),
-                                   colY[col], colW, h);
-            colY[col] += h + self.spacing;
+            frames[i] = CGRectMake(
+                self.inset + col * (colW + self.horizontalSpacing),
+                colY[col], colW, h);
+            colY[col] += h + self.verticalSpacing;
         }
         y = 4;
         for (NSInteger c = 0; c < cols; c++) y = MAX(y, colY[c]);
@@ -599,7 +603,7 @@ static void LASidebarSetText(UILabel *label, NSString *text) {
         // instead of tens of ms of NSNumber boxing.
         NSInteger unitCols = MAX(3, cols);
         CGFloat unit = (width - self.inset * 2 -
-                        self.spacing * (unitCols - 1)) / unitCols;
+                        self.horizontalSpacing * (unitCols - 1)) / unitCols;
         static const NSInteger pattern[12][2] = {
             {2,2},{1,1},{1,1},{1,2},{1,1},{2,1},
             {1,1},{1,1},{1,1},{2,2},{1,1},{1,1}};
@@ -631,13 +635,14 @@ static void LASidebarSetText(UILabel *label, NSString *text) {
             for (NSInteger dr = 0; dr < sh; dr++)
                 for (NSInteger dc = 0; dc < sw; dc++)
                     grid[(placedRow + dr) * unitCols + placedCol + dc] = 1;
-            frames[i] = CGRectMake(self.inset + placedCol * (unit + self.spacing),
-                                   4 + placedRow * (unit + self.spacing),
-                                   sw * unit + (sw - 1) * self.spacing,
-                                   sh * unit + (sh - 1) * self.spacing);
+            frames[i] = CGRectMake(
+                self.inset + placedCol * (unit + self.horizontalSpacing),
+                4 + placedRow * (unit + self.verticalSpacing),
+                sw * unit + (sw - 1) * self.horizontalSpacing,
+                sh * unit + (sh - 1) * self.verticalSpacing);
         }
         free(grid);
-        y = 4 + rows * (unit + self.spacing);
+        y = 4 + rows * (unit + self.verticalSpacing);
     } else if (self.style == 0 &&
                [self span2ActiveForColumns:cols]) { // v3.08 网格跨列
         // Row-wise packing: a span-2 tile that would land on the
@@ -667,11 +672,12 @@ static void LASidebarSetText(UILabel *label, NSString *text) {
                 holeRow[holeTail] = row; holeCol[holeTail++] = col;
                 row++; r = row; c = 0; col = span;
             }
-            CGFloat w = span * colW + (span - 1) * self.spacing;
+            CGFloat w = span * colW + (span - 1) * self.horizontalSpacing;
             CGFloat h = w * [self aspectAt:base + i];
             itemRow[i] = r; itemCol[i] = c;
-            frames[i] = CGRectMake(self.inset + c * (colW + self.spacing),
-                                   0, w, h); // y filled below
+            frames[i] = CGRectMake(
+                self.inset + c * (colW + self.horizontalSpacing),
+                0, w, h); // y filled below
             if (h > rowH[r]) rowH[r] = h;
             if (r + 1 > rows) rows = r + 1;
         }
@@ -679,7 +685,7 @@ static void LASidebarSetText(UILabel *label, NSString *text) {
         CGFloat acc = y;
         for (NSInteger r = 0; r < rows; r++) {
             rowY[r] = acc;
-            acc += rowH[r] + MAX(self.spacing, 14);
+            acc += rowH[r] + self.verticalSpacing;
         }
         for (NSInteger i = 0; i < count; i++)
             frames[i].origin.y = rowY[itemRow[i]];
@@ -700,9 +706,10 @@ static void LASidebarSetText(UILabel *label, NSString *text) {
                 CGFloat h = self.style == 2 ? colW * 1.08
                     : colW * [self aspectAt:base + rowStart + j];
                 frames[rowStart + j] = CGRectMake(
-                    self.inset + j * (colW + self.spacing), rowY, colW, h);
+                    self.inset + j * (colW + self.horizontalSpacing),
+                    rowY, colW, h);
             }
-            rowY += rowH + MAX(self.spacing, 14);
+            rowY += rowH + self.verticalSpacing;
         }
         y = rowY;
     }
@@ -711,10 +718,10 @@ static void LASidebarSetText(UILabel *label, NSString *text) {
 - (void)prepareLayout {
     [super prepareLayout];
     NSString *sig = [NSString stringWithFormat:
-        @"%.2f|%ld|%ld|%d|%d|%.1f|%.1f|%.2f|%ld|%p",
+        @"%.2f|%ld|%ld|%d|%d|%.1f|%.1f|%.1f|%.2f|%ld|%p",
         self.collectionView.bounds.size.width, (long)self.columns,
         (long)self.style, self.square, self.landscapeSpan2,
-        self.spacing, self.inset,
+        self.horizontalSpacing, self.verticalSpacing, self.inset,
         self.columnWidthOverride,
         (long)[self.collectionView numberOfItemsInSection:0],
         (void *)self.aspects];
@@ -739,8 +746,8 @@ static void LASidebarSetText(UILabel *label, NSString *text) {
         // (benchmark trajectory: every tile visibly travels to
         // its new slot, overlapping mid-transition). No whole-
         // grid transform.
-        CGFloat colsFloat = (width - self.inset * 2 + self.spacing) /
-                            (self.columnWidthOverride + self.spacing);
+        CGFloat colsFloat = (width - self.inset * 2 + self.horizontalSpacing) /
+                            (self.columnWidthOverride + self.horizontalSpacing);
         colsFloat = MAX(1, MIN(8, colsFloat));
         // v2.46: the snapped target width is floored
         // (columnWidthForColumns:), so colsFloat lands a hair
@@ -756,15 +763,15 @@ static void LASidebarSetText(UILabel *label, NSString *text) {
         if (c0 == c1 || t < 0.001) {
             NSInteger c = MAX(1, c0);
             CGFloat colW = floor((width - self.inset * 2 -
-                            self.spacing * (c - 1)) / c);
+                            self.horizontalSpacing * (c - 1)) / c);
             y = [self computeFramesForColumns:c colW:colW base:0
                                          into:frames count:count];
         } else {
             CGRect *other = malloc(sizeof(CGRect) * count);
             CGFloat colW0 = floor((width - self.inset * 2 -
-                             self.spacing * (c0 - 1)) / c0);
+                             self.horizontalSpacing * (c0 - 1)) / c0);
             CGFloat colW1 = floor((width - self.inset * 2 -
-                             self.spacing * (c1 - 1)) / c1);
+                             self.horizontalSpacing * (c1 - 1)) / c1);
             CGFloat y0 = [self computeFramesForColumns:c0 colW:colW0 base:0
                                                   into:frames count:count];
             CGFloat y1 = [self computeFramesForColumns:c1 colW:colW1 base:0
@@ -791,7 +798,7 @@ static void LASidebarSetText(UILabel *label, NSString *text) {
     } else {
         NSInteger cols = MAX(1, self.columns);
         CGFloat colW = floor((width - self.inset * 2 -
-                              self.spacing * (cols - 1)) / cols);
+                              self.horizontalSpacing * (cols - 1)) / cols);
         y = [self computeFramesForColumns:cols colW:colW base:0
                                      into:frames count:count];
     }
@@ -1451,7 +1458,8 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 @property (nonatomic, strong) UISearchBar *searchBar;
 @property (nonatomic, assign) BOOL searchVisible;
 @property (nonatomic, strong) UICollectionView *collection;
-@property (nonatomic, strong) NSNumber *previewSpacing;
+@property (nonatomic, strong) NSNumber *previewHorizontalSpacing;
+@property (nonatomic, strong) NSNumber *previewVerticalSpacing;
 @property (nonatomic, strong) NSNumber *previewCorner;
 @property (nonatomic, strong) UIView *topEdgeContainer;
 @property (nonatomic, assign) BOOL topEdgeInstalled;
@@ -2103,10 +2111,17 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     return [[LAAppSettings sharedSettings]
         badgeDurationForScopeKey:[self scopeViewKey]];
 }
-- (CGFloat)effGridSpacing {
-    if (self.previewSpacing) return self.previewSpacing.doubleValue;
+- (CGFloat)effHorizontalSpacing {
+    if (self.previewHorizontalSpacing)
+        return self.previewHorizontalSpacing.doubleValue;
     return [[LAAppSettings sharedSettings]
-        gridSpacingValueForScopeKey:[self scopeViewKey]];
+        gridHorizontalSpacingValueForScopeKey:[self scopeViewKey]];
+}
+- (CGFloat)effVerticalSpacing {
+    if (self.previewVerticalSpacing)
+        return self.previewVerticalSpacing.doubleValue;
+    return [[LAAppSettings sharedSettings]
+        gridVerticalSpacingValueForScopeKey:[self scopeViewKey]];
 }
 - (CGFloat)effThumbCornerValue {
     if (self.previewCorner) return self.previewCorner.doubleValue;
@@ -2121,7 +2136,9 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     self.effCacheCorner = [self effThumbCornerValue];
     self.effCacheValid = YES;
 }
-- (void)applySpacingCornerPreview:(NSNumber *)spacing corner:(NSNumber *)corner {
+- (void)applySpacingCornerPreview:(NSNumber *)horizontal
+                         vertical:(NSNumber *)vertical
+                           corner:(NSNumber *)corner {
     // v3.85: spacing changes reflow every row, so keeping the
     // same contentOffset landed on different photos and the
     // grid ran up/down under the finger. Anchor the item
@@ -2130,12 +2147,14 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     // screen Y. Corner-only changes skip layout entirely and
     // just restyle visible cells, so the corner slider is
     // live on its own.
-    CGFloat oldSpacing = [self effGridSpacing];
-    self.previewSpacing = spacing;
+    CGFloat oldH = [self effHorizontalSpacing];
+    CGFloat oldV = [self effVerticalSpacing];
+    self.previewHorizontalSpacing = horizontal;
+    self.previewVerticalSpacing = vertical;
     self.previewCorner = corner;
     [self refreshEffCache]; // v4.31 corner preview for new cells
-    CGFloat newSpacing = [self effGridSpacing];
-    if (fabs(newSpacing - oldSpacing) > 0.001) {
+    if (fabs([self effHorizontalSpacing] - oldH) > 0.001 ||
+        fabs([self effVerticalSpacing] - oldV) > 0.001) {
         NSInteger anchorItem = -1;
         CGFloat anchorScreenMidY = 0;
         if (self.items.count > 0) {
@@ -2475,8 +2494,10 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     self.gridLayout.style = [self effLayoutStyle];
     self.gridLayout.square = [self effSquareView];
     self.gridLayout.landscapeSpan2 = settings.landscapeSpan2; // v3.08
-    self.gridLayout.spacing = [self effGridSpacing];
-    self.gridLayout.inset = MIN(16, MAX(2, [self effGridSpacing] + 4));
+    self.gridLayout.horizontalSpacing = [self effHorizontalSpacing];
+    self.gridLayout.verticalSpacing = [self effVerticalSpacing];
+    self.gridLayout.inset =
+        MIN(16, MAX(2, [self effHorizontalSpacing] + 4));
 }
 - (void)syncLayoutAspects {
     // Single pass: aspects + photo/video counts (countText used
@@ -2496,7 +2517,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 }
 - (CGFloat)columnWidthForColumns:(NSInteger)cols {
     CGFloat width = self.collection.bounds.size.width;
-    CGFloat inset = self.gridLayout.inset, spacing = self.gridLayout.spacing;
+    CGFloat inset = self.gridLayout.inset, spacing = self.gridLayout.horizontalSpacing;
     return floor((width - inset * 2 - spacing * (cols - 1)) / MAX(1, cols));
 }
 // v2.44 pinch, benchmark form. HashPhotos relayouts the REAL
@@ -2715,7 +2736,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         CGFloat w = self.pinchTargetWidth > 0
             ? self.pinchTargetWidth : self.pinchStartColW;
         CGFloat width = self.collection.bounds.size.width;
-        CGFloat inset = self.gridLayout.inset, spacing = self.gridLayout.spacing;
+        CGFloat inset = self.gridLayout.inset, spacing = self.gridLayout.horizontalSpacing;
         NSInteger cols = MAX(1, MIN(8, (NSInteger)llround(
             (width - inset * 2 + spacing) / (w + spacing))));
         self.pinchFinalColumns = cols;
@@ -4486,8 +4507,10 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         // （添加/收藏/间距和圆角/视频时长角标/…).
         [items addObject:[self menuItem:@"间距和圆角" icon:@"square.grid.3x3"
             key:@"spacingCorner"
-            subtitle:[NSString stringWithFormat:@"间距 %.1f · 圆角 %.1f",
-                [self effGridSpacing], [self effThumbCornerValue]]
+            subtitle:[NSString stringWithFormat:
+                @"左右%.1f 上下%.1f 圆角%.1f",
+                [self effHorizontalSpacing], [self effVerticalSpacing],
+                [self effThumbCornerValue]]
             check:NO chevron:NO separator:NO]];
         // v3.86: 恢复全局设置 row removed per user.
         // v3.91: external favorites exist (overlay), filter too.
@@ -4595,11 +4618,13 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 - (void)refreshMoreMenu {
     if (!self.moreButton) return;
     LAAppSettings *st = [LAAppSettings sharedSettings];
-    NSString *sig = [NSString stringWithFormat:@"%ld|%d|%@|%ld|%d|%@|%d|%d|%.2f|%.2f",
+    NSString *sig = [NSString stringWithFormat:
+        @"%ld|%d|%@|%ld|%d|%@|%d|%d|%.2f|%.2f|%.2f",
         (long)[self effLayoutStyle], [self effSquareView], self.sortKey,
         (long)[self effThumbInfo], self.favFilter, [self scopeViewKey],
         [st hasViewOverrideForScopeKey:[self scopeViewKey]],
-        [self effBadgeDuration], [self effGridSpacing], [self effThumbCornerValue]];
+        [self effBadgeDuration], [self effHorizontalSpacing],
+        [self effVerticalSpacing], [self effThumbCornerValue]];
     if ([sig isEqualToString:self.moreMenuSignature]) return;
     self.moreMenuSignature = sig;
     LAAttachSystemMenu(self.moreButton,
@@ -4768,14 +4793,17 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
             [[LASpacingCornerViewController alloc] init];
         vc.scopeKey = [self scopeViewKey];
         __weak typeof(self) weakSelf = self;
-        vc.onPreview = ^(CGFloat sp, CGFloat co) {
-            [weakSelf applySpacingCornerPreview:@(sp) corner:@(co)];
+        vc.onPreview = ^(CGFloat h, CGFloat v, CGFloat co) {
+            [weakSelf applySpacingCornerPreview:@(h) vertical:@(v)
+                                         corner:@(co)];
         };
         vc.onCancel = ^{
-            [weakSelf applySpacingCornerPreview:nil corner:nil];
+            [weakSelf applySpacingCornerPreview:nil vertical:nil
+                                         corner:nil];
         };
         vc.onDone = ^{
-            [weakSelf applySpacingCornerPreview:nil corner:nil];
+            [weakSelf applySpacingCornerPreview:nil vertical:nil
+                                         corner:nil];
         };
         UINavigationController *nav = [[UINavigationController alloc]
             initWithRootViewController:vc];
@@ -4786,7 +4814,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
                 [UISheetPresentationControllerDetent
                     customDetentWithIdentifier:@"la-third"
                     resolver:^CGFloat(id<UISheetPresentationControllerDetentResolutionContext> ctx) {
-                        return ctx.maximumDetentValue / 3.0;
+                        return ctx.maximumDetentValue / 3.0 + 56; // v4.47 3 rows
                     }];
             sheet.detents = @[third];
             sheet.prefersGrabberVisible = YES;
@@ -5980,7 +6008,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         if (!CGRectIntersectsRect(to, visibleRect)) continue;
         NSValue *oldV = oldFrameByID[item[@"id"]];
         CGRect from = oldV ? [oldV CGRectValue]
-            : CGRectOffset(to, 0, to.size.height + self.gridLayout.spacing);
+            : CGRectOffset(to, 0, to.size.height + self.gridLayout.verticalSpacing);
         LAGridCell *cell = [[LAGridCell alloc] initWithFrame:from];
         cell.effLayoutStyle = [self effLayoutStyle];
         cell.effSquareView = [self effSquareView];

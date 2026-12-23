@@ -60,12 +60,16 @@
 
 
 // v3.84: bottom-third sheet, sliders live-preview on the real
-// grid above (no colour tiles). Default = pre-slider values
-// spacing 8pt / corner 8pt. 确定 saves, 取消 restores.
+// grid above (no colour tiles). v4.47: spacing split into
+// 左右距离 (between columns) and 上下距离 (between rows),
+// each 0..24pt, plus 圆角. Per-album scope only; defaults
+// 8/8/8. 确定 saves, 取消 restores.
 @interface LASpacingCornerViewController ()
-@property (nonatomic, strong) UISlider *spacingSlider;
+@property (nonatomic, strong) UISlider *horizontalSlider;
+@property (nonatomic, strong) UISlider *verticalSlider;
 @property (nonatomic, strong) UISlider *cornerSlider;
-@property (nonatomic, strong) UILabel *spacingValue;
+@property (nonatomic, strong) UILabel *horizontalValue;
+@property (nonatomic, strong) UILabel *verticalValue;
 @property (nonatomic, strong) UILabel *cornerValue;
 @property (nonatomic, assign) BOOL pendingRestoreDefault;
 @property (nonatomic, assign) BOOL finished;
@@ -82,28 +86,21 @@
         initWithTitle:@"确定" style:UIBarButtonItemStyleDone
                target:self action:@selector(doneTapped)];
     LAAppSettings *s = [LAAppSettings sharedSettings];
-    UILabel *sl = [self label:@"间距"];
+    UILabel *hl = [self label:@"左右距离"];
+    UILabel *vl = [self label:@"上下距离"];
     UILabel *cl = [self label:@"圆角"];
-    self.spacingValue = [self label:@""];
+    self.horizontalValue = [self label:@""];
+    self.verticalValue = [self label:@""];
     self.cornerValue = [self label:@""];
-    self.spacingValue.textAlignment = NSTextAlignmentRight;
-    self.cornerValue.textAlignment = NSTextAlignmentRight;
-    self.spacingSlider = [[UISlider alloc] init];
-    self.spacingSlider.minimumValue = 0;
-    self.spacingSlider.maximumValue = 24;
-    self.spacingSlider.value = [s gridSpacingValueForScopeKey:self.scopeKey];
-    self.cornerSlider = [[UISlider alloc] init];
-    self.cornerSlider.minimumValue = 0;
-    self.cornerSlider.maximumValue = 32;
-    self.cornerSlider.value = [s thumbCornerValueForScopeKey:self.scopeKey];
-    for (UISlider *slider in @[self.spacingSlider, self.cornerSlider]) {
-        slider.continuous = YES;
-        [slider addTarget:self action:@selector(sliderDragged)
-         forControlEvents:UIControlEventValueChanged];
-        [self.view addSubview:slider];
-    }
-    for (UIView *v in @[sl, cl, self.spacingValue, self.cornerValue])
-        [self.view addSubview:v];
+    for (UILabel *v in @[self.horizontalValue, self.verticalValue,
+                         self.cornerValue])
+        v.textAlignment = NSTextAlignmentRight;
+    self.horizontalSlider = [self sliderWithMax:24
+        value:[s gridHorizontalSpacingValueForScopeKey:self.scopeKey]];
+    self.verticalSlider = [self sliderWithMax:24
+        value:[s gridVerticalSpacingValueForScopeKey:self.scopeKey]];
+    self.cornerSlider = [self sliderWithMax:32
+        value:[s thumbCornerValueForScopeKey:self.scopeKey]];
     UIButton *restore = [UIButton buttonWithType:UIButtonTypeSystem];
     [restore setTitle:@"恢复默认" forState:UIControlStateNormal];
     restore.titleLabel.font = LAFont(UIFontTextStyleBody);
@@ -111,30 +108,53 @@
       forControlEvents:UIControlEventTouchUpInside];
     restore.translatesAutoresizingMaskIntoConstraints = NO;
     [self.view addSubview:restore];
-    for (UIView *v in @[sl, cl, self.spacingValue, self.cornerValue,
-                        self.spacingSlider, self.cornerSlider])
+    for (UIView *v in @[hl, vl, cl, self.horizontalValue,
+                        self.verticalValue, self.cornerValue])
+        [self.view addSubview:v];
+    for (UIView *v in @[hl, vl, cl, self.horizontalValue,
+                        self.verticalValue, self.cornerValue,
+                        self.horizontalSlider, self.verticalSlider,
+                        self.cornerSlider])
         v.translatesAutoresizingMaskIntoConstraints = NO;
     UILayoutGuide *g = self.view.safeAreaLayoutGuide;
     [NSLayoutConstraint activateConstraints:@[
-        [sl.topAnchor constraintEqualToAnchor:g.topAnchor constant:16],
-        [sl.leadingAnchor constraintEqualToAnchor:g.leadingAnchor constant:20],
-        [self.spacingValue.topAnchor constraintEqualToAnchor:sl.topAnchor],
-        [self.spacingValue.trailingAnchor constraintEqualToAnchor:g.trailingAnchor constant:-20],
-        [self.spacingSlider.topAnchor constraintEqualToAnchor:sl.bottomAnchor constant:4],
-        [self.spacingSlider.leadingAnchor constraintEqualToAnchor:g.leadingAnchor constant:20],
-        [self.spacingSlider.trailingAnchor constraintEqualToAnchor:g.trailingAnchor constant:-20],
-        [cl.topAnchor constraintEqualToAnchor:self.spacingSlider.bottomAnchor constant:16],
+        [hl.topAnchor constraintEqualToAnchor:g.topAnchor constant:12],
+        [hl.leadingAnchor constraintEqualToAnchor:g.leadingAnchor constant:20],
+        [self.horizontalValue.topAnchor constraintEqualToAnchor:hl.topAnchor],
+        [self.horizontalValue.trailingAnchor constraintEqualToAnchor:g.trailingAnchor constant:-20],
+        [self.horizontalSlider.topAnchor constraintEqualToAnchor:hl.bottomAnchor constant:2],
+        [self.horizontalSlider.leadingAnchor constraintEqualToAnchor:g.leadingAnchor constant:20],
+        [self.horizontalSlider.trailingAnchor constraintEqualToAnchor:g.trailingAnchor constant:-20],
+        [vl.topAnchor constraintEqualToAnchor:self.horizontalSlider.bottomAnchor constant:10],
+        [vl.leadingAnchor constraintEqualToAnchor:g.leadingAnchor constant:20],
+        [self.verticalValue.topAnchor constraintEqualToAnchor:vl.topAnchor],
+        [self.verticalValue.trailingAnchor constraintEqualToAnchor:g.trailingAnchor constant:-20],
+        [self.verticalSlider.topAnchor constraintEqualToAnchor:vl.bottomAnchor constant:2],
+        [self.verticalSlider.leadingAnchor constraintEqualToAnchor:g.leadingAnchor constant:20],
+        [self.verticalSlider.trailingAnchor constraintEqualToAnchor:g.trailingAnchor constant:-20],
+        [cl.topAnchor constraintEqualToAnchor:self.verticalSlider.bottomAnchor constant:10],
         [cl.leadingAnchor constraintEqualToAnchor:g.leadingAnchor constant:20],
         [self.cornerValue.topAnchor constraintEqualToAnchor:cl.topAnchor],
         [self.cornerValue.trailingAnchor constraintEqualToAnchor:g.trailingAnchor constant:-20],
-        [self.cornerSlider.topAnchor constraintEqualToAnchor:cl.bottomAnchor constant:4],
+        [self.cornerSlider.topAnchor constraintEqualToAnchor:cl.bottomAnchor constant:2],
         [self.cornerSlider.leadingAnchor constraintEqualToAnchor:g.leadingAnchor constant:20],
         [self.cornerSlider.trailingAnchor constraintEqualToAnchor:g.trailingAnchor constant:-20],
-        [restore.topAnchor constraintEqualToAnchor:self.cornerSlider.bottomAnchor constant:20],
+        [restore.topAnchor constraintEqualToAnchor:self.cornerSlider.bottomAnchor constant:10],
         [restore.centerXAnchor constraintEqualToAnchor:g.centerXAnchor],
         [restore.heightAnchor constraintGreaterThanOrEqualToConstant:44],
     ]];
     [self sliderChanged];
+}
+- (UISlider *)sliderWithMax:(CGFloat)max value:(CGFloat)value {
+    UISlider *slider = [[UISlider alloc] init];
+    slider.minimumValue = 0;
+    slider.maximumValue = max;
+    slider.value = value;
+    slider.continuous = YES;
+    [slider addTarget:self action:@selector(sliderDragged)
+     forControlEvents:UIControlEventValueChanged];
+    [self.view addSubview:slider];
+    return slider;
 }
 - (UILabel *)label:(NSString *)text {
     UILabel *l = [[UILabel alloc] init];
@@ -149,17 +169,20 @@
     [self sliderChanged];
 }
 - (void)sliderChanged {
-    self.spacingValue.text = [NSString stringWithFormat:@"%.1f pt",
-        self.spacingSlider.value];
+    self.horizontalValue.text = [NSString stringWithFormat:@"%.1f pt",
+        self.horizontalSlider.value];
+    self.verticalValue.text = [NSString stringWithFormat:@"%.1f pt",
+        self.verticalSlider.value];
     self.cornerValue.text = [NSString stringWithFormat:@"%.1f pt",
         self.cornerSlider.value];
-    if (self.onPreview) self.onPreview(self.spacingSlider.value,
+    if (self.onPreview) self.onPreview(self.horizontalSlider.value,
+                                       self.verticalSlider.value,
                                        self.cornerSlider.value);
 }
 - (void)restoreDefaultTapped {
-    // Pre-slider defaults: spacing 8pt, corner 8pt.
     self.pendingRestoreDefault = YES;
-    self.spacingSlider.value = 8;
+    self.horizontalSlider.value = 8;
+    self.verticalSlider.value = 8;
     self.cornerSlider.value = 8;
     [self sliderChanged];
 }
@@ -176,24 +199,19 @@
 - (void)doneTapped {
     LAAppSettings *s = [LAAppSettings sharedSettings];
     self.finished = YES;
-    if (self.pendingRestoreDefault) {
-        // Default is the pre-slider 8/8, regardless of any
-        // global value written by the v3.82 settings page.
-        if (self.scopeKey.length)
-            [s setGridSpacingValue:8 thumbCornerValue:8
-                       forScopeKey:self.scopeKey];
-        else { s.gridSpacingValue = 8; s.thumbCornerValue = 8; }
-    } else if (self.scopeKey.length) {
-        [s setGridSpacingValue:self.spacingSlider.value
-              thumbCornerValue:self.cornerSlider.value
-                   forScopeKey:self.scopeKey];
+    CGFloat h = self.pendingRestoreDefault ? 8 : self.horizontalSlider.value;
+    CGFloat v = self.pendingRestoreDefault ? 8 : self.verticalSlider.value;
+    CGFloat c = self.pendingRestoreDefault ? 8 : self.cornerSlider.value;
+    if (self.scopeKey.length) {
+        [s setGridHorizontalSpacingValue:h
+                    verticalSpacingValue:v
+                        thumbCornerValue:c
+                             forScopeKey:self.scopeKey];
     } else {
-        s.gridSpacingValue = self.spacingSlider.value;
-        s.thumbCornerValue = self.cornerSlider.value;
+        s.gridHorizontalSpacingValue = h;
+        s.gridVerticalSpacingValue = v;
+        s.thumbCornerValue = c;
     }
-    // Saved values equal the preview, so clearing it changes
-    // nothing on screen but stops the stale preview from
-    // overriding other albums' per-album values.
     if (self.onDone) self.onDone();
     [self dismissViewControllerAnimated:YES completion:nil];
 }

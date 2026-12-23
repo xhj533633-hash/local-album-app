@@ -24,7 +24,9 @@ extern NSString * const LAAppSettingsDidChangeNotification;
 @property (nonatomic, assign) NSInteger thumbInfo;      // 0文件大小 1无 2日期 3文件名
 @property (nonatomic, copy) NSString *sortKey;          // dateDesc/dateAsc/name/size
 @property (nonatomic, assign) NSInteger gridSpacing;    // legacy档位
-@property (nonatomic, assign) CGFloat gridSpacingValue; // v3.82 无极 0..24pt
+@property (nonatomic, assign) CGFloat gridSpacingValue; // legacy 单边距 0..24pt
+@property (nonatomic, assign) CGFloat gridHorizontalSpacingValue; // v4.47 左右距离 0..24pt
+@property (nonatomic, assign) CGFloat gridVerticalSpacingValue; // v4.47 上下距离 0..24pt
 @property (nonatomic, assign) CGFloat thumbCornerValue; // v3.82 无极 0..32pt
 @property (nonatomic, assign) BOOL badgeFileSize;       // default YES
 @property (nonatomic, assign) BOOL badgeDuration;       // default YES
@@ -105,8 +107,14 @@ extern NSString * const LAAppSettingsDidChangeNotification;
 - (NSInteger)thumbInfoForScopeKey:(nullable NSString *)key;
 - (BOOL)badgeDurationForScopeKey:(nullable NSString *)key;
 - (CGFloat)gridSpacingValueForScopeKey:(nullable NSString *)key;
+- (CGFloat)gridHorizontalSpacingValueForScopeKey:(nullable NSString *)key;
+- (CGFloat)gridVerticalSpacingValueForScopeKey:(nullable NSString *)key;
 - (CGFloat)thumbCornerValueForScopeKey:(nullable NSString *)key;
 - (void)setGridSpacingValue:(CGFloat)spacing thumbCornerValue:(CGFloat)corner forScopeKey:(NSString *)key;
+- (void)setGridHorizontalSpacingValue:(CGFloat)horizontal
+             verticalSpacingValue:(CGFloat)vertical
+                 thumbCornerValue:(CGFloat)corner
+                      forScopeKey:(NSString *)key;
 - (void)clearSpacingCornerOverrideForScopeKey:(NSString *)key;
 - (NSString *)sortKeyForScopeKey:(nullable NSString *)key;
 - (void)setLayoutStyle:(NSInteger)v forScopeKey:(NSString *)key;
