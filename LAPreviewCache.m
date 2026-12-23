@@ -4,7 +4,7 @@
 #import <Photos/Photos.h>
 #import <CommonCrypto/CommonDigest.h>
 
-static const CGFloat kLAPreviewMaxDimension = 540; // v4.40: 360 upscaled in grid cells, soft
+static const CGFloat kLAPreviewMaxDimension = 1280; // v4.53: clear at 1-2 column grid sizes
 static const double kLAPreviewClipSeconds = 20;
 static const double kLAPreviewMaxFPS = 30;
 
@@ -31,6 +31,20 @@ static const double kLAPreviewMaxFPS = 30;
 - (instancetype)init {
     self = [super init];
     if (self) {
+        // v4.53 spec bump (540 -> 1280): every file already in
+        // ThumbPreviews is an old-spec preview whose hash key no
+        // longer matches, so it would orphan and inflate the
+        // Settings cache size forever. Purge once on first use;
+        // new-spec previews regenerate on demand.
+        NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+        if (![defaults boolForKey:@"la_preview_spec_1280_purged"]) {
+            NSFileManager *fm = [NSFileManager defaultManager];
+            for (NSURL *url in [fm contentsOfDirectoryAtURL:[self cacheDirectory]
+                                 includingPropertiesForKeys:nil
+                                                    options:0 error:nil])
+                [fm removeItemAtURL:url error:nil];
+            [defaults setBool:YES forKey:@"la_preview_spec_1280_purged"];
+        }
         _queue = [[NSOperationQueue alloc] init];
         _queue.maxConcurrentOperationCount = 2;
         _queue.qualityOfService = NSQualityOfServiceUserInitiated; // v3.71 visible previews first
@@ -57,7 +71,7 @@ static const double kLAPreviewMaxFPS = 30;
 // file (same path, new content) regenerates instead of replaying
 // the stale preview.
 - (NSString *)keyForItem:(NSDictionary *)item {
-    NSString *seed = [NSString stringWithFormat:@"v4-540-20s-sdr-nobar|%@|%@|%.0f",
+    NSString *seed = [NSString stringWithFormat:@"v5-1280-20s-sdr-h264hi-nobar|%@|%@|%.0f",
         item[@"id"] ?: @"", item[@"fileSize"] ?: @0,
         [item[@"createdAt"] doubleValue]];
     const char *utf8 = seed.UTF8String;
@@ -324,8 +338,14 @@ static const double kLAPreviewMaxFPS = 30;
 }
 
 // Reader -> writer transcode: first 20s (whole clip if shorter),
-// scaled to max dimension 540 (even dimensions), frames dropped
-// to min(30, source fps), H.264 at ~25kbps per fps (v4.40, was 15 at 360px), no audio.
+// scaled to max dimension 1280 (even dimensions, never upscaled),
+// frames dropped to min(30, source fps), H.264 High Profile at
+// ~0.105 bit/pixel/frame capped at 3.0Mbps (720x1280@30 ~2.8Mbps;
+// v4.53, was 540px Baseline ~750kbps and visibly soft at large
+// grid sizes). H.264 over HEVC: many previews decode at once with
+// no concurrency cap, and H.264 High hardware-decodes on every
+// supported device including older ones that cannot encode HEVC.
+// No audio.
 // v3.14: goes through an AVMutableVideoComposition pinned to
 // BT.709 SDR so HDR sources are tone-mapped instead of carrying
 // PQ/HLG attachments into the preview (over-bright thumbnails);
@@ -411,14 +431,18 @@ static const double kLAPreviewMaxFPS = 30;
     AVAssetWriter *writer = [[AVAssetWriter alloc]
         initWithURL:tmpURL fileType:AVFileTypeMPEG4 error:&error];
     if (!writer) return nil;
+    // Bitrate follows pixel area so small sources stay lean and
+    // full 720x1280 / 1280x720 previews get ~2.8Mbps at 30fps.
+    NSInteger bitRate = (NSInteger)MIN(3000000.0,
+        MAX(500000.0, (double)outW * outH * fps * 0.105));
     NSDictionary *settings = @{
         AVVideoCodecKey: AVVideoCodecTypeH264,
         AVVideoWidthKey: @(outW),
         AVVideoHeightKey: @(outH),
         AVVideoCompressionPropertiesKey: @{
-            AVVideoAverageBitRateKey: @((NSInteger)(25000 * fps)),
+            AVVideoAverageBitRateKey: @(bitRate),
             AVVideoMaxKeyFrameIntervalKey: @((NSInteger)MAX(1, fps)),
-            AVVideoProfileLevelKey: AVVideoProfileLevelH264BaselineAutoLevel,
+            AVVideoProfileLevelKey: AVVideoProfileLevelH264HighAutoLevel,
         },
         AVVideoColorPropertiesKey: @{
             AVVideoColorPrimariesKey: AVVideoColorPrimaries_ITU_R_709_2,

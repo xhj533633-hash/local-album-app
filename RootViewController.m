@@ -1477,6 +1477,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 @property (nonatomic, strong) UIButton *moreButton;
 @property (nonatomic, assign) BOOL moreHiddenByTripleTap; // v3.74
 @property (nonatomic, assign) BOOL moreHiddenByScroll; // v3.81
+@property (nonatomic, assign) BOOL moreHiddenByZoneScroll; // v4.53
 @property (nonatomic, assign) NSUInteger moreVisibilityToken;
 @property (nonatomic, strong) UIVisualEffectView *albumPill; // v3.72
 @property (nonatomic, strong) UILabel *albumPillLabel;
@@ -1571,6 +1572,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 @property (nonatomic, strong, nullable) CADisplayLink *zoneScrollLink;
 @property (nonatomic, assign) NSInteger zoneScrollDirection;
 @property (nonatomic, assign) CFTimeInterval zoneScrollLastTick;
+@property (nonatomic, assign) NSInteger zoneScrollArrowWasShown; // v4.53: 0 none, 1 top, 2 bottom
 @property (nonatomic, strong) UISelectionFeedbackGenerator *selectionFeedback;
 @property (nonatomic, assign) NSTimeInterval backgroundedAt;
 @property (nonatomic, assign) BOOL applyingLocalChange;
@@ -2516,13 +2518,15 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 }
 // v3.81: single visibility rule for the bottom-left ... --
 // hidden by triple-tap (v3.74) OR by scrolling (opt-in
-// la_hide_dots_on_scroll) OR while selecting. The two hide
-// sources are independent: ending a scroll never undoes a
-// triple-tap hide, and vice versa. Translation only; the
-// glass layer never animates alpha/scale.
+// la_hide_dots_on_scroll) OR while selecting OR during an
+// invisible-zone auto-scroll run (v4.53). The hide sources are
+// independent: ending one never undoes another, so stopping a
+// zone run restores exactly the prior state. Translation only;
+// the glass layer never animates alpha/scale.
 - (void)applyMoreVisibilityAnimated:(BOOL)animated {
     BOOL hide = self.moreHiddenByTripleTap ||
-                self.moreHiddenByScroll || self.selecting;
+                self.moreHiddenByScroll || self.selecting ||
+                self.moreHiddenByZoneScroll;
     NSUInteger token = ++self.moreVisibilityToken;
     if (!animated) {
         self.moreGlass.hidden = hide;
@@ -2550,7 +2554,8 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
             (void)finished;
             if (token != self.moreVisibilityToken) return;
             BOOL nowHide = self.moreHiddenByTripleTap ||
-                           self.moreHiddenByScroll || self.selecting;
+                           self.moreHiddenByScroll || self.selecting ||
+                           self.moreHiddenByZoneScroll;
             if (nowHide) {
                 self.moreGlass.hidden = YES;
                 self.moreButton.hidden = YES;
@@ -3056,7 +3061,22 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 }
 - (void)startZoneScrollDirection:(NSInteger)direction {
     if (direction == 0) return;
+    BOOL wasRunning = self.zoneScrollLink != nil;
     self.zoneScrollDirection = direction;
+    if (!wasRunning) {
+        // v4.53: no floating chrome during the run -- hide the
+        // bottom-left ... (independent flag, prior hide state
+        // preserved) and any shown jump arrow (remembered so
+        // stop can restore it; never forced on if it was off).
+        self.moreHiddenByZoneScroll = YES;
+        [self applyMoreVisibilityAnimated:YES];
+        self.zoneScrollArrowWasShown =
+            !self.scrollTopGlass.hidden ? 1 :
+            !self.scrollBottomGlass.hidden ? 2 : 0;
+        [self.scrollArrowTimer invalidate];
+        self.scrollArrowTimer = nil;
+        [self hideScrollArrows];
+    }
     self.pendingScrollPreferredEdge = NO;
     // User: starting the run hides the right scroll indicator.
     self.collection.showsVerticalScrollIndicator = NO;
@@ -3080,6 +3100,24 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     self.zoneScrollLink = nil;
     self.zoneScrollDirection = 0;
     self.zoneScrollLastTick = 0;
+    // v4.53: restore chrome to its pre-run state. The ... rule
+    // re-evaluates triple-tap / scroll-hide / selecting, so an
+    // originally hidden ... stays hidden; the arrow only comes
+    // back if it was shown before the run and the switch is on.
+    if (self.moreHiddenByZoneScroll) {
+        self.moreHiddenByZoneScroll = NO;
+        [self applyMoreVisibilityAnimated:YES];
+    }
+    if (self.zoneScrollArrowWasShown &&
+        [LAAppSettings sharedSettings].scrollArrows) {
+        [self setScrollArrowTop:self.zoneScrollArrowWasShown == 1
+                          shown:YES];
+        [self.scrollArrowTimer invalidate];
+        self.scrollArrowTimer = [NSTimer
+            scheduledTimerWithTimeInterval:2.5 target:self
+            selector:@selector(hideScrollArrows) userInfo:nil repeats:NO];
+    }
+    self.zoneScrollArrowWasShown = 0;
     // Restore the indicator (pinch re-hides it itself when the
     // stop came from a pinch beginning).
     if (!self.pinchActive)
@@ -3573,8 +3611,15 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
                                     : self.scrollBottomGlass;
     UIButton *button = top ? self.scrollTopButton
                            : self.scrollBottomButton;
-    if (shown == !glass.hidden) return;
+    // v4.53: a mid-hide arrow is still !hidden; re-showing it
+    // (zone run stopped quickly) must cancel the hide spring
+    // instead of early-returning and letting it vanish.
+    if (shown == !glass.hidden &&
+        (!shown || CGAffineTransformIsIdentity(glass.transform)))
+        return;
     if (shown) {
+        [glass.layer removeAllAnimations];
+        [button.layer removeAllAnimations];
         glass.hidden = NO; button.hidden = NO;
         glass.transform = CGAffineTransformMakeTranslation(0, 14);
         button.transform = glass.transform;
@@ -3671,6 +3716,8 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     }
     CGFloat dy = y - self.scrollTrackY;
     self.scrollTrackY = y;
+    // v4.53: zone auto-scroll must not summon the jump arrows.
+    if (self.zoneScrollLink) return;
     if (fabs(dy) < 0.5) return;
     NSInteger dir = dy > 0 ? 1 : -1; // 1 toward bottom, -1 toward top
     NSTimeInterval now = [NSDate date].timeIntervalSince1970;
@@ -4547,8 +4594,8 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
                   self.selectAllGlass, self.selectAllButton]);
         self.moreGlass.transform = CGAffineTransformIdentity;
         self.moreButton.transform = CGAffineTransformIdentity;
-        self.moreGlass.hidden = self.moreHiddenByTripleTap || self.moreHiddenByScroll;
-        self.moreButton.hidden = self.moreHiddenByTripleTap || self.moreHiddenByScroll;
+        self.moreGlass.hidden = self.moreHiddenByTripleTap || self.moreHiddenByScroll || self.moreHiddenByZoneScroll;
+        self.moreButton.hidden = self.moreHiddenByTripleTap || self.moreHiddenByScroll || self.moreHiddenByZoneScroll;
         if (firstLayout) {
             self.selectBar.transform = CGAffineTransformIdentity;
             self.selectBar.hidden = !selecting;
@@ -4556,8 +4603,8 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
                 v.transform = CGAffineTransformIdentity;
                 v.hidden = !selecting;
             }
-            self.moreGlass.hidden = selecting || self.moreHiddenByTripleTap || self.moreHiddenByScroll;
-            self.moreButton.hidden = selecting || self.moreHiddenByTripleTap || self.moreHiddenByScroll;
+            self.moreGlass.hidden = selecting || self.moreHiddenByTripleTap || self.moreHiddenByScroll || self.moreHiddenByZoneScroll;
+            self.moreButton.hidden = selecting || self.moreHiddenByTripleTap || self.moreHiddenByScroll || self.moreHiddenByZoneScroll;
         } else {
             if (selecting &&
                 CGAffineTransformIsIdentity(self.selectBar.transform))
@@ -4593,8 +4640,8 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
                 // Judge by the CURRENT mode, not the captured
                 // one -- a tap during the swap must not hide the bar.
                 BOOL nowSelecting = self.selecting;
-                self.moreGlass.hidden = nowSelecting || self.moreHiddenByTripleTap || self.moreHiddenByScroll;
-                self.moreButton.hidden = nowSelecting || self.moreHiddenByTripleTap || self.moreHiddenByScroll;
+                self.moreGlass.hidden = nowSelecting || self.moreHiddenByTripleTap || self.moreHiddenByScroll || self.moreHiddenByZoneScroll;
+                self.moreButton.hidden = nowSelecting || self.moreHiddenByTripleTap || self.moreHiddenByScroll || self.moreHiddenByZoneScroll;
                 self.selectBar.hidden = !nowSelecting;
                 self.moreGlass.transform = CGAffineTransformIdentity;
                 self.moreButton.transform = CGAffineTransformIdentity;

@@ -2,12 +2,14 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
-// v3.11: pre-generated low-res preview files for thumbnail
-// autoplay. Playing the originals capped concurrency at 12 and
-// still stuttered on high-bitrate sources; a tiny cached preview
-// (max dimension 360, frame rate min(30, source fps) -- 60->30,
-// 30->30, 24->24, first 20 seconds looped (whole clip if shorter), SDR (HDR tone-mapped to BT.709), H.264, no audio) is
-// cheap enough to play every visible thumbnail with no cap.
+// v3.11: pre-generated preview files for thumbnail autoplay.
+// Playing the originals capped concurrency at 12 and still
+// stuttered on high-bitrate sources; a cached preview (max
+// dimension 1280 since v4.53, frame rate min(30, source fps) --
+// 60->30, 30->30, 24->24, first 20 seconds looped (whole clip if
+// shorter), SDR (HDR tone-mapped to BT.709), H.264 High Profile
+// ~2.8Mbps at 720x1280@30, no audio) plays every visible
+// thumbnail with no cap and stays clear at large grid sizes.
 // Cache lives in Library/Caches/ThumbPreviews (not backed up,
 // system may purge it; Settings shows the size and can clear it,
 // previews regenerate on demand).
