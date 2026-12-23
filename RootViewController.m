@@ -1564,6 +1564,13 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 @property (nonatomic, assign) BOOL dragTargetSelected;
 @property (nonatomic, assign) CGPoint dragTouchInView;
 @property (nonatomic, strong, nullable) CADisplayLink *autoScrollLink;
+// v4.51 invisible long-press auto-scroll zones (top/bottom
+// centre of the grid): direction -1 toward top, +1 toward
+// bottom, 0 idle. Separate link from drag-select auto-scroll.
+@property (nonatomic, strong, nullable) UILongPressGestureRecognizer *zoneScrollPress;
+@property (nonatomic, strong, nullable) CADisplayLink *zoneScrollLink;
+@property (nonatomic, assign) NSInteger zoneScrollDirection;
+@property (nonatomic, assign) CFTimeInterval zoneScrollLastTick;
 @property (nonatomic, strong) UISelectionFeedbackGenerator *selectionFeedback;
 @property (nonatomic, assign) NSTimeInterval backgroundedAt;
 @property (nonatomic, assign) BOOL applyingLocalChange;
@@ -1716,6 +1723,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 }
 - (void)viewWillDisappear:(BOOL)animated {
     [super viewWillDisappear:animated];
+    [self stopZoneScroll]; // v4.51
     self.thumbPlayToken++;
     for (UICollectionViewCell *c in self.collection.visibleCells)
         if ([c isKindOfClass:[LAGridCell class]])
@@ -1734,6 +1742,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 }
 
 - (void)appDidEnterBackground {
+    [self stopZoneScroll]; // v4.51
     self.backgroundedAt = [[NSDate date] timeIntervalSince1970];
     if ([LAAppSettings sharedSettings].autoLockInterval == 0 &&
         self.unlockMode != LAUnlockLocked) {
@@ -2473,6 +2482,19 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     blankTripleTap.numberOfTapsRequired = 3;
     blankTripleTap.cancelsTouchesInView = NO;
     [self.collection addGestureRecognizer:blankTripleTap];
+    // v4.51: invisible long-press auto-scroll zones. No overlay
+    // views (they would block taps); one recognizer on the root
+    // view whose delegate only receives touches inside the two
+    // 80x60pt centre zones. Short taps never recognise, so
+    // opening media is untouched; a drag before the press
+    // duration fails the recognizer and scrolls normally.
+    // The existing long-press-select / press-preview yield
+    // inside the zones (see longPressed:/pressPreviewChanged:).
+    self.zoneScrollPress = [[UILongPressGestureRecognizer alloc]
+        initWithTarget:self action:@selector(zoneScrollPressed:)];
+    self.zoneScrollPress.minimumPressDuration = 0.225; // same as select
+    self.zoneScrollPress.delegate = self;
+    [self.view addGestureRecognizer:self.zoneScrollPress];
 
     self.emptyLabel = [[UILabel alloc] init];
     self.emptyLabel.textAlignment = NSTextAlignmentCenter;
@@ -2720,6 +2742,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     CGPoint contentLoc = CGPointMake(loc.x + self.collection.contentOffset.x,
                                      loc.y + self.collection.contentOffset.y);
     if (pinch.state == UIGestureRecognizerStateBegan) {
+        [self stopZoneScroll]; // v4.51 pinch takes over
         if (!self.items.count) return;
         // Interrupt a settling spring: keep current applied width.
         BOOL wasSettling = self.pinchSettling;
@@ -2843,6 +2866,9 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     CGPoint point = [press locationInView:self.collection];
     if (press.state == UIGestureRecognizerStateBegan) {
         if (self.selecting) return;
+        // v4.51: no shrink preview inside an auto-scroll zone.
+        if ([self zoneScrollActiveAtPoint:
+                [press locationInView:self.view]]) return;
         NSIndexPath *path = [self.collection indexPathForItemAtPoint:point];
         if (!path) return;
         self.pressCell = [self.collection cellForItemAtIndexPath:path];
@@ -2882,6 +2908,12 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     CGPoint point = [press locationInView:self.collection];
     self.dragTouchInView = [press locationInView:self.view];
     if (press.state == UIGestureRecognizerStateBegan) {
+        // v4.51: inside an auto-scroll zone the zone recognizer
+        // owns the long press; selection long-press works
+        // everywhere else (and inside the zones while already
+        // selecting, where zoneScrollActiveAtPoint: is NO).
+        if ([self zoneScrollActiveAtPoint:
+                [press locationInView:self.view]]) return;
         // v3.91: external selects too (fig2 menu works there;
         // originals stay read-only, delete stays disabled).
         NSIndexPath *path = [self.collection indexPathForItemAtPoint:point];
@@ -2978,6 +3010,111 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     [self.autoScrollLink invalidate];
     self.autoScrollLink = nil;
 }
+#pragma mark Invisible zone auto-scroll (v4.51)
+
+// Zone geometry from the user's annotated screenshot
+// (440x956pt, confirmed with a second marked image): red
+// boxes ~x565-800px/y190-370px and ~x575-815px/y2640-2820px,
+// centres ~(227,93)pt and ~(232,910)pt, box ~78x60pt.
+// Implemented as 80x60pt zones at those centres, scaled by
+// bounds proportion so other sizes keep the same spots;
+// clear of the bottom-left ... / right arrow horizontally.
+- (NSInteger)zoneScrollDirectionAtPoint:(CGPoint)point {
+    CGRect b = self.view.bounds;
+    if (b.size.width <= 0 || b.size.height <= 0) return 0;
+    CGFloat topCX = b.size.width * (227.0 / 440.0);
+    CGFloat bottomCX = b.size.width * (232.0 / 440.0);
+    CGFloat topCY = b.size.height * (93.0 / 956.0);
+    CGFloat bottomCY = b.size.height * (910.0 / 956.0);
+    if (fabs(point.x - topCX) <= 40 &&
+        fabs(point.y - topCY) <= 30) return -1;
+    if (fabs(point.x - bottomCX) <= 40 &&
+        fabs(point.y - bottomCY) <= 30) return 1;
+    return 0;
+}
+- (BOOL)zoneScrollActiveAtPoint:(CGPoint)point {
+    if ([self zoneScrollDirectionAtPoint:point] == 0) return NO;
+    // Never while selecting, sidebar open/opening, a viewer or
+    // sheet is presented, mid-pinch, or mid delete-animation.
+    return !self.selecting && !self.sidebarOpen &&
+           self.sidebarProgress <= 0.01 &&
+           !self.presentedViewController && self.view.window &&
+           self.items.count > 0 && !self.pinchActive &&
+           !self.gridDeleteAnimating;
+}
+- (void)zoneScrollPressed:(UILongPressGestureRecognizer *)press {
+    // Began only: releasing the finger keeps the grid running
+    // (user semantics) until a pull on the thumbnails, the
+    // opposite zone, or either content edge stops it.
+    if (press.state != UIGestureRecognizerStateBegan) return;
+    CGPoint point = [press locationInView:self.view];
+    if (![self zoneScrollActiveAtPoint:point]) return;
+    [self startZoneScrollDirection:
+        [self zoneScrollDirectionAtPoint:point]];
+}
+- (void)startZoneScrollDirection:(NSInteger)direction {
+    if (direction == 0) return;
+    self.zoneScrollDirection = direction;
+    self.pendingScrollPreferredEdge = NO;
+    // User: starting the run hides the right scroll indicator.
+    self.collection.showsVerticalScrollIndicator = NO;
+    UIImpactFeedbackGenerator *light = [[UIImpactFeedbackGenerator alloc]
+        initWithStyle:UIImpactFeedbackStyleLight];
+    [light prepare];
+    [light impactOccurred];
+    if (self.zoneScrollLink) return; // direction flip reuses link
+    self.zoneScrollLastTick = 0;
+    self.zoneScrollLink = [CADisplayLink displayLinkWithTarget:self
+        selector:@selector(zoneScrollTick:)];
+    if (@available(iOS 15.0, *))
+        self.zoneScrollLink.preferredFrameRateRange =
+            CAFrameRateRangeMake(80, 120, 120);
+    [self.zoneScrollLink addToRunLoop:[NSRunLoop mainRunLoop]
+                              forMode:NSRunLoopCommonModes];
+}
+- (void)stopZoneScroll {
+    if (!self.zoneScrollLink && self.zoneScrollDirection == 0) return;
+    [self.zoneScrollLink invalidate];
+    self.zoneScrollLink = nil;
+    self.zoneScrollDirection = 0;
+    self.zoneScrollLastTick = 0;
+    // Restore the indicator (pinch re-hides it itself when the
+    // stop came from a pinch beginning).
+    if (!self.pinchActive)
+        self.collection.showsVerticalScrollIndicator = YES;
+}
+- (void)zoneScrollTick:(CADisplayLink *)link {
+    if (self.zoneScrollDirection == 0 || self.selecting ||
+        self.sidebarProgress > 0.01 || self.presentedViewController ||
+        !self.view.window) {
+        [self stopZoneScroll];
+        return;
+    }
+    CFTimeInterval now = link.timestamp;
+    CFTimeInterval dt = self.zoneScrollLastTick > 0
+        ? MIN(MAX(now - self.zoneScrollLastTick, 0), 0.05)
+        : 1.0 / 120.0;
+    self.zoneScrollLastTick = now;
+    // ~60pt/s, frame-measured from the user's reference video
+    // (stable segment 45-79pt/s, median ~60).
+    CGFloat minY = -self.collection.contentInset.top;
+    CGFloat maxY = self.collection.contentSize.height +
+                   self.collection.contentInset.bottom -
+                   self.collection.bounds.size.height;
+    if (maxY <= minY) { [self stopZoneScroll]; return; }
+    CGFloat y = self.collection.contentOffset.y +
+                self.zoneScrollDirection * 60.0 * dt;
+    y = MIN(MAX(y, minY), maxY);
+    if (y == self.collection.contentOffset.y) {
+        [self stopZoneScroll]; // reached the edge
+        return;
+    }
+    self.collection.contentOffset = CGPointMake(0, y);
+    if ((self.zoneScrollDirection < 0 && y <= minY) ||
+        (self.zoneScrollDirection > 0 && y >= maxY))
+        [self stopZoneScroll];
+}
+
 // Edge auto-scroll while drag-selecting past the visible rows.
 - (void)startAutoScrollIfNeeded {
     if (self.autoScrollLink) return;
@@ -3071,6 +3208,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         return;
     }
     if (self.presentedViewController) return;
+    [self stopZoneScroll]; // v4.51 opening media stops the run
     LAViewerViewController *viewer =
         [[LAViewerViewController alloc] initWithItems:self.items
                                            startIndex:indexPath.item
@@ -3218,6 +3356,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     }
 }
 - (void)setSelecting:(BOOL)selecting {
+    if (selecting) [self stopZoneScroll]; // v4.51
     _selecting = selecting;
     if (!selecting) [self.selectedIDs removeAllObjects];
     // Only visible cells change appearance; full reloadData
@@ -3241,6 +3380,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         [self setSelecting:NO];
 }
 - (void)switchToScope:(NSDictionary *)scope {
+    [self stopZoneScroll]; // v4.51
     self.pendingRestoreMode = -1;
     self.pendingAnchorID = nil; // v4.42 anchor is scope-local
     if ([scope isEqual:self.scope]) {
@@ -3335,6 +3475,8 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 
 - (void)scrollViewWillBeginDragging:(UIScrollView *)scrollView {
     if (scrollView != self.collection) return;
+    // v4.51: any pull on the thumbnails stops the zone run.
+    [self stopZoneScroll];
     self.pendingScrollPreferredEdge = NO;
     // v3.81 opt-in: hide bottom-left ... while scrolling.
     if ([LAAppSettings sharedSettings].hideDotsOnScroll &&
@@ -6995,6 +7137,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
                        self.dimView.hidden = self.sidebarProgress <= 0; });
 }
 - (void)openSidebar {
+    [self stopZoneScroll]; // v4.51
     self.sidebarOpen = YES;
     [self showCachedSidebarSections];
     [self setSidebarProgress:1 animated:YES];
@@ -7007,6 +7150,32 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 
 #pragma mark Sidebar pan
 
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)gesture
+       shouldReceiveTouch:(UITouch *)touch {
+    if (gesture != self.zoneScrollPress) return YES;
+    // v4.51: only inside the two zones, and never on floating
+    // controls that happen to sit there (search bar, album
+    // pill, ... / arrows, selection bar, sidebar/dim).
+    if (![self zoneScrollActiveAtPoint:
+            [touch locationInView:self.view]]) return NO;
+    NSArray *excluded = @[
+        self.searchBarGlass ?: [NSNull null],
+        self.albumPill ?: [NSNull null],
+        self.moreGlass ?: [NSNull null],
+        self.moreButton ?: [NSNull null],
+        self.scrollTopGlass ?: [NSNull null],
+        self.scrollTopButton ?: [NSNull null],
+        self.scrollBottomGlass ?: [NSNull null],
+        self.scrollBottomButton ?: [NSNull null],
+        self.selectBar ?: [NSNull null],
+        self.sidebar ?: [NSNull null],
+        self.dimView ?: [NSNull null],
+    ];
+    for (UIView *v = touch.view; v && v != self.view;
+         v = v.superview)
+        if ([excluded containsObject:v]) return NO;
+    return YES;
+}
 - (BOOL)gestureRecognizer:(UIGestureRecognizer *)gesture
     shouldRecognizeSimultaneouslyWithGestureRecognizer:
         (UIGestureRecognizer *)other {
@@ -7039,6 +7208,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     CGFloat sideW = self.view.bounds.size.width * 0.65;
     if (sideW <= 0) return;
     if (pan.state == UIGestureRecognizerStateBegan) {
+        [self stopZoneScroll]; // v4.51 sidebar pan takes over
         // Re-grab mid-flight: capture the panel's presentation
         // frame and continue from the visible progress, no jump.
         if (self.sidebarAnimator &&
