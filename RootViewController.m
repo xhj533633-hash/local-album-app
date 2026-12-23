@@ -3587,7 +3587,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         : 1.0 / 120.0;
     self.zoneScrollLastTick = now;
     // Speed from settings (v4.55, default 60pt/s as measured
-    // from the user's reference video, range 10-200).
+    // from the user's reference video, range 10-600).
     CGFloat speed = [LAAppSettings sharedSettings].zoneScrollSpeed;
     CGFloat minY = -self.collection.contentInset.top;
     CGFloat maxY = self.collection.contentSize.height +

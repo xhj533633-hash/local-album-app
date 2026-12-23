@@ -319,7 +319,7 @@
     [self.view addSubview:self.valueLabel];
     self.slider = [[UISlider alloc] init];
     self.slider.minimumValue = 10;
-    self.slider.maximumValue = 200;
+    self.slider.maximumValue = 600;
     self.slider.value = [LAAppSettings sharedSettings].zoneScrollSpeed;
     self.slider.continuous = YES;
     self.slider.accessibilityLabel = @"自动滚动速度";
@@ -328,7 +328,7 @@
     self.slider.translatesAutoresizingMaskIntoConstraints = NO;
     [self.view addSubview:self.slider];
     UILabel *lo = [self boundLabel:@"10"];
-    UILabel *hi = [self boundLabel:@"200"];
+    UILabel *hi = [self boundLabel:@"600"];
     UILabel *hint = [[UILabel alloc] init];
     hint.text = @"长按屏幕上部中间区域向上滚动，下部中间区域向下滚动。预览按当前速度滚动。";
     hint.font = LAFont(UIFontTextStyleFootnote);

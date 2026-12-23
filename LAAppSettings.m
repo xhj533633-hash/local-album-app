@@ -417,10 +417,10 @@ NSString * const LAAppSettingsDidChangeNotification = @"LAAppSettingsDidChange";
 - (double)zoneScrollSpeed {
     id v = [self.defaults objectForKey:@"la_zone_scroll_speed"];
     double s = v ? [v doubleValue] : 60;
-    return MAX(10, MIN(200, s));
+    return MAX(10, MIN(600, s));
 }
 - (void)setZoneScrollSpeed:(double)v {
-    [self.defaults setDouble:MAX(10, MIN(200, v))
+    [self.defaults setDouble:MAX(10, MIN(600, v))
                       forKey:@"la_zone_scroll_speed"];
     [self changed];
 }

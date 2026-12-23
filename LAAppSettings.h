@@ -56,7 +56,7 @@ extern NSString * const LAAppSettingsDidChangeNotification;
 @property (nonatomic, assign) BOOL albumNamePill; // default NO (v3.72)
 @property (nonatomic, assign) BOOL hideDotsOnScroll; // default NO (v3.81)
 @property (nonatomic, assign) BOOL zoneAutoScroll; // default YES (v4.55 长按区域自动滚动)
-@property (nonatomic, assign) double zoneScrollSpeed; // pt/s 10..200, default 60 (v4.55)
+@property (nonatomic, assign) double zoneScrollSpeed; // pt/s 10..600, default 60 (v4.55, max raised v4.56)
 @property (nonatomic, assign) BOOL zoneRecord; // default YES (v4.55 自动滚动时录屏)
 @property (nonatomic, assign) double albumPillCenterX; // 0..1 of bounds, -1 unset
 @property (nonatomic, assign) double albumPillCenterY; // 0..1 of bounds, -1 unset
