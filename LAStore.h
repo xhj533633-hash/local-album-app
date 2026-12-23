@@ -131,6 +131,9 @@ extern NSString * const LAUncategorizedAlbumID; // legacy v1 pseudo-id, migratio
 // Drop id-keyed thumb/viewer caches after an overwrite so the
 // grid and viewer stop showing the pre-edit image.
 + (void)evictCachesForItemID:(NSString *)itemID;
+// v4.48: delete the ExternalThumbs static-thumbnail files for
+// these external items (folder removed). Originals untouched.
++ (void)removeExternalThumbCacheForItems:(NSArray<NSDictionary *> *)items;
 - (NSURL *)fileURLForItem:(NSDictionary *)item;
 - (NSURL *)thumbURLForItem:(NSDictionary *)item;
 - (nullable UIImage *)thumbnailForItem:(NSDictionary *)item;

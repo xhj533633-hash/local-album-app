@@ -21,6 +21,14 @@ NS_ASSUME_NONNULL_BEGIN
 // allowed, the poster stays static and a later visit retries).
 - (void)ensurePreviewForItem:(NSDictionary *)item
                   completion:(void (^)(NSURL * _Nullable url))completion;
+// v4.48: drop the preview file(s) for one / many items (media
+// deleted, external folder removed, overwrite-save). Both kind
+// prefixes and the pre-v3.16 unprefixed file go; an in-flight
+// generation for the same key is invalidated so it cannot
+// write the file back after removal. Regeneration on a later
+// ensure is unaffected.
+- (void)removePreviewForItem:(NSDictionary *)item;
+- (void)removePreviewsForItems:(NSArray<NSDictionary *> *)items;
 - (long long)totalCacheBytes;
 - (void)clearCache;
 // v3.16: video / Live split. New files are prefixed v- / l-;

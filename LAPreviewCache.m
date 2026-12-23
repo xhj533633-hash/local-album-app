@@ -13,6 +13,10 @@ static const double kLAPreviewMaxFPS = 30;
 @property (nonatomic, strong) NSMutableDictionary<NSString *, NSMutableArray *> *pending;
 @property (nonatomic, strong) NSMutableDictionary<NSString *, NSDate *> *failedAt;
 @property (nonatomic, assign) NSUInteger epoch;
+// v4.48: per-key generation, bumped on removal so an in-flight
+// transcode for a deleted/overwritten item discards its output
+// instead of resurrecting the cache file.
+@property (nonatomic, strong) NSMutableDictionary<NSString *, NSNumber *> *keyGenerations;
 @end
 
 @implementation LAPreviewCache
@@ -32,6 +36,7 @@ static const double kLAPreviewMaxFPS = 30;
         _queue.qualityOfService = NSQualityOfServiceUserInitiated; // v3.71 visible previews first
         _pending = [NSMutableDictionary dictionary];
         _failedAt = [NSMutableDictionary dictionary];
+        _keyGenerations = [NSMutableDictionary dictionary];
     }
     return self;
 }
@@ -72,6 +77,54 @@ static const double kLAPreviewMaxFPS = 30;
 - (NSURL *)previewURLForKey:(NSString *)key {
     return [[self cacheDirectory]
         URLByAppendingPathComponent:[key stringByAppendingPathExtension:@"mp4"]];
+}
+
+- (NSUInteger)generationForKey:(NSString *)key {
+    @synchronized (self) {
+        return self.keyGenerations[key].unsignedIntegerValue;
+    }
+}
+- (BOOL)isCurrentKey:(NSString *)key
+          generation:(NSUInteger)generation
+               epoch:(NSUInteger)epoch {
+    return epoch == self.epoch &&
+        generation == [self generationForKey:key];
+}
+- (void)removePreviewsForItems:(NSArray<NSDictionary *> *)items {
+    if (!items.count) return;
+    NSMutableArray<NSURL *> *urls = [NSMutableArray array];
+    NSMutableSet<NSString *> *seen = [NSMutableSet set];
+    for (NSDictionary *item in items) {
+        if (![item[@"id"] isKindOfClass:[NSString class]] ||
+            ![item[@"id"] length]) continue;
+        NSString *key = [self keyForItem:item];
+        NSString *hash = key.length > 2 ? [key substringFromIndex:2] : key;
+        if ([seen containsObject:hash]) continue;
+        [seen addObject:hash];
+        @synchronized (self) {
+            self.keyGenerations[key] =
+                @([self generationForKey:key] + 1);
+            [self.failedAt removeObjectForKey:key];
+        }
+        // Both prefixes: kind can flip (Live overwritten as a
+        // still) while the hash stays the same.
+        for (NSString *name in @[[@"v-" stringByAppendingString:hash],
+                                 [@"l-" stringByAppendingString:hash],
+                                 hash])
+            [urls addObject:[self previewURLForKey:name]];
+    }
+    if (!urls.count) return;
+    // Unlink off the caller's thread: removing a large external
+    // folder can mean thousands of files. The generation bump
+    // above already stops in-flight writes synchronously.
+    dispatch_async(dispatch_get_global_queue(
+                       QOS_CLASS_UTILITY, 0), ^{
+        NSFileManager *fm = [NSFileManager defaultManager];
+        for (NSURL *url in urls) [fm removeItemAtURL:url error:nil];
+    });
+}
+- (void)removePreviewForItem:(NSDictionary *)item {
+    if (item) [self removePreviewsForItems:@[item]];
 }
 
 - (NSURL *)cachedPreviewURLForItem:(NSDictionary *)item {
@@ -120,25 +173,35 @@ static const double kLAPreviewMaxFPS = 30;
         if (completion) [self.pending[key] addObject:[completion copy]];
     }
     NSUInteger epoch = self.epoch;
+    NSUInteger generation = [self generationForKey:key];
     __weak typeof(self) weakSelf = self;
     // v3.71: newest visible request jumps the queue; older
     // queued (likely scrolled past) work drops to low.
     for (NSOperation *op in self.queue.operations)
         if (!op.isExecuting) op.queuePriority = NSOperationQueuePriorityLow;
     NSBlockOperation *op = [NSBlockOperation blockOperationWithBlock:^{
-        [weakSelf generatePreviewForItem:item key:key epoch:epoch];
+        [weakSelf generatePreviewForItem:item key:key epoch:epoch generation:generation];
     }];
     op.queuePriority = NSOperationQueuePriorityVeryHigh;
     [self.queue addOperation:op];
 }
 
 - (void)finishKey:(NSString *)key url:(NSURL *)url {
+    [self finishKey:key url:url
+         generation:[self generationForKey:key]];
+}
+- (void)finishKey:(NSString *)key url:(NSURL *)url
+       generation:(NSUInteger)generation {
     NSArray *callbacks;
     @synchronized (self) {
         callbacks = self.pending[key];
         [self.pending removeObjectForKey:key];
         if (url) [self.failedAt removeObjectForKey:key];
-        else self.failedAt[key] = [NSDate date];
+        // v4.48: a removal-invalidated generation is not a
+        // failure -- no 120s retry penalty, the next ensure
+        // (overwrite / re-added folder) regenerates at once.
+        else if (generation == [self generationForKey:key])
+            self.failedAt[key] = [NSDate date];
     }
     if (!callbacks.count) return;
     dispatch_async(dispatch_get_main_queue(), ^{
@@ -148,20 +211,26 @@ static const double kLAPreviewMaxFPS = 30;
 
 - (void)generatePreviewForItem:(NSDictionary *)item
                            key:(NSString *)key
-                         epoch:(NSUInteger)epoch {
+                         epoch:(NSUInteger)epoch
+                    generation:(NSUInteger)generation {
     // v3.12: preview generation must never take the app down --
     // any AVFoundation exception degrades to a static poster.
     @try {
-        [self generatePreviewInner:item key:key epoch:epoch];
+        [self generatePreviewInner:item key:key epoch:epoch
+                        generation:generation];
     } @catch (NSException *e) {
-        [self finishKey:key url:nil];
+        [self finishKey:key url:nil generation:generation];
     }
 }
 
 - (void)generatePreviewInner:(NSDictionary *)item
                          key:(NSString *)key
-                       epoch:(NSUInteger)epoch {
-    if (epoch != self.epoch) { [self finishKey:key url:nil]; return; }
+                       epoch:(NSUInteger)epoch
+                  generation:(NSUInteger)generation {
+    if (![self isCurrentKey:key generation:generation epoch:epoch]) {
+        [self finishKey:key url:nil generation:generation];
+        return;
+    }
     AVAsset *asset = nil;
     NSURL *tempURL = nil;
     BOOL isLive = [LAStore isLiveItem:item];
@@ -245,12 +314,13 @@ static const double kLAPreviewMaxFPS = 30;
                 fileExistsAtPath:url.path])
             asset = [AVURLAsset URLAssetWithURL:url options:nil];
     }
-    NSURL *out = asset ? [self transcodeAsset:asset key:key epoch:epoch]
+    NSURL *out = asset ? [self transcodeAsset:asset key:key epoch:epoch
+                                   generation:generation]
                        : nil;
     if (tempURL)
         [[NSFileManager defaultManager] removeItemAtURL:tempURL
                                                   error:nil];
-    [self finishKey:key url:out];
+    [self finishKey:key url:out generation:generation];
 }
 
 // Reader -> writer transcode: first 20s (whole clip if shorter),
@@ -262,7 +332,8 @@ static const double kLAPreviewMaxFPS = 30;
 // rotation is baked into the composition layer transform.
 - (NSURL *)transcodeAsset:(AVAsset *)asset
                       key:(NSString *)key
-                    epoch:(NSUInteger)epoch {
+                    epoch:(NSUInteger)epoch
+               generation:(NSUInteger)generation {
     AVAssetTrack *track = [asset tracksWithMediaType:AVMediaTypeVideo]
         .firstObject;
     double duration = CMTimeGetSeconds(asset.duration);
@@ -375,7 +446,8 @@ static const double kLAPreviewMaxFPS = 30;
     __block BOOL failed = NO;
     [input requestMediaDataWhenReadyOnQueue:feedQueue usingBlock:^{
         while (input.readyForMoreMediaData) {
-            if (epoch != self.epoch) {
+            if (![self isCurrentKey:key generation:generation
+                               epoch:epoch]) {
                 failed = YES;
                 [reader cancelReading];
                 [input markAsFinished];
@@ -417,7 +489,8 @@ static const double kLAPreviewMaxFPS = 30;
         dispatch_time(DISPATCH_TIME_NOW, 30 * NSEC_PER_SEC));
 
     NSFileManager *fm = [NSFileManager defaultManager];
-    if (failed || !finished || epoch != self.epoch) {
+    if (failed || !finished ||
+        ![self isCurrentKey:key generation:generation epoch:epoch]) {
         [fm removeItemAtURL:tmpURL error:nil];
         return nil;
     }

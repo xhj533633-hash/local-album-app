@@ -6,6 +6,7 @@
 #import <libkern/OSAtomic.h>
 #import <ImageIO/ImageIO.h>
 #import <Photos/Photos.h>
+#import <objc/message.h>
 
 NSString * const LAStoreDidChangeNotification = @"LAStoreDidChange";
 NSString * const LAAppGroupID = @"group.2a364fe17b46ec35.1";
@@ -122,6 +123,21 @@ static void LAExtThumbCacheWrite(NSURL *url, UIImage *img) {
                 total -= [row[@"size"] longLongValue];
         }
     });
+}
+
+// v4.48: LAPreviewCache lives in the main app only, while this
+// file is shared with the share extension -- reach it by name
+// at runtime so the extension links without it (no-op there,
+// where purge/overwrite never run).
+static void LARemovePreviewCacheForItem(NSDictionary *item) {
+    if (!item) return;
+    Class cls = NSClassFromString(@"LAPreviewCache");
+    SEL shared = NSSelectorFromString(@"sharedCache");
+    SEL remove = NSSelectorFromString(@"removePreviewForItem:");
+    if (!cls || ![cls respondsToSelector:shared]) return;
+    id cache = ((id (*)(id, SEL))objc_msgSend)(cls, shared);
+    if ([cache respondsToSelector:remove])
+        ((void (*)(id, SEL, id))objc_msgSend)(cache, remove, item);
 }
 
 @interface LAStore ()
@@ -878,9 +894,32 @@ static NSDictionary *LAAppGroupDiagnostics(void) {
     [[LAStore viewerImageCache] removeObjectForKey:itemID];
 }
 
++ (void)removeExternalThumbCacheForItems:(NSArray<NSDictionary *> *)items {
+    if (!items.count) return;
+    NSMutableArray<NSURL *> *urls = [NSMutableArray array];
+    NSMutableSet<NSString *> *seen = [NSMutableSet set];
+    for (NSDictionary *item in items) {
+        NSURL *url = LAExtThumbCacheURL(item);
+        if (!url || [seen containsObject:url.path]) continue;
+        [seen addObject:url.path];
+        [urls addObject:url];
+        [[LAStore thumbCache] removeObjectForKey:item[@"id"] ?: @""];
+    }
+    if (!urls.count) return;
+    dispatch_async(dispatch_get_global_queue(
+                       QOS_CLASS_UTILITY, 0), ^{
+        NSFileManager *fm = [NSFileManager defaultManager];
+        for (NSURL *url in urls) [fm removeItemAtURL:url error:nil];
+    });
+}
+
 - (BOOL)replaceItemID:(NSString *)itemID withFileAtURL:(NSURL *)srcURL {
     NSMutableDictionary *item = [self mutableItemWithID:itemID];
     if (!item || !srcURL) return NO;
+    // v4.48: pre-edit snapshot for preview-cache removal below
+    // (fileSize/kind change with the overwrite, so the old
+    // preview key differs from the new one).
+    NSDictionary *oldItem = [item copy];
     NSString *ext = srcURL.pathExtension.lowercaseString;
     if (!ext.length) ext = @"jpg";
     BOOL isVideo = [self isVideoExtension:ext];
@@ -989,6 +1028,12 @@ static NSDictionary *LAAppGroupDiagnostics(void) {
         }
     }
     [LAStore evictCachesForItemID:itemID];
+    // v4.48: the cached autoplay preview shows the pre-edit
+    // media; drop old- and new-key files so the grid
+    // regenerates from the edited file. Covers revert too
+    // (revertItemID reuses this path).
+    LARemovePreviewCacheForItem(oldItem);
+    LARemovePreviewCacheForItem([item copy]);
     [self save];
     return YES;
 }
@@ -1599,6 +1644,11 @@ static NSDictionary *LAAppGroupDiagnostics(void) {
     for (NSString *itemID in itemIDs) {
         NSMutableDictionary *i = [self mutableItemWithID:itemID];
         if (!i) continue;
+        // v4.48: permanent delete also drops the autoplay
+        // preview cache. trashItemIDs deliberately does not:
+        // 最近删除 is recoverable and its grid still plays it.
+        LARemovePreviewCacheForItem([i copy]);
+        [LAStore evictCachesForItemID:itemID];
         [fm removeItemAtURL:[self fileURLForItem:i] error:nil];
         NSURL *paired = [self pairedVideoURLForItem:i];
         if (paired) [fm removeItemAtURL:paired error:nil];

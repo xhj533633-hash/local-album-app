@@ -3,6 +3,7 @@
 #import "LAPicker.h"
 #import "LAAppSettings.h"
 #import "LALibraries.h"
+#import "LAPreviewCache.h"
 #import "LAEditor.h"
 #import "LALiveText.h"
 #import "LADiagnostics.h"
@@ -3621,6 +3622,13 @@ static NSInteger LADefaultFillModeForItem(NSDictionary *item) {
             } completionHandler:^(BOOL done, NSError *e) {
                 (void)e;
                 dispatch_async(dispatch_get_main_queue(), ^{
+                    // v4.48: same id/createdAt/fileSize=0 means
+                    // the same preview key -- without this the
+                    // grid would keep autoplaying the pre-edit
+                    // preview. Local overwrite clears in
+                    // LAStore replaceItemID.
+                    if (done) [[LAPreviewCache sharedCache]
+                        removePreviewForItem:item];
                     if (done) [weakSelf refreshCurrentAfterOverwrite];
                     LAShowToast(weakSelf.view, done
                         ? @"已保存，系统相册可还原" : @"保存失败");
@@ -3742,6 +3750,8 @@ static NSInteger LADefaultFillModeForItem(NSDictionary *item) {
                 } completionHandler:^(BOOL done, NSError *e) {
                     (void)e;
                     dispatch_async(dispatch_get_main_queue(), ^{
+                        if (done) [[LAPreviewCache sharedCache]
+                            removePreviewForItem:item];
                         if (done) [weakSelf refreshCurrentAfterOverwrite];
                         LAShowToast(weakSelf.view,
                             done ? @"已复原" : @"复原失败");

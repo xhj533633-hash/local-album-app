@@ -1,6 +1,7 @@
 #import "LASharedFolder.h"
 #import "LALibraries.h"
 #import "LAStore.h"
+#import "LAPreviewCache.h"
 #import <Photos/Photos.h>
 #import <AVFoundation/AVFoundation.h>
 #import <ImageIO/ImageIO.h>
@@ -1110,6 +1111,47 @@ static NSData *LAMakeBookmark(NSURL *url) {
     return [self resolveSourceID:sourceID].path ?: @"";
 }
 + (void)removeExternalSourceID:(NSString *)sourceID {
+    // v4.48: removing the folder （取消访问） also clears its
+    // generated caches -- autoplay previews and static
+    // ExternalThumbs -- gathered before invalidation drops the
+    // in-memory items. Sources: cached grid items (root +
+    // subpaths + all) and the on-disk index, which between
+    // them cover everything a preview/thumb was generated
+    // from. The index itself stays: metadata only, and it is
+    // what makes re-adding the same folder instant. Original
+    // files are never touched.
+    {
+        NSMutableDictionary<NSString *, NSDictionary *> *byPath =
+            [NSMutableDictionary dictionary];
+        NSString *prefix = [@"ext:" stringByAppendingString:
+            sourceID ?: @""];
+        @synchronized (LACache()) {
+            for (NSString *k in LACache().allKeys) {
+                if (![k hasPrefix:prefix]) continue;
+                id v = LACache()[k];
+                if (![v isKindOfClass:[NSArray class]]) continue;
+                for (NSDictionary *item in v)
+                    if ([item[@"externalPath"] length])
+                        byPath[item[@"externalPath"]] = item;
+            }
+        }
+        NSString *rootPath = nil;
+        for (NSDictionary *s in [self rawSources])
+            if ([s[@"id"] isEqualToString:sourceID]) {
+                rootPath = s[@"path"];
+                break;
+            }
+        if (!rootPath.length)
+            rootPath = [self externalRootPathForSourceID:sourceID];
+        NSDictionary *index = LAExtLoadIndex(sourceID, rootPath);
+        for (NSDictionary *item in index[@"items"] ?: @[])
+            if ([item[@"externalPath"] length] &&
+                !byPath[item[@"externalPath"]])
+                byPath[item[@"externalPath"]] = item;
+        NSArray<NSDictionary *> *items = byPath.allValues;
+        [[LAPreviewCache sharedCache] removePreviewsForItems:items];
+        [LAStore removeExternalThumbCacheForItems:items];
+    }
     [self invalidateExternalSourceID:sourceID];
     @synchronized (LAExtResolvedURLs()) {
         [LAExtResolvedURLs() removeObjectForKey:sourceID ?: @""];
@@ -2778,11 +2820,25 @@ static NSData *LAMakeBookmark(NSURL *url) {
                   completion:(void (^)(BOOL, NSString *))completion {
     NSArray<PHAsset *> *assets = [self assetsForIDs:ids];
     if (!assets.count) { if (completion) completion(NO, @"找不到这项"); return; }
+    // v4.48: snapshot item dicts before deletion -- the preview
+    // cache key needs id+fileSize+createdAt, unrecoverable once
+    // the assets are gone. Every system-delete path funnels
+    // here (grid batch, viewer single, move-to-local originals),
+    // and only a confirmed delete clears the cache: cancelling
+    // the system dialog keeps media and preview alike.
+    NSMutableArray<NSDictionary *> *items =
+        [NSMutableArray arrayWithCapacity:assets.count];
+    for (PHAsset *a in assets) [items addObject:[self itemForAsset:a]];
     // No pre-confirmation of our own: PhotoKit shows the system
     // delete confirmation inside performChanges.
     [self performSystemChange:^{
         [PHAssetChangeRequest deleteAssets:assets];
-    } completion:completion];
+    } completion:^(BOOL ok, NSString *err) {
+        if (ok)
+            [[LAPreviewCache sharedCache]
+                removePreviewsForItems:items];
+        if (completion) completion(ok, err);
+    }];
 }
 + (void)renameSystemCollectionID:(NSString *)cid name:(NSString *)name
                       completion:(void (^)(BOOL, NSString *))completion {
