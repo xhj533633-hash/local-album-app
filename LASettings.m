@@ -62,15 +62,22 @@
 // v3.84: bottom-third sheet, sliders live-preview on the real
 // grid above (no colour tiles). v4.47: spacing split into
 // 左右距离 (between columns) and 上下距离 (between rows),
-// each 0..24pt, plus 圆角. Per-album scope only; defaults
-// 8/8/8. 确定 saves, 取消 restores.
+// each 0..24pt, plus 圆角. v4.50: 左右边距 (screen side gaps)
+// 0..24pt -- until its slider is dragged it stays derived
+// clamp(左右距离+4,2,16) exactly as before and nothing is
+// stored; dragging it stores an independent per-album value.
+// 恢复默认 clears it back to derived. Per-album scope only;
+// defaults 8/8/derived(12)/8. 确定 saves, 取消 restores.
 @interface LASpacingCornerViewController ()
 @property (nonatomic, strong) UISlider *horizontalSlider;
 @property (nonatomic, strong) UISlider *verticalSlider;
+@property (nonatomic, strong) UISlider *sideMarginSlider;
 @property (nonatomic, strong) UISlider *cornerSlider;
 @property (nonatomic, strong) UILabel *horizontalValue;
 @property (nonatomic, strong) UILabel *verticalValue;
+@property (nonatomic, strong) UILabel *sideMarginValue;
 @property (nonatomic, strong) UILabel *cornerValue;
+@property (nonatomic, assign) BOOL sideMarginTouched;
 @property (nonatomic, assign) BOOL pendingRestoreDefault;
 @property (nonatomic, assign) BOOL finished;
 @end
@@ -88,17 +95,34 @@
     LAAppSettings *s = [LAAppSettings sharedSettings];
     UILabel *hl = [self label:@"左右距离"];
     UILabel *vl = [self label:@"上下距离"];
+    UILabel *ml = [self label:@"左右边距"];
     UILabel *cl = [self label:@"圆角"];
     self.horizontalValue = [self label:@""];
     self.verticalValue = [self label:@""];
+    self.sideMarginValue = [self label:@""];
     self.cornerValue = [self label:@""];
     for (UILabel *v in @[self.horizontalValue, self.verticalValue,
-                         self.cornerValue])
+                         self.sideMarginValue, self.cornerValue])
         v.textAlignment = NSTextAlignmentRight;
     self.horizontalSlider = [self sliderWithMax:24
         value:[s gridHorizontalSpacingValueForScopeKey:self.scopeKey]];
     self.verticalSlider = [self sliderWithMax:24
         value:[s gridVerticalSpacingValueForScopeKey:self.scopeKey]];
+    // Shows the effective margin (explicit override if this
+    // album has one, else the derived value); dragging it is
+    // what makes it independent (sideMarginTouched).
+    self.sideMarginSlider = [self sliderWithMax:24
+        value:[s gridSideMarginValueForScopeKey:self.scopeKey]];
+    // An album already adjusted opens independent; only a
+    // never-adjusted album follows the derived margin.
+    self.sideMarginTouched =
+        [s hasGridSideMarginOverrideForScopeKey:self.scopeKey];
+    [self.sideMarginSlider removeTarget:self
+                                 action:@selector(sliderDragged)
+                       forControlEvents:UIControlEventValueChanged];
+    [self.sideMarginSlider addTarget:self
+                              action:@selector(sideMarginDragged)
+                    forControlEvents:UIControlEventValueChanged];
     self.cornerSlider = [self sliderWithMax:32
         value:[s thumbCornerValueForScopeKey:self.scopeKey]];
     UIButton *restore = [UIButton buttonWithType:UIButtonTypeSystem];
@@ -108,13 +132,15 @@
       forControlEvents:UIControlEventTouchUpInside];
     restore.translatesAutoresizingMaskIntoConstraints = NO;
     [self.view addSubview:restore];
-    for (UIView *v in @[hl, vl, cl, self.horizontalValue,
-                        self.verticalValue, self.cornerValue])
+    for (UIView *v in @[hl, vl, ml, cl, self.horizontalValue,
+                        self.verticalValue, self.sideMarginValue,
+                        self.cornerValue])
         [self.view addSubview:v];
-    for (UIView *v in @[hl, vl, cl, self.horizontalValue,
-                        self.verticalValue, self.cornerValue,
+    for (UIView *v in @[hl, vl, ml, cl, self.horizontalValue,
+                        self.verticalValue, self.sideMarginValue,
+                        self.cornerValue,
                         self.horizontalSlider, self.verticalSlider,
-                        self.cornerSlider])
+                        self.sideMarginSlider, self.cornerSlider])
         v.translatesAutoresizingMaskIntoConstraints = NO;
     UILayoutGuide *g = self.view.safeAreaLayoutGuide;
     [NSLayoutConstraint activateConstraints:@[
@@ -132,7 +158,14 @@
         [self.verticalSlider.topAnchor constraintEqualToAnchor:vl.bottomAnchor constant:2],
         [self.verticalSlider.leadingAnchor constraintEqualToAnchor:g.leadingAnchor constant:20],
         [self.verticalSlider.trailingAnchor constraintEqualToAnchor:g.trailingAnchor constant:-20],
-        [cl.topAnchor constraintEqualToAnchor:self.verticalSlider.bottomAnchor constant:10],
+        [ml.topAnchor constraintEqualToAnchor:self.verticalSlider.bottomAnchor constant:10],
+        [ml.leadingAnchor constraintEqualToAnchor:g.leadingAnchor constant:20],
+        [self.sideMarginValue.topAnchor constraintEqualToAnchor:ml.topAnchor],
+        [self.sideMarginValue.trailingAnchor constraintEqualToAnchor:g.trailingAnchor constant:-20],
+        [self.sideMarginSlider.topAnchor constraintEqualToAnchor:ml.bottomAnchor constant:2],
+        [self.sideMarginSlider.leadingAnchor constraintEqualToAnchor:g.leadingAnchor constant:20],
+        [self.sideMarginSlider.trailingAnchor constraintEqualToAnchor:g.trailingAnchor constant:-20],
+        [cl.topAnchor constraintEqualToAnchor:self.sideMarginSlider.bottomAnchor constant:10],
         [cl.leadingAnchor constraintEqualToAnchor:g.leadingAnchor constant:20],
         [self.cornerValue.topAnchor constraintEqualToAnchor:cl.topAnchor],
         [self.cornerValue.trailingAnchor constraintEqualToAnchor:g.trailingAnchor constant:-20],
@@ -168,19 +201,35 @@
     self.pendingRestoreDefault = NO;
     [self sliderChanged];
 }
+- (void)sideMarginDragged {
+    self.pendingRestoreDefault = NO;
+    self.sideMarginTouched = YES;
+    [self sliderChanged];
+}
 - (void)sliderChanged {
     self.horizontalValue.text = [NSString stringWithFormat:@"%.1f pt",
         self.horizontalSlider.value];
     self.verticalValue.text = [NSString stringWithFormat:@"%.1f pt",
         self.verticalSlider.value];
+    if (!self.sideMarginTouched)
+        // Untouched: follow the derived margin live as the
+        // horizontal spacing moves, exactly the old behaviour.
+        self.sideMarginSlider.value =
+            MIN(16, MAX(2, self.horizontalSlider.value + 4));
+    self.sideMarginValue.text = [NSString stringWithFormat:@"%.1f pt",
+        self.sideMarginSlider.value];
     self.cornerValue.text = [NSString stringWithFormat:@"%.1f pt",
         self.cornerSlider.value];
     if (self.onPreview) self.onPreview(self.horizontalSlider.value,
                                        self.verticalSlider.value,
+                                       self.sideMarginTouched
+                                           ? @(self.sideMarginSlider.value)
+                                           : nil,
                                        self.cornerSlider.value);
 }
 - (void)restoreDefaultTapped {
     self.pendingRestoreDefault = YES;
+    self.sideMarginTouched = NO; // back to derived (12 at h=8)
     self.horizontalSlider.value = 8;
     self.verticalSlider.value = 8;
     self.cornerSlider.value = 8;
@@ -202,9 +251,15 @@
     CGFloat h = self.pendingRestoreDefault ? 8 : self.horizontalSlider.value;
     CGFloat v = self.pendingRestoreDefault ? 8 : self.verticalSlider.value;
     CGFloat c = self.pendingRestoreDefault ? 8 : self.cornerSlider.value;
+    // nil = untouched or restore-default: store no explicit
+    // margin, the derived inset keeps applying.
+    NSNumber *m = (!self.pendingRestoreDefault &&
+                   self.sideMarginTouched)
+        ? @(self.sideMarginSlider.value) : nil;
     if (self.scopeKey.length) {
         [s setGridHorizontalSpacingValue:h
                     verticalSpacingValue:v
+                         sideMarginValue:m
                         thumbCornerValue:c
                              forScopeKey:self.scopeKey];
     } else {

@@ -110,10 +110,20 @@ extern NSString * const LAAppSettingsDidChangeNotification;
 - (CGFloat)gridSpacingValueForScopeKey:(nullable NSString *)key;
 - (CGFloat)gridHorizontalSpacingValueForScopeKey:(nullable NSString *)key;
 - (CGFloat)gridVerticalSpacingValueForScopeKey:(nullable NSString *)key;
+- (CGFloat)gridSideMarginValueForScopeKey:(nullable NSString *)key; // v4.50 explicit override, else derived clamp(h+4,2,16)
+- (BOOL)hasGridSideMarginOverrideForScopeKey:(nullable NSString *)key;
 - (CGFloat)thumbCornerValueForScopeKey:(nullable NSString *)key;
 - (void)setGridSpacingValue:(CGFloat)spacing thumbCornerValue:(CGFloat)corner forScopeKey:(NSString *)key;
 - (void)setGridHorizontalSpacingValue:(CGFloat)horizontal
              verticalSpacingValue:(CGFloat)vertical
+                 thumbCornerValue:(CGFloat)corner
+                      forScopeKey:(NSString *)key;
+// v4.50: sideMargin nil = untouched/restore-default: no explicit
+// override is stored, so the margin keeps deriving from the
+// horizontal spacing. Non-nil stores an independent per-album value.
+- (void)setGridHorizontalSpacingValue:(CGFloat)horizontal
+             verticalSpacingValue:(CGFloat)vertical
+                  sideMarginValue:(nullable NSNumber *)sideMargin
                  thumbCornerValue:(CGFloat)corner
                       forScopeKey:(NSString *)key;
 - (void)clearSpacingCornerOverrideForScopeKey:(NSString *)key;

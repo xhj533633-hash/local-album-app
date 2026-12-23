@@ -1460,6 +1460,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 @property (nonatomic, strong) UICollectionView *collection;
 @property (nonatomic, strong) NSNumber *previewHorizontalSpacing;
 @property (nonatomic, strong) NSNumber *previewVerticalSpacing;
+@property (nonatomic, strong) NSNumber *previewSideMargin; // v4.50 nil while sheet open = derived
 @property (nonatomic, strong) NSNumber *previewCorner;
 @property (nonatomic, strong) UIView *topEdgeContainer;
 @property (nonatomic, assign) BOOL topEdgeInstalled;
@@ -2160,6 +2161,17 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     return [[LAAppSettings sharedSettings]
         gridVerticalSpacingValueForScopeKey:[self scopeViewKey]];
 }
+- (CGFloat)effSideMargin {
+    if (self.previewSideMargin)
+        return self.previewSideMargin.doubleValue;
+    if (self.previewHorizontalSpacing)
+        // Sheet open, margin slider untouched: derive from the
+        // preview horizontal spacing, the pre-v4.50 behaviour.
+        return MIN(16, MAX(2,
+            self.previewHorizontalSpacing.doubleValue + 4));
+    return [[LAAppSettings sharedSettings]
+        gridSideMarginValueForScopeKey:[self scopeViewKey]];
+}
 - (CGFloat)effThumbCornerValue {
     if (self.previewCorner) return self.previewCorner.doubleValue;
     return [[LAAppSettings sharedSettings]
@@ -2175,6 +2187,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 }
 - (void)applySpacingCornerPreview:(NSNumber *)horizontal
                          vertical:(NSNumber *)vertical
+                       sideMargin:(NSNumber *)sideMargin
                            corner:(NSNumber *)corner {
     // v3.85: spacing changes reflow every row, so keeping the
     // same contentOffset landed on different photos and the
@@ -2186,12 +2199,15 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     // live on its own.
     CGFloat oldH = [self effHorizontalSpacing];
     CGFloat oldV = [self effVerticalSpacing];
+    CGFloat oldM = [self effSideMargin];
     self.previewHorizontalSpacing = horizontal;
     self.previewVerticalSpacing = vertical;
+    self.previewSideMargin = sideMargin;
     self.previewCorner = corner;
     [self refreshEffCache]; // v4.31 corner preview for new cells
     if (fabs([self effHorizontalSpacing] - oldH) > 0.001 ||
-        fabs([self effVerticalSpacing] - oldV) > 0.001) {
+        fabs([self effVerticalSpacing] - oldV) > 0.001 ||
+        fabs([self effSideMargin] - oldM) > 0.001) {
         NSInteger anchorItem = -1;
         CGFloat anchorScreenMidY = 0;
         if (self.items.count > 0) {
@@ -2533,8 +2549,11 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     self.gridLayout.landscapeSpan2 = settings.landscapeSpan2; // v3.08
     self.gridLayout.horizontalSpacing = [self effHorizontalSpacing];
     self.gridLayout.verticalSpacing = [self effVerticalSpacing];
-    self.gridLayout.inset =
-        MIN(16, MAX(2, [self effHorizontalSpacing] + 4));
+    // v4.50: explicit per-album 左右边距 if adjusted, else the
+    // derived clamp(horizontal+4,2,16). Every layout style,
+    // square view, landscape span-2 and pinch column width read
+    // this one inset, so all follow together.
+    self.gridLayout.inset = [self effSideMargin];
 }
 - (void)syncLayoutAspects {
     // Single pass: aspects + photo/video counts (countText used
@@ -4565,9 +4584,9 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         [items addObject:[self menuItem:@"间距和圆角" icon:@"square.grid.3x3"
             key:@"spacingCorner"
             subtitle:[NSString stringWithFormat:
-                @"左右%.1f 上下%.1f 圆角%.1f",
+                @"左右%.1f 上下%.1f 边距%.1f 圆角%.1f",
                 [self effHorizontalSpacing], [self effVerticalSpacing],
-                [self effThumbCornerValue]]
+                [self effSideMargin], [self effThumbCornerValue]]
             check:NO chevron:NO separator:NO]];
         // v3.86: 恢复全局设置 row removed per user.
         // v3.91: external favorites exist (overlay), filter too.
@@ -4679,12 +4698,13 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     if (!self.moreButton) return;
     LAAppSettings *st = [LAAppSettings sharedSettings];
     NSString *sig = [NSString stringWithFormat:
-        @"%ld|%d|%@|%ld|%d|%@|%d|%d|%.2f|%.2f|%.2f|%ld",
+        @"%ld|%d|%@|%ld|%d|%@|%d|%d|%.2f|%.2f|%.2f|%.2f|%ld",
         (long)[self effLayoutStyle], [self effSquareView], self.sortKey,
         (long)[self effThumbInfo], self.favFilter, [self scopeViewKey],
         [st hasViewOverrideForScopeKey:[self scopeViewKey]],
         [self effBadgeDuration], [self effHorizontalSpacing],
-        [self effVerticalSpacing], [self effThumbCornerValue],
+        [self effVerticalSpacing], [self effSideMargin],
+        [self effThumbCornerValue],
         (long)st.browseOrder];
     if ([sig isEqualToString:self.moreMenuSignature]) return;
     self.moreMenuSignature = sig;
@@ -4854,17 +4874,17 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
             [[LASpacingCornerViewController alloc] init];
         vc.scopeKey = [self scopeViewKey];
         __weak typeof(self) weakSelf = self;
-        vc.onPreview = ^(CGFloat h, CGFloat v, CGFloat co) {
+        vc.onPreview = ^(CGFloat h, CGFloat v, NSNumber *m, CGFloat co) {
             [weakSelf applySpacingCornerPreview:@(h) vertical:@(v)
-                                         corner:@(co)];
+                                     sideMargin:m corner:@(co)];
         };
         vc.onCancel = ^{
             [weakSelf applySpacingCornerPreview:nil vertical:nil
-                                         corner:nil];
+                                     sideMargin:nil corner:nil];
         };
         vc.onDone = ^{
             [weakSelf applySpacingCornerPreview:nil vertical:nil
-                                         corner:nil];
+                                     sideMargin:nil corner:nil];
         };
         UINavigationController *nav = [[UINavigationController alloc]
             initWithRootViewController:vc];
@@ -4875,7 +4895,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
                 [UISheetPresentationControllerDetent
                     customDetentWithIdentifier:@"la-third"
                     resolver:^CGFloat(id<UISheetPresentationControllerDetentResolutionContext> ctx) {
-                        return ctx.maximumDetentValue / 3.0 + 56; // v4.47 3 rows
+                        return ctx.maximumDetentValue / 3.0 + 112; // v4.50 4 rows
                     }];
             sheet.detents = @[third];
             sheet.prefersGrabberVisible = YES;

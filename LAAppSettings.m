@@ -256,6 +256,21 @@ NSString * const LAAppSettingsDidChangeNotification = @"LAAppSettingsDidChange";
 - (CGFloat)gridSpacingValueForScopeKey:(NSString *)key {
     return [self gridHorizontalSpacingValueForScopeKey:key];
 }
+// v4.50 左右边距 (screen side gaps): only an explicit per-album
+// override counts. Albums never adjusted keep the pre-v4.50
+// derived inset clamp(horizontal+4, 2, 16), so upgrading (and
+// later horizontal-spacing changes) look exactly as before.
+- (CGFloat)gridSideMarginValueForScopeKey:(NSString *)key {
+    id v = [self overrideValue:@"gridSideMarginValue"
+                   forScopeKey:key];
+    if (v) return MIN(24, MAX(0, [v doubleValue]));
+    return MIN(16, MAX(2,
+        [self gridHorizontalSpacingValueForScopeKey:key] + 4));
+}
+- (BOOL)hasGridSideMarginOverrideForScopeKey:(NSString *)key {
+    return [self overrideValue:@"gridSideMarginValue"
+                   forScopeKey:key] != nil;
+}
 - (CGFloat)thumbCornerValueForScopeKey:(NSString *)key {
     id v = [self overrideValue:@"thumbCornerValue" forScopeKey:key];
     return v ? MIN(32, MAX(0, [v doubleValue])) : 8;
@@ -264,12 +279,33 @@ NSString * const LAAppSettingsDidChangeNotification = @"LAAppSettingsDidChange";
              verticalSpacingValue:(CGFloat)vertical
                  thumbCornerValue:(CGFloat)corner
                       forScopeKey:(NSString *)key {
+    // Legacy entry: keep any explicit side-margin override.
+    id side = [self overrideValue:@"gridSideMarginValue"
+                      forScopeKey:key];
+    [self setGridHorizontalSpacingValue:horizontal
+                   verticalSpacingValue:vertical
+                        sideMarginValue:side
+                       thumbCornerValue:corner
+                            forScopeKey:key];
+}
+- (void)setGridHorizontalSpacingValue:(CGFloat)horizontal
+             verticalSpacingValue:(CGFloat)vertical
+                  sideMarginValue:(NSNumber *)sideMargin
+                 thumbCornerValue:(CGFloat)corner
+                      forScopeKey:(NSString *)key {
     if (!key.length) return;
     NSMutableDictionary *all = [[self albumViewOverrides] mutableCopy];
     NSMutableDictionary *o = [all[key] isKindOfClass:[NSDictionary class]]
         ? [all[key] mutableCopy] : [NSMutableDictionary dictionary];
     o[@"gridHorizontalSpacingValue"] = @(MIN(24, MAX(0, horizontal)));
     o[@"gridVerticalSpacingValue"] = @(MIN(24, MAX(0, vertical)));
+    // nil sideMargin = never adjusted / restore-default: store
+    // nothing, the derived inset keeps applying.
+    if (sideMargin)
+        o[@"gridSideMarginValue"] =
+            @(MIN(24, MAX(0, sideMargin.doubleValue)));
+    else
+        [o removeObjectForKey:@"gridSideMarginValue"];
     o[@"thumbCornerValue"] = @(MIN(32, MAX(0, corner)));
     [o removeObjectForKey:@"gridSpacingValue"]; // migrated
     all[key] = [o copy];
@@ -293,6 +329,7 @@ NSString * const LAAppSettingsDidChangeNotification = @"LAAppSettingsDidChange";
     [o removeObjectForKey:@"gridSpacingValue"];
     [o removeObjectForKey:@"gridHorizontalSpacingValue"];
     [o removeObjectForKey:@"gridVerticalSpacingValue"];
+    [o removeObjectForKey:@"gridSideMarginValue"];
     [o removeObjectForKey:@"thumbCornerValue"];
     if (o.count) all[key] = [o copy]; else [all removeObjectForKey:key];
     [self.defaults setObject:[all copy]
