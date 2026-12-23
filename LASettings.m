@@ -272,6 +272,171 @@
 }
 @end
 
+// v4.55: 自动滚动速度调节页。预览区是一面占位缩略图墙，
+// 按当前速度真实滚动（CADisplayLink 按 dt 推进，与网格
+// 自动滚动同一算法），拖滑杆即时变速并持久化。
+@interface LAZoneSpeedViewController : UIViewController
+@property (nonatomic, strong) UIView *previewClip;
+@property (nonatomic, strong) UIView *previewContent;
+@property (nonatomic, strong) UILabel *valueLabel;
+@property (nonatomic, strong) UISlider *slider;
+@property (nonatomic, strong) CADisplayLink *link;
+@property (nonatomic, assign) CFTimeInterval lastTick;
+@property (nonatomic, assign) CGFloat offsetY;
+@end
+@implementation LAZoneSpeedViewController
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.title = @"自动滚动速度";
+    self.view.backgroundColor = [UIColor systemGroupedBackgroundColor];
+    // Preview card
+    self.previewClip = [[UIView alloc] init];
+    self.previewClip.backgroundColor = [UIColor systemBackgroundColor];
+    self.previewClip.layer.cornerRadius = 16;
+    self.previewClip.layer.cornerCurve = kCACornerCurveContinuous;
+    self.previewClip.clipsToBounds = YES;
+    self.previewClip.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.view addSubview:self.previewClip];
+    self.previewContent = [[UIView alloc] init];
+    [self.previewClip addSubview:self.previewContent];
+    // Placeholder tiles: 4 columns, varied system fills.
+    NSArray<UIColor *> *fills = @[
+        [UIColor systemGray3Color], [UIColor systemGray4Color],
+        [UIColor systemGray5Color], [UIColor systemGray2Color]];
+    for (NSInteger i = 0; i < 64; i++) {
+        UIView *tile = [[UIView alloc] init];
+        tile.backgroundColor = fills[i % fills.count];
+        tile.layer.cornerRadius = 8;
+        tile.layer.cornerCurve = kCACornerCurveContinuous;
+        tile.tag = i + 1;
+        [self.previewContent addSubview:tile];
+    }
+    self.valueLabel = [[UILabel alloc] init];
+    self.valueLabel.font = [UIFont monospacedDigitSystemFontOfSize:17
+        weight:UIFontWeightSemibold];
+    self.valueLabel.textAlignment = NSTextAlignmentCenter;
+    self.valueLabel.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.view addSubview:self.valueLabel];
+    self.slider = [[UISlider alloc] init];
+    self.slider.minimumValue = 10;
+    self.slider.maximumValue = 200;
+    self.slider.value = [LAAppSettings sharedSettings].zoneScrollSpeed;
+    self.slider.continuous = YES;
+    self.slider.accessibilityLabel = @"自动滚动速度";
+    [self.slider addTarget:self action:@selector(sliderChanged)
+          forControlEvents:UIControlEventValueChanged];
+    self.slider.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.view addSubview:self.slider];
+    UILabel *lo = [self boundLabel:@"10"];
+    UILabel *hi = [self boundLabel:@"200"];
+    UILabel *hint = [[UILabel alloc] init];
+    hint.text = @"长按屏幕上部中间区域向上滚动，下部中间区域向下滚动。预览按当前速度滚动。";
+    hint.font = LAFont(UIFontTextStyleFootnote);
+    hint.adjustsFontForContentSizeCategory = YES;
+    hint.textColor = [UIColor secondaryLabelColor];
+    hint.numberOfLines = 0;
+    hint.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.view addSubview:hint];
+    UILayoutGuide *g = self.view.safeAreaLayoutGuide;
+    [NSLayoutConstraint activateConstraints:@[
+        [self.previewClip.topAnchor constraintEqualToAnchor:g.topAnchor
+                                                    constant:16],
+        [self.previewClip.leadingAnchor constraintEqualToAnchor:g.leadingAnchor
+                                                        constant:16],
+        [self.previewClip.trailingAnchor constraintEqualToAnchor:g.trailingAnchor
+                                                         constant:-16],
+        [self.previewClip.heightAnchor constraintEqualToConstant:320],
+        [self.valueLabel.topAnchor
+            constraintEqualToAnchor:self.previewClip.bottomAnchor constant:20],
+        [self.valueLabel.centerXAnchor constraintEqualToAnchor:g.centerXAnchor],
+        [self.slider.topAnchor constraintEqualToAnchor:self.valueLabel.bottomAnchor
+                                              constant:12],
+        [self.slider.leadingAnchor constraintEqualToAnchor:g.leadingAnchor
+                                                  constant:52],
+        [self.slider.trailingAnchor constraintEqualToAnchor:g.trailingAnchor
+                                                   constant:-52],
+        [lo.centerYAnchor constraintEqualToAnchor:self.slider.centerYAnchor],
+        [lo.trailingAnchor constraintEqualToAnchor:self.slider.leadingAnchor
+                                          constant:-8],
+        [hi.centerYAnchor constraintEqualToAnchor:self.slider.centerYAnchor],
+        [hi.leadingAnchor constraintEqualToAnchor:self.slider.trailingAnchor
+                                         constant:8],
+        [hint.topAnchor constraintEqualToAnchor:self.slider.bottomAnchor
+                                       constant:16],
+        [hint.leadingAnchor constraintEqualToAnchor:g.leadingAnchor
+                                           constant:32],
+        [hint.trailingAnchor constraintEqualToAnchor:g.trailingAnchor
+                                            constant:-32],
+    ]];
+    [self updateValueLabel];
+}
+- (UILabel *)boundLabel:(NSString *)text {
+    UILabel *l = [[UILabel alloc] init];
+    l.text = text;
+    l.font = [UIFont monospacedDigitSystemFontOfSize:13
+        weight:UIFontWeightRegular];
+    l.textColor = [UIColor secondaryLabelColor];
+    l.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.view addSubview:l];
+    return l;
+}
+- (void)viewDidLayoutSubviews {
+    [super viewDidLayoutSubviews];
+    CGFloat w = self.previewClip.bounds.size.width;
+    if (w <= 0) return;
+    CGFloat gap = 8, inset = 12;
+    CGFloat tile = (w - inset * 2 - gap * 3) / 4;
+    CGFloat rowH = tile + gap;
+    for (UIView *t in self.previewContent.subviews) {
+        NSInteger i = t.tag - 1;
+        t.frame = CGRectMake(inset + (i % 4) * (tile + gap),
+                             inset + (i / 4) * rowH, tile, tile);
+    }
+    self.previewContent.frame = CGRectMake(0, -self.offsetY, w,
+                                           inset * 2 + 16 * rowH);
+}
+- (void)updateValueLabel {
+    self.valueLabel.text = [NSString stringWithFormat:@"%ld pt/秒",
+        (long)lround(self.slider.value)];
+}
+- (void)sliderChanged {
+    [LAAppSettings sharedSettings].zoneScrollSpeed =
+        lround(self.slider.value);
+    [self updateValueLabel];
+}
+- (void)tick:(CADisplayLink *)link {
+    CFTimeInterval now = link.timestamp;
+    CFTimeInterval dt = self.lastTick > 0
+        ? MIN(MAX(now - self.lastTick, 0), 0.05) : 1.0 / 120;
+    self.lastTick = now;
+    CGFloat w = self.previewClip.bounds.size.width;
+    if (w <= 0) return;
+    CGFloat gap = 8, inset = 12;
+    CGFloat rowH = (w - inset * 2 - gap * 3) / 4 + gap;
+    self.offsetY = fmod(self.offsetY + self.slider.value * dt,
+                        rowH * 8);
+    CGRect f = self.previewContent.frame;
+    f.origin.y = -self.offsetY;
+    self.previewContent.frame = f;
+}
+- (void)viewWillAppear:(BOOL)animated {
+    [super viewWillAppear:animated];
+    self.lastTick = 0;
+    self.link = [CADisplayLink displayLinkWithTarget:self
+                                            selector:@selector(tick:)];
+    if (@available(iOS 15.0, *))
+        self.link.preferredFrameRateRange =
+            CAFrameRateRangeMake(80, 120, 120);
+    [self.link addToRunLoop:[NSRunLoop mainRunLoop]
+                    forMode:NSRunLoopCommonModes];
+}
+- (void)viewWillDisappear:(BOOL)animated {
+    [super viewWillDisappear:animated];
+    [self.link invalidate];
+    self.link = nil;
+}
+@end
+
 @interface LASettingsViewController () <UITableViewDataSource, UITableViewDelegate,
                                         UIDocumentPickerDelegate>
 @property (nonatomic, strong) UITableView *table;
@@ -444,6 +609,15 @@
                      detail:@"缩略图界面显示当前相册名，可按住拖动，近中间自动对齐"],
             [self switchRow:@"滑动时隐藏左下三点" key:@"hideDotsOnScroll"
                      detail:@"滑动缩略图时自动隐藏，停止滑动后显现"],
+            [self switchRow:@"长按区域自动滚动" key:@"zoneAutoScroll"
+                     detail:@"长按屏幕上部中间向上滚动、下部中间向下滚动，拉一下缩略图停止；关则该处长按恢复多选"],
+            [self actionRow:@"自动滚动速度"
+                     detail:[NSString stringWithFormat:@"%ld pt/秒",
+                         (long)lround([LAAppSettings sharedSettings]
+                             .zoneScrollSpeed)]
+                     action:@"zoneSpeed"],
+            [self switchRow:@"自动滚动时录屏" key:@"zoneRecord"
+                     detail:@"自动滚动时同步录屏，停止后保存到系统相册"],
             [self switchRow:@"记住滚动位置" key:@"rememberScroll"
                      detail:@"切回相册时恢复上次滚动位置"],
             [self switchRow:@"双指点击退出选择模式" key:@"doubleTapExitSelect"
@@ -763,6 +937,9 @@
         if (self.onSetDecoyPassword) self.onSetDecoyPassword();
     } else if ([action isEqualToString:@"crashLog"]) {
         [LADiagnostics presentLatestLogFrom:self];
+    } else if ([action isEqualToString:@"zoneSpeed"]) {
+        [self.navigationController pushViewController:
+            [[LAZoneSpeedViewController alloc] init] animated:YES];
     } else if ([action isEqualToString:@"guide"]) {
         [self.navigationController pushViewController:
             [[LAGuideViewController alloc] init] animated:YES];

@@ -410,6 +410,22 @@ NSString * const LAAppSettingsDidChangeNotification = @"LAAppSettingsDidChange";
 - (void)setAlbumNamePill:(BOOL)v { [self setBool:v forKey:@"la_album_name_pill"]; }
 - (BOOL)hideDotsOnScroll { return [self boolForKey:@"la_hide_dots_on_scroll" default:NO]; }
 - (void)setHideDotsOnScroll:(BOOL)v { [self setBool:v forKey:@"la_hide_dots_on_scroll"]; }
+// v4.55: invisible-zone auto-scroll trio. Defaults reproduce
+// v4.51-v4.54 behaviour exactly (on, 60pt/s, record on).
+- (BOOL)zoneAutoScroll { return [self boolForKey:@"la_zone_auto_scroll" default:YES]; }
+- (void)setZoneAutoScroll:(BOOL)v { [self setBool:v forKey:@"la_zone_auto_scroll"]; }
+- (double)zoneScrollSpeed {
+    id v = [self.defaults objectForKey:@"la_zone_scroll_speed"];
+    double s = v ? [v doubleValue] : 60;
+    return MAX(10, MIN(200, s));
+}
+- (void)setZoneScrollSpeed:(double)v {
+    [self.defaults setDouble:MAX(10, MIN(200, v))
+                      forKey:@"la_zone_scroll_speed"];
+    [self changed];
+}
+- (BOOL)zoneRecord { return [self boolForKey:@"la_zone_record" default:YES]; }
+- (void)setZoneRecord:(BOOL)v { [self setBool:v forKey:@"la_zone_record"]; }
 // v3.72 pill position: silent (no changed notification) so
 // saving on drag-end never reloads the grid under the finger.
 - (double)albumPillCenterX { id v=[self.defaults objectForKey:@"la_album_pill_cx"]; return v?[v doubleValue]:-1; }

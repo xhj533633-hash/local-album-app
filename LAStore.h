@@ -172,6 +172,9 @@ extern NSString * const LAUncategorizedAlbumID; // legacy v1 pseudo-id, migratio
 - (void)purgeItemIDs:(NSArray<NSString *> *)itemIDs;    // permanent, deletes files
 - (void)setItemID:(NSString *)itemID note:(NSString *)note;
 - (void)setItemID:(NSString *)itemID originalName:(NSString *)name;
+// v4.55 batch rename: id -> new originalName, one save.
+// Physical fileName/id/album/date/favorite untouched.
+- (NSInteger)renameItemsWithNames:(NSDictionary<NSString *, NSString *> *)names;
 - (void)setItemID:(NSString *)itemID createdAt:(NSTimeInterval)createdAt;
 
 - (unsigned long long)totalMediaBytes;

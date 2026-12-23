@@ -1671,6 +1671,16 @@ static NSDictionary *LAAppGroupDiagnostics(void) {
     NSMutableDictionary *i = [self mutableItemWithID:itemID];
     if (i && name.length) { i[@"originalName"] = name; [self save]; }
 }
+- (NSInteger)renameItemsWithNames:(NSDictionary<NSString *, NSString *> *)names {
+    NSInteger n = 0;
+    for (NSString *itemID in names) {
+        NSMutableDictionary *i = [self mutableItemWithID:itemID];
+        NSString *name = names[itemID];
+        if (i && name.length) { i[@"originalName"] = name; n++; }
+    }
+    if (n) [self save];
+    return n;
+}
 - (void)setItemID:(NSString *)itemID createdAt:(NSTimeInterval)createdAt {
     NSMutableDictionary *i = [self mutableItemWithID:itemID];
     if (i) { i[@"createdAt"] = @(createdAt); [self save]; }

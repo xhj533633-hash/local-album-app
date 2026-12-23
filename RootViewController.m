@@ -1425,6 +1425,219 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 }
 @end
 
+// v4.55: local-library batch rename sheet. Template tokens
+// {n}序号 {name}原名（不含扩展名）{date}日期（yyyyMMdd，
+// 取媒体日期）；扩展名原样保留。重名（与库内其他文件或
+// 本批内）自动加 (2)/(3)… 避让，预览即最终名。
+@interface LABatchRenameViewController : UIViewController <UITextFieldDelegate>
+@property (nonatomic, strong) NSArray<NSDictionary *> *items; // grid order
+@property (nonatomic, strong) NSSet<NSString *> *takenNames; // lowercase, excl. batch
+@property (nonatomic, copy) void (^onDone)(NSDictionary<NSString *, NSString *> *names);
+@property (nonatomic, strong) UISegmentedControl *presetSeg;
+@property (nonatomic, strong) UITextField *templateField;
+@property (nonatomic, strong) UITextField *startField;
+@property (nonatomic, strong) UIStepper *digitsStepper;
+@property (nonatomic, strong) UILabel *digitsLabel;
+@property (nonatomic, strong) UILabel *previewLabel;
+@end
+@implementation LABatchRenameViewController
+- (NSDictionary<NSString *, NSString *> *)plannedNames {
+    NSString *tpl = self.templateField.text.length
+        ? self.templateField.text : @"{name}";
+    NSInteger start = MAX(0, self.startField.text.integerValue);
+    NSInteger digits = (NSInteger)self.digitsStepper.value;
+    NSMutableSet<NSString *> *taken = [self.takenNames mutableCopy];
+    NSMutableDictionary *out = [NSMutableDictionary dictionary];
+    NSDateFormatter *fmt = [[NSDateFormatter alloc] init];
+    fmt.dateFormat = @"yyyyMMdd";
+    NSCharacterSet *bad = [NSCharacterSet
+        characterSetWithCharactersInString:@"/:\\"];
+    for (NSInteger i = 0; i < (NSInteger)self.items.count; i++) {
+        NSDictionary *item = self.items[i];
+        NSString *orig = item[@"originalName"] ?: @"";
+        NSString *ext = orig.pathExtension;
+        NSString *base = [orig stringByDeletingPathExtension];
+        if (!base.length) base = @"未命名";
+        NSString *num = [NSString stringWithFormat:@"%0*ld",
+            (int)digits, (long)(start + i)];
+        NSTimeInterval t = [item[@"createdAt"] doubleValue];
+        NSString *date = t > 0 ? [fmt stringFromDate:
+            [NSDate dateWithTimeIntervalSince1970:t]] : @"";
+        NSString *stem = [[tpl stringByReplacingOccurrencesOfString:@"{n}"
+            withString:num]
+            stringByReplacingOccurrencesOfString:@"{name}" withString:base];
+        stem = [stem stringByReplacingOccurrencesOfString:@"{date}"
+                                               withString:date];
+        stem = [[stem componentsSeparatedByCharactersInSet:bad]
+            componentsJoinedByString:@"-"];
+        stem = [stem stringByTrimmingCharactersInSet:
+            [NSCharacterSet whitespaceCharacterSet]];
+        if (!stem.length) stem = base;
+        NSString *name = ext.length
+            ? [stem stringByAppendingPathExtension:ext] : stem;
+        NSInteger suffix = 2;
+        while ([taken containsObject:name.lowercaseString]) {
+            NSString *s = [NSString stringWithFormat:@"%@ (%ld)",
+                stem, (long)suffix++];
+            name = ext.length
+                ? [s stringByAppendingPathExtension:ext] : s;
+        }
+        [taken addObject:name.lowercaseString];
+        if (item[@"id"]) out[item[@"id"]] = name;
+    }
+    return out;
+}
+- (void)refreshPreview {
+    self.digitsLabel.text = [NSString stringWithFormat:@"%ld 位",
+        (long)self.digitsStepper.value];
+    NSDictionary *names = [self plannedNames];
+    NSMutableString *text = [NSMutableString string];
+    NSInteger show = MIN((NSInteger)self.items.count, 5);
+    for (NSInteger i = 0; i < show; i++) {
+        NSDictionary *item = self.items[i];
+        [text appendFormat:@"%@  →  %@\n",
+            item[@"originalName"] ?: @"未命名",
+            names[item[@"id"]] ?: @""];
+    }
+    if (self.items.count > 5)
+        [text appendFormat:@"… 共 %lu 项",
+            (unsigned long)self.items.count];
+    self.previewLabel.text = text;
+}
+- (UITextField *)fieldWithText:(NSString *)text
+                   placeholder:(NSString *)placeholder
+                      keyboard:(UIKeyboardType)keyboard {
+    UITextField *f = [[UITextField alloc] init];
+    f.text = text;
+    f.placeholder = placeholder;
+    f.borderStyle = UITextBorderStyleRoundedRect;
+    f.font = LAFont(UIFontTextStyleBody);
+    f.adjustsFontForContentSizeCategory = YES;
+    f.keyboardType = keyboard;
+    f.autocorrectionType = UITextAutocorrectionTypeNo;
+    f.autocapitalizationType = UITextAutocapitalizationTypeNone;
+    f.delegate = self;
+    f.translatesAutoresizingMaskIntoConstraints = NO;
+    [f addTarget:self action:@selector(refreshPreview)
+        forControlEvents:UIControlEventEditingChanged];
+    return f;
+}
+- (UILabel *)caption:(NSString *)text {
+    UILabel *l = [[UILabel alloc] init];
+    l.text = text;
+    l.font = LAFont(UIFontTextStyleSubheadline);
+    l.adjustsFontForContentSizeCategory = YES;
+    l.textColor = [UIColor secondaryLabelColor];
+    l.translatesAutoresizingMaskIntoConstraints = NO;
+    return l;
+}
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.title = [NSString stringWithFormat:@"批量重命名（%lu 项）",
+        (unsigned long)self.items.count];
+    self.view.backgroundColor = [UIColor systemGroupedBackgroundColor];
+    self.navigationItem.leftBarButtonItem = [[UIBarButtonItem alloc]
+        initWithTitle:@"取消" style:UIBarButtonItemStylePlain
+               target:self action:@selector(cancelTapped)];
+    self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc]
+        initWithTitle:@"重命名" style:UIBarButtonItemStyleDone
+               target:self action:@selector(doneTapped)];
+    UILabel *tplCap = [self caption:@"命名模板（{n} 序号 · {name} 原名 · {date} 日期）"];
+    // 原名+序号后缀 presets (separator variants); picking one
+    // fills the template, start/digits stay adjustable below.
+    self.presetSeg = [[UISegmentedControl alloc] initWithItems:
+        @[@"原名1", @"原名 1", @"原名-1", @"原名_1", @"自定义"]];
+    self.presetSeg.selectedSegmentIndex = 1;
+    self.presetSeg.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.presetSeg addTarget:self action:@selector(presetChanged)
+             forControlEvents:UIControlEventValueChanged];
+    self.templateField = [self fieldWithText:@"{name} {n}"
+        placeholder:@"如 照片 {n}" keyboard:UIKeyboardTypeDefault];
+    [self.templateField addTarget:self action:@selector(templateEdited)
+                 forControlEvents:UIControlEventEditingChanged];
+    UILabel *startCap = [self caption:@"起始序号"];
+    self.startField = [self fieldWithText:@"1" placeholder:@"1"
+                                 keyboard:UIKeyboardTypeNumberPad];
+    UILabel *digitsCap = [self caption:@"序号位数"];
+    self.digitsStepper = [[UIStepper alloc] init];
+    self.digitsStepper.minimumValue = 1;
+    self.digitsStepper.maximumValue = 6;
+    self.digitsStepper.value = 3;
+    self.digitsStepper.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.digitsStepper addTarget:self action:@selector(refreshPreview)
+                 forControlEvents:UIControlEventValueChanged];
+    self.digitsLabel = [self caption:@""];
+    self.digitsLabel.font = [UIFont monospacedDigitSystemFontOfSize:15
+        weight:UIFontWeightRegular];
+    self.digitsLabel.textColor = [UIColor labelColor];
+    UILabel *prevCap = [self caption:@"预览（重名自动加序号避让，扩展名不变）"];
+    self.previewLabel = [[UILabel alloc] init];
+    self.previewLabel.font = LAFont(UIFontTextStyleFootnote);
+    self.previewLabel.adjustsFontForContentSizeCategory = YES;
+    self.previewLabel.numberOfLines = 0;
+    self.previewLabel.translatesAutoresizingMaskIntoConstraints = NO;
+    for (UIView *v in @[tplCap, self.presetSeg, self.templateField, startCap,
+                        self.startField, digitsCap, self.digitsStepper,
+                        self.digitsLabel, prevCap, self.previewLabel])
+        [self.view addSubview:v];
+    UILayoutGuide *g = self.view.safeAreaLayoutGuide;
+    [NSLayoutConstraint activateConstraints:@[
+        [tplCap.topAnchor constraintEqualToAnchor:g.topAnchor constant:20],
+        [tplCap.leadingAnchor constraintEqualToAnchor:g.leadingAnchor constant:20],
+        [self.presetSeg.topAnchor constraintEqualToAnchor:tplCap.bottomAnchor constant:8],
+        [self.presetSeg.leadingAnchor constraintEqualToAnchor:g.leadingAnchor constant:20],
+        [self.presetSeg.trailingAnchor constraintEqualToAnchor:g.trailingAnchor constant:-20],
+        [self.templateField.topAnchor constraintEqualToAnchor:self.presetSeg.bottomAnchor constant:12],
+        [self.templateField.leadingAnchor constraintEqualToAnchor:g.leadingAnchor constant:20],
+        [self.templateField.trailingAnchor constraintEqualToAnchor:g.trailingAnchor constant:-20],
+        [self.templateField.heightAnchor constraintEqualToConstant:44],
+        [startCap.topAnchor constraintEqualToAnchor:self.templateField.bottomAnchor constant:20],
+        [startCap.leadingAnchor constraintEqualToAnchor:g.leadingAnchor constant:20],
+        [self.startField.topAnchor constraintEqualToAnchor:startCap.bottomAnchor constant:8],
+        [self.startField.leadingAnchor constraintEqualToAnchor:g.leadingAnchor constant:20],
+        [self.startField.widthAnchor constraintEqualToConstant:120],
+        [self.startField.heightAnchor constraintEqualToConstant:44],
+        [digitsCap.topAnchor constraintEqualToAnchor:self.startField.bottomAnchor constant:20],
+        [digitsCap.leadingAnchor constraintEqualToAnchor:g.leadingAnchor constant:20],
+        [self.digitsStepper.topAnchor constraintEqualToAnchor:digitsCap.bottomAnchor constant:8],
+        [self.digitsStepper.leadingAnchor constraintEqualToAnchor:g.leadingAnchor constant:20],
+        [self.digitsLabel.centerYAnchor constraintEqualToAnchor:self.digitsStepper.centerYAnchor],
+        [self.digitsLabel.leadingAnchor constraintEqualToAnchor:self.digitsStepper.trailingAnchor constant:12],
+        [prevCap.topAnchor constraintEqualToAnchor:self.digitsStepper.bottomAnchor constant:24],
+        [prevCap.leadingAnchor constraintEqualToAnchor:g.leadingAnchor constant:20],
+        [self.previewLabel.topAnchor constraintEqualToAnchor:prevCap.bottomAnchor constant:8],
+        [self.previewLabel.leadingAnchor constraintEqualToAnchor:g.leadingAnchor constant:20],
+        [self.previewLabel.trailingAnchor constraintEqualToAnchor:g.trailingAnchor constant:-20],
+    ]];
+    [self refreshPreview];
+}
+- (void)presetChanged {
+    NSArray *tpls = @[@"{name}{n}", @"{name} {n}",
+                      @"{name}-{n}", @"{name}_{n}"];
+    NSInteger i = self.presetSeg.selectedSegmentIndex;
+    if (i >= 0 && i < (NSInteger)tpls.count) {
+        self.templateField.text = tpls[i];
+        [self refreshPreview];
+    }
+}
+- (void)templateEdited {
+    self.presetSeg.selectedSegmentIndex = 4; // 自定义
+}
+- (BOOL)textFieldShouldReturn:(UITextField *)field {
+    [field resignFirstResponder];
+    return YES;
+}
+- (void)cancelTapped {
+    [self dismissViewControllerAnimated:YES completion:nil];
+}
+- (void)doneTapped {
+    NSDictionary *names = [self plannedNames];
+    [self dismissViewControllerAnimated:YES completion:^{
+        if (self.onDone) self.onDone(names);
+    }];
+}
+@end
+
 @interface RootViewController () <UICollectionViewDataSource, UICollectionViewDelegate,
                                   UICollectionViewDataSourcePrefetching,
                                   UITableViewDataSource, UITableViewDelegate,
@@ -3054,6 +3267,10 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     return 0;
 }
 - (BOOL)zoneScrollActiveAtPoint:(CGPoint)point {
+    // v4.55: switch off -> zones are inert; shouldReceiveTouch
+    // rejects the zone recognizer and the select long-press /
+    // press preview stop being suppressed inside the zones.
+    if (![LAAppSettings sharedSettings].zoneAutoScroll) return NO;
     if ([self zoneScrollDirectionAtPoint:point] == 0) return NO;
     // Never while selecting, sidebar open/opening, a viewer or
     // sheet is presented, mid-pinch, or mid delete-animation.
@@ -3085,7 +3302,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
                               forMode:NSRunLoopCommonModes];
 }
 // v4.54: ReplayKit capture -> temp MP4 -> Photos on stop.
-// Always on (user: no switch; scrap the version if it fails).
+// v4.55: gated by the 自动滚动时录屏 setting (default on).
 // The scroll link is deferred until the system consent/start
 // completes (success OR failure), so the grid does not run
 // away behind the consent dialog and a refusal still scrolls.
@@ -3320,7 +3537,9 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     [light impactOccurred];
     if (wasRunning) return; // direction flip: link + recording continue
     // v4.54: recording consent first, scroll after (either way).
-    if (![self startZoneRecordingDeferringScroll])
+    // v4.55: record switch off -> never touch ReplayKit.
+    if (![LAAppSettings sharedSettings].zoneRecord ||
+        ![self startZoneRecordingDeferringScroll])
         [self beginZoneScrollLink];
 }
 - (void)stopZoneScroll {
@@ -3367,15 +3586,16 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         ? MIN(MAX(now - self.zoneScrollLastTick, 0), 0.05)
         : 1.0 / 120.0;
     self.zoneScrollLastTick = now;
-    // ~60pt/s, frame-measured from the user's reference video
-    // (stable segment 45-79pt/s, median ~60).
+    // Speed from settings (v4.55, default 60pt/s as measured
+    // from the user's reference video, range 10-200).
+    CGFloat speed = [LAAppSettings sharedSettings].zoneScrollSpeed;
     CGFloat minY = -self.collection.contentInset.top;
     CGFloat maxY = self.collection.contentSize.height +
                    self.collection.contentInset.bottom -
                    self.collection.bounds.size.height;
     if (maxY <= minY) { [self stopZoneScroll]; return; }
     CGFloat y = self.collection.contentOffset.y +
-                self.zoneScrollDirection * 60.0 * dt;
+                self.zoneScrollDirection * speed * dt;
     y = MIN(MAX(y, minY), maxY);
     if (y == self.collection.contentOffset.y) {
         [self stopZoneScroll]; // reached the edge
@@ -6013,8 +6233,16 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     // 复制/拷贝/隐藏/添加到 (v4.28: 复制 back on top of the
     // menu, 收藏 removed at user request); upward menus
     // display children reversed, encode bottom-first.
-    LAAttachSystemMenu(button, [UIMenu menuWithTitle:@""
-        children:@[addTo,
+    NSMutableArray *children = [NSMutableArray array];
+    // v4.55: batch rename is local-library only (system file
+    // names are not writable, external is read-only) -- the
+    // entry simply does not appear in those libraries.
+    // Visual bottom row, so encoded first (upward menu).
+    if (![self scopeSystem] && ![self scopeExternal])
+        [children addObject:LAMenuAction(@"批量重命名",
+            @"textformat.abc", nil, NO, NO,
+            ^{ [weakSelf batchRenameSelected]; })];
+    [children addObjectsFromArray:@[addTo,
             LAMenuAction(allHidden ? @"取消隐藏" : @"隐藏",
                          @"eye.slash", nil, NO, NO,
                          ^{ [weakSelf toggleHiddenSelected]; }),
@@ -6022,7 +6250,40 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
                          ^{ [weakSelf copySelected]; }),
             LAMenuAction(@"复制", @"plus.square.on.square", nil, NO, NO,
                          ^{ [weakSelf duplicateSelected]; }),
-        ]]);
+        ]];
+    LAAttachSystemMenu(button, [UIMenu menuWithTitle:@""
+                                            children:children]);
+}
+- (void)batchRenameSelected {
+    NSArray<NSDictionary *> *items = [self selectedItems];
+    if (!items.count || [self scopeSystem] || [self scopeExternal])
+        return;
+    // Names already taken in the local library (excluding the
+    // batch itself, whose old names are being replaced).
+    NSMutableSet<NSString *> *batchIDs = [NSMutableSet set];
+    for (NSDictionary *i in items)
+        if (i[@"id"]) [batchIDs addObject:i[@"id"]];
+    NSMutableSet<NSString *> *taken = [NSMutableSet set];
+    for (NSDictionary *i in [LAStore sharedStore].items) {
+        if ([batchIDs containsObject:i[@"id"]]) continue;
+        NSString *n = i[@"originalName"];
+        if (n.length) [taken addObject:n.lowercaseString];
+    }
+    LABatchRenameViewController *vc =
+        [[LABatchRenameViewController alloc] init];
+    vc.items = items;
+    vc.takenNames = taken;
+    __weak typeof(self) weakSelf = self;
+    vc.onDone = ^(NSDictionary<NSString *, NSString *> *names) {
+        NSInteger n = [[LAStore sharedStore]
+            renameItemsWithNames:names];
+        [weakSelf finishSelectionAction:
+            [NSString stringWithFormat:@"已重命名 %ld 项", (long)n]];
+    };
+    UINavigationController *nav = [[UINavigationController alloc]
+        initWithRootViewController:vc];
+    nav.modalPresentationStyle = UIModalPresentationPageSheet;
+    [self presentViewController:nav animated:YES completion:nil];
 }
 
 // v3.94 move-to-local (fig1): header 本地相册, local album
