@@ -3230,9 +3230,9 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     self.dragTouchInView = [pan locationInView:self.view];
     if (pan.state == UIGestureRecognizerStateBegan) {
         if (!self.selecting) return;
-        NSIndexPath *path = [self.collection indexPathForItemAtPoint:point];
-        if (!path) return;
-        [self beginDragSelectAtIndex:path.item];
+        NSInteger index = [self dragIndexAtPoint:point];
+        if (index < 0) return;
+        [self beginDragSelectAtIndex:index];
     } else if (pan.state == UIGestureRecognizerStateChanged) {
         [self updateDragSelectAtPoint:point];
     } else if (pan.state == UIGestureRecognizerStateEnded ||
@@ -3260,13 +3260,109 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     [self applyDragRangeToIndex:index];
     [self startAutoScrollIfNeeded];
 }
+// v4.61: map a drag point to an item even in blank space.
+// The last row often has media only on the left; pulling into
+// the blank right side (or below the content end) used to hit
+// indexPathForItemAtPoint == nil and freeze the sweep, so the
+// left-hand items never got selected. Blank points resolve to
+// the last item at or left of the finger in that row (row
+// layouts), or the nearest item / content end (waterfall and
+// mosaic), keeping v4.60 left-of-finger semantics. Moving back
+// out restores symmetrically via the pre-drag snapshot.
+- (NSInteger)dragIndexAtPoint:(CGPoint)point {
+    NSInteger count = (NSInteger)self.items.count;
+    if (count == 0) return -1;
+    NSIndexPath *path = [self.collection indexPathForItemAtPoint:point];
+    if (path) return path.item;
+    NSInteger style = self.gridLayout.style;
+    if (style == 0 || style == 2) {
+        // Find the row band containing the point; gaps between
+        // rows belong to the row above, below the last row to
+        // the last row, above the first to the first.
+        CGFloat rowY = -1;
+        for (NSInteger i = 0; i < count; i++) {
+            CGRect f = [self.gridLayout frameForItem:i];
+            if (CGRectIsEmpty(f)) continue;
+            if (CGRectGetMinY(f) <= point.y + 1)
+                rowY = MAX(rowY, CGRectGetMinY(f));
+        }
+        if (rowY < 0) { // above first row
+            rowY = CGFLOAT_MAX;
+            for (NSInteger i = 0; i < count; i++) {
+                CGRect f = [self.gridLayout frameForItem:i];
+                if (!CGRectIsEmpty(f))
+                    rowY = MIN(rowY, CGRectGetMinY(f));
+            }
+        }
+        NSInteger best = -1;
+        CGFloat bestX = -CGFLOAT_MAX;
+        NSInteger rowFirst = -1;
+        CGFloat rowFirstX = CGFLOAT_MAX;
+        for (NSInteger i = 0; i < count; i++) {
+            CGRect f = [self.gridLayout frameForItem:i];
+            if (CGRectIsEmpty(f) ||
+                fabs(CGRectGetMinY(f) - rowY) > 1) continue;
+            if (CGRectGetMinX(f) < rowFirstX) {
+                rowFirstX = CGRectGetMinX(f);
+                rowFirst = i;
+            }
+            if (CGRectGetMinX(f) <= point.x + 1 &&
+                CGRectGetMinX(f) > bestX) {
+                bestX = CGRectGetMinX(f);
+                best = i;
+            }
+        }
+        if (best >= 0) return best;
+        // Finger left of the whole row: previous row's last
+        // item, so nothing right of the finger gets selected.
+        NSInteger prev = -1;
+        CGFloat prevY = -1, prevX = -CGFLOAT_MAX;
+        for (NSInteger i = 0; i < count; i++) {
+            CGRect f = [self.gridLayout frameForItem:i];
+            if (CGRectIsEmpty(f) || CGRectGetMinY(f) >= rowY - 1)
+                continue;
+            if (CGRectGetMinY(f) > prevY ||
+                (fabs(CGRectGetMinY(f) - prevY) <= 1 &&
+                 CGRectGetMinX(f) > prevX)) {
+                prevY = CGRectGetMinY(f);
+                prevX = CGRectGetMinX(f);
+                prev = i;
+            }
+        }
+        return prev >= 0 ? prev : rowFirst;
+    }
+    // Waterfall / mosaic: below the content end maps to the
+    // last item; other blanks map to the nearest item centre
+    // at or above the finger where possible.
+    CGFloat maxBottom = 0;
+    for (NSInteger i = 0; i < count; i++) {
+        CGRect f = [self.gridLayout frameForItem:i];
+        if (!CGRectIsEmpty(f))
+            maxBottom = MAX(maxBottom, CGRectGetMaxY(f));
+    }
+    if (point.y >= maxBottom) return count - 1;
+    NSInteger best = -1;
+    CGFloat bestDist = CGFLOAT_MAX;
+    for (NSInteger i = 0; i < count; i++) {
+        CGRect f = [self.gridLayout frameForItem:i];
+        if (CGRectIsEmpty(f)) continue;
+        CGFloat dx = CGRectGetMidX(f) - point.x;
+        CGFloat dy = CGRectGetMidY(f) - point.y;
+        CGFloat dist = dx * dx + dy * dy;
+        if (dist < bestDist) {
+            bestDist = dist;
+            best = i;
+        }
+    }
+    return best;
+}
 - (void)updateDragSelectAtPoint:(CGPoint)point {
     if (self.dragAnchor < 0) return;
-    NSIndexPath *path = [self.collection indexPathForItemAtPoint:point];
-    if (!path) return;
-    if (path.item != self.dragLastIndex) {
-        self.dragLastIndex = path.item;
-        [self applyDragRangeToIndex:path.item];
+    NSInteger index = [self dragIndexAtPoint:point];
+    if (index < 0) return;
+    if (index != self.dragLastIndex) {
+        self.dragLastIndex = index;
+        [self applyDragRangeToIndex:index];
     }
 }
 - (void)applyDragRangeToIndex:(NSInteger)index {
