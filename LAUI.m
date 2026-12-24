@@ -2,6 +2,47 @@
 #import "LAAppSettings.h"
 #import <objc/runtime.h>
 
+// v4.62 dark appearance (la_appearance 0 system / 1 light /
+// 2 dark, window override). Light values everywhere below are
+// the exact pre-dark colours; only the dark trait gets new
+// values, so light mode stays pixel-identical.
+UIColor *LADynamicColor(UIColor *light, UIColor *dark) {
+    return [UIColor colorWithDynamicProvider:
+        ^UIColor *(UITraitCollection *tc) {
+            return tc.userInterfaceStyle == UIUserInterfaceStyleDark
+                ? dark : light;
+        }];
+}
+// Effective dark state: the appearance setting wins (it is
+// applied as a window override, but observers can run before
+// Root applies it); follow-system reads the view trait, with
+// the screen trait as fallback for views not yet in a window.
+static BOOL LAAppearanceIsDark(UITraitCollection *tc) {
+    NSInteger a = [LAAppSettings sharedSettings].appearance;
+    if (a == 2) return YES;
+    if (a == 1) return NO;
+    if (tc.userInterfaceStyle != UIUserInterfaceStyleUnspecified)
+        return tc.userInterfaceStyle == UIUserInterfaceStyleDark;
+    return [UIScreen mainScreen].traitCollection.userInterfaceStyle ==
+        UIUserInterfaceStyleDark;
+}
+// Dynamic border colours: layer.borderColor takes a CGColor
+// snapshot, so store the dynamic UIColor on the view and
+// re-resolve it whenever the trait flips (hooks in the glass /
+// backdrop / feedback-button classes below).
+static const void *kLADynamicBorderKey = &kLADynamicBorderKey;
+static void LARefreshDynamicBorder(UIView *view) {
+    UIColor *c = objc_getAssociatedObject(view, kLADynamicBorderKey);
+    if (c) view.layer.borderColor =
+        [c resolvedColorWithTraitCollection:view.traitCollection].CGColor;
+}
+void LASetDynamicBorderColor(UIView *view, UIColor *dynamicColor) {
+    if (!view) return;
+    objc_setAssociatedObject(view, kLADynamicBorderKey, dynamicColor,
+                             OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    LARefreshDynamicBorder(view);
+}
+
 // v3.46 global glass style: one switch (la_glass_style) drives
 // every glass surface in the app. 0 = clear (pure transparent,
 // default -- the sidebar look since v3.42), 1 = regular liquid
@@ -32,7 +73,9 @@ static const void *kLAGlassForcedRegularKey = &kLAGlassForcedRegularKey;
 static const void *kLAGlassSymbolKey = &kLAGlassSymbolKey;
 static const void *kLAGlassPointSizeKey = &kLAGlassPointSizeKey;
 
-static UIVisualEffect *LAGlassEffectWithStyle(BOOL interactive, NSInteger style) {
+static UIVisualEffect *LAGlassEffectWithStyleDark(BOOL interactive,
+                                                  NSInteger style,
+                                                  BOOL dark) {
     // Device-proven path (TextMark + LocalAlbum v2.10, both verified
     // liquid glass on iOS 27): bare alloc/init of UIGlassEffect,
     // style/interactive/tint via KVC, layer cornerRadius on the
@@ -54,7 +97,13 @@ static UIVisualEffect *LAGlassEffectWithStyle(BOOL interactive, NSInteger style)
                     [glass setValue:@(interactive) forKey:@"interactive"];
                 }
                 if ([glass respondsToSelector:NSSelectorFromString(@"setTintColor:")]) {
-                    [glass setValue:[UIColor colorWithWhite:1.0
+                    // v4.62: regular glass tint flips with the
+                    // trait (white 0.03 light, black 0.03 dark)
+                    // so dark glass is not milked by a white
+                    // tint; clear stays untinted both ways.
+                    // Rebuilt on trait/appearance flips by the
+                    // glass view subclass + settings refresh.
+                    [glass setValue:[UIColor colorWithWhite:(dark ? 0.0 : 1.0)
                                                       alpha:(style == 1 ? 0.0 : 0.03)]
                              forKey:@"tintColor"];
                 }
@@ -66,6 +115,10 @@ static UIVisualEffect *LAGlassEffectWithStyle(BOOL interactive, NSInteger style)
     // Below iOS 26 there is no clear/regular distinction to honour:
     // ultra-thin material for both.
     return [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemUltraThinMaterial];
+}
+static UIVisualEffect *LAGlassEffectWithStyle(BOOL interactive, NSInteger style) {
+    return LAGlassEffectWithStyleDark(interactive, style,
+                                      LAAppearanceIsDark(nil));
 }
 static UIVisualEffect *LAGlassEffect(BOOL interactive) {
     return LAGlassEffectWithStyle(interactive, LAGlassEffectStyle());
@@ -85,11 +138,10 @@ static UIVisualEffect *LAGlassEffect(BOOL interactive) {
 static void LAApplyMenuAppearance(UIButton *button) {
     if (!button) return;
     BOOL clear = [LAAppSettings sharedSettings].glassStyle == 0;
-    BOOL dark = [LAAppSettings sharedSettings].appearance == 2;
-    if (!dark && button.window &&
-        button.window.traitCollection.userInterfaceStyle ==
-            UIUserInterfaceStyleDark)
-        dark = YES;
+    // v4.62: setting-aware (follow-system reads trait/screen),
+    // so a dark app never gets the light-menu pin, even before
+    // the button is in a window.
+    BOOL dark = LAAppearanceIsDark(button.traitCollection);
     for (UIView *v = button.superview; v && !dark; v = v.superview) {
         if (v.overrideUserInterfaceStyle == UIUserInterfaceStyleDark)
             dark = YES;
@@ -106,27 +158,40 @@ static NSHashTable *LAMenuButtons(void) {
 }
 
 static void LAUpdateMenuMode(UIButton *button);
+static void LARefreshGlassStyle(void);
+// Rebuild one live glass view's effect for the current style +
+// trait (tint flips with dark, v4.62) and re-resolve any
+// dynamic border CGColor snapshot.
+static void LARebuildGlassView(UIVisualEffectView *v) {
+    if (UIAccessibilityIsReduceTransparencyEnabled()) {
+        v.effect = nil;
+        v.backgroundColor = [UIColor secondarySystemBackgroundColor];
+    } else {
+        BOOL interactive = [objc_getAssociatedObject(
+            v, kLAGlassInteractiveKey) boolValue];
+        BOOL forcedRegular = [objc_getAssociatedObject(
+            v, kLAGlassForcedRegularKey) boolValue];
+        BOOL dark = LAAppearanceIsDark(v.traitCollection);
+        v.backgroundColor = [UIColor clearColor];
+        v.effect = forcedRegular
+            ? LAGlassEffectWithStyleDark(interactive, 0, dark)
+            : LAGlassEffectWithStyleDark(interactive,
+                                         LAGlassEffectStyle(), dark);
+    }
+    LARefreshDynamicBorder(v);
+}
 static NSInteger LALastGlassStyle = -1;
+static BOOL LALastDark = NO;
 static void LARefreshGlassStyle(void) {
     NSInteger style = LAGlassEffectStyle();
-    if (style == LALastGlassStyle) return;
+    BOOL dark = LAAppearanceIsDark(nil);
+    // v4.62: an appearance flip rebuilds too (glass tint, menu
+    // light-pin, native-glass buttons), not only a style flip.
+    if (style == LALastGlassStyle && dark == LALastDark) return;
     LALastGlassStyle = style;
-    BOOL reduce = UIAccessibilityIsReduceTransparencyEnabled();
-    for (UIVisualEffectView *v in [LAGlassViews() allObjects]) {
-        if (reduce) {
-            v.effect = nil;
-            v.backgroundColor = [UIColor secondarySystemBackgroundColor];
-        } else {
-            BOOL interactive = [objc_getAssociatedObject(
-                v, kLAGlassInteractiveKey) boolValue];
-            BOOL forcedRegular = [objc_getAssociatedObject(
-                v, kLAGlassForcedRegularKey) boolValue];
-            v.backgroundColor = [UIColor clearColor];
-            v.effect = forcedRegular
-                ? LAGlassEffectWithStyle(interactive, 0)
-                : LAGlassEffect(interactive);
-        }
-    }
+    LALastDark = dark;
+    for (UIVisualEffectView *v in [LAGlassViews() allObjects])
+        LARebuildGlassView(v);
     for (UIButton *b in [LAMenuButtons() allObjects])
         LAUpdateMenuMode(b);
     for (UIButton *b in [LAGlassButtons() allObjects]) {
@@ -140,6 +205,7 @@ static void LAObserveGlassStyle(void) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         LALastGlassStyle = LAGlassEffectStyle();
+        LALastDark = LAAppearanceIsDark(nil);
         [[NSNotificationCenter defaultCenter]
             addObserverForName:LAAppSettingsDidChangeNotification
                         object:nil queue:[NSOperationQueue mainQueue]
@@ -155,20 +221,40 @@ UIVisualEffectView *LAGlassView(CGFloat radius, BOOL interactive) {
 // The style argument is legacy (sidebar used to force clear);
 // v3.46 the global switch wins for every surface, whichever the
 // caller asked for, so the app never mixes clear and regular.
+// v4.62: factory glass views rebuild their effect (tint) and
+// re-resolve dynamic border snapshots when the trait flips --
+// follow-system appearance changes arrive with no settings
+// notification, so the view itself must react.
+@interface LAGlassEffectView : UIVisualEffectView
+@end
+@implementation LAGlassEffectView
+- (void)traitCollectionDidChange:(UITraitCollection *)previous {
+    [super traitCollectionDidChange:previous];
+    if (previous.userInterfaceStyle !=
+        self.traitCollection.userInterfaceStyle) {
+        LARebuildGlassView(self);
+        // Follow-system flip: menu anchors pinned to light in
+        // clear mode see no trait change of their own, so let
+        // any glass view's flip drive the global refresh
+        // (gated inside on an actual dark-state change).
+        LARefreshGlassStyle();
+    }
+}
+@end
 static UIVisualEffectView *LAGlassViewInternal(CGFloat radius, BOOL interactive,
                                                BOOL forcedRegular) {
     LAObserveGlassStyle();
     UIVisualEffectView *v;
     if (UIAccessibilityIsReduceTransparencyEnabled()) {
-        v = [[UIVisualEffectView alloc] initWithEffect:nil];
+        v = [[LAGlassEffectView alloc] initWithEffect:nil];
         v.backgroundColor = [UIColor secondarySystemBackgroundColor];
         v.layer.borderWidth = 0.5;
-        v.layer.borderColor = [UIColor separatorColor].CGColor;
+        LASetDynamicBorderColor(v, [UIColor separatorColor]);
     } else {
         UIVisualEffect *effect = forcedRegular
             ? LAGlassEffectWithStyle(interactive, 0)
             : LAGlassEffect(interactive);
-        v = [[UIVisualEffectView alloc] initWithEffect:effect];
+        v = [[LAGlassEffectView alloc] initWithEffect:effect];
         v.backgroundColor = [UIColor clearColor];
     }
     v.layer.cornerRadius = radius;
@@ -231,19 +317,30 @@ static NSHashTable *LABackdropViews(void) {
 // v3.88: user asked blur 0.30 -> 0.15, wash stays 0.10.
 // v3.89: user asked blur stays 0.15, wash 0.10 -> 0 both ways.
 // v3.90: user asked blur stays 0.15, wash 0 -> 0.10 both ways.
-static BOOL LAFrostDark(void) {
+// v4.62: dark appearance forces dark frost -- the default
+// bright frost (light material + white wash) under white
+// label text would be unreadable. In light appearance the
+// frost-brightness setting keeps its exact old meaning.
+static BOOL LAFrostDarkForView(UIView *view) {
+    if (LAAppearanceIsDark(view.traitCollection)) return YES;
     return [LAAppSettings sharedSettings].frostBrightness == 1;
 }
-static UIColor *LAFrostWashColor(void) {
-    return LAFrostDark() ? [UIColor colorWithWhite:0 alpha:0.10]
-                         : [UIColor colorWithWhite:1 alpha:0.10];
+static UIColor *LAFrostWashColorForView(UIView *view) {
+    return LAFrostDarkForView(view)
+        ? [UIColor colorWithWhite:0 alpha:0.10]
+        : [UIColor colorWithWhite:1 alpha:0.10];
+}
+static UIColor *LAFrostReduceColorForView(UIView *view) {
+    return LAFrostDarkForView(view)
+        ? [UIColor colorWithWhite:0 alpha:0.55]
+        : [UIColor colorWithWhite:1 alpha:0.55];
 }
 static void LAApplyBackdropBlur(UIVisualEffectView *view) {
     UIViewPropertyAnimator *old =
         objc_getAssociatedObject(view, kLABackdropAnimatorKey);
     [old stopAnimation:YES];
     view.effect = nil;
-    UIBlurEffectStyle style = LAFrostDark()
+    UIBlurEffectStyle style = LAFrostDarkForView(view)
         ? UIBlurEffectStyleSystemUltraThinMaterialDark
         : UIBlurEffectStyleSystemUltraThinMaterialLight;
     UIViewPropertyAnimator *anim = [[UIViewPropertyAnimator alloc]
@@ -255,7 +352,7 @@ static void LAApplyBackdropBlur(UIVisualEffectView *view) {
                              OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     for (UIView *sub in view.contentView.subviews)
         if (sub.tag == 58) {
-            sub.backgroundColor = LAFrostWashColor();
+            sub.backgroundColor = LAFrostWashColorForView(view);
             // v3.59: pin wash to full bounds explicitly -- it was
             // created at zero frame and relied on autoresizing
             // deltas, which can differ between the long-lived
@@ -296,17 +393,36 @@ static void LAObserveBackdropLifecycle(void) {
                     usingBlock:reapply];
     });
 }
+// v4.62: follow-system appearance flips arrive as trait
+// changes with no settings notification; a frosted backdrop
+// re-applies material + wash for the new trait immediately
+// (sidebar backdrop is built once and lives across flips).
+@interface LABackdropEffectView : UIVisualEffectView
+@end
+@implementation LABackdropEffectView
+- (void)traitCollectionDidChange:(UITraitCollection *)previous {
+    [super traitCollectionDidChange:previous];
+    if (previous.userInterfaceStyle ==
+        self.traitCollection.userInterfaceStyle) return;
+    if (![objc_getAssociatedObject(self, kLABackdropFrostedKey)
+            boolValue])
+        return; // plain dim (black 0.10) reads the same both ways
+    if (UIAccessibilityIsReduceTransparencyEnabled())
+        self.backgroundColor = LAFrostReduceColorForView(self);
+    else
+        LAApplyBackdropBlur(self);
+}
+@end
 UIVisualEffectView *LABackdropBlurView(void) {
     UIVisualEffectView *v;
     if (UIAccessibilityIsReduceTransparencyEnabled()) {
-        v = [[UIVisualEffectView alloc] initWithEffect:nil];
-        v.backgroundColor = LAFrostDark() ? [UIColor colorWithWhite:0 alpha:0.55]
-                                          : [UIColor colorWithWhite:1 alpha:0.55];
+        v = [[LABackdropEffectView alloc] initWithEffect:nil];
+        v.backgroundColor = LAFrostReduceColorForView(v);
     } else {
-        v = [[UIVisualEffectView alloc] initWithEffect:nil];
+        v = [[LABackdropEffectView alloc] initWithEffect:nil];
         UIView *wash = [[UIView alloc] init];
         wash.tag = 58;
-        wash.backgroundColor = LAFrostWashColor();
+        wash.backgroundColor = LAFrostWashColorForView(v);
         wash.autoresizingMask = UIViewAutoresizingFlexibleWidth |
                                 UIViewAutoresizingFlexibleHeight;
         [v.contentView addSubview:wash];
@@ -349,9 +465,7 @@ void LASetBackdropFrosted(UIVisualEffectView *view, BOOL frosted) {
             objc_getAssociatedObject(view, kLABackdropAnimatorKey);
         [old stopAnimation:YES];
         view.effect = nil;
-        view.backgroundColor = LAFrostDark()
-            ? [UIColor colorWithWhite:0 alpha:0.55]
-            : [UIColor colorWithWhite:1 alpha:0.55];
+        view.backgroundColor = LAFrostReduceColorForView(view);
     } else {
         UIViewPropertyAnimator *old =
             objc_getAssociatedObject(view, kLABackdropAnimatorKey);
@@ -384,6 +498,24 @@ UIView *LAFillView(CGFloat radius) {
 // press state): quick spring micro-shrink + dim while highlighted,
 // spring back on release — the system glass-button feel.
 @implementation LAFeedbackButton
+// v4.62: trait flip re-resolves dynamic border snapshots,
+// re-evaluates the clear-mode menu light-pin, and reapplies
+// native-glass configuration colours for the new trait.
+- (void)traitCollectionDidChange:(UITraitCollection *)previous {
+    [super traitCollectionDidChange:previous];
+    if (previous.userInterfaceStyle ==
+        self.traitCollection.userInterfaceStyle) return;
+    LARefreshDynamicBorder(self);
+    if ([LAMenuButtons() containsObject:self])
+        LAUpdateMenuMode(self);
+    if (self.nativeGlass) {
+        NSString *symbol = objc_getAssociatedObject(
+            self, kLAGlassSymbolKey);
+        CGFloat ps = [objc_getAssociatedObject(
+            self, kLAGlassPointSizeKey) doubleValue];
+        if (symbol.length) LAApplyNativeGlassButton(self, symbol, ps);
+    }
+}
 - (BOOL)pointInside:(CGPoint)point withEvent:(UIEvent *)event {
     if (self.hitSlop > 0)
         return CGRectContainsPoint(CGRectInset(self.bounds, -self.hitSlop,
@@ -778,7 +910,8 @@ static BOOL LAIsPaletteMenu(UIMenu *menu) {
     [self addGestureRecognizer:tap];
     _panel = [[UIView alloc] init];
     _panel.layer.shadowColor = [UIColor blackColor].CGColor;
-    _panel.layer.shadowOpacity = 0.12; // v3.59: sidebar panel has no shadow; keep menu shadow light so panel brightness matches
+    _panel.layer.shadowOpacity =
+        LAAppearanceIsDark(nil) ? 0.35 : 0.12; // v3.59 light value; v4.62 dark needs more to read
     _panel.layer.shadowRadius = 24;
     _panel.layer.shadowOffset = CGSizeMake(0, 8);
     [self addSubview:_panel];
@@ -791,8 +924,12 @@ static BOOL LAIsPaletteMenu(UIMenu *menu) {
     UIVisualEffectView *glass = LAGlassView(38, NO);
     glass.tag = 77;
     glass.layer.borderWidth = 0.5;
-    glass.layer.borderColor =
-        [UIColor colorWithWhite:1 alpha:0.28].CGColor; // v3.59: same as sidebar panel border
+    // v3.59: same as sidebar panel border. v4.62: dynamic --
+    // white 0.28 light (unchanged), white 0.22 dark; the glass
+    // subclass re-resolves the CGColor snapshot on trait flips.
+    LASetDynamicBorderColor(glass, LADynamicColor(
+        [UIColor colorWithWhite:1 alpha:0.28],
+        [UIColor colorWithWhite:1 alpha:0.22]));
     [_panel addSubview:glass];
     _scroll = [[UIScrollView alloc] init];
     _scroll.showsVerticalScrollIndicator = NO;
@@ -808,6 +945,15 @@ static BOOL LAIsPaletteMenu(UIMenu *menu) {
 // autoresized; if that delta never landed, the menu got blur
 // without the white wash and read darker than the sidebar.
 // Pin backdrop + wash to full bounds on every layout pass.
+// v4.62: rows/separators use dynamic UIColors (auto-flip);
+// only the panel shadow needs a trait-driven value.
+- (void)traitCollectionDidChange:(UITraitCollection *)previous {
+    [super traitCollectionDidChange:previous];
+    if (previous.userInterfaceStyle !=
+        self.traitCollection.userInterfaceStyle)
+        _panel.layer.shadowOpacity =
+            LAAppearanceIsDark(self.traitCollection) ? 0.35 : 0.12;
+}
 - (void)layoutSubviews {
     [super layoutSubviews];
     _backdrop.frame = self.bounds;

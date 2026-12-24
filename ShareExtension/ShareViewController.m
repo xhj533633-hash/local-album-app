@@ -3,6 +3,7 @@
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import <Photos/Photos.h>
 #import "../LAStore.h"
+#import "../LAAppSettings.h"
 #import "../LAPicker.h"
 #import "../LAUI.h"
 
@@ -22,6 +23,11 @@
 
 - (void)viewDidLoad {
     [super viewDidLoad];
+    // 黑暗模式: same App Group defaults the main app writes
+    // (LAAppSettings is in the extension's shared sources), so
+    // a forced 浅色/深色 applies here too; 跟随系统 leaves the
+    // trait unspecified and the extension follows the system.
+    [[LAAppSettings sharedSettings] applyAppearanceToViewController:self];
     self.view.backgroundColor = [UIColor secondarySystemBackgroundColor];
     self.preferredContentSize = [UIScreen mainScreen].bounds.size;
 
@@ -291,6 +297,7 @@
     UILabel *label = [[UILabel alloc] initWithFrame:self.view.bounds];
     label.textAlignment = NSTextAlignmentCenter;
     label.numberOfLines = 0;
+    label.textColor = [UIColor labelColor];
     label.text = @"正在验证原文件夹…";
     [self.view addSubview:label];
     dispatch_group_t group = dispatch_group_create();

@@ -315,6 +315,7 @@
     self.valueLabel.font = [UIFont monospacedDigitSystemFontOfSize:17
         weight:UIFontWeightSemibold];
     self.valueLabel.textAlignment = NSTextAlignmentCenter;
+    self.valueLabel.textColor = [UIColor labelColor];
     self.valueLabel.translatesAutoresizingMaskIntoConstraints = NO;
     [self.view addSubview:self.valueLabel];
     self.slider = [[UISlider alloc] init];
@@ -524,6 +525,16 @@
     [self dismissViewControllerAnimated:YES completion:nil];
 }
 
+// Category icon tiles are rendered images (system colour baked
+// in at draw time); reload on a light/dark flip so they pick up
+// the other variant. Everything else is semantic/dynamic.
+- (void)traitCollectionDidChange:(UITraitCollection *)previous {
+    [super traitCollectionDidChange:previous];
+    if (previous.userInterfaceStyle !=
+        self.traitCollection.userInterfaceStyle)
+        [self.table reloadData];
+}
+
 // Row helpers. switch/menu rows bind to LAAppSettings by KVC key.
 - (NSDictionary *)switchRow:(NSString *)title key:(NSString *)key
                      detail:(NSString *)detail {
@@ -670,7 +681,7 @@
                 @[@1, @"1 行"], @[@2, @"2 行"]]],
         ]},
         @{@"title": @"一般", @"rows": @[
-            [self menuRow:@"外观" key:@"appearance" options:@[
+            [self menuRow:@"黑暗模式" key:@"appearance" options:@[
                 @[@0, @"跟随系统"], @[@1, @"浅色"], @[@2, @"深色"]]],
             [self menuRow:@"玻璃样式" key:@"glassStyle" options:@[
                 @[@0, @"纯透明玻璃"], @[@1, @"常规液态玻璃"]]],
@@ -900,6 +911,12 @@
                                                   style:UIAlertActionStyleDefault
                                                 handler:^(UIAlertAction *a) {
             [[LAAppSettings sharedSettings] setValue:opt[0] forKey:row[@"key"]];
+            // 黑暗模式 flips live: Root also applies on the change
+            // notification, but applying to the window right here
+            // makes the settings sheet itself switch instantly.
+            if ([row[@"key"] isEqualToString:@"appearance"])
+                [[LAAppSettings sharedSettings]
+                    applyAppearanceToWindow:weakSelf.view.window];
             [weakSelf.table reloadData];
         }]];
     }

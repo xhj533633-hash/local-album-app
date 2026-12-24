@@ -14,6 +14,23 @@
 #import <CoreLocation/CoreLocation.h>
 #import <objc/runtime.h>
 
+// v4.62 dark appearance: global style from la_appearance
+// (0 follow system / 1 light / 2 dark, window override).
+// The viewer may pin its own trait to its backdrop (explicit
+// white/black), so the global style is resolved from the
+// setting + screen, never from the viewer's traitCollection.
+static BOOL LAGlobalDarkAppearance(void) {
+    NSInteger a = [LAAppSettings sharedSettings].appearance;
+    if (a == 2) return YES;
+    if (a == 1) return NO;
+    return [UIScreen mainScreen].traitCollection.userInterfaceStyle ==
+        UIUserInterfaceStyleDark;
+}
+static UIUserInterfaceStyle LAGlobalInterfaceStyle(void) {
+    return LAGlobalDarkAppearance() ? UIUserInterfaceStyleDark
+                                     : UIUserInterfaceStyleLight;
+}
+
 // Media fit rules (v2.22, user-specified):
 // - shorter than 9:16 (ratio < 16/9, landscape or portrait):
 //   centred on screen at full width
@@ -2166,6 +2183,11 @@ static NSInteger LADefaultFillModeForItem(NSDictionary *item) {
 }
 - (void)viewDidLoad {
     [super viewDidLoad];
+    // v4.62: info sheet follows the global appearance, not
+    // the viewer's backdrop pin (explicit white/black viewer
+    // must not force the sheet light/dark). Table, cells and
+    // the note field are semantic colours throughout.
+    self.overrideUserInterfaceStyle = LAGlobalInterfaceStyle();
     self.view.backgroundColor = [UIColor systemGroupedBackgroundColor];
     self.title = @"信息";
     self.navigationItem.rightBarButtonItem =
@@ -2335,6 +2357,11 @@ static NSInteger LADefaultFillModeForItem(NSDictionary *item) {
     if ([label isEqualToString:@"文件名"]) [self editName];
     else if ([label isEqualToString:@"拍摄/创建"]) [self editDate];
 }
+- (void)traitCollectionDidChange:(UITraitCollection *)previous {
+    [super traitCollectionDidChange:previous];
+    // Follow-system toggle while the sheet is open.
+    self.overrideUserInterfaceStyle = LAGlobalInterfaceStyle();
+}
 - (void)doneTapped {
     if ([self isLocalItem]) {
         [[LAStore sharedStore] setItemID:self.item[@"id"] note:_noteField.text ?: @""];
@@ -2375,6 +2402,9 @@ static NSInteger LADefaultFillModeForItem(NSDictionary *item) {
 @property (nonatomic, assign) NSInteger filmCount;
 - (void)refreshChromeLight;
 - (void)refreshChromeHeavy;
+- (void)rebuildAlbumBar;
+- (void)applyViewerAppearance;
+- (NSInteger)effectiveViewerBackground;
 @property (nonatomic, strong) UIVisualEffectView *albumBar;
 @property (nonatomic, strong) UIScrollView *albumScroll;
 @property (nonatomic, strong) UIBarButtonItem *favItem;
@@ -2468,14 +2498,53 @@ static NSInteger LADefaultFillModeForItem(NSDictionary *item) {
 }
 - (BOOL)immersive { return self.chromeHidden; }
 - (BOOL)chromeHidden { return self.chromeState != 0; }
+// v4.62: effective backdrop style. An explicitly chosen
+// white/black/follow keeps its meaning in both appearances;
+// a never-set la_viewer_bg (the old white default) follows
+// the global appearance instead, so turning dark mode on
+// does not leave a white viewer. Light mode: follow resolves
+// to white, pixel-identical to the old default.
+- (NSInteger)effectiveViewerBackground {
+    NSString *gid = [LAStore sharedStore].resolvedGroupID;
+    NSUserDefaults *suite = gid.length
+        ? [[NSUserDefaults alloc] initWithSuiteName:gid] : nil;
+    if (suite && ![suite objectForKey:@"la_viewer_bg"]) return 2;
+    if (!suite &&
+        ![[NSUserDefaults standardUserDefaults]
+            objectForKey:@"la_viewer_bg"]) return 2;
+    return [LAAppSettings sharedSettings].viewerBackground;
+}
 - (UIColor *)backdropColor {
     // v2.18 benchmark logic: background does not change between
     // controls and immersive states (white stays white); only
     // chrome + status bar fade and media scales to full width.
-    switch ([LAAppSettings sharedSettings].viewerBackground) {
+    switch ([self effectiveViewerBackground]) {
         case 1: return [UIColor blackColor];
         case 2: return [UIColor systemBackgroundColor];
         default: return [UIColor whiteColor];
+    }
+}
+// Foreground follows the backdrop, not the appearance --
+// except the ambient mask, which covers the backdrop and
+// follows the global appearance (v4.62: it used to pin light,
+// so dark mode still got a light mask + dark chrome).
+// Unspecified inherits the window override = global style.
+- (void)applyViewerAppearance {
+    if ([LAAppSettings sharedSettings].viewerAmbientMask) {
+        self.overrideUserInterfaceStyle =
+            UIUserInterfaceStyleUnspecified;
+        return;
+    }
+    switch ([self effectiveViewerBackground]) {
+        case 1:
+            self.overrideUserInterfaceStyle =
+                UIUserInterfaceStyleDark; break;
+        case 2:
+            self.overrideUserInterfaceStyle =
+                UIUserInterfaceStyleUnspecified; break;
+        default:
+            self.overrideUserInterfaceStyle =
+                UIUserInterfaceStyleLight; break;
     }
 }
 // v4.35: refresh the editor-style mask for the current item.
@@ -2687,7 +2756,8 @@ static NSInteger LADefaultFillModeForItem(NSDictionary *item) {
     self.collection.contentInsetAdjustmentBehavior = UIScrollViewContentInsetAdjustmentNever;
     [self.collection registerClass:[LAViewerCell class] forCellWithReuseIdentifier:@"page"];
     // v4.35: editor-identical backdrop mask (ambient tiny image
-    // aspect-fill + system thin material light wash, LAEditor
+    // aspect-fill + system thin material wash (trait-following
+    // since v4.62; light trait renders the old light material), LAEditor
     // v4.10), under the paging collection; switch-gated, all
     // media kinds (image/video/Live/GIF) share this path.
     self.ambientWrap = [[UIView alloc] initWithFrame:self.view.bounds];
@@ -2699,7 +2769,7 @@ static NSInteger LADefaultFillModeForItem(NSDictionary *item) {
     self.ambientView.clipsToBounds = YES;
     [self.ambientWrap addSubview:self.ambientView];
     self.ambientWash = [[UIVisualEffectView alloc] initWithEffect:
-        [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemThinMaterialLight]];
+        [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemThinMaterial]];
     self.ambientWash.userInteractionEnabled = NO;
     [self.ambientWrap addSubview:self.ambientWash];
     [self.view addSubview:self.ambientWrap];
@@ -2746,8 +2816,12 @@ static NSInteger LADefaultFillModeForItem(NSDictionary *item) {
     // the delete confirmation; short of it, nothing happens.
     self.deleteButtonGlass = [[UIView alloc] initWithFrame:
         CGRectMake(0, 0, 56, 56)];
-    self.deleteButtonGlass.backgroundColor =
-        [UIColor colorWithWhite:0.12 alpha:0.82];
+    // Dark disc on light backdrop; lighter disc on dark so
+    // it does not vanish into a black/follow-dark backdrop.
+    // White trash glyph + ring stay (they sit on the disc).
+    self.deleteButtonGlass.backgroundColor = LADynamicColor(
+        [UIColor colorWithWhite:0.12 alpha:0.82],
+        [UIColor colorWithWhite:0.30 alpha:0.92]);
     self.deleteButtonGlass.layer.cornerRadius = 28;
     self.deleteButtonGlass.layer.cornerCurve = kCACornerCurveContinuous;
     self.deleteButtonGlass.userInteractionEnabled = NO;
@@ -3249,6 +3323,23 @@ static NSInteger LADefaultFillModeForItem(NSDictionary *item) {
     if (!self.chromeAnimating) [self applyMediaFit];
 }
 
+- (void)traitCollectionDidChange:(UITraitCollection *)previous {
+    [super traitCollectionDidChange:previous];
+    if (previous.userInterfaceStyle ==
+        self.traitCollection.userInterfaceStyle) return;
+    // CGColor snapshots and the blur material do not follow
+    // trait changes by themselves; semantic UIColors do.
+    if (!self.dismissing && self.viewIfLoaded.window)
+        self.view.backgroundColor = [self backdropColor];
+    self.ambientWash.effect = [UIBlurEffect
+        effectWithStyle:UIBlurEffectStyleSystemThinMaterial];
+    self.deleteRingLayer.strokeColor =
+        (self.deleteRingLayer.strokeEnd >= 1.0
+            ? [UIColor systemBlueColor]
+            : [UIColor systemPinkColor]).CGColor;
+    if (self.albumBarVisible) [self rebuildAlbumBar];
+    [self setNeedsStatusBarAppearanceUpdate];
+}
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
     if (self.viewerAppearedOnce) {
@@ -3277,15 +3368,7 @@ static NSInteger LADefaultFillModeForItem(NSDictionary *item) {
     self.viewerCloseGlass.hidden =
         [LAAppSettings sharedSettings].swipeDownDismiss ||
         self.chromeState != 0;
-    // Foreground follows backdrop, not system appearance.
-    NSInteger bg = [LAAppSettings sharedSettings].viewerBackground;
-    // v4.35: light mask => light foreground like the editor.
-    self.overrideUserInterfaceStyle =
-        [LAAppSettings sharedSettings].viewerAmbientMask
-        ? UIUserInterfaceStyleLight
-        : bg == 1 ? UIUserInterfaceStyleDark
-        : bg == 0 ? UIUserInterfaceStyleLight
-                  : UIUserInterfaceStyleUnspecified;
+    [self applyViewerAppearance]; // v4.62, see backdropColor
     [self setNeedsStatusBarAppearanceUpdate];
     self.dismissStartRect = CGRectZero;
     self.dismissBackdropAlpha = 0;
@@ -4038,13 +4121,7 @@ static NSInteger LADefaultFillModeForItem(NSDictionary *item) {
     self.viewerCloseGlass.hidden =
         [LAAppSettings sharedSettings].swipeDownDismiss ||
         self.chromeState != 0;
-    NSInteger bgStyle = [LAAppSettings sharedSettings].viewerBackground;
-    self.overrideUserInterfaceStyle =
-        [LAAppSettings sharedSettings].viewerAmbientMask
-        ? UIUserInterfaceStyleLight
-        : bgStyle == 1 ? UIUserInterfaceStyleDark
-        : bgStyle == 0 ? UIUserInterfaceStyleLight
-                       : UIUserInterfaceStyleUnspecified;
+    [self applyViewerAppearance]; // v4.62, see backdropColor
     BOOL isVideo = [item[@"kind"] isEqualToString:@"video"];
     // Top filename/size per-kind switches (v2.20, default on).
     self.topBar.hidden = !(isVideo
@@ -5604,8 +5681,12 @@ static CGRect LAAspectFitRect(CGSize imageSize, CGRect bounds) {
         fitRect = LAAspectFitRect(image.size, container.bounds);
 
     UIView *backdrop = [[UIView alloc] initWithFrame:container.bounds];
-    backdrop.backgroundColor = self.presenting ? [UIColor systemBackgroundColor]
-                                               : [viewer backdropColor];
+    // Presenting: light keeps the old systemBackground fade;
+    // dark fades to the viewer's own backdrop so an explicit
+    // white backdrop (or the mask) does not land from black.
+    backdrop.backgroundColor = self.presenting && !LAGlobalDarkAppearance()
+        ? [UIColor systemBackgroundColor]
+        : [viewer backdropColor];
     UIImageView *flyer = [[UIImageView alloc] initWithImage:image];
     flyer.contentMode = UIViewContentModeScaleAspectFill;
     flyer.clipsToBounds = YES;

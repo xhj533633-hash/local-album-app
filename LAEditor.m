@@ -1,10 +1,25 @@
 #import "LAEditor.h"
 #import "LAUI.h"
+#import "LAAppSettings.h"
 #import "LADiagnostics.h"
 #import <AVFoundation/AVFoundation.h>
 #import <CoreImage/CoreImage.h>
 #import <CommonCrypto/CommonDigest.h>
 #import <ImageIO/ImageIO.h>
+
+// v4.62 dark appearance: editor follows the global style
+// (la_appearance 0 system / 1 light / 2 dark), never the
+// presenting viewer's backdrop pin. Resolved from the
+// setting + screen because the editor's own trait may be
+// inherited from that pin at presentation time.
+static UIUserInterfaceStyle LAGlobalInterfaceStyle(void) {
+    NSInteger a = [LAAppSettings sharedSettings].appearance;
+    BOOL dark = a == 2 || (a == 0 &&
+        [UIScreen mainScreen].traitCollection.userInterfaceStyle ==
+            UIUserInterfaceStyleDark);
+    return dark ? UIUserInterfaceStyleDark
+                : UIUserInterfaceStyleLight;
+}
 
 // v4.23: preview and export share one geometry. The image is
 // rotated into its bounding box (white corners kept, no cover
@@ -297,6 +312,16 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
         self.layer.contentsScale = self.window.screen.scale;
         [self setNeedsDisplay];
     }
+}
+// v4.62: segment duration labels are semantic colours drawn
+// into tiles; a trait flip must redraw them. The strip
+// placeholder, outside-segment dim, yellow frames/handles
+// and handle ticks sit on thumbnails/yellow and stay as-is.
+- (void)traitCollectionDidChange:(UITraitCollection *)previous {
+    [super traitCollectionDidChange:previous];
+    if (previous.userInterfaceStyle !=
+        self.traitCollection.userInterfaceStyle)
+        [self setNeedsDisplay];
 }
 - (double)timeAtX:(CGFloat)x {
     return MAX(0, MIN(self.duration, x / MAX(0.01, self.pxPerSec)));
@@ -860,6 +885,8 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
     // The launch snapshot (pending/archive) is only removed by
     // the popup's explicit 清除并关闭.
     [LADiagnostics log:@"editor entered"];
+    // v4.62: global appearance, not the viewer's backdrop pin.
+    self.overrideUserInterfaceStyle = LAGlobalInterfaceStyle();
     self.view.backgroundColor = [UIColor systemBackgroundColor];
     self.ambientView = [[UIImageView alloc] init];
     self.ambientView.contentMode = UIViewContentModeScaleAspectFill;
@@ -873,15 +900,20 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
     // path, which flash-exited on device in v4.02-v4.04 despite
     // @try/@catch (not an NSException). Wash only.
     // v4.10: native Photos-style blurred backdrop -- system
-    // thin material over the enlarged ambient image. (The
+    // thin material over the enlarged ambient image (v4.62:
+    // trait-following material, not the Light variant; the
+    // light trait renders the identical light material). (The
     // v4.05 removal was a wrong suspect; the flash-exit was
     // the setRatioOpen: recursion, fixed in v4.07.)
     UIVisualEffectView *wash = [[UIVisualEffectView alloc] initWithEffect:
-        [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemThinMaterialLight]];
+        [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemThinMaterial]];
     wash.tag = 98; wash.userInteractionEnabled = NO;
     [self.view addSubview:wash];
     self.clipView = [[UIView alloc] init];
     self.clipView.clipsToBounds = YES;
+    // White canvas is export content, not chrome: preview
+    // white border == exported white border in both
+    // appearances (whiteView below, export fills). Kept.
     self.clipView.backgroundColor = [UIColor whiteColor];
     [self.view addSubview:self.clipView];
     self.canvasView = [[UIView alloc] init];
@@ -999,11 +1031,19 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
         b.tag = i; b.tintColor = [UIColor labelColor];
         b.layer.cornerRadius = 25; b.layer.cornerCurve = kCACornerCurveContinuous;
         b.layer.borderWidth = 1.5;
-        b.layer.borderColor = [UIColor colorWithWhite:0 alpha:0.33].CGColor;
+        // v4.62: ring/fill flip with the trait (light values
+        // are the v4.09 literals). Border goes through
+        // LASetDynamicBorderColor + refreshModeCircles on
+        // trait change: a CGColor snapshot alone would stick.
+        LASetDynamicBorderColor(b, LADynamicColor(
+            [UIColor colorWithWhite:0 alpha:0.33],
+            [UIColor colorWithWhite:1 alpha:0.38]));
         // v4.09 fig1 style: plain light fill + thin grey ring,
         // small glyph. Glass here refracted the glyph huge and
         // thickened the ring (fig2), so no glass on the circles.
-        b.backgroundColor = [UIColor colorWithWhite:1 alpha:0.55];
+        b.backgroundColor = LADynamicColor(
+            [UIColor colorWithWhite:1 alpha:0.55],
+            [UIColor colorWithWhite:0 alpha:0.45]);
         // v4.31: the value lives in its own label above the
         // button (benchmark: number stays visible while the
         // ruler is dragged; the UIButton title vanished
@@ -1198,9 +1238,14 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
     self.bubbleLabel = [[UILabel alloc] init];
     self.bubbleLabel.font = [UIFont monospacedDigitSystemFontOfSize:12
         weight:UIFontWeightMedium];
-    self.bubbleLabel.textColor = [UIColor whiteColor];
+    // Time bubble: black pill/white text in light (unchanged),
+    // inverted in dark so it reads on the dark trim panel.
+    self.bubbleLabel.textColor = LADynamicColor(
+        [UIColor whiteColor], [UIColor blackColor]);
     self.bubbleLabel.textAlignment = NSTextAlignmentCenter;
-    self.bubbleLabel.backgroundColor = [UIColor colorWithWhite:0 alpha:0.85];
+    self.bubbleLabel.backgroundColor = LADynamicColor(
+        [UIColor colorWithWhite:0 alpha:0.85],
+        [UIColor colorWithWhite:1 alpha:0.92]);
     self.bubbleLabel.layer.cornerRadius = 12;
     self.bubbleLabel.layer.cornerCurve = kCACornerCurveContinuous;
     self.bubbleLabel.clipsToBounds = YES;
@@ -1300,8 +1345,37 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
     [self refreshModeCircles];
     [self markDirty:NO];
 }
+- (void)traitCollectionDidChange:(UITraitCollection *)previous {
+    [super traitCollectionDidChange:previous];
+    // Follow-system toggle while editing: the explicit
+    // override masks the flip in traitCollection itself, so
+    // compare against the global style, not previous/current.
+    // Re-pin, then re-resolve every CGColor snapshot (crop
+    // border/handles, mode-circle rings, selDot) and the
+    // ambient material. Semantic UIColors and dynamic
+    // LADynamicColor backgrounds follow on their own.
+    UIUserInterfaceStyle global = LAGlobalInterfaceStyle();
+    BOOL flipped = self.overrideUserInterfaceStyle != global ||
+        previous.userInterfaceStyle !=
+            self.traitCollection.userInterfaceStyle;
+    self.overrideUserInterfaceStyle = global;
+    if (!flipped || !self.isViewLoaded) return;
+    UIVisualEffectView *wash = [self.view viewWithTag:98];
+    wash.effect = [UIBlurEffect
+        effectWithStyle:UIBlurEffectStyleSystemThinMaterial];
+    [self drawCrop];
+    [self refreshModeCircles];
+    [self refreshRatioSelection];
+    CAShapeLayer *tri = (CAShapeLayer *)
+        self.selDot.layer.sublayers.firstObject;
+    tri.fillColor = [[UIColor systemYellowColor]
+        resolvedColorWithTraitCollection:self.traitCollection].CGColor;
+    [self.timelineContent setNeedsDisplay];
+}
 - (void)viewDidAppear:(BOOL)animated {
     [super viewDidAppear:animated];
+    // Appearance may have changed under a presented sheet.
+    self.overrideUserInterfaceStyle = LAGlobalInterfaceStyle();
     if (self.isVideo) {
         [self resumePlaybackIfWanted];
         [self startStripLink];
@@ -1566,9 +1640,16 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
     mask.path = dim.CGPath; mask.fillRule = kCAFillRuleEvenOdd;
     mask.fillColor = [UIColor colorWithWhite:0 alpha:0.45].CGColor;
     [self.cropOverlay.layer addSublayer:mask];
+    // Border/handles: label colour (black light / white
+    // dark), resolved for the current trait; trait flips
+    // redraw via traitCollectionDidChange. The black dim
+    // outside the crop and the white thirds grid sit on the
+    // media itself and stay in both appearances.
+    UIColor *frameColor = [[UIColor labelColor]
+        resolvedColorWithTraitCollection:self.traitCollection];
     CAShapeLayer *border = [CAShapeLayer layer];
     border.path = [UIBezierPath bezierPathWithRect:c].CGPath;
-    border.strokeColor = [UIColor labelColor].CGColor;
+    border.strokeColor = frameColor.CGColor;
     border.fillColor = nil; border.lineWidth = 1.5;
     [self.cropOverlay.layer addSublayer:border];
     // thirds
@@ -1596,7 +1677,7 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
         [p moveToPoint:CGPointMake(corners[i].x + sx * 18, corners[i].y)];
         [p addLineToPoint:corners[i]];
         [p addLineToPoint:CGPointMake(corners[i].x, corners[i].y + sy * 18)];
-        h.path = p.CGPath; h.strokeColor = [UIColor labelColor].CGColor;
+        h.path = p.CGPath; h.strokeColor = frameColor.CGColor;
         h.fillColor = nil; h.lineWidth = 3;
         [self.cropOverlay.layer addSublayer:h];
     }
@@ -1612,7 +1693,7 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
             [p moveToPoint:CGPointMake(mids[i].x, mids[i].y - 12)];
             [p addLineToPoint:CGPointMake(mids[i].x, mids[i].y + 12)];
         }
-        h.path = p.CGPath; h.strokeColor = [UIColor labelColor].CGColor;
+        h.path = p.CGPath; h.strokeColor = frameColor.CGColor;
         h.fillColor = nil; h.lineWidth = 3;
         [self.cropOverlay.layer addSublayer:h];
     }
@@ -2826,6 +2907,7 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
     UILabel *title = [[UILabel alloc] init];
     title.text = self.isVideo ? @"设置视频比例" : @"设置图片比例";
     title.font = [UIFont systemFontOfSize:17 weight:UIFontWeightSemibold];
+    title.textColor = [UIColor labelColor];
     title.textAlignment = NSTextAlignmentCenter;
     title.tag = 1; [sheet.view addSubview:title];
     // v4.09: plain xmark like fig4, no glass. Crash root cause:
@@ -2863,7 +2945,10 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
                 forState:UIControlStateNormal];
         b.layer.cornerRadius = 8; b.layer.cornerCurve = kCACornerCurveContinuous;
         b.layer.borderWidth = selected ? 0 : 1.5;
-        b.layer.borderColor = [UIColor labelColor].CGColor;
+        // Label-colour ring, re-resolved on trait flips
+        // (plain UIButton: LASetDynamicBorderColor stores it;
+        // the sheet is rebuilt per open in the current trait).
+        LASetDynamicBorderColor(b, [UIColor labelColor]);
         // v4.09: shrunk so all nine fit one row, no scrolling
         // to reach the right side (fig4 proportions).
         CGFloat widths[] = {36, 42, 44, 40, 40, 36, 30, 28, 36};
@@ -2978,13 +3063,15 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
             [b setImage:nil forState:UIControlStateNormal];
             val.text = [NSString stringWithFormat:@"%.0f", v];
             val.hidden = NO;
-            b.layer.borderColor = [UIColor systemYellowColor].CGColor;
+            LASetDynamicBorderColor(b, [UIColor systemYellowColor]);
         } else {
             val.hidden = YES;
             [b setImage:[self modeIcon:i] forState:UIControlStateNormal];
-            b.layer.borderColor = v != 0
-                ? [UIColor systemYellowColor].CGColor
-                : [UIColor colorWithWhite:0 alpha:0.33].CGColor;
+            LASetDynamicBorderColor(b, v != 0
+                ? [UIColor systemYellowColor]
+                : LADynamicColor(
+                      [UIColor colorWithWhite:0 alpha:0.33],
+                      [UIColor colorWithWhite:1 alpha:0.38]));
         }
     }
 }
@@ -3045,7 +3132,9 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
     [self.view addSubview:self.ratioStrip];
     self.orientBtn = [UIButton buttonWithType:UIButtonTypeSystem];
     self.orientBtn.tintColor = [UIColor labelColor];
-    self.orientBtn.backgroundColor = [UIColor colorWithWhite:0.55 alpha:0.55];
+    self.orientBtn.backgroundColor = LADynamicColor(
+        [UIColor colorWithWhite:0.55 alpha:0.55],
+        [UIColor colorWithWhite:1 alpha:0.25]);
     self.orientBtn.layer.cornerRadius = 8;
     self.orientBtn.layer.cornerCurve = kCACornerCurveContinuous;
     [self.orientBtn setImage:[UIImage systemImageNamed:@"rectangle.portrait"
@@ -3098,7 +3187,9 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
         CGFloat v = [vals[i] doubleValue];
         BOOL sel = (v == 0 && self.aspect == 0) ||
                    (v > 0 && fabs(v - self.aspect) < 0.01);
-        b.backgroundColor = sel ? [UIColor colorWithWhite:0.55 alpha:0.55]
+        b.backgroundColor = sel ? LADynamicColor(
+                                      [UIColor colorWithWhite:0.55 alpha:0.55],
+                                      [UIColor colorWithWhite:1 alpha:0.25])
                                 : [UIColor clearColor];
         [b setTitleColor:sel ? [UIColor labelColor] : [UIColor secondaryLabelColor]
                 forState:UIControlStateNormal];

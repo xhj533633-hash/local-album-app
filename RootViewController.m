@@ -439,6 +439,18 @@ static void LASidebarSetText(UILabel *label, NSString *text) {
     self.thumbPlayer = nil;
     self.thumbPlayingID = nil;
 }
+// v4.62: selection ring is a CGColor snapshot of systemRed
+// (light/dark reds differ); re-resolve on trait flips. All
+// other cell badges sit on media and keep their colours.
+- (void)traitCollectionDidChange:(UITraitCollection *)previous {
+    [super traitCollectionDidChange:previous];
+    if (previous.userInterfaceStyle !=
+        self.traitCollection.userInterfaceStyle)
+        self.selBorder.layer.borderColor =
+            [[UIColor systemRedColor]
+                resolvedColorWithTraitCollection:
+                    self.traitCollection].CGColor;
+}
 - (void)prepareForReuse {
     [super prepareForReuse];
     [self stopThumbPlayback];
@@ -1252,7 +1264,10 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         self.nameLabel = [[UILabel alloc] init];
         self.nameLabel.font = [UIFont systemFontOfSize:15 weight:UIFontWeightSemibold]; // v3.44 dark text
         self.nameLabel.adjustsFontForContentSizeCategory = YES;
-        self.nameLabel.textColor = [UIColor blackColor]; // v3.44
+        // v3.44 black semibold; v4.62 dynamic (light = exact
+        // v3.44 black, dark = white over the dark frost).
+        self.nameLabel.textColor = LADynamicColor(
+            [UIColor blackColor], [UIColor whiteColor]);
         self.nameLabel.lineBreakMode = NSLineBreakByTruncatingTail;
         self.nameLabel.numberOfLines =
             [LAAppSettings sharedSettings].sidebarNameLines;
@@ -1264,7 +1279,11 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
             [UIFont monospacedDigitSystemFontOfSize:12
                                              weight:UIFontWeightSemibold];
         self.countLabel.adjustsFontForContentSizeCategory = YES;
-        self.countLabel.textColor = [UIColor darkGrayColor]; // v3.44
+        // v3.44 darkGray; v4.62 dynamic (light exact, dark
+        // white 0.62 -- darkGray would sink into dark frost).
+        self.countLabel.textColor = LADynamicColor(
+            [UIColor darkGrayColor],
+            [UIColor colorWithWhite:1 alpha:0.62]);
         self.countLabel.textAlignment = NSTextAlignmentRight;
         [self.contentView addSubview:self.countLabel];
         self.chevView = [[UIImageView alloc] initWithImage:LASymbolImage(@"chevron.right", 11)];
@@ -1573,6 +1592,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     UILabel *prevCap = [self caption:@"预览（重名自动加序号避让，扩展名不变）"];
     self.previewLabel = [[UILabel alloc] init];
     self.previewLabel.font = LAFont(UIFontTextStyleFootnote);
+    self.previewLabel.textColor = [UIColor labelColor]; // v4.62 explicit (was default)
     self.previewLabel.adjustsFontForContentSizeCategory = YES;
     self.previewLabel.numberOfLines = 0;
     self.previewLabel.translatesAutoresizingMaskIntoConstraints = NO;
@@ -1869,6 +1889,26 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 // on Dynamic Island devices when the bar is hidden.
 - (BOOL)prefersStatusBarHidden {
     return [LAAppSettings sharedSettings].hideStatusBar;
+}
+
+// v4.62 dark appearance: nearly everything here already uses
+// semantic/dynamic colours or the LAUI glass factory (which
+// rebuilds tint/frost/borders itself on trait flips). The one
+// Root-owned snapshot left is the selection bar's shadow
+// strength: 0.16 light (unchanged), stronger in dark so the
+// forced-regular-glass bar still lifts off the dark grid.
+- (void)applySelectionBarShadowForTrait {
+    BOOL dark = self.traitCollection.userInterfaceStyle ==
+        UIUserInterfaceStyleDark;
+    for (NSInteger tag = 30; tag <= 32; tag++)
+        [self.selectBar viewWithTag:tag].layer.shadowOpacity =
+            dark ? 0.45 : 0.16;
+}
+- (void)traitCollectionDidChange:(UITraitCollection *)previous {
+    [super traitCollectionDidChange:previous];
+    if (previous.userInterfaceStyle !=
+        self.traitCollection.userInterfaceStyle)
+        [self applySelectionBarShadowForTrait];
 }
 
 - (NSDictionary *)launchScope {
@@ -2323,6 +2363,11 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     [self.view addSubview:self.searchBarGlass];
     self.searchBar = [[UISearchBar alloc] init];
     self.searchBar.placeholder = @"搜索文件名或备注";
+    // v4.62: pin the system-dynamic colours explicitly (same
+    // values the search bar defaults to; placeholder/cancel/
+    // keyboard already follow the trait).
+    self.searchBar.searchTextField.textColor = [UIColor labelColor];
+    self.searchBar.tintColor = [UIColor labelColor];
     self.searchBar.searchBarStyle = UISearchBarStyleMinimal;
     self.searchBar.backgroundImage = [[UIImage alloc] init];
     self.searchBar.delegate = self;
@@ -5205,6 +5250,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     [dup addTarget:self action:@selector(exitSelectTapped)
         forControlEvents:UIControlEventTouchUpInside];
     [self.selectBar addSubview:dup];
+    [self applySelectionBarShadowForTrait]; // v4.62
 }
 
 - (void)layoutSelectBar {
@@ -7183,8 +7229,12 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     // inside LAGlassView for older systems.
     self.sidebar = LAGlassViewStyled(32, NO, 1); // v3.42 clear
     self.sidebar.layer.borderWidth = 0.5;
-    self.sidebar.layer.borderColor =
-        [UIColor colorWithWhite:1 alpha:0.28].CGColor;
+    // v4.62 dynamic border (light white 0.28 unchanged, dark
+    // white 0.22); factory glass subclass re-resolves the
+    // CGColor snapshot on trait flips.
+    LASetDynamicBorderColor(self.sidebar, LADynamicColor(
+        [UIColor colorWithWhite:1 alpha:0.28],
+        [UIColor colorWithWhite:1 alpha:0.22]));
     [self.view addSubview:self.sidebar];
     UIView *panel = self.sidebar.contentView;
 
@@ -8524,7 +8574,8 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(24, 9, 160, 32)]; // v3.42 x32 in panel
     title.font = [UIFont systemFontOfSize:15 weight:UIFontWeightSemibold]; // v2.89
     title.adjustsFontForContentSizeCategory = YES;
-    title.textColor = [UIColor blackColor]; // v3.44 dark text
+    title.textColor = LADynamicColor([UIColor blackColor],
+                                     [UIColor whiteColor]); // v3.44; v4.62 dark=white
     LASidebarSetText(title, sec[@"title"]); // font/color now set
     [header addSubview:title];
 
@@ -8580,12 +8631,12 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     dots.layer.cornerCurve = kCACornerCurveContinuous;
     dots.clipsToBounds = YES;
     dots.layer.borderWidth = 1.2;
-    dots.layer.borderColor =
-        [UIColor colorWithDynamicProvider:^UIColor *(UITraitCollection *tc) {
-            return tc.userInterfaceStyle == UIUserInterfaceStyleDark
-                ? [UIColor colorWithWhite:1 alpha:0.85]
-                : [UIColor colorWithWhite:0 alpha:0.85];
-        }].CGColor;
+    // v4.62: registered dynamic border -- a bare dynamic
+    // colour's CGColor is a snapshot; LAFeedbackButton's trait
+    // hook re-resolves it so live headers flip immediately.
+    LASetDynamicBorderColor(dots, LADynamicColor(
+        [UIColor colorWithWhite:0 alpha:0.85],
+        [UIColor colorWithWhite:1 alpha:0.85]));
     ((LAFeedbackButton *)dots).hitSlop = 12;
     dots.tag = 2000 + section;
     dots.hidden = !showDots;
@@ -9993,6 +10044,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     tv.text = initial ?: @"";
     tv.returnKeyType = UIReturnKeyDefault;
     tv.backgroundColor = [UIColor secondarySystemBackgroundColor];
+    tv.textColor = [UIColor labelColor]; // v4.62 explicit (was default)
     tv.layer.cornerRadius = 12;
     tv.textContainerInset = UIEdgeInsetsMake(12, 12, 12, 12);
     tv.translatesAutoresizingMaskIntoConstraints = NO;

@@ -8,6 +8,13 @@ NS_ASSUME_NONNULL_BEGIN
 // semantic background when Reduce Transparency is on. Tint is kept
 // at alpha 0.06 so refraction/highlight edge carries the material
 // (user preference: glass must stay clear, not milky).
+// v4.62 dark appearance: dynamic colour with the light value
+// pinned to the exact pre-dark colour (light pixels unchanged),
+// dark value chosen for the dark trait. For CGColor borders use
+// LASetDynamicBorderColor: a dynamic colour's CGColor is a
+// snapshot and does not follow trait changes on its own.
+UIColor *LADynamicColor(UIColor *light, UIColor *dark);
+void LASetDynamicBorderColor(UIView *view, UIColor *dynamicColor);
 UIVisualEffectView *LAGlassView(CGFloat radius, BOOL interactive);
 // style arg is legacy; v3.46 the global la_glass_style switch
 // (0 clear default / 1 regular) drives every glass surface.

@@ -8,7 +8,7 @@
     self.window = [[UIWindow alloc] initWithFrame:[[UIScreen mainScreen] bounds]];
     self.window.rootViewController = [[RootViewController alloc] init];
     self.window.backgroundColor = [UIColor secondarySystemBackgroundColor];
-    // Settings 一般·外观 (follow system by default).
+    // Settings 一般·黑暗模式 (follow system by default).
     [[LAAppSettings sharedSettings] applyAppearanceToWindow:self.window];
     [self.window makeKeyAndVisible];
     // v4.21: crash log no longer auto-pops on launch; it is

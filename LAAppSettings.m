@@ -478,12 +478,17 @@ NSString * const LAAppSettingsDidChangeNotification = @"LAAppSettingsDidChange";
 
 #pragma mark 一般
 
+// 黑暗模式: 0 跟随系统 (default) 1 浅色 2 深色. Persisted in
+// the App Group suite, so the share extension reads the same
+// value; setInt posts the change notification and Root applies
+// the style to the (single) window immediately — presented
+// sheets/alerts inherit the window trait, no restart needed.
 - (NSInteger)appearance { return [self intForKey:@"la_appearance" default:0]; }
 - (void)setAppearance:(NSInteger)v {
     // Root observes the change notification and applies the style
     // to its window (sharedApplication is unavailable in the
     // share extension, which also compiles this file).
-    [self setInt:v forKey:@"la_appearance"];
+    [self setInt:MAX(0, MIN(2, v)) forKey:@"la_appearance"];
 }
 // v3.46: global glass material. 0 clear (default, the sidebar's
 // pure-transparent look), 1 regular liquid glass. LAUI's factory
@@ -575,13 +580,20 @@ NSString * const LAAppSettingsDidChangeNotification = @"LAAppSettingsDidChange";
         default: return 0; // immediate, pre-1.6 behaviour
     }
 }
+- (UIUserInterfaceStyle)preferredInterfaceStyle {
+    switch (self.appearance) {
+        case 1: return UIUserInterfaceStyleLight;
+        case 2: return UIUserInterfaceStyleDark;
+        default: return UIUserInterfaceStyleUnspecified; // 跟随系统
+    }
+}
 - (void)applyAppearanceToWindow:(UIWindow *)window {
     if (!window) return;
-    switch (self.appearance) {
-        case 1: window.overrideUserInterfaceStyle = UIUserInterfaceStyleLight; break;
-        case 2: window.overrideUserInterfaceStyle = UIUserInterfaceStyleDark; break;
-        default: window.overrideUserInterfaceStyle = UIUserInterfaceStyleUnspecified; break;
-    }
+    window.overrideUserInterfaceStyle = self.preferredInterfaceStyle;
+}
+- (void)applyAppearanceToViewController:(UIViewController *)vc {
+    if (!vc) return;
+    vc.overrideUserInterfaceStyle = self.preferredInterfaceStyle;
 }
 
 @end

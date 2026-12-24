@@ -84,7 +84,7 @@ extern NSString * const LAAppSettingsDidChangeNotification;
 @property (nonatomic, assign) BOOL showFolders;         // default YES
 
 // 一般
-@property (nonatomic, assign) NSInteger appearance;     // 0 跟随系统 1 浅色 2 深色
+@property (nonatomic, assign) NSInteger appearance;     // 黑暗模式 0 跟随系统 1 浅色 2 深色
 @property (nonatomic, assign) NSInteger glassStyle;     // 0 纯透明玻璃(default, v3.46) 1 常规液态玻璃, global
 @property (nonatomic, assign) NSInteger frostBrightness; // 0 亮磨砂(default, v3.58) 1 暗磨砂, sidebar+menu backdrop
 @property (nonatomic, assign) NSInteger launchDestination; // 0 所有照片 1 上次相册 2 最近项目 (default)
@@ -145,6 +145,9 @@ extern NSString * const LAAppSettingsDidChangeNotification;
 - (CGFloat)filmstripItemSide;   // 44 / 56 / 72
 - (NSTimeInterval)autoLockInterval; // seconds, -1 = never
 - (void)applyAppearanceToWindow:(nullable UIWindow *)window;
+// Share extension has no window of its own: override on its root
+// VC instead (children and presented alerts inherit the trait).
+- (void)applyAppearanceToViewController:(nullable UIViewController *)vc;
 
 @end
 
