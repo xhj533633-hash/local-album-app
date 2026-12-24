@@ -2648,56 +2648,15 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
                 break;
             }
         }
-    } else if ([self.scope isEqual:self.favAnchorScope] &&
-               self.favAnchorOrderedIDs.count) {
-        // Cancelling: anchor on the pre-filter visible item,
-        // or its nearest surviving neighbour if it was
-        // deleted while filtered. Full unfiltered ids come
-        // from the store/cache; if unavailable, the raw
-        // pre-filter offset is the fallback.
-        NSString *anchor = self.favAnchorID;
-        NSArray *full = [self scopeReadOnly]
-            ? [LALibraries cachedItemsForScope:self.scope]
-            : [[LAStore sharedStore] itemsForScope:self.scope
-                                            search:nil
-                                              sort:self.sortKey];
-        if (full.count) {
-            NSMutableSet *alive =
-                [NSMutableSet setWithCapacity:full.count];
-            for (NSDictionary *i in full)
-                if (i[@"id"]) [alive addObject:i[@"id"]];
-            if (!anchor.length || ![alive containsObject:anchor]) {
-                anchor = nil;
-                NSInteger start = MAX(0, self.favAnchorIndex);
-                for (NSInteger i = start;
-                     i < (NSInteger)self.favAnchorOrderedIDs.count; i++)
-                    if ([alive containsObject:
-                            self.favAnchorOrderedIDs[i]]) {
-                        anchor = self.favAnchorOrderedIDs[i]; break;
-                    }
-                if (!anchor.length)
-                    for (NSInteger i = MIN(start,
-                            (NSInteger)self.favAnchorOrderedIDs.count - 1);
-                         i >= 0; i--)
-                        if ([alive containsObject:
-                                self.favAnchorOrderedIDs[i]]) {
-                            anchor = self.favAnchorOrderedIDs[i]; break;
-                        }
-            }
-        }
-        if (self.favAnchorAtBottom) {
-            // Huge offset clamps to the exact bottom on both
-            // the sync reload and the async refresh landing.
-            self.pendingAnchorID = nil;
-            self.pendingRestoreOffset = @(CGFLOAT_MAX / 2);
-        } else {
-            if (anchor.length) {
-                self.pendingAnchorID = anchor;
-                self.pendingAnchorScreenY = self.favAnchorScreenY;
-            }
-            self.pendingRestoreOffset = @(self.favAnchorOffsetY);
-        }
-        self.pendingScrollPreferredEdge = NO;
+    } else {
+        // v4.58: cancelling the favourites filter lands on the
+        // newest end of the browse order (bottom by default,
+        // top when 最新在顶部), per user. pendingScrollPreferredEdge
+        // is re-applied by reloadGrid sync and by the read-only
+        // async refresh landing, so no later reload overrides it.
+        self.pendingAnchorID = nil;
+        self.pendingRestoreOffset = nil;
+        self.pendingScrollPreferredEdge = YES;
     }
     self.favFilter = !self.favFilter;
     if (self.selecting) [self setSelecting:NO];
@@ -5550,6 +5509,14 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         [self syncEffectiveSortKey];
         viewChange = YES;
     } else if ([key isEqualToString:@"favFilter"]) {
+        // v4.58: this menu path bypassed favFilterTapped (the
+        // v4.57 anchor never ran from the ... menu). Cancelling
+        // here pins the newest-end landing the same way.
+        if (self.favFilter) {
+            self.pendingAnchorID = nil;
+            self.pendingRestoreOffset = nil;
+            self.pendingScrollPreferredEdge = YES;
+        }
         self.favFilter = !self.favFilter;
         if (self.selecting) [self setSelecting:NO];
         [self refreshTopBar];
@@ -5571,9 +5538,12 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
             self.pendingScrollPreferredEdge = YES; // v4.49 land on browse edge
         [self reloadGrid];
         [self applyViewSettingChange];
-        if (sortChange) {
+        if (sortChange ||
+            ([key isEqualToString:@"favFilter"] && !self.favFilter)) {
             // v4.49: date lands on the browse-order edge;
             // name/size keep the bottom landing (v2.31 rule).
+            // v4.58: cancelling favourites filter likewise,
+            // forced again after applyViewSettingChange.
             [self scrollGridToPreferredEdge];
         }
         if (layoutAnchor && layoutAnchor.item < (NSInteger)self.items.count) {
