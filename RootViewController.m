@@ -1778,6 +1778,8 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 @property (nonatomic, assign) NSInteger dragAnchor;
 @property (nonatomic, assign) NSInteger dragLastIndex;
 @property (nonatomic, assign) BOOL dragTargetSelected;
+@property (nonatomic, strong, nullable) NSSet<NSString *> *dragBaseSelectedIDs;
+@property (nonatomic, strong, nullable) NSMutableSet<NSString *> *dragTouchedIDs;
 @property (nonatomic, assign) CGPoint dragTouchInView;
 @property (nonatomic, strong, nullable) CADisplayLink *autoScrollLink;
 // v4.51 invisible long-press auto-scroll zones (top/bottom
@@ -3248,6 +3250,11 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     // to the whole range (select run or deselect run).
     self.dragTargetSelected =
         ![self.selectedIDs containsObject:self.items[index][@"id"]];
+    // v4.59: snapshot pre-drag selection so dragging back
+    // symmetrically restores exactly what this sweep changed,
+    // without touching selections made before the drag.
+    self.dragBaseSelectedIDs = [self.selectedIDs copy];
+    self.dragTouchedIDs = [NSMutableSet set];
     [self.selectionFeedback prepare];
     self.collection.scrollEnabled = NO; // range sweep owns the drag
     [self applyDragRangeToIndex:index];
@@ -3263,14 +3270,58 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     }
 }
 - (void)applyDragRangeToIndex:(NSInteger)index {
+    NSInteger count = (NSInteger)self.items.count;
+    if (index < 0 || index >= count || self.dragAnchor < 0) return;
     NSInteger lo = MIN(self.dragAnchor, index);
     NSInteger hi = MAX(self.dragAnchor, index);
+    // v4.59 row fill: dragging into another row selects that
+    // whole row, including cells left of the finger the sweep
+    // never crossed (user: finger at the rightmost cell of the
+    // next row = the entire row). Row layouts （网格/自然， incl.
+    // landscape span-2 backfill where a row's items are not a
+    // contiguous index run) take peers by shared frame origin.y;
+    // 瀑布流/马赛克 have no clean rows, so the continuous
+    // anchor-to-current interval is the fill there.
+    NSMutableIndexSet *effective =
+        [NSMutableIndexSet indexSetWithIndexesInRange:
+            NSMakeRange((NSUInteger)lo, (NSUInteger)(hi - lo + 1))];
+    NSInteger style = self.gridLayout.style;
+    if (style == 0 || style == 2) {
+        CGRect anchorFrame =
+            [self.gridLayout frameForItem:self.dragAnchor];
+        CGRect currentFrame = [self.gridLayout frameForItem:index];
+        if (!CGRectIsEmpty(anchorFrame) &&
+            !CGRectIsEmpty(currentFrame) &&
+            fabs(CGRectGetMinY(currentFrame) -
+                 CGRectGetMinY(anchorFrame)) > 1) {
+            for (NSInteger i = 0; i < count; i++) {
+                CGRect f = [self.gridLayout frameForItem:i];
+                if (!CGRectIsEmpty(f) &&
+                    fabs(CGRectGetMinY(f) -
+                         CGRectGetMinY(currentFrame)) <= 1)
+                    [effective addIndex:(NSUInteger)i];
+            }
+        }
+    }
+    if (!self.dragTouchedIDs) self.dragTouchedIDs = [NSMutableSet set];
+    if (!self.dragBaseSelectedIDs)
+        self.dragBaseSelectedIDs = [self.selectedIDs copy];
     NSMutableArray<NSIndexPath *> *changed = [NSMutableArray array];
-    for (NSInteger i = lo; i <= hi && i < (NSInteger)self.items.count; i++) {
+    for (NSInteger i = 0; i < count; i++) {
         NSString *itemID = self.items[i][@"id"];
+        if (!itemID) continue;
+        BOOL inRange = [effective containsIndex:(NSUInteger)i];
+        if (!inRange && ![self.dragTouchedIDs containsObject:itemID])
+            continue;
+        if (inRange) [self.dragTouchedIDs addObject:itemID];
+        // In range: sweep target. Dragged back out of range:
+        // restore the pre-drag state (symmetric undo of the
+        // row fill and the interval alike).
+        BOOL desired = inRange ? self.dragTargetSelected
+            : [self.dragBaseSelectedIDs containsObject:itemID];
         BOOL isSelected = [self.selectedIDs containsObject:itemID];
-        if (isSelected == self.dragTargetSelected) continue;
-        if (self.dragTargetSelected) [self.selectedIDs addObject:itemID];
+        if (isSelected == desired) continue;
+        if (desired) [self.selectedIDs addObject:itemID];
         else [self.selectedIDs removeObject:itemID];
         [changed addObject:[NSIndexPath indexPathForItem:i inSection:0]];
     }
@@ -3295,6 +3346,8 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     self.collection.scrollEnabled = YES;
     self.dragAnchor = -1;
     self.dragLastIndex = -1;
+    self.dragBaseSelectedIDs = nil;
+    self.dragTouchedIDs = nil;
     [self.autoScrollLink invalidate];
     self.autoScrollLink = nil;
 }
