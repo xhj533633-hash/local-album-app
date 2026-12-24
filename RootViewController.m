@@ -1826,6 +1826,19 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 // neighbour item + its screen Y instead.
 @property (nonatomic, copy, nullable) NSString *pendingAnchorID;
 @property (nonatomic, assign) CGFloat pendingAnchorScreenY;
+// v4.57: pre-favorites-filter anchor. Filtering shrinks the
+// content and clamps the raw offset toward the top; cancelling
+// then restored that clamped offset instead of where the user
+// was. Capture the first visible item + screen Y + raw offset
+// (and the ordered ids, to find a surviving neighbour if the
+// anchor was deleted while filtered) before filtering.
+@property (nonatomic, copy, nullable) NSString *favAnchorID;
+@property (nonatomic, assign) CGFloat favAnchorScreenY;
+@property (nonatomic, assign) CGFloat favAnchorOffsetY;
+@property (nonatomic, strong, nullable) NSArray<NSString *> *favAnchorOrderedIDs;
+@property (nonatomic, assign) NSInteger favAnchorIndex;
+@property (nonatomic, strong, nullable) NSDictionary *favAnchorScope;
+@property (nonatomic, assign) BOOL favAnchorAtBottom;
 @property (nonatomic, strong, nullable) NSDictionary *lastGridScope;
 @property (nonatomic, strong) NSMutableDictionary<NSString *, NSUUID *> *prefetchTokens;
 @property (nonatomic, assign) NSUInteger viewerPreloadToken;
@@ -2602,6 +2615,90 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     [self.view setNeedsLayout];
 }
 - (void)favFilterTapped {
+    if (!self.favFilter) {
+        // Entering the filter: remember where we are so
+        // cancelling returns here instead of the top.
+        [self.collection layoutIfNeeded];
+        CGFloat offsetY = self.collection.contentOffset.y;
+        self.favAnchorOffsetY = offsetY;
+        // v4.57: user was at the very bottom before filtering;
+        // cancelling must land exactly at the bottom again.
+        CGFloat maxY = MAX(-self.collection.contentInset.top,
+            self.collection.contentSize.height -
+            self.collection.bounds.size.height +
+            self.collection.contentInset.bottom);
+        self.favAnchorAtBottom = offsetY >= maxY - 2;
+        self.favAnchorScope = [self.scope copy];
+        self.favAnchorID = nil;
+        self.favAnchorIndex = -1;
+        NSMutableArray<NSString *> *ids =
+            [NSMutableArray arrayWithCapacity:self.items.count];
+        for (NSDictionary *i in self.items)
+            [ids addObject:i[@"id"] ?: @""];
+        self.favAnchorOrderedIDs = ids;
+        CGFloat viewH = self.collection.bounds.size.height;
+        for (NSInteger i = 0; i < (NSInteger)self.items.count; i++) {
+            CGRect f = [self.gridLayout frameForItem:i];
+            if (f.size.height <= 0) continue;
+            if (CGRectGetMaxY(f) > offsetY &&
+                f.origin.y < offsetY + viewH) {
+                self.favAnchorID = self.items[i][@"id"];
+                self.favAnchorScreenY = f.origin.y - offsetY;
+                self.favAnchorIndex = i;
+                break;
+            }
+        }
+    } else if ([self.scope isEqual:self.favAnchorScope] &&
+               self.favAnchorOrderedIDs.count) {
+        // Cancelling: anchor on the pre-filter visible item,
+        // or its nearest surviving neighbour if it was
+        // deleted while filtered. Full unfiltered ids come
+        // from the store/cache; if unavailable, the raw
+        // pre-filter offset is the fallback.
+        NSString *anchor = self.favAnchorID;
+        NSArray *full = [self scopeReadOnly]
+            ? [LALibraries cachedItemsForScope:self.scope]
+            : [[LAStore sharedStore] itemsForScope:self.scope
+                                            search:nil
+                                              sort:self.sortKey];
+        if (full.count) {
+            NSMutableSet *alive =
+                [NSMutableSet setWithCapacity:full.count];
+            for (NSDictionary *i in full)
+                if (i[@"id"]) [alive addObject:i[@"id"]];
+            if (!anchor.length || ![alive containsObject:anchor]) {
+                anchor = nil;
+                NSInteger start = MAX(0, self.favAnchorIndex);
+                for (NSInteger i = start;
+                     i < (NSInteger)self.favAnchorOrderedIDs.count; i++)
+                    if ([alive containsObject:
+                            self.favAnchorOrderedIDs[i]]) {
+                        anchor = self.favAnchorOrderedIDs[i]; break;
+                    }
+                if (!anchor.length)
+                    for (NSInteger i = MIN(start,
+                            (NSInteger)self.favAnchorOrderedIDs.count - 1);
+                         i >= 0; i--)
+                        if ([alive containsObject:
+                                self.favAnchorOrderedIDs[i]]) {
+                            anchor = self.favAnchorOrderedIDs[i]; break;
+                        }
+            }
+        }
+        if (self.favAnchorAtBottom) {
+            // Huge offset clamps to the exact bottom on both
+            // the sync reload and the async refresh landing.
+            self.pendingAnchorID = nil;
+            self.pendingRestoreOffset = @(CGFLOAT_MAX / 2);
+        } else {
+            if (anchor.length) {
+                self.pendingAnchorID = anchor;
+                self.pendingAnchorScreenY = self.favAnchorScreenY;
+            }
+            self.pendingRestoreOffset = @(self.favAnchorOffsetY);
+        }
+        self.pendingScrollPreferredEdge = NO;
+    }
     self.favFilter = !self.favFilter;
     if (self.selecting) [self setSelecting:NO];
     [self reloadGrid];
@@ -3892,6 +3989,9 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
                forKey:[self scrollMemoryKeyForScope:self.scope]];
     }
     self.favFilter = NO; // switching albums leaves the filter
+    self.favAnchorID = nil; // v4.57 anchor is scope-local
+    self.favAnchorOrderedIDs = nil;
+    self.favAnchorScope = nil;
     // Settings 安全·离开私密相册自动锁： leaving a private album
     // for anything that is not a private album locks immediately.
     if ([LAAppSettings sharedSettings].lockOnLeavePrivate &&
