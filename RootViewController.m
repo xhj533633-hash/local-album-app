@@ -3274,14 +3274,16 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     if (index < 0 || index >= count || self.dragAnchor < 0) return;
     NSInteger lo = MIN(self.dragAnchor, index);
     NSInteger hi = MAX(self.dragAnchor, index);
-    // v4.59 row fill: dragging into another row selects that
-    // whole row, including cells left of the finger the sweep
-    // never crossed (user: finger at the rightmost cell of the
-    // next row = the entire row). Row layouts （网格/自然， incl.
-    // landscape span-2 backfill where a row's items are not a
-    // contiguous index run) take peers by shared frame origin.y;
-    // 瀑布流/马赛克 have no clean rows, so the continuous
-    // anchor-to-current interval is the fill there.
+    // v4.60: fill is the continuous anchor-to-finger interval
+    // only. In the finger's current row, cells left of (and
+    // under) the finger are selected; cells right of the
+    // finger are NOT (v4.59 wrongly added the whole current
+    // row). Dragging down, the interval already ends at the
+    // finger cell; dragging up, the interval would include
+    // current-row peers right of the finger, so drop those.
+    // Row layouts （网格/自然， incl. landscape span-2 backfill)
+    // identify peers by shared frame origin.y; 瀑布流/马赛克
+    // have no clean rows, interval alone is the fill there.
     NSMutableIndexSet *effective =
         [NSMutableIndexSet indexSetWithIndexesInRange:
             NSMakeRange((NSUInteger)lo, (NSUInteger)(hi - lo + 1))];
@@ -3296,10 +3298,19 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
                  CGRectGetMinY(anchorFrame)) > 1) {
             for (NSInteger i = 0; i < count; i++) {
                 CGRect f = [self.gridLayout frameForItem:i];
-                if (!CGRectIsEmpty(f) &&
+                if (CGRectIsEmpty(f) ||
                     fabs(CGRectGetMinY(f) -
-                         CGRectGetMinY(currentFrame)) <= 1)
+                         CGRectGetMinY(currentFrame)) > 1)
+                    continue;
+                // Current row: finger cell and everything left
+                // of it in, everything right of it out. Adding
+                // left peers also covers span-2 backfill items
+                // whose index sits past the finger.
+                if (CGRectGetMinX(f) <=
+                    CGRectGetMinX(currentFrame) + 1)
                     [effective addIndex:(NSUInteger)i];
+                else
+                    [effective removeIndex:(NSUInteger)i];
             }
         }
     }
