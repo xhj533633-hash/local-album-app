@@ -202,3 +202,5 @@ base64 分片发布到 `dist` 分支（`ipa.b64.*` + `sha256.txt` + `list.txt`�
 <!-- retrigger v4.59 build 10 -->
 
 <!-- v4.60 retrigger 1 -->
+
+<!-- v4.60 retrigger 2 -->
