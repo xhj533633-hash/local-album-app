@@ -613,6 +613,7 @@ static NSInteger LADefaultFillModeForItem(NSDictionary *item) {
     // the same mode, so cycling is stable forever. Landscape
     // takes the same formulas (mode 0 width-full top-snapped,
     // mode 1 height-full side-cropped centred).
+    [self updateLongFitCornerRadiusAnimated:animated];
     CGFloat scale, offsetX, offsetY;
     if (self.fillMode == 1) { // 上下铺满: height fills, sides crop
         scale = H / mh;
@@ -944,6 +945,35 @@ static NSInteger LADefaultFillModeForItem(NSDictionary *item) {
 // v2.72: portrait video too (user scope widened). Super-tall
 // video crops nothing horizontally
 // at height-fill, so it stays mode 0 either way.
+// v4.63: inset long image carries a system-Photos-style
+// corner radius, 14pt continuous curve (system album inset
+// media sits in the 12-16pt band). Only in the fitted
+// display-area state (fillMode 0); double-tap fill removes
+// it, pinch scales it with the picture. Image/Live/GIF
+// share imageView/liveView, so all three match.
+- (void)updateLongFitCornerRadiusAnimated:(BOOL)animated {
+    CGFloat r = ([self longImageFitActive] && self.fillMode == 0)
+        ? 14.0 : 0.0;
+    NSArray<CALayer *> *layers = @[self.imageView.layer,
+        self.liveView.layer ?: [CALayer layer]];
+    for (CALayer *layer in layers) {
+        layer.cornerCurve = kCACornerCurveContinuous;
+        layer.masksToBounds = r > 0;
+        if (animated && fabs(layer.cornerRadius - r) > 0.01) {
+            CABasicAnimation *a =
+                [CABasicAnimation animationWithKeyPath:@"cornerRadius"];
+            a.fromValue = @(layer.presentationLayer.cornerRadius);
+            a.toValue = @(r);
+            a.duration = 0.3;
+            a.timingFunction = [CAMediaTimingFunction
+                functionWithName:kCAMediaTimingFunctionEaseInEaseOut];
+            [layer addAnimation:a forKey:@"laLongFitRadius"];
+        }
+        layer.cornerRadius = r;
+    }
+    self.imageView.clipsToBounds = r > 0;
+    if (self.liveView) self.liveView.clipsToBounds = r > 0;
+}
 - (BOOL)longImageFitActive {
     double mw = [self.item[@"width"] doubleValue];
     double mh = [self.item[@"height"] doubleValue];
@@ -5771,7 +5801,13 @@ static CGRect LAAspectFitRect(CGSize imageSize, CGRect bounds) {
         if (itemID && self.owner.willFlyForItemID) self.owner.willFlyForItemID(itemID);
         LAAnimateSpring(0.42, 0.88, 0.25, ^{
             flyer.frame = fitRect;
-            flyer.layer.cornerRadius = 0;
+            // v4.63: land on the long-fit radius, no pop
+            flyer.layer.cornerRadius =
+                LALongImageFitActive([viewer chromeAvailRect],
+                    [viewer.currentItem[@"width"] doubleValue],
+                    [viewer.currentItem[@"height"] doubleValue],
+                    [viewer.currentItem[@"kind"]
+                        isEqualToString:@"video"]) ? 14.0 : 0;
             backdrop.alpha = 1;
         }, ^(BOOL done) {
             [flyer removeFromSuperview];
@@ -5806,7 +5842,12 @@ static CGRect LAAspectFitRect(CGSize imageSize, CGRect bounds) {
             ? viewer.dismissBackdropAlpha : 1;
         [container addSubview:backdrop];
         flyer.frame = startRect;
-        flyer.layer.cornerRadius = fromPan ? viewer.dismissCornerRadius : 0;
+        flyer.layer.cornerRadius = fromPan ? viewer.dismissCornerRadius
+            : (LALongImageFitActive([viewer chromeAvailRect],
+                [viewer.currentItem[@"width"] doubleValue],
+                [viewer.currentItem[@"height"] doubleValue],
+                [viewer.currentItem[@"kind"]
+                    isEqualToString:@"video"]) ? 14.0 : 0);
         [container addSubview:flyer];
         if (itemID && self.owner.willFlyForItemID) self.owner.willFlyForItemID(itemID);
         void (^flyBack)(void) = ^{
