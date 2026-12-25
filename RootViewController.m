@@ -1741,6 +1741,8 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 @property (nonatomic, strong) UIVisualEffectView *pendingDeleteGlass; // v4.67
 @property (nonatomic, strong) UIButton *pendingDeleteButton;
 @property (nonatomic, strong) UILabel *pendingDeleteBadge;
+@property (nonatomic, strong) UIVisualEffectView *pendingRefreshGlass; // v4.69
+@property (nonatomic, strong) UIButton *pendingRefreshButton;
 @property (nonatomic, strong) NSSet *pendingDeleteKeysCache;
 @property (nonatomic, assign) BOOL moreHiddenByTripleTap; // v3.74
 @property (nonatomic, assign) BOOL moreHiddenByScroll; // v3.81
@@ -2252,6 +2254,11 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         b.size.height - safe.bottom - 25);
     self.pendingDeleteButton.bounds = self.pendingDeleteGlass.bounds;
     self.pendingDeleteButton.center = self.pendingDeleteGlass.center;
+    self.pendingRefreshGlass.bounds = CGRectMake(0, 0, 50, 50);
+    self.pendingRefreshGlass.center = CGPointMake(b.size.width / 2,
+        b.size.height - safe.bottom - 25);
+    self.pendingRefreshButton.bounds = self.pendingRefreshGlass.bounds;
+    self.pendingRefreshButton.center = self.pendingRefreshGlass.center;
     [self refreshPendingDeleteButton];
     // v4.31: arrows at the fig1 right-middle circled spot
     // (red annotation measured centre x387pt/y503pt on the
@@ -5219,6 +5226,19 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     self.pendingDeleteBadge.clipsToBounds = YES;
     self.pendingDeleteBadge.userInteractionEnabled = NO;
     [self.view addSubview:self.pendingDeleteBadge];
+    // v4.69: bottom-centre refresh circle, same 50pt glass;
+    // clears every pending-delete mark.
+    self.pendingRefreshGlass = LAGlassView(25, YES);
+    [self.view addSubview:self.pendingRefreshGlass];
+    UIButton *pref = LAIconButtonSized(@"arrow.clockwise",
+        [UIColor labelColor], 20);
+    LAIconButtonSetLabel(pref, @"取消所有待删");
+    [pref addTarget:self action:@selector(pendingRefreshTapped)
+        forControlEvents:UIControlEventTouchUpInside];
+    [self.view addSubview:pref];
+    self.pendingRefreshButton = pref;
+    if (LAApplyNativeGlassButton(pref, @"arrow.clockwise", 20))
+        [self.pendingRefreshGlass removeFromSuperview];
     [self refreshPendingDeleteButton];
     // v2.52: sustained-scroll jump arrows (glass circles matching
     // the bottom-left ... circle; bottom one mirrors it).
@@ -7224,6 +7244,8 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     self.pendingDeleteButton.hidden = !show;
     self.pendingDeleteGlass.hidden = !show;
     self.pendingDeleteBadge.hidden = !show;
+    self.pendingRefreshButton.hidden = !show; // v4.69
+    self.pendingRefreshGlass.hidden = !show;
     if (!show) return;
     self.pendingDeleteBadge.text =
         [NSString stringWithFormat:@"%lu", (unsigned long)n];
@@ -7236,6 +7258,16 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         CGRectMake(c.x + 25 - w + 4, c.y - 25 - 4, w, 18);
     [self.view bringSubviewToFront:self.pendingDeleteButton];
     [self.view bringSubviewToFront:self.pendingDeleteBadge];
+    [self.view bringSubviewToFront:self.pendingRefreshButton];
+}
+// v4.69: refresh = cancel every pending-delete mark.
+- (void)pendingRefreshTapped {
+    NSSet *keys = [LAAppSettings sharedSettings].pendingDeleteKeys;
+    if (!keys.count) return;
+    [[LAAppSettings sharedSettings] clearPendingDeleteKeys:keys];
+    LAHapticLight();
+    [self reloadGrid]; // red wash off, both buttons hide
+    LAShowToast(self.view, @"已取消所有待删");
 }
 - (void)pendingDeleteTapped {
     NSSet *keys = [LAAppSettings sharedSettings].pendingDeleteKeys;

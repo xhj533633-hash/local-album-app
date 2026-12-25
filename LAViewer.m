@@ -2490,6 +2490,7 @@ static NSInteger LADefaultFillModeForItem(NSDictionary *item) {
 - (BOOL)chromeHidden;
 @property (nonatomic, assign) BOOL albumBarVisible;
 @property (nonatomic, strong) UIPanGestureRecognizer *dismissPan;
+@property (nonatomic, strong) UIPanGestureRecognizer *preDeletePan; // v4.69
 @property (nonatomic) BOOL dismissing;
 @property (nonatomic, strong) UIVisualEffectView *deleteHint;
 @property (nonatomic, strong) UILabel *deleteHintLabel;
@@ -2882,6 +2883,21 @@ static NSInteger LADefaultFillModeForItem(NSDictionary *item) {
     self.dismissPan.delegate = self;
     self.dismissPan.maximumNumberOfTouches = 1;
     [self.view addGestureRecognizer:self.dismissPan];
+    // v4.69: pre-delete gets its own pan so paging can be made
+    // to wait for its direction decision ONLY while the switch
+    // is on (disabled recognizer = instant failure, so paging
+    // is untouched when off). Root cause of neighbour running
+    // in: dismissPan recognised simultaneously with the paging
+    // pan, so a slight diagonal up-swipe paged instead of
+    // dragging the media.
+    self.preDeletePan = [[UIPanGestureRecognizer alloc]
+        initWithTarget:self action:@selector(dismissPanned:)];
+    self.preDeletePan.delegate = self;
+    self.preDeletePan.maximumNumberOfTouches = 1;
+    self.preDeletePan.enabled = NO;
+    [self.view addGestureRecognizer:self.preDeletePan];
+    [self.collection.panGestureRecognizer
+        requireGestureRecognizerToFail:self.preDeletePan];
     UIPinchGestureRecognizer *pinchClose = [[UIPinchGestureRecognizer alloc]
         initWithTarget:self action:@selector(pinchCloseChanged:)];
     pinchClose.delegate = self;
@@ -2979,15 +2995,21 @@ static NSInteger LADefaultFillModeForItem(NSDictionary *item) {
 #pragma mark Swipe-down dismiss (4.5.2)
 
 - (BOOL)gestureRecognizerShouldBegin:(UIGestureRecognizer *)gesture {
-    if (gesture != self.dismissPan) return YES;
+    if (gesture != self.dismissPan && gesture != self.preDeletePan)
+        return YES;
     LAViewerCell *cell = [self currentCell];
     if ([cell pinchReleaseGuardActive]) return NO; // v4.43 remaining finger
-    CGPoint v = [self.dismissPan velocityInView:self.view];
+    CGPoint v = [(UIPanGestureRecognizer *)gesture velocityInView:self.view];
     BOOL vertical = fabs(v.y) > fabs(v.x) * 1.3; // else paging wins
     // v2.71: swipe-up within 45 degrees of vertical (either
     // side) is delete, never paging: |x| <= |y| while moving up.
     BOOL upWithin45 = v.y < 0 && fabs(v.x) <= fabs(v.y);
     if (upWithin45) vertical = YES;
+    // v4.69 pre-delete: benchmark drag goes up-and-sideways;
+    // accept up-dominant diagonals so paging never steals it.
+    if (gesture == self.preDeletePan && v.y < 0 &&
+        fabs(v.y) > fabs(v.x) * 0.6)
+        vertical = YES;
     NSInteger videoMode = cell ? [cell videoPanMode] : -1;
     if (videoMode >= 0) {
         // v2.61 video gestures. Enlarged past fill: single
@@ -3023,8 +3045,10 @@ static NSInteger LADefaultFillModeForItem(NSDictionary *item) {
 - (BOOL)gestureRecognizer:(UIGestureRecognizer *)gesture
     shouldRecognizeSimultaneouslyWithGestureRecognizer:
         (UIGestureRecognizer *)other {
-    (void)other;
-    return gesture == self.dismissPan;
+    // v4.69: never simultaneous with paging -- that was the
+    // neighbour-running-in bug. Cell pan may still join.
+    if (other == self.collection.panGestureRecognizer) return NO;
+    return gesture == self.dismissPan || gesture == self.preDeletePan;
 }
 - (void)pinchCloseChanged:(UIPinchGestureRecognizer *)pinch {
     if (![LAAppSettings sharedSettings].pinchClose) return;
@@ -3074,6 +3098,10 @@ static NSInteger LADefaultFillModeForItem(NSDictionary *item) {
         // has pan enabled at off-1x scales, v2.61).
         [[self currentCell] setScrollPanEnabled:NO];
         self.collection.scrollEnabled = NO;
+        // v4.69: pin the page -- neighbour must not run in.
+        [self.collection setContentOffset:
+            CGPointMake(self.index * self.view.bounds.size.width, 0)
+                                 animated:NO];
         // Re-grab mid-rebound: capture presentation transform and
         // continue from the visible offset/scale, no jump.
         self.dismissBaseTX = 0; self.dismissBaseTY = 0;
@@ -3101,6 +3129,9 @@ static NSInteger LADefaultFillModeForItem(NSDictionary *item) {
         // rotation => scale ~0.60; held far up scale floors
         // ~0.34, bbox ~150pt), red top gradient full by ~90pt.
         // Release past the short 18pt threshold marks pending.
+        [self.collection setContentOffset:
+            CGPointMake(self.index * self.view.bounds.size.width, 0)
+                                 animated:NO]; // v4.69 page pinned
         CGFloat p = MIN(1.0, fabs(dy) / 200.0);
         CGFloat scale = 1.0 - 0.66 * p;
         CGAffineTransform tr = CGAffineTransformMakeTranslation(
@@ -3625,6 +3656,10 @@ static NSInteger LADefaultFillModeForItem(NSDictionary *item) {
 }
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
+    // v4.69: exactly one vertical pan live, by the switch.
+    BOOL preDelete = [LAAppSettings sharedSettings].swipePreDelete;
+    self.preDeletePan.enabled = preDelete;
+    self.dismissPan.enabled = !preDelete;
     if (self.viewerAppearedOnce) {
         // Returning from a modal (info/share/menu): keep chrome
         // state and playback position instead of resetting.
