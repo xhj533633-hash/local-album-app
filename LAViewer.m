@@ -2490,6 +2490,8 @@ static NSInteger LADefaultFillModeForItem(NSDictionary *item) {
 @property (nonatomic, strong) UILabel *immersiveSizeLabel;
 @property (nonatomic, assign) NSInteger filmCount;
 - (BOOL)itemPendingDelete:(NSDictionary *)item; // v4.70
+- (UIVisualEffectView *)glassCircle:(NSString *)symbol action:(SEL)action diameter:(CGFloat)d;
+- (void)updatePendingTrashUI;
 - (void)refreshChromeLight;
 - (void)refreshChromeHeavy;
 - (void)rebuildAlbumBar;
@@ -2515,6 +2517,8 @@ static NSInteger LADefaultFillModeForItem(NSDictionary *item) {
 @property (nonatomic) NSUInteger deleteButtonToken;
 @property (nonatomic, strong) UIButton *cancelPendingButton; // v4.67
 @property (nonatomic, strong) UIView *pendingTopGradient;
+@property (nonatomic, strong) UIVisualEffectView *pendingTrashGlass; // v4.72
+@property (nonatomic, strong) UILabel *pendingTrashBadge; // v4.72
 // v2.6 video player bar + options menu
 @property (nonatomic, strong) UIView *playerWrap;
 @property (nonatomic, strong) UIVisualEffectView *playerBar;
@@ -3030,6 +3034,26 @@ static NSInteger LADefaultFillModeForItem(NSDictionary *item) {
         action:@selector(cancelPendingTapped)
         forControlEvents:UIControlEventTouchUpInside];
     [self.view addSubview:self.cancelPendingButton];
+    // v4.72: top-right trash (benchmark), same 50pt glass
+    // circle + red count badge as the grid bottom-right
+    // delete button. Display only -- no tap action.
+    self.pendingTrashGlass = [self glassCircle:@"trash"
+                                        action:nil diameter:50];
+    self.pendingTrashGlass.userInteractionEnabled = NO;
+    self.pendingTrashGlass.hidden = YES;
+    [self.view addSubview:self.pendingTrashGlass];
+    self.pendingTrashBadge = [[UILabel alloc] init];
+    self.pendingTrashBadge.backgroundColor = [UIColor systemRedColor];
+    self.pendingTrashBadge.textColor = [UIColor whiteColor];
+    self.pendingTrashBadge.font = [UIFont systemFontOfSize:11
+        weight:UIFontWeightBold];
+    self.pendingTrashBadge.textAlignment = NSTextAlignmentCenter;
+    self.pendingTrashBadge.layer.cornerRadius = 9;
+    self.pendingTrashBadge.layer.cornerCurve = kCACornerCurveContinuous;
+    self.pendingTrashBadge.clipsToBounds = YES;
+    self.pendingTrashBadge.userInteractionEnabled = NO;
+    self.pendingTrashBadge.hidden = YES;
+    [self.view addSubview:self.pendingTrashBadge];
 }
 
 #pragma mark Swipe-down dismiss (4.5.2)
@@ -3339,7 +3363,28 @@ static NSInteger LADefaultFillModeForItem(NSDictionary *item) {
 - (BOOL)currentPendingDelete {
     return [self itemPendingDelete:self.currentItem];
 }
+- (void)updatePendingTrashUIWithCount:(NSUInteger)n {
+    if (!self.pendingTrashGlass) return;
+    BOOL show = [LAAppSettings sharedSettings].swipePreDelete;
+    self.pendingTrashGlass.hidden = !show;
+    self.pendingTrashBadge.hidden = !show || n == 0;
+    if (!show) return;
+    self.pendingTrashBadge.text =
+        [NSString stringWithFormat:@"%lu", (unsigned long)n];
+    CGFloat w = self.pendingTrashBadge.text.length <= 1 ? 18
+        : MAX(18, 12 + self.pendingTrashBadge.text.length * 7);
+    CGPoint c = self.pendingTrashGlass.center;
+    self.pendingTrashBadge.frame =
+        CGRectMake(c.x + 25 - w + 4, c.y - 25 - 4, w, 18);
+    [self.view bringSubviewToFront:self.pendingTrashGlass];
+    [self.view bringSubviewToFront:self.pendingTrashBadge];
+}
+- (void)updatePendingTrashUI {
+    [self updatePendingTrashUIWithCount:
+        [LAAppSettings sharedSettings].pendingDeleteKeys.count];
+}
 - (void)updatePendingDeleteUI {
+    [self updatePendingTrashUI]; // v4.72
     if (!self.cancelPendingButton) return;
     BOOL pending = [self currentPendingDelete];
     self.cancelPendingButton.hidden = !pending;
@@ -3371,6 +3416,8 @@ static NSInteger LADefaultFillModeForItem(NSDictionary *item) {
 - (void)preDeleteCurrent {
     NSDictionary *item = self.currentItem;
     if (!item) { [self restoreAfterDrag]; return; }
+    NSUInteger oldPendingCount =
+        [LAAppSettings sharedSettings].pendingDeleteKeys.count;
     [[LAAppSettings sharedSettings] setPendingDelete:YES
         source:[self pendingSource] itemID:item[@"id"]];
     LAHapticLight();
@@ -3424,8 +3471,8 @@ static NSInteger LADefaultFillModeForItem(NSDictionary *item) {
     [self refreshChrome];
     [self activateCurrentCell];
     if (self.onChange) self.onChange();
-    LAShowToast(self.view, @"已标记待删");
-    if (!img || rect.size.width <= 0) return;
+    [self updatePendingTrashUIWithCount:oldPendingCount];
+    if (!img || rect.size.width <= 0) { [self updatePendingTrashUI]; return; }
     UIImageView *snap = [[UIImageView alloc] initWithImage:img];
     snap.frame = rect;
     snap.contentMode = UIViewContentModeScaleToFill;
@@ -3441,39 +3488,25 @@ static NSInteger LADefaultFillModeForItem(NSDictionary *item) {
     snap.transform = CGAffineTransformMake(dragTr.a, dragTr.b,
                                            dragTr.c, dragTr.d, 0, 0);
     [self.view addSubview:snap];
-    UIView *flash = [[UIView alloc] initWithFrame:
-        CGRectMake(0, 0, self.view.bounds.size.width, 160)];
-    CAGradientLayer *g = [CAGradientLayer layer];
-    g.frame = flash.bounds;
-    g.colors = @[(id)[[UIColor systemRedColor]
-                        colorWithAlphaComponent:0.55].CGColor,
-                 (id)[UIColor clearColor].CGColor];
-    [flash.layer addSublayer:g];
-    flash.userInteractionEnabled = NO;
-    [self.view addSubview:flash];
-    CGFloat w = self.view.bounds.size.width;
-    // v4.70: slide ONLY the incoming cell (whole-collection
-    // translation dragged every neighbour in with it).
-    LAViewerCell *inCell = sole ? nil : [self currentCell];
-    if (inCell)
-        inCell.transform = CGAffineTransformMakeTranslation(
-            fromRight ? w : -w, 0);
-    CGPoint target = CGPointMake(w - 45,
-        self.view.safeAreaInsets.top + 30);
-    [UIView animateWithDuration:0.35 delay:0
+    // v4.72 benchmark: ONLY the marked media animates --
+    // ~0.30s shrink/rotate diagonally into the top-right
+    // trash; the neighbour (direction logic unchanged) is
+    // already in place underneath and is simply revealed,
+    // no slide-in. Red gradient dies on release.
+    (void)fromRight;
+    CGPoint target = self.pendingTrashGlass.center;
+    [UIView animateWithDuration:0.30 delay:0
         options:UIViewAnimationOptionCurveEaseIn
         animations:^{
             snap.center = target;
             snap.transform = CGAffineTransformConcat(
-                CGAffineTransformMakeScale(0.12, 0.12),
-                CGAffineTransformMakeRotation(0.14));
-            snap.alpha = 0.2;
-            flash.alpha = 0;
-            inCell.transform = CGAffineTransformIdentity;
+                CGAffineTransformMakeScale(0.05, 0.05),
+                CGAffineTransformMakeRotation(0.20));
+            snap.alpha = 0;
+            if (!sole) self.pendingTopGradient.alpha = 0;
         } completion:^(BOOL done) {
             [snap removeFromSuperview];
-            [flash removeFromSuperview];
-            [self updatePendingDeleteUI];
+            [self updatePendingDeleteUI]; // badge count lands
         }];
 }
 // Swipe-up delete (v2.3): same confirm setting as the trash
@@ -3677,6 +3710,9 @@ static NSInteger LADefaultFillModeForItem(NSDictionary *item) {
     self.topBar.frame = CGRectMake(16, safe.top + 6, b.size.width - 32, 56);
     [self updatePendingDeleteUI]; // v4.67
     self.viewerCloseGlass.frame = CGRectMake(16, safe.top + 6, 48, 48);
+    self.pendingTrashGlass.frame =
+        CGRectMake(b.size.width - 16 - 50, safe.top + 6, 50, 50);
+    [self updatePendingTrashUI]; // v4.72
     CGFloat infoW = MIN(320, b.size.width - 48);
     self.immersiveInfo.frame = CGRectMake((b.size.width - infoW) / 2,
         b.size.height - safe.bottom - 60, infoW, 44);
