@@ -3094,7 +3094,7 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
         });
 }
 
-- (void)setMarkMode:(BOOL)on {
+- (void)applyMarkMode:(BOOL)on {
     if (self.isVideo) return;
     self.markMode = on;
     self.markOverlay.hidden = !on;
@@ -3177,9 +3177,9 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
         if (i == 3) [self flip];
         if (i == 4) [self rotate];
     } else {
-        if (i == 0) { self.selTool = i; [self setMarkMode:NO]; [self showAspectSheet]; }
-        if (i == 1) { self.selTool = i; [self setMarkMode:NO]; }
-        if (i == 2) { self.selTool = i; [self setMarkMode:YES]; }
+        if (i == 0) { self.selTool = i; [self applyMarkMode:NO]; [self showAspectSheet]; }
+        if (i == 1) { self.selTool = i; [self applyMarkMode:NO]; }
+        if (i == 2) { self.selTool = i; [self applyMarkMode:YES]; }
         if (i == 3) [self flip];
         if (i == 4) [self rotate];
     }
