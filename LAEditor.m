@@ -674,8 +674,7 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
 @property (nonatomic, strong) AVPlayerLayer *playerLayer;
 @property (nonatomic, strong) UIView *cropOverlay;
 @property (nonatomic, strong) UIButton *doneBtn;
-@property (nonatomic, strong) UIMenu *saveMenu; // v4.34
-@property (nonatomic, assign) BOOL saveMenuAttached;
+@property (nonatomic, assign) BOOL doneLongPressFired; // v4.65
 @property (nonatomic, strong) UILabel *angleLabel;
 @property (nonatomic, strong) UISlider *angleSlider;
 @property (nonatomic, strong) UILabel *trimTimeLabel;
@@ -985,32 +984,20 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
     self.doneBtn = [self capsule:@"完成" action:@selector(doneTapped)];
     self.doneBtn.tag = 102; self.doneBtn.enabled = NO;
     [self.view addSubview:self.doneBtn];
-    // v4.33: 完成 opens 保存 / 保存为拷贝 (system menu, clear
-    // glass follows the global switch via LAAttachSystemMenu).
-    // The capsule target must go or it would fire alongside
-    // the menu presenter in clear mode.
-    [self.doneBtn removeTarget:self action:@selector(doneTapped)
-              forControlEvents:UIControlEventTouchUpInside];
-    __weak typeof(self) weakDone = self;
-    UIAction *saveAct = [UIAction actionWithTitle:@"保存"
-        image:[UIImage systemImageNamed:@"square.and.arrow.down"]
-        identifier:nil handler:^(__kindof UIAction *a) {
-            (void)a; [weakDone startSaveOverwrite:YES];
-        }];
-    // v4.34: no subtitle notes; single-line rows keep the
-    // icon and title on the same centre line (custom menu
-    // subtitle rows offset the title above the icon).
-    if (!self.overwriteEnabled)
-        saveAct.attributes = UIMenuElementAttributesDisabled;
-    UIAction *copyAct = [UIAction actionWithTitle:@"保存为拷贝"
-        image:[UIImage systemImageNamed:@"doc.on.doc"]
-        identifier:nil handler:^(__kindof UIAction *a) {
-            (void)a; [weakDone startSaveOverwrite:NO];
-        }];
-    self.saveMenu = [UIMenu menuWithTitle:@""
-                                children:@[saveAct, copyAct]];
-    // Attached by markDirty: only while dirty (完成 state);
-    // clean + previously edited shows red 复原 instead.
+    // v4.65: tap 完成 overwrites the original, long-press
+    // 完成 saves a copy; no save menu. The long press fires
+    // on Began and sets doneLongPressFired so the touch-up
+    // click that follows is swallowed (no double save).
+    // Touch-down clears the flag for the next press. In the
+    // red 复原 state dirty is NO, so the long press is inert
+    // and only the tap-to-revert path runs.
+    [self.doneBtn addTarget:self action:@selector(doneTouchDown)
+           forControlEvents:UIControlEventTouchDown];
+    UILongPressGestureRecognizer *doneLP =
+        [[UILongPressGestureRecognizer alloc]
+            initWithTarget:self action:@selector(doneLongPress:)];
+    doneLP.minimumPressDuration = 0.45;
+    [self.doneBtn addGestureRecognizer:doneLP];
     // Straighten ruler (image) / trim sliders (video).
     self.rulerBox = [[UIView alloc] init]; self.rulerBox.tag = 110;
     [self.view addSubview:self.rulerBox];
@@ -1724,16 +1711,51 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
                        forState:UIControlStateNormal];
     [self.doneBtn removeTarget:self action:@selector(revertTapped)
               forControlEvents:UIControlEventTouchUpInside];
-    if (d && self.saveMenu && !self.saveMenuAttached) {
-        LAAttachSystemMenu(self.doneBtn, self.saveMenu);
-        self.saveMenuAttached = YES;
-    } else if (!d && self.saveMenuAttached) {
-        LADetachSystemMenu(self.doneBtn);
-        self.saveMenuAttached = NO;
-    }
+    [self.doneBtn removeTarget:self action:@selector(doneTapped)
+              forControlEvents:UIControlEventTouchUpInside];
     if (revert)
         [self.doneBtn addTarget:self action:@selector(revertTapped)
                forControlEvents:UIControlEventTouchUpInside];
+    else if (d)
+        [self.doneBtn addTarget:self action:@selector(doneTapped)
+               forControlEvents:UIControlEventTouchUpInside];
+}
+- (void)doneTouchDown { self.doneLongPressFired = NO; }
+- (void)doneLongPress:(UILongPressGestureRecognizer *)g {
+    if (g.state != UIGestureRecognizerStateBegan) return;
+    if (!self.dirty || !self.doneBtn.enabled) return;
+    self.doneLongPressFired = YES;
+    UIImpactFeedbackGenerator *fb = [[UIImpactFeedbackGenerator alloc]
+        initWithStyle:UIImpactFeedbackStyleMedium];
+    [fb impactOccurred];
+    [self startSaveOverwrite:NO]; // long press: save a copy
+}
+- (void)doneTapped {
+    if (self.doneLongPressFired) { // swallow post-long-press tap
+        self.doneLongPressFired = NO;
+        return;
+    }
+    if (!self.dirty) return;
+    if (self.overwriteEnabled) {
+        [self startSaveOverwrite:YES]; // tap: overwrite original
+        return;
+    }
+    // Overwrite unavailable (external read-only / system Live):
+    // say so and offer the copy path instead of failing silently.
+    UIAlertController *alert = [UIAlertController
+        alertControllerWithTitle:@"无法覆盖原图"
+        message:self.overwriteNote.length ? self.overwriteNote
+            : @"此媒体不能覆盖保存，可保存为一个拷贝。"
+        preferredStyle:UIAlertControllerStyleAlert];
+    __weak typeof(self) ws = self;
+    [alert addAction:[UIAlertAction actionWithTitle:@"取消"
+        style:UIAlertActionStyleCancel handler:nil]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"保存为拷贝"
+        style:UIAlertActionStyleDefault
+        handler:^(UIAlertAction *a) {
+            (void)a; [ws startSaveOverwrite:NO];
+        }]];
+    [self presentViewController:alert animated:YES completion:nil];
 }
 - (void)revertTapped {
     UIAlertController *alert = [UIAlertController
