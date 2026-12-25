@@ -3094,6 +3094,35 @@ static NSInteger LADefaultFillModeForItem(NSDictionary *item) {
     CGFloat dx = self.dismissBaseTX + t.x * 0.4;
     CGFloat progress = MIN(fabs(dy) / 150.0, 1.0);
     if (pan.state == UIGestureRecognizerStateChanged && dy < 0 &&
+        [LAAppSettings sharedSettings].swipePreDelete) {
+        // v4.68 interactive pre-delete drag (frame-measured):
+        // media follows the finger 1:1 (measured: centre rises
+        // ~120pt, bbox 437->~290pt incl. ~8 degree clockwise
+        // rotation => scale ~0.60; held far up scale floors
+        // ~0.34, bbox ~150pt), red top gradient full by ~90pt.
+        // Release past the short 18pt threshold marks pending.
+        CGFloat p = MIN(1.0, fabs(dy) / 200.0);
+        CGFloat scale = 1.0 - 0.66 * p;
+        CGAffineTransform tr = CGAffineTransformMakeTranslation(
+            self.dismissBaseTX + t.x, dy);
+        tr = CGAffineTransformRotate(tr, 0.14 * p);
+        tr = CGAffineTransformScale(tr, scale, scale);
+        self.collection.transform = tr;
+        self.collection.layer.cornerRadius = 14 * p;
+        self.collection.layer.cornerCurve = kCACornerCurveContinuous;
+        self.collection.clipsToBounds = YES;
+        self.deleteButtonGlass.hidden = YES;
+        self.pendingTopGradient.frame =
+            CGRectMake(0, 0, self.view.bounds.size.width, 140);
+        for (CALayer *l in self.pendingTopGradient.layer.sublayers)
+            l.frame = self.pendingTopGradient.bounds;
+        self.pendingTopGradient.hidden = NO;
+        self.pendingTopGradient.alpha = MIN(1.0, p * 2.5);
+        [self.view bringSubviewToFront:self.pendingTopGradient];
+        self.cancelPendingButton.hidden = YES;
+        return;
+    }
+    if (pan.state == UIGestureRecognizerStateChanged && dy < 0 &&
         (!self.readOnly ||
          [LAAppSettings sharedSettings].swipePreDelete)) {
         // v2.67 swipe-up delete: media fixed, no chrome/bg
@@ -3192,10 +3221,15 @@ static NSInteger LADefaultFillModeForItem(NSDictionary *item) {
         self.collection.layer.cornerRadius = 0;
         self.view.backgroundColor = [self backdropColor];
         self.ambientWrap.alpha = 1; // v4.35
+        self.pendingTopGradient.alpha =
+            [self currentPendingDelete] ? 1 : 0; // v4.68
         CGFloat chrome = self.chromeHidden ? 0 : 1.0;
         for (UIView *cv in [self chromeViews]) cv.alpha = chrome;
         self.albumBar.alpha = (self.albumBarVisible && !self.chromeHidden) ? chrome : 0;
-    }, nil);
+    }, ^(BOOL done) {
+        self.pendingTopGradient.alpha = 1;
+        [self updatePendingDeleteUI]; // v4.68
+    });
 }
 - (void)restoreAfterDrag {
     [self restoreAfterDragWithVelocity:CGPointZero offset:CGPointZero];
@@ -3253,6 +3287,12 @@ static NSInteger LADefaultFillModeForItem(NSDictionary *item) {
     // slides in from the right (left when going back).
     UIImage *img = [self currentImage];
     CGRect rect = [self currentMediaDisplayRect];
+    // v4.68: fly-in starts from the dragged pose, no jump back.
+    CGAffineTransform dragTr = self.collection.transform;
+    CGPoint collCenter = self.collection.center;
+    self.collection.transform = CGAffineTransformIdentity;
+    self.collection.layer.cornerRadius = 0;
+    self.pendingTopGradient.alpha = 1;
     NSInteger oldIndex = self.index;
     NSInteger newIndex = oldIndex;
     if (self.items.count > 1)
@@ -3276,6 +3316,14 @@ static NSInteger LADefaultFillModeForItem(NSDictionary *item) {
     snap.clipsToBounds = YES;
     snap.layer.cornerRadius = 14;
     snap.layer.cornerCurve = kCACornerCurveContinuous;
+    CGPoint rc = CGPointMake(CGRectGetMidX(rect), CGRectGetMidY(rect));
+    snap.center = CGPointMake(
+        collCenter.x + dragTr.a * (rc.x - collCenter.x) +
+            dragTr.c * (rc.y - collCenter.y) + dragTr.tx,
+        collCenter.y + dragTr.b * (rc.x - collCenter.x) +
+            dragTr.d * (rc.y - collCenter.y) + dragTr.ty);
+    snap.transform = CGAffineTransformMake(dragTr.a, dragTr.b,
+                                           dragTr.c, dragTr.d, 0, 0);
     [self.view addSubview:snap];
     UIView *flash = [[UIView alloc] initWithFrame:
         CGRectMake(0, 0, self.view.bounds.size.width, 160)];

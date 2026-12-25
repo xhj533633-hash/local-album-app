@@ -7227,7 +7227,10 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     if (!show) return;
     self.pendingDeleteBadge.text =
         [NSString stringWithFormat:@"%lu", (unsigned long)n];
-    CGFloat w = MAX(18, 12 + self.pendingDeleteBadge.text.length * 7);
+    // v4.68: single digit = true circle (18x18, radius 9);
+    // multi-digit widens into a capsule, height stays 18.
+    CGFloat w = self.pendingDeleteBadge.text.length <= 1 ? 18
+        : MAX(18, 12 + self.pendingDeleteBadge.text.length * 7);
     CGPoint c = self.pendingDeleteButton.center;
     self.pendingDeleteBadge.frame =
         CGRectMake(c.x + 25 - w + 4, c.y - 25 - 4, w, 18);
