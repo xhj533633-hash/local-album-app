@@ -3419,10 +3419,12 @@ static NSInteger LADefaultFillModeForItem(NSDictionary *item) {
 }
 - (void)updatePendingTrashUIWithCount:(NSUInteger)n {
     if (!self.pendingTrashGlass) return;
-    BOOL show = [LAAppSettings sharedSettings].swipePreDelete;
-    self.pendingTrashGlass.hidden = !show;
-    self.pendingTrashBadge.hidden = !show || n == 0;
-    if (!show) return;
+    // v4.74: top-right trash/badge no longer shown; frame
+    // centre is kept only as the fly-in target point.
+    (void)n;
+    self.pendingTrashGlass.hidden = YES;
+    self.pendingTrashBadge.hidden = YES;
+    return;
     self.pendingTrashBadge.text =
         [NSString stringWithFormat:@"%lu", (unsigned long)n];
     CGFloat w = self.pendingTrashBadge.text.length <= 1 ? 18
