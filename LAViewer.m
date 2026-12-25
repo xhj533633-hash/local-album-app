@@ -2558,7 +2558,6 @@ static NSInteger LADefaultFillModeForItem(NSDictionary *item) {
 @property (nonatomic) NSInteger browseDir; // v4.70 -1 left neighbour (default), +1 right
 @property (nonatomic) NSInteger settledIndex; // v4.70
 @property (nonatomic, weak, nullable) LAViewerCell *dragCell; // v4.70
-@property (nonatomic, strong, nullable) LAViewerCell *pendingPrepCell; // v4.76 sole next-media layer
 @property (nonatomic, assign) CGFloat pendingDragAngle; // v4.73
 @end
 
@@ -3173,49 +3172,6 @@ static NSInteger LADefaultFillModeForItem(NSDictionary *item) {
             ? self.index + 1 : self.index - 1;
     return self.index > 0 ? self.index - 1 : self.index + 1;
 }
-// v4.76 SINGLE-MECHANISM redo. Root cause of the ghosting:
-// three representations of the next media were on screen at
-// once -- (1) a thumbnail underlay (aspect-fill in an
-// approximated fit rect), (2) the reloaded real cell already
-// at its final pose underneath, (3) the fly snapshot. The
-// underlay entrance animated over the real cell, so edges /
-// text doubled and removal popped. Now the next media has
-// exactly ONE representation at any moment: a real
-// LAViewerCell (exact cell rendering, no thumbnail crop) as
-// the prep layer under the collection while dragging; on
-// release the collection is hidden before reload, the prep
-// cell stays as background during the fly-in, and only
-// AFTER the fly completes does it slide in from its side
-// (sequential, not simultaneous -- user order). At entrance
-// end the collection is unhidden and the prep cell removed
-// in the same frame: pixel-aligned handover, no overlap.
-- (void)showPendingPrepWithProgress:(CGFloat)p {
-    NSInteger ni = [self pendingNeighbourIndex];
-    if (ni == NSNotFound) return;
-    if (!self.pendingPrepCell) {
-        LAViewerCell *c = [[LAViewerCell alloc]
-            initWithFrame:self.view.bounds];
-        c.userInteractionEnabled = NO;
-        [c configureWithItem:self.items[ni]];
-        [c applyChromeFitAvailRect:
-            [self chromeAvailRectForItem:self.items[ni]]];
-        [self.view insertSubview:c belowSubview:self.collection];
-        self.pendingPrepCell = c;
-    }
-    // Prep pose = entrance start pose (side offset + slight
-    // shrink), fixed while dragging; only alpha reveals it
-    // as the current media lifts. It does NOT settle during
-    // the drag or the fly -- formal entrance is afterwards.
-    CGFloat side = self.browseDir > 0 ? 1 : -1;
-    self.pendingPrepCell.alpha = MIN(1.0, p * 1.6);
-    self.pendingPrepCell.transform =
-        CGAffineTransformMake(0.94, 0, 0, 0.94, side * 64, 0);
-}
-- (void)removePendingPrep {
-    [self.pendingPrepCell prepareForReuse];
-    [self.pendingPrepCell removeFromSuperview];
-    self.pendingPrepCell = nil;
-}
 - (void)dismissPanned:(UIPanGestureRecognizer *)pan {
     CGPoint t = [pan translationInView:self.view];
     if (pan.state == UIGestureRecognizerStateBegan) {
@@ -3290,7 +3246,6 @@ static NSInteger LADefaultFillModeForItem(NSDictionary *item) {
         [self.view bringSubviewToFront:self.pendingTopGradient];
         self.cancelPendingButton.hidden = YES;
         self.pendingDragAngle = 0.20 * p; // v4.73
-        [self showPendingPrepWithProgress:p]; // v4.76
         return;
     }
     if (pan.state == UIGestureRecognizerStateChanged && dy < 0 &&
@@ -3404,7 +3359,6 @@ static NSInteger LADefaultFillModeForItem(NSDictionary *item) {
     self.dismissAnimator = LAAnimateSpringVelocity(0.4, 0.86,
         CGVectorMake(MIN(MAX(velX, -3), 3), MIN(MAX(velY, -3), 3)), ^{
         self.collection.transform = CGAffineTransformIdentity;
-        self.pendingPrepCell.alpha = 0; // v4.76 prep fades with rebound
         dragCell.transform = CGAffineTransformIdentity; // v4.70
         dragCell.layer.cornerRadius = 0;
         self.collection.layer.cornerRadius = 0;
@@ -3416,7 +3370,6 @@ static NSInteger LADefaultFillModeForItem(NSDictionary *item) {
         for (UIView *cv in [self chromeViews]) cv.alpha = chrome;
         self.albumBar.alpha = (self.albumBarVisible && !self.chromeHidden) ? chrome : 0;
     }, ^(BOOL done) {
-        [self removePendingPrep]; // v4.76
         self.pendingTopGradient.alpha = 1;
         [self updatePendingDeleteUI]; // v4.68
     });
@@ -3496,23 +3449,14 @@ static NSInteger LADefaultFillModeForItem(NSDictionary *item) {
 - (void)preDeleteCurrent {
     NSDictionary *item = self.currentItem;
     if (!item) { [self restoreAfterDrag]; return; }
-    NSUInteger oldPendingCount =
-        [LAAppSettings sharedSettings].pendingDeleteKeys.count;
     [[LAAppSettings sharedSettings] setPendingDelete:YES
         source:[self pendingSource] itemID:item[@"id"]];
     LAHapticLight();
     self.deleteHint.alpha = 0;
     self.deleteHint.hidden = YES;
     [self pauseAllCells];
-    // Benchmark animation (frame-measured): media shrinks,
-    // rotates ~8 degrees and flies to the top-right trash
-    // over ~0.35s under a red top gradient; the neighbour
-    // slides in from the right (left when going back).
     UIImage *img = [self currentImage];
     CGRect rect = [self currentMediaDisplayRect];
-    // v4.68: fly-in starts from the dragged pose, no jump back.
-    // v4.70: the dragged pose lives on the current CELL, not
-    // the collection (whole-strip transform = runaway).
     LAViewerCell *dragCell = self.dragCell ?: [self currentCell];
     CGAffineTransform dragTr = dragCell.transform;
     CGPoint collCenter = dragCell.center;
@@ -3520,48 +3464,55 @@ static NSInteger LADefaultFillModeForItem(NSDictionary *item) {
     dragCell.transform = CGAffineTransformIdentity;
     dragCell.layer.cornerRadius = 0;
     self.pendingTopGradient.alpha = 1;
-    // v4.70 direction memory: default the LEFT image comes in;
-    // after swiping left (next) the RIGHT image comes in from
-    // the right, after swiping right the LEFT one from the
-    // left. The marked item leaves the paging list, so it is
-    // skipped from now on in both directions.
     NSInteger oldIndex = self.index;
     BOOL sole = self.items.count <= 1;
-    BOOL fromRight = self.browseDir > 0;
-    if (!sole) {
-        [self.items removeObjectAtIndex:oldIndex];
-        if (fromRight) {
-            // Right neighbour shifts into oldIndex; at the end
-            // fall back to the left neighbour.
-            if (oldIndex >= (NSInteger)self.items.count) {
-                self.index = (NSInteger)self.items.count - 1;
-                fromRight = NO;
-            } else self.index = oldIndex;
-        } else {
-            if (oldIndex > 0) self.index = oldIndex - 1;
-            else { self.index = 0; fromRight = YES; }
+    __block BOOL fromRight = self.browseDir > 0;
+    // v4.79 simplest reliable sequence, ONE representation at
+    // a time: (1) hide real paging, only the fly snapshot of
+    // the marked media moves (rotate+shrink synchronous,
+    // 0.28s to top-right); the next media does not appear.
+    // (2) fly done -> remove marked item, reload, next media
+    // is the real paging cell only. (3) that cell slides in
+    // from its side (0.25s) and settles. No prep/underlay
+    // layer, no second copy, no ghosting.
+    void (^landNext)(void) = ^{
+        if (!sole) {
+            [self.items removeObjectAtIndex:oldIndex];
+            if (fromRight) {
+                if (oldIndex >= (NSInteger)self.items.count) {
+                    self.index = (NSInteger)self.items.count - 1;
+                    fromRight = NO;
+                } else self.index = oldIndex;
+            } else {
+                if (oldIndex > 0) self.index = oldIndex - 1;
+                else { self.index = 0; fromRight = YES; }
+            }
         }
-    }
-    self.settledIndex = self.index;
-    // v4.76: real paging stays hidden until the prep cell's
-    // entrance lands -- never two copies of the next media.
-    LAViewerCell *prep = sole ? nil : self.pendingPrepCell;
-    if (prep) self.collection.hidden = YES;
-    [self.collection reloadData];
-    [self.collection layoutIfNeeded];
-    [self.collection setContentOffset:
-        CGPointMake(self.index * self.view.bounds.size.width, 0)
-                             animated:NO];
-    [self refreshChrome];
-    [self activateCurrentCell];
-    if (self.onChange) self.onChange();
-    [self updatePendingTrashUIWithCount:oldPendingCount];
-    if (!img || rect.size.width <= 0) {
+        self.settledIndex = self.index;
+        [self.collection reloadData];
+        [self.collection layoutIfNeeded];
+        [self.collection setContentOffset:
+            CGPointMake(self.index * self.view.bounds.size.width, 0)
+                                 animated:NO];
+        [self.collection layoutIfNeeded];
+        [self refreshChrome];
+        [self activateCurrentCell];
+        if (self.onChange) self.onChange();
         self.collection.hidden = NO;
-        [self removePendingPrep];
-        [self updatePendingTrashUI];
-        return;
-    }
+        [self updatePendingDeleteUI];
+        if (sole) return;
+        LAViewerCell *cell = [self currentCell];
+        if (!cell) return;
+        CGFloat side = fromRight ? 1 : -1;
+        cell.transform = CGAffineTransformMake(
+            0.94, 0, 0, 0.94, side * 64, 0);
+        [UIView animateWithDuration:0.25 delay:0
+            options:UIViewAnimationOptionCurveEaseOut
+            animations:^{
+                cell.transform = CGAffineTransformIdentity;
+            } completion:nil];
+    };
+    if (!img || rect.size.width <= 0) { landNext(); return; }
     UIImageView *snap = [[UIImageView alloc] initWithImage:img];
     snap.frame = rect;
     snap.contentMode = UIViewContentModeScaleToFill;
@@ -3576,30 +3527,10 @@ static NSInteger LADefaultFillModeForItem(NSDictionary *item) {
             dragTr.d * (rc.y - collCenter.y) + dragTr.ty);
     snap.transform = CGAffineTransformMake(dragTr.a, dragTr.b,
                                            dragTr.c, dragTr.d, 0, 0);
+    self.collection.hidden = YES;
     [self.view addSubview:snap];
-    // v4.72 benchmark: ONLY the marked media animates --
-    // ~0.30s shrink/rotate diagonally into the top-right
-    // trash; the neighbour (direction logic unchanged) is
-    // already in place underneath and is simply revealed,
-    // no slide-in. Red gradient dies on release.
-    (void)fromRight;
     CGPoint target = self.pendingTrashGlass.center;
-    // v4.73 benchmark (30fps frames 15-28): rotation and
-    // fly-in are SYNCHRONOUS -- it keeps rotating ~+26deg
-    // while shrinking into the trash over ~0.28s (not rotate-
-    // then-freeze-then-fly). The next media has an entrance:
-    // it slides in from its side while scaling 0.94->1 and
-    // fading in over ~0.25s, overlapping the fly-in tail.
     CGFloat endAngle = self.pendingDragAngle + 0.45;
-    // v4.76 SEQUENTIAL timing (user order): (1) fly-in first,
-    // prep cell waits as background at its side pose;
-    // (2) only after the fly completes, the next media slides
-    // in from its side and settles; (3) same-frame handover
-    // to the real paging cell. No simultaneous entrance.
-    if (prep) {
-        prep.alpha = 1;
-        [self.view insertSubview:prep belowSubview:snap];
-    }
     [UIView animateWithDuration:0.28 delay:0
         options:UIViewAnimationOptionCurveEaseIn
         animations:^{
@@ -3611,28 +3542,7 @@ static NSInteger LADefaultFillModeForItem(NSDictionary *item) {
             if (!sole) self.pendingTopGradient.alpha = 0;
         } completion:^(BOOL done) {
             [snap removeFromSuperview];
-            if (!prep) {
-                self.collection.hidden = NO;
-                [self updatePendingDeleteUI];
-                return;
-            }
-            [UIView animateWithDuration:0.25 delay:0
-                options:UIViewAnimationOptionCurveEaseOut
-                animations:^{
-                    prep.transform = CGAffineTransformIdentity;
-                } completion:^(BOOL done2) {
-                    // Same-frame handover: real cell is at the
-                    // identical final pose (same cell class,
-                    // same fit rect), so no jump, no ghost.
-                    self.collection.hidden = NO;
-                    if (self.pendingPrepCell == prep)
-                        [self removePendingPrep];
-                    else {
-                        [prep prepareForReuse];
-                        [prep removeFromSuperview];
-                    }
-                    [self updatePendingDeleteUI];
-                }];
+            landNext();
         }];
 }
 // Swipe-up delete (v2.3): same confirm setting as the trash
