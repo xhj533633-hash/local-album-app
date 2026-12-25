@@ -3498,19 +3498,36 @@ static NSInteger LADefaultFillModeForItem(NSDictionary *item) {
         [self refreshChrome];
         [self activateCurrentCell];
         if (self.onChange) self.onChange();
-        self.collection.hidden = NO;
         [self updatePendingDeleteUI];
-        if (sole) return;
+        if (sole) { self.collection.hidden = NO; return; }
         LAViewerCell *cell = [self currentCell];
-        if (!cell) return;
+        if (!cell) { self.collection.hidden = NO; return; }
+        // v4.80 benchmark entrance: next media slides in fast
+        // from the side by ~a full screen width (measured
+        // ~0.2-0.3s, no fade, no scale). Set the transform
+        // BEFORE unhiding, otherwise one frame shows it
+        // already landed ("appears out of nowhere").
         CGFloat side = fromRight ? 1 : -1;
-        cell.transform = CGAffineTransformMake(
-            0.94, 0, 0, 0.94, side * 64, 0);
+        cell.transform = CGAffineTransformMakeTranslation(
+            side * self.view.bounds.size.width, 0);
+        // Neighbour cells would sit in the vacated viewport
+        // during the full-width slide; hide them until landed.
+        NSMutableArray *hiddenNeighbours = [NSMutableArray array];
+        for (UICollectionViewCell *c in self.collection.visibleCells) {
+            if (c != cell && !c.hidden) {
+                c.hidden = YES;
+                [hiddenNeighbours addObject:c];
+            }
+        }
+        self.collection.hidden = NO;
         [UIView animateWithDuration:0.25 delay:0
             options:UIViewAnimationOptionCurveEaseOut
             animations:^{
                 cell.transform = CGAffineTransformIdentity;
-            } completion:nil];
+            } completion:^(BOOL done) {
+                for (UICollectionViewCell *c in hiddenNeighbours)
+                    c.hidden = NO;
+            }];
     };
     if (!img || rect.size.width <= 0) { landNext(); return; }
     UIImageView *snap = [[UIImageView alloc] initWithImage:img];
