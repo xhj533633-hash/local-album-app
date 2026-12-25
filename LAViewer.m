@@ -3132,9 +3132,13 @@ static NSInteger LADefaultFillModeForItem(NSDictionary *item) {
         CGFloat h = MAX(1, self.view.bounds.size.height);
         CGFloat shrink = MAX(0, (1.0 - pinch.scale)) * h;
         CGFloat scale = 1.0 - LARubberband(shrink, h) / h;
-        self.collection.transform =
-            CGAffineTransformMakeScale(scale, scale);
-        self.collection.layer.cornerRadius = 24 * (1 - scale);
+        // v4.78: current cell only -- scaling the collection
+        // pulled neighbour edges in stuck to this media.
+        self.dragCell = cell;
+        cell.transform = CGAffineTransformMakeScale(scale, scale);
+        cell.layer.cornerRadius = 24 * (1 - scale);
+        cell.layer.cornerCurve = kCACornerCurveContinuous;
+        cell.clipsToBounds = YES;
         self.collection.clipsToBounds = YES;
     } else if (pinch.state == UIGestureRecognizerStateEnded ||
                pinch.state == UIGestureRecognizerStateCancelled ||
@@ -3149,8 +3153,11 @@ static NSInteger LADefaultFillModeForItem(NSDictionary *item) {
         } else {
             CGFloat vel = pinch.velocity /
                 MAX(0.05, fabs(1.0 - pinch.scale));
+            LAViewerCell *pinchCell = self.dragCell;
             self.dismissAnimator = LAAnimateSpringVelocity(0.35, 0.86,
                 CGVectorMake(vel, vel), ^{
+                pinchCell.transform = CGAffineTransformIdentity;
+                pinchCell.layer.cornerRadius = 0;
                 self.collection.transform = CGAffineTransformIdentity;
                 self.collection.layer.cornerRadius = 0;
             }, nil);
@@ -3654,11 +3661,15 @@ static NSInteger LADefaultFillModeForItem(NSDictionary *item) {
         CGFloat h = self.view.bounds.size.height;
         // Fly-out fed the real release velocity / remaining travel.
         CGFloat vel = -vy / MAX(60.0, fabs(-h * 0.7 - dy));
+        LAViewerCell *flyCell = [self currentCell]; // v4.78
+        self.dragCell = flyCell;
         self.dismissAnimator = LAAnimateSpringVelocity(0.3, 0.9,
             CGVectorMake(0, MIN(MAX(vel, -3), 3)), ^{
-            self.collection.transform =
+            flyCell.transform =
                 CGAffineTransformMakeTranslation(0, -h * 0.7);
         }, ^(BOOL done) {
+            flyCell.transform = CGAffineTransformIdentity;
+            flyCell.layer.cornerRadius = 0;
             self.collection.transform = CGAffineTransformIdentity;
             self.collection.layer.cornerRadius = 0;
             self.view.backgroundColor = [self backdropColor];
@@ -3753,16 +3764,21 @@ static NSInteger LADefaultFillModeForItem(NSDictionary *item) {
             snap.alpha = 0;
         } completion:^(BOOL done) {
             [snap removeFromSuperview];
+            // v4.78: entrance transforms ONLY the new current
+            // cell (sequential: shrink-out done, then slide
+            // in); translating the collection dragged the
+            // whole strip and neighbours peeked stuck-on.
             CGFloat w = weakSelf.view.bounds.size.width;
-            weakSelf.collection.transform =
+            LAViewerCell *inCell = [weakSelf currentCell];
+            inCell.transform =
                 CGAffineTransformMakeTranslation(-w, 0);
             weakSelf.collection.alpha = 1;
             [UIView animateWithDuration:0.28 delay:0
                 options:UIViewAnimationOptionCurveEaseOut
                 animations:^{
-                    weakSelf.collection.transform =
-                        CGAffineTransformIdentity;
+                    inCell.transform = CGAffineTransformIdentity;
                 } completion:^(BOOL d2) {
+                    inCell.transform = CGAffineTransformIdentity;
                     weakSelf.deleteAnimating = NO;
                 }];
         }];
