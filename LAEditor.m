@@ -3473,7 +3473,29 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
         cursor = CMTimeAdd(cursor, range.duration);
     }
     AVMutableVideoComposition *vc = [AVMutableVideoComposition videoComposition];
-    vc.frameDuration = CMTimeMake(1, 30);
+    // v4.83 original frame rate: never force 30fps. Use the
+    // track's own minimum frame duration (60/120/240fps stay),
+    // falling back to nominalFrameRate, then 30 only if the
+    // track reports neither.
+    CMTime frameDur = track.minFrameDuration;
+    if (!CMTIME_IS_VALID(frameDur) || CMTIME_IS_INDEFINITE(frameDur) ||
+        CMTimeCompare(frameDur, kCMTimeZero) <= 0) {
+        float rate = track.nominalFrameRate;
+        frameDur = rate > 0 ? CMTimeMakeWithSeconds(1.0 / rate, 600)
+                            : CMTimeMake(1, 30);
+    }
+    vc.frameDuration = frameDur;
+    // v4.83 original colour space (HDR stays tagged as source).
+    CMFormatDescriptionRef fmt = (__bridge CMFormatDescriptionRef)
+        track.formatDescriptions.firstObject;
+    if (fmt) {
+        NSDictionary *ext = (__bridge NSDictionary *)
+            CMFormatDescriptionGetExtensions(fmt);
+        vc.colorPrimaries = ext[(id)kCMFormatDescriptionExtension_ColorPrimaries];
+        vc.colorTransferFunction =
+            ext[(id)kCMFormatDescriptionExtension_TransferFunction];
+        vc.colorYCbCrMatrix = ext[(id)kCMFormatDescriptionExtension_YCbCrMatrix];
+    }
     if (self.straighten != 0 || self.vertTilt != 0 || self.horizTilt != 0 ||
         self.flipped || self.quarterTurns % 4 != 0) {
         // v4.31 angle path: same canvas geometry as preview.
@@ -3538,15 +3560,76 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
         ins.layerInstructions = @[layer];
         vc.instructions = @[ins];
     }
-    NSURL *out = [self tempURL:@"mp4"];
-    AVAssetExportSession *ex = [[AVAssetExportSession alloc]
-        initWithAsset:comp presetName:AVAssetExportPresetHighestQuality];
-    ex.outputURL = out;
-    ex.outputFileType = AVFileTypeMPEG4;
-    ex.videoComposition = vc;
-    ex.shouldOptimizeForNetworkUse = YES;
-    [ex exportAsynchronouslyWithCompletionHandler:^{
-        completion(ex.status == AVAssetExportSessionStatusCompleted ? out : nil);
-    }];
+    // v4.83 original quality route:
+    // - Trim/concatenate only (full frame, no crop/rotate/flip/
+    //   angle): Passthrough remux, samples copied bit-exact --
+    //   original codec, bitrate, frame rate, resolution, HDR.
+    // - Any visual change: re-encode at original pixel size
+    //   (renderSize above is source pixels, crop = crop-region
+    //   source pixels, never scaled) with HEVC HighestQuality
+    //   when compatible, else HighestQuality. No bitrate cap
+    //   is set by us; the preset picks its highest.
+    CGRect ecrop = [self effectiveCropNorm];
+    BOOL visualChange = self.straighten != 0 || self.vertTilt != 0 ||
+        self.horizTilt != 0 || self.flipped ||
+        self.quarterTurns % 4 != 0 ||
+        fabs(ecrop.origin.x) > 0.001 || fabs(ecrop.origin.y) > 0.001 ||
+        fabs(ecrop.size.width - 1) > 0.001 ||
+        fabs(ecrop.size.height - 1) > 0.001;
+    NSArray *compatible = [AVAssetExportSession
+        exportPresetsCompatibleWithAsset:comp];
+    BOOL passthrough = !visualChange &&
+        [compatible containsObject:AVAssetExportPresetPassthrough];
+    NSString *preset = passthrough ? AVAssetExportPresetPassthrough
+        : ([compatible containsObject:AVAssetExportPresetHEVCHighestQuality]
+            ? AVAssetExportPresetHEVCHighestQuality
+            : AVAssetExportPresetHighestQuality);
+    __block void (^runExport)(NSString *, BOOL) = nil;
+    runExport = ^(NSString *usePreset, BOOL isPassthrough) {
+        AVAssetExportSession *ex = [[AVAssetExportSession alloc]
+            initWithAsset:comp presetName:usePreset];
+        AVFileType fileType = AVFileTypeMPEG4;
+        NSString *ext = @"mp4";
+        if (isPassthrough &&
+            ![ex.supportedFileTypes containsObject:AVFileTypeMPEG4] &&
+            [ex.supportedFileTypes containsObject:AVFileTypeQuickTimeMovie]) {
+            fileType = AVFileTypeQuickTimeMovie;
+            ext = @"mov";
+        }
+        NSURL *out = [self tempURL:ext];
+        ex.outputURL = out;
+        ex.outputFileType = fileType;
+        ex.metadata = asset.metadata;
+        if (isPassthrough) {
+            // Orientation lives on the track when remuxing.
+            vt.preferredTransform = track.preferredTransform;
+        } else {
+            vt.preferredTransform = CGAffineTransformIdentity;
+            ex.videoComposition = vc;
+        }
+        ex.shouldOptimizeForNetworkUse = YES;
+        [ex exportAsynchronouslyWithCompletionHandler:^{
+            if (ex.status == AVAssetExportSessionStatusCompleted) {
+                runExport = nil;
+                completion(out);
+            } else if (isPassthrough) {
+                // Some codecs/containers refuse remux; fall back
+                // to highest-quality re-encode, same frame rate
+                // and original resolution, instead of failing.
+                [LADiagnostics log:[NSString stringWithFormat:
+                    @"editor passthrough failed %@, re-encode",
+                    ex.error]];
+                NSString *fb = [compatible containsObject:
+                    AVAssetExportPresetHEVCHighestQuality]
+                    ? AVAssetExportPresetHEVCHighestQuality
+                    : AVAssetExportPresetHighestQuality;
+                runExport(fb, NO);
+            } else {
+                runExport = nil;
+                completion(nil);
+            }
+        }];
+    };
+    runExport(preset, passthrough);
 }
 @end
