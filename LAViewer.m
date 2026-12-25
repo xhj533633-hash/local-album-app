@@ -2558,6 +2558,8 @@ static NSInteger LADefaultFillModeForItem(NSDictionary *item) {
 @property (nonatomic) NSInteger browseDir; // v4.70 -1 left neighbour (default), +1 right
 @property (nonatomic) NSInteger settledIndex; // v4.70
 @property (nonatomic, weak, nullable) LAViewerCell *dragCell; // v4.70
+@property (nonatomic, strong, nullable) UIImageView *pendingUnderlay; // v4.73 next media under drag
+@property (nonatomic, assign) CGFloat pendingDragAngle; // v4.73
 @end
 
 @implementation LAViewerViewController
@@ -3154,6 +3156,55 @@ static NSInteger LADefaultFillModeForItem(NSDictionary *item) {
         }
     }
 }
+// v4.73: neighbour that will land after pre-delete, by the
+// v4.70 direction logic (default left, follows last swipe).
+- (NSInteger)pendingNeighbourIndex {
+    if (self.items.count <= 1) return NSNotFound;
+    if (self.browseDir > 0)
+        return self.index + 1 < (NSInteger)self.items.count
+            ? self.index + 1 : self.index - 1;
+    return self.index > 0 ? self.index - 1 : self.index + 1;
+}
+- (void)showPendingUnderlayWithProgress:(CGFloat)p {
+    NSInteger ni = [self pendingNeighbourIndex];
+    if (ni == NSNotFound) return;
+    if (!self.pendingUnderlay) {
+        NSDictionary *item = self.items[ni];
+        UIImage *img = [[LAStore sharedStore] thumbnailForItem:item];
+        if (!img) return;
+        UIImageView *u = [[UIImageView alloc] initWithImage:img];
+        u.contentMode = UIViewContentModeScaleAspectFill;
+        u.clipsToBounds = YES;
+        u.userInteractionEnabled = NO;
+        double mw = [item[@"width"] doubleValue];
+        double mh = [item[@"height"] doubleValue];
+        CGRect b = self.view.bounds;
+        u.frame = (mw > 0 && mh > 0)
+            ? LAMediaFitRect(b, [self chromeAvailRect], mw, mh,
+                  [item[@"kind"] isEqualToString:@"video"])
+            : b;
+        // AspectFill tall media fills width like the cell does.
+        if (mw > 0 && mh / mw >= 16.0 / 9.0) {
+            CGFloat h = b.size.width * mh / mw;
+            u.frame = CGRectMake(0, 0, b.size.width, h);
+        }
+        [self.view insertSubview:u belowSubview:self.collection];
+        self.pendingUnderlay = u;
+    }
+    // Entrance pose while dragging: slightly small, shifted
+    // toward its entry side, revealed as current media lifts.
+    CGFloat side = self.browseDir > 0 ? 1 : -1;
+    CGFloat e = MIN(1.0, p * 1.6);
+    CGFloat scale = 0.94 + 0.06 * e;
+    self.pendingUnderlay.alpha = e;
+    self.pendingUnderlay.transform = CGAffineTransformConcat(
+        CGAffineTransformMakeTranslation(side * 26 * (1 - e), 0),
+        CGAffineTransformMakeScale(scale, scale));
+}
+- (void)removePendingUnderlay {
+    [self.pendingUnderlay removeFromSuperview];
+    self.pendingUnderlay = nil;
+}
 - (void)dismissPanned:(UIPanGestureRecognizer *)pan {
     CGPoint t = [pan translationInView:self.view];
     if (pan.state == UIGestureRecognizerStateBegan) {
@@ -3227,6 +3278,8 @@ static NSInteger LADefaultFillModeForItem(NSDictionary *item) {
         self.pendingTopGradient.alpha = MIN(1.0, p * 2.5);
         [self.view bringSubviewToFront:self.pendingTopGradient];
         self.cancelPendingButton.hidden = YES;
+        self.pendingDragAngle = 0.20 * p; // v4.73
+        [self showPendingUnderlayWithProgress:p]; // v4.73
         return;
     }
     if (pan.state == UIGestureRecognizerStateChanged && dy < 0 &&
@@ -3339,6 +3392,7 @@ static NSInteger LADefaultFillModeForItem(NSDictionary *item) {
         for (UIView *cv in [self chromeViews]) cv.alpha = chrome;
         self.albumBar.alpha = (self.albumBarVisible && !self.chromeHidden) ? chrome : 0;
     }, ^(BOOL done) {
+        [self removePendingUnderlay]; // v4.73
         self.pendingTopGradient.alpha = 1;
         [self updatePendingDeleteUI]; // v4.68
     });
@@ -3495,19 +3549,42 @@ static NSInteger LADefaultFillModeForItem(NSDictionary *item) {
     // no slide-in. Red gradient dies on release.
     (void)fromRight;
     CGPoint target = self.pendingTrashGlass.center;
-    [UIView animateWithDuration:0.30 delay:0
+    // v4.73 benchmark (30fps frames 15-28): rotation and
+    // fly-in are SYNCHRONOUS -- it keeps rotating ~+26deg
+    // while shrinking into the trash over ~0.28s (not rotate-
+    // then-freeze-then-fly). The next media has an entrance:
+    // it slides in from its side while scaling 0.94->1 and
+    // fading in over ~0.25s, overlapping the fly-in tail.
+    CGFloat endAngle = self.pendingDragAngle + 0.45;
+    UIImageView *under = self.pendingUnderlay;
+    [UIView animateWithDuration:0.28 delay:0
         options:UIViewAnimationOptionCurveEaseIn
         animations:^{
             snap.center = target;
             snap.transform = CGAffineTransformConcat(
                 CGAffineTransformMakeScale(0.05, 0.05),
-                CGAffineTransformMakeRotation(0.20));
+                CGAffineTransformMakeRotation(endAngle));
             snap.alpha = 0;
             if (!sole) self.pendingTopGradient.alpha = 0;
         } completion:^(BOOL done) {
             [snap removeFromSuperview];
             [self updatePendingDeleteUI]; // badge count lands
         }];
+    if (under) {
+        // Entrance finishes on top of the already-reloaded
+        // neighbour cell, then hands over seamlessly.
+        [self.view insertSubview:under belowSubview:snap];
+        [UIView animateWithDuration:0.25 delay:0.03
+            options:UIViewAnimationOptionCurveEaseOut
+            animations:^{
+                under.alpha = 1;
+                under.transform = CGAffineTransformIdentity;
+            } completion:^(BOOL done) {
+                if (self.pendingUnderlay == under)
+                    [self removePendingUnderlay];
+                else [under removeFromSuperview];
+            }];
+    }
 }
 // Swipe-up delete (v2.3): same confirm setting as the trash
 // button. Confirm on: spring back and show the confirm sheet.
