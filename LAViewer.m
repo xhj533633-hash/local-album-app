@@ -3232,9 +3232,9 @@ static NSInteger LADefaultFillModeForItem(NSDictionary *item) {
             [views addObjectsFromArray:[self chromeViews]];
             LACapturePresentation(self.dismissAnimator, views);
             self.dismissAnimator = nil;
-            CGAffineTransform ct = [LAAppSettings sharedSettings].swipePreDelete
-                && self.dragCell ? self.dragCell.transform
-                                 : self.collection.transform;
+            CGAffineTransform ct = self.dragCell
+                ? self.dragCell.transform
+                : self.collection.transform; // v4.77
             self.dismissBaseTX = ct.tx;
             self.dismissBaseTY = ct.ty;
             self.dismissBaseScale = ct.a > 0 ? ct.a : 1.0;
@@ -3313,16 +3313,28 @@ static NSInteger LADefaultFillModeForItem(NSDictionary *item) {
     }
     if (pan.state == UIGestureRecognizerStateChanged) {
         self.deleteButtonGlass.hidden = YES;
-        self.dragCell.transform = CGAffineTransformIdentity; // v4.70
-        self.dragCell.layer.cornerRadius = 0;
         CGFloat scale = self.dismissBaseScale * (1.0 - 0.22 * progress);
         scale = MAX(0.6, MIN(1.0, scale));
         CGAffineTransform transform =
             CGAffineTransformScale(CGAffineTransformMakeTranslation(dx, dy),
                                    scale, scale);
-        self.collection.transform = transform;
-        self.collection.layer.cornerRadius = 20 * progress;
-        self.collection.layer.cornerCurve = kCACornerCurveContinuous;
+        // v4.77: pull-down transforms ONLY the current cell,
+        // same mechanism as swipe-up pre-delete. Transforming
+        // self.collection dragged the whole paging strip, so
+        // neighbour media stuck to the current one and peeked
+        // in while pulling down (benchmark: only this media
+        // moves). Page pinned, collection clips.
+        [self.collection setContentOffset:
+            CGPointMake(self.index * self.view.bounds.size.width, 0)
+                                 animated:NO];
+        LAViewerCell *cell = [self currentCell];
+        self.dragCell = cell;
+        cell.transform = transform;
+        cell.layer.cornerRadius = 20 * progress;
+        cell.layer.cornerCurve = kCACornerCurveContinuous;
+        cell.clipsToBounds = YES;
+        self.collection.transform = CGAffineTransformIdentity;
+        self.collection.layer.cornerRadius = 0;
         self.collection.clipsToBounds = YES;
         CGFloat baseWhite = self.chromeHidden ? 0
             : (self.traitCollection.userInterfaceStyle == UIUserInterfaceStyleDark ? 0 : 1);
