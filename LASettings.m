@@ -662,6 +662,8 @@
                 @[@0, @"白色"], @[@1, @"黑色"], @[@2, @"跟随系统"]]],
             [self switchRow:@"打开媒体显示编辑遮罩" key:@"viewerAmbientMask"
                      detail:@"图片/视频/Live/GIF 打开时背景用与进入编辑时一样的模糊遮罩，覆盖背景颜色"],
+            [self switchRow:@"长图片适配显示区" key:@"longImageFitDisplayArea"
+                     detail:@"长图片完整显示在灵动岛下方到操作栏上方，上下居中，不裁切"],
             [self switchRow:@"胶片预览条" key:@"showFilmstrip"
                      detail:@"大图底部胶片条，关则不显示"],
             [self switchRow:@"捏合关闭" key:@"pinchClose"

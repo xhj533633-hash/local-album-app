@@ -42,10 +42,38 @@ static UIUserInterfaceStyle LAGlobalInterfaceStyle(void) {
 //   so the full-width bottom clears it)
 // - super-long media (full-width height past the screen)
 //   shrink proportionally to show in full
+// v4.63 长图片适配显示区 (setting, default off): a long
+// still image (ratio >= 16:9, the existing long-media line)
+// fits WHOLE inside avail -- the display area below the
+// Dynamic Island / safe-area top and above the bottom stack
+// (operation bar, filmstrip when shown) -- centred on Y (and
+// X when height-constrained), never cropped, never under the
+// island or the bar. Screenshot-measured (440x956pt): image
+// top 58.7pt = safe-area top, bottom 862.3pt = ~10pt above
+// the operation bar top (872pt), matching avail exactly.
+// Video keeps the old rules; switch off = old rules verbatim.
+static BOOL LALongImageFitActive(CGRect avail, double mw, double mh,
+                                 BOOL isVideo) {
+    if (isVideo || mw <= 0 || mh <= 0) return NO;
+    if (![LAAppSettings sharedSettings].longImageFitDisplayArea)
+        return NO;
+    if (avail.size.width <= 0 || avail.size.height <= 0) return NO;
+    return mh / mw >= 16.0 / 9.0;
+}
 static CGRect LAMediaFitRect(CGRect b, CGRect avail, double mw, double mh,
                              BOOL isVideo) {
-    (void)avail; (void)isVideo;
     double ratio = mh / mw;
+    if (LALongImageFitActive(avail, mw, mh, isVideo)) {
+        CGFloat fitW = avail.size.width;
+        CGFloat fitH = fitW * (CGFloat)ratio;
+        if (fitH > avail.size.height) {
+            CGFloat k = avail.size.height / fitH;
+            fitW *= k; fitH = avail.size.height;
+        }
+        return CGRectMake(avail.origin.x + (avail.size.width - fitW) / 2,
+                          avail.origin.y + (avail.size.height - fitH) / 2,
+                          fitW, fitH);
+    }
     CGFloat fitW = b.size.width;
     CGFloat fitH = fitW * (CGFloat)ratio;
     if (ratio >= 16.0 / 9.0 && fitH > b.size.height) {
@@ -169,6 +197,7 @@ static NSInteger LADefaultFillModeForItem(NSDictionary *item) {
 // past fill (drag moves, incl. down), 2 = shrunk below
 // fill (only a gesture that STARTS downward closes; any
 // other start direction drags for the whole gesture).
+- (BOOL)longImageFitActive; // v4.63
 - (NSInteger)videoPanMode;
 // The cell scroll pan must wait for the viewer's dismiss pan
 // to fail (v2.62): at fill/shrunk scales the scroll pan is
@@ -598,6 +627,14 @@ static NSInteger LADefaultFillModeForItem(NSDictionary *item) {
             offsetX = MAX(0, MIN(maxX, offsetX));
         }
         offsetY = 0;
+    } else if ([self longImageFitActive]) {
+        // v4.63: mediaRect IS the display rect (fitted whole
+        // inside the display area, Y-centred); zoom 1 lands
+        // exactly on it. Double-tap to 上下铺满 and back
+        // returns here; pinch stays unrestricted.
+        scale = 1.0;
+        offsetX = -self.mediaRect.origin.x;
+        offsetY = -self.mediaRect.origin.y;
     } else {                  // 左右铺满
         scale = W / mw;
         offsetX = 0;
@@ -907,6 +944,12 @@ static NSInteger LADefaultFillModeForItem(NSDictionary *item) {
 // v2.72: portrait video too (user scope widened). Super-tall
 // video crops nothing horizontally
 // at height-fill, so it stays mode 0 either way.
+- (BOOL)longImageFitActive {
+    double mw = [self.item[@"width"] doubleValue];
+    double mh = [self.item[@"height"] doubleValue];
+    return LALongImageFitActive(self.chromeAvailRect, mw, mh,
+                                 [self isVideo]);
+}
 - (BOOL)isHeightFillCropped {
     if (self.manualZoom || self.fillMode != 1)
         return NO;
@@ -924,7 +967,8 @@ static NSInteger LADefaultFillModeForItem(NSDictionary *item) {
     if (mw <= 0 || mh <= 0 || self.bounds.size.width <= 0) return 0;
     CGFloat fillScale = self.fillMode == 1
         ? self.bounds.size.height / mh
-        : self.bounds.size.width / mw;
+        : ([self longImageFitActive] ? 1.0
+                                      : self.bounds.size.width / mw);
     CGFloat z = self.scrollView.zoomScale;
     if (z > fillScale * 1.01) return 1; // enlarged: drag moves
     if (z < fillScale * 0.99) return 2; // shrunk: direction lock
@@ -2634,7 +2678,12 @@ static NSInteger LADefaultFillModeForItem(NSDictionary *item) {
     CGRect b = self.view.bounds;
     if (b.size.width <= 0 || b.size.height <= 0)
         b = [UIScreen mainScreen].bounds;
-    if (self.chromeHidden) return b;
+    BOOL longFit = ![item[@"kind"] isEqualToString:@"video"] &&
+        [LAAppSettings sharedSettings].longImageFitDisplayArea;
+    // v4.63: long-image display area stays put even when the
+    // chrome hides (immersive / tap-hide), so the picture
+    // does not jump; everything else expands as before.
+    if (self.chromeHidden && !longFit) return b;
     UIEdgeInsets safe = self.view.safeAreaInsets;
     if (safe.top <= 0 && safe.bottom <= 0) {
         UIWindow *win = self.view.window;
@@ -2664,6 +2713,14 @@ static NSInteger LADefaultFillModeForItem(NSDictionary *item) {
         stackTop = bottomY;
     CGFloat anchorY = stackTop - 11;
     if (anchorY < 120) return b; // degenerate: do not shrink
+    if (longFit) {
+        // Display area: below the Dynamic Island (safe-area
+        // top) to above the bottom stack. Landscape safe.top
+        // is ~0 and the bar stack still bounds the bottom.
+        CGFloat top = safe.top;
+        if (anchorY - top < 120) return b;
+        return CGRectMake(0, top, b.size.width, anchorY - top);
+    }
     return CGRectMake(0, 0, b.size.width, anchorY);
 }
 - (CGRect)chromeAvailRect {
@@ -2702,6 +2759,8 @@ static NSInteger LADefaultFillModeForItem(NSDictionary *item) {
         CGFloat w = r.size.width * scale;
         return CGRectMake((W - w) / 2, 0, w, H);
     }
+    if (LALongImageFitActive([self chromeAvailRect], mw, mh, isVideo))
+        return r; // v4.63: flyer lands on the fitted rect
     CGFloat scale = W / r.size.width; // 左右铺满
     CGFloat h = r.size.height * scale;
     CGFloat offsetY;

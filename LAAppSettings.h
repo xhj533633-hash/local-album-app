@@ -43,6 +43,7 @@ extern NSString * const LAAppSettingsDidChangeNotification;
 @property (nonatomic, assign) BOOL doubleTapExitSelect; // default YES
 @property (nonatomic, assign) NSInteger viewerBackground; // 0白 1黑 2跟随, default 0
 @property (nonatomic, assign) BOOL viewerAmbientMask; // default NO (v4.35 打开媒体编辑同款遮罩)
+@property (nonatomic, assign) BOOL longImageFitDisplayArea; // default NO (v4.63 长图片适配显示区)
 @property (nonatomic, assign) BOOL showFilmstrip;       // default YES
 @property (nonatomic, assign) BOOL pinchClose;          // default YES
 @property (nonatomic, assign) BOOL autoPlayVideo;       // default NO
