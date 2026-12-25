@@ -571,6 +571,8 @@ static NSInteger LADefaultFillModeForItem(NSDictionary *item) {
     if (b.size.width <= 0 || mw <= 0 || mh <= 0) return;
     self.mediaRect = LAMediaFitRect(b, avail, mw, mh, [self isVideo]);
     self.mediaBottomY = CGRectGetMaxY(self.mediaRect);
+    self.transform = CGAffineTransformIdentity; // v4.70 drag residue
+    self.layer.cornerRadius = 0;
     self.scrollView.transform = CGAffineTransformIdentity;
     // v2.73: fill modes for every kind (image/Live/GIF/video).
     // Images open width-fill; double-tap toggles height-fill.
@@ -2474,6 +2476,7 @@ static NSInteger LADefaultFillModeForItem(NSDictionary *item) {
 @property (nonatomic, strong) UILabel *immersiveNameLabel;
 @property (nonatomic, strong) UILabel *immersiveSizeLabel;
 @property (nonatomic, assign) NSInteger filmCount;
+- (BOOL)itemPendingDelete:(NSDictionary *)item; // v4.70
 - (void)refreshChromeLight;
 - (void)refreshChromeHeavy;
 - (void)rebuildAlbumBar;
@@ -2535,6 +2538,9 @@ static NSInteger LADefaultFillModeForItem(NSDictionary *item) {
 @property (nonatomic, assign) CGFloat dismissBaseScale;
 @property (nonatomic, assign) BOOL deleteAnimating; // v3.26
 @property (nonatomic, assign) BOOL suppressDeleteAnim; // v3.26 fly-out path
+@property (nonatomic) NSInteger browseDir; // v4.70 -1 left neighbour (default), +1 right
+@property (nonatomic) NSInteger settledIndex; // v4.70
+@property (nonatomic, weak, nullable) LAViewerCell *dragCell; // v4.70
 @end
 
 @implementation LAViewerViewController
@@ -2547,6 +2553,8 @@ static NSInteger LADefaultFillModeForItem(NSDictionary *item) {
         _items = [items mutableCopy];
         _index = MAX(0, MIN(startIndex, (NSInteger)items.count - 1));
         _unlockMode = unlockMode;
+        _browseDir = -1; // v4.70 default: left image comes in
+        _settledIndex = _index;
         // OverFullScreen so the grid shows through while the
         // swipe-down dismiss fades the black backdrop (4.5.2).
         self.modalPresentationStyle = UIModalPresentationOverFullScreen;
@@ -2834,6 +2842,25 @@ static NSInteger LADefaultFillModeForItem(NSDictionary *item) {
     [super viewDidLoad];
     self.view.backgroundColor = [UIColor systemBackgroundColor];
 
+    // v4.70: pending-delete media are skipped while browsing.
+    // Filter them out of the paging list entirely (so they
+    // never even peek in during a swipe), except the item
+    // opened from the grid, which stays so it can be
+    // un-marked; settlePage drops it once left behind.
+    if ([LAAppSettings sharedSettings].swipePreDelete &&
+        self.items.count > 1) {
+        NSDictionary *start = self.currentItem;
+        NSMutableArray *kept = [NSMutableArray array];
+        for (NSDictionary *it in self.items)
+            if (it == start || ![self itemPendingDelete:it])
+                [kept addObject:it];
+        if (kept.count && kept.count != self.items.count) {
+            self.items = kept;
+            self.index = [kept indexOfObject:start];
+            if (self.index == NSNotFound) self.index = 0;
+            self.settledIndex = self.index;
+        }
+    }
     UICollectionViewFlowLayout *layout = [[UICollectionViewFlowLayout alloc] init];
     layout.scrollDirection = UICollectionViewScrollDirectionHorizontal;
     layout.minimumLineSpacing = 0;
@@ -3109,10 +3136,13 @@ static NSInteger LADefaultFillModeForItem(NSDictionary *item) {
         if (self.dismissAnimator &&
             self.dismissAnimator.state == UIViewAnimatingStateActive) {
             NSMutableArray *views = [NSMutableArray arrayWithObject:self.collection];
+            if (self.dragCell) [views addObject:self.dragCell]; // v4.70
             [views addObjectsFromArray:[self chromeViews]];
             LACapturePresentation(self.dismissAnimator, views);
             self.dismissAnimator = nil;
-            CGAffineTransform ct = self.collection.transform;
+            CGAffineTransform ct = [LAAppSettings sharedSettings].swipePreDelete
+                && self.dragCell ? self.dragCell.transform
+                                 : self.collection.transform;
             self.dismissBaseTX = ct.tx;
             self.dismissBaseTY = ct.ty;
             self.dismissBaseScale = ct.a > 0 ? ct.a : 1.0;
@@ -3138,9 +3168,18 @@ static NSInteger LADefaultFillModeForItem(NSDictionary *item) {
             self.dismissBaseTX + t.x, dy);
         tr = CGAffineTransformRotate(tr, 0.20 * p); // ~11.5deg
         tr = CGAffineTransformScale(tr, scale, scale);
-        self.collection.transform = tr;
-        self.collection.layer.cornerRadius = 14 * p;
-        self.collection.layer.cornerCurve = kCACornerCurveContinuous;
+        // v4.70 ROOT CAUSE of the runaway: the transform was on
+        // self.collection, i.e. the whole paging strip, so every
+        // neighbour cell rotated/shrank/slid in together (video:
+        // several media flying at once). Transform ONLY the
+        // current cell; neighbours stay parked off-screen and
+        // the collection clips to the screen.
+        LAViewerCell *cell = [self currentCell];
+        self.dragCell = cell;
+        cell.transform = tr;
+        cell.layer.cornerRadius = 14 * p;
+        cell.layer.cornerCurve = kCACornerCurveContinuous;
+        cell.clipsToBounds = YES;
         self.collection.clipsToBounds = YES;
         self.deleteButtonGlass.hidden = YES;
         self.pendingTopGradient.frame =
@@ -3180,6 +3219,8 @@ static NSInteger LADefaultFillModeForItem(NSDictionary *item) {
     }
     if (pan.state == UIGestureRecognizerStateChanged) {
         self.deleteButtonGlass.hidden = YES;
+        self.dragCell.transform = CGAffineTransformIdentity; // v4.70
+        self.dragCell.layer.cornerRadius = 0;
         CGFloat scale = self.dismissBaseScale * (1.0 - 0.22 * progress);
         scale = MAX(0.6, MIN(1.0, scale));
         CGAffineTransform transform =
@@ -3246,9 +3287,12 @@ static NSInteger LADefaultFillModeForItem(NSDictionary *item) {
     self.deleteHint.hidden = YES;
     CGFloat velY = -v.y / MAX(40.0, fabs(offset.y));
     CGFloat velX = -v.x / MAX(40.0, fabs(offset.x));
+    LAViewerCell *dragCell = self.dragCell;
     self.dismissAnimator = LAAnimateSpringVelocity(0.4, 0.86,
         CGVectorMake(MIN(MAX(velX, -3), 3), MIN(MAX(velY, -3), 3)), ^{
         self.collection.transform = CGAffineTransformIdentity;
+        dragCell.transform = CGAffineTransformIdentity; // v4.70
+        dragCell.layer.cornerRadius = 0;
         self.collection.layer.cornerRadius = 0;
         self.view.backgroundColor = [self backdropColor];
         self.ambientWrap.alpha = 1; // v4.35
@@ -3272,10 +3316,15 @@ static NSInteger LADefaultFillModeForItem(NSDictionary *item) {
     if (self.readOnly) return @"external";
     return self.currentItem[@"source"] ?: @"local";
 }
-- (BOOL)currentPendingDelete {
+- (BOOL)itemPendingDelete:(NSDictionary *)item {
+    NSString *src = self.systemLibrary ? @"system"
+        : self.readOnly ? @"external"
+        : (item[@"source"] ?: @"local");
     return [[LAAppSettings sharedSettings]
-        isPendingDeleteSource:[self pendingSource]
-                       itemID:self.currentItem[@"id"]];
+        isPendingDeleteSource:src itemID:item[@"id"]];
+}
+- (BOOL)currentPendingDelete {
+    return [self itemPendingDelete:self.currentItem];
 }
 - (void)updatePendingDeleteUI {
     if (!self.cancelPendingButton) return;
@@ -3319,18 +3368,38 @@ static NSInteger LADefaultFillModeForItem(NSDictionary *item) {
     UIImage *img = [self currentImage];
     CGRect rect = [self currentMediaDisplayRect];
     // v4.68: fly-in starts from the dragged pose, no jump back.
-    CGAffineTransform dragTr = self.collection.transform;
-    CGPoint collCenter = self.collection.center;
-    self.collection.transform = CGAffineTransformIdentity;
-    self.collection.layer.cornerRadius = 0;
+    // v4.70: the dragged pose lives on the current CELL, not
+    // the collection (whole-strip transform = runaway).
+    LAViewerCell *dragCell = self.dragCell ?: [self currentCell];
+    CGAffineTransform dragTr = dragCell.transform;
+    CGPoint collCenter = dragCell.center;
+    collCenter.x -= self.collection.contentOffset.x;
+    dragCell.transform = CGAffineTransformIdentity;
+    dragCell.layer.cornerRadius = 0;
     self.pendingTopGradient.alpha = 1;
+    // v4.70 direction memory: default the LEFT image comes in;
+    // after swiping left (next) the RIGHT image comes in from
+    // the right, after swiping right the LEFT one from the
+    // left. The marked item leaves the paging list, so it is
+    // skipped from now on in both directions.
     NSInteger oldIndex = self.index;
-    NSInteger newIndex = oldIndex;
-    if (self.items.count > 1)
-        newIndex = oldIndex + 1 < (NSInteger)self.items.count
-            ? oldIndex + 1 : oldIndex - 1;
-    BOOL forward = newIndex > oldIndex;
-    self.index = newIndex;
+    BOOL sole = self.items.count <= 1;
+    BOOL fromRight = self.browseDir > 0;
+    if (!sole) {
+        [self.items removeObjectAtIndex:oldIndex];
+        if (fromRight) {
+            // Right neighbour shifts into oldIndex; at the end
+            // fall back to the left neighbour.
+            if (oldIndex >= (NSInteger)self.items.count) {
+                self.index = (NSInteger)self.items.count - 1;
+                fromRight = NO;
+            } else self.index = oldIndex;
+        } else {
+            if (oldIndex > 0) self.index = oldIndex - 1;
+            else { self.index = 0; fromRight = YES; }
+        }
+    }
+    self.settledIndex = self.index;
     [self.collection reloadData];
     [self.collection layoutIfNeeded];
     [self.collection setContentOffset:
@@ -3367,9 +3436,12 @@ static NSInteger LADefaultFillModeForItem(NSDictionary *item) {
     flash.userInteractionEnabled = NO;
     [self.view addSubview:flash];
     CGFloat w = self.view.bounds.size.width;
-    if (self.items.count > 1)
-        self.collection.transform = CGAffineTransformMakeTranslation(
-            forward ? w : -w, 0);
+    // v4.70: slide ONLY the incoming cell (whole-collection
+    // translation dragged every neighbour in with it).
+    LAViewerCell *inCell = sole ? nil : [self currentCell];
+    if (inCell)
+        inCell.transform = CGAffineTransformMakeTranslation(
+            fromRight ? w : -w, 0);
     CGPoint target = CGPointMake(w - 45,
         self.view.safeAreaInsets.top + 30);
     [UIView animateWithDuration:0.35 delay:0
@@ -3381,7 +3453,7 @@ static NSInteger LADefaultFillModeForItem(NSDictionary *item) {
                 CGAffineTransformMakeRotation(0.14));
             snap.alpha = 0.2;
             flash.alpha = 0;
-            self.collection.transform = CGAffineTransformIdentity;
+            inCell.transform = CGAffineTransformIdentity;
         } completion:^(BOOL done) {
             [snap removeFromSuperview];
             [flash removeFromSuperview];
@@ -5040,7 +5112,10 @@ static NSInteger LADefaultFillModeForItem(NSDictionary *item) {
 - (void)goToIndex:(NSInteger)index {
     if (!self.items.count) return;
     index = MAX(0, MIN(index, (NSInteger)self.items.count - 1));
+    if (index > self.index) self.browseDir = 1; // v4.70
+    else if (index < self.index) self.browseDir = -1;
     self.index = index;
+    self.settledIndex = index;
     [self setVideoFullscreenChrome:NO animated:NO];
     [self activateCurrentCell]; // stop previous page audio now
     [self.collection setContentOffset:
@@ -5177,10 +5252,33 @@ static NSInteger LADefaultFillModeForItem(NSDictionary *item) {
     if (w <= 0) return;
     NSInteger page = (NSInteger)llround(self.collection.contentOffset.x / w);
     page = MAX(0, MIN(page, (NSInteger)self.items.count - 1));
-    if (page != self.index) {
+    // v4.70 direction memory: swipe left (page grows) -> next
+    // pre-delete brings the right image in; swipe right ->
+    // the left image. Default (no swipe yet) is left.
+    if (page > self.settledIndex) self.browseDir = 1;
+    else if (page < self.settledIndex) self.browseDir = -1;
+    // v4.70: the grid-opened pending item is exempt only
+    // while it is on screen; once left behind it leaves the
+    // paging list so swiping back skips it like the rest.
+    if ([LAAppSettings sharedSettings].swipePreDelete &&
+        page != self.settledIndex &&
+        self.settledIndex >= 0 &&
+        self.settledIndex < (NSInteger)self.items.count &&
+        [self itemPendingDelete:self.items[self.settledIndex]]) {
+        [self.items removeObjectAtIndex:self.settledIndex];
+        if (page > self.settledIndex) page--;
+        self.index = page;
+        [self.collection reloadData];
+        [self.collection layoutIfNeeded];
+        [self.collection setContentOffset:
+            CGPointMake(page * w, 0) animated:NO];
+        [self refreshChrome];
+        if (self.onChange) self.onChange();
+    } else if (page != self.index) {
         self.index = page;
         [self refreshChrome];
     }
+    self.settledIndex = self.index;
     [self activateCurrentCell];
 }
 - (void)activateCurrentCell {
