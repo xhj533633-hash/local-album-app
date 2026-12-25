@@ -3133,10 +3133,10 @@ static NSInteger LADefaultFillModeForItem(NSDictionary *item) {
             CGPointMake(self.index * self.view.bounds.size.width, 0)
                                  animated:NO]; // v4.69 page pinned
         CGFloat p = MIN(1.0, fabs(dy) / 200.0);
-        CGFloat scale = 1.0 - 0.66 * p;
+        CGFloat scale = 1.0 - 0.70 * p; // v4.69 benchmark floor 0.30
         CGAffineTransform tr = CGAffineTransformMakeTranslation(
             self.dismissBaseTX + t.x, dy);
-        tr = CGAffineTransformRotate(tr, 0.14 * p);
+        tr = CGAffineTransformRotate(tr, 0.20 * p); // ~11.5deg
         tr = CGAffineTransformScale(tr, scale, scale);
         self.collection.transform = tr;
         self.collection.layer.cornerRadius = 14 * p;
@@ -3144,7 +3144,7 @@ static NSInteger LADefaultFillModeForItem(NSDictionary *item) {
         self.collection.clipsToBounds = YES;
         self.deleteButtonGlass.hidden = YES;
         self.pendingTopGradient.frame =
-            CGRectMake(0, 0, self.view.bounds.size.width, 140);
+            CGRectMake(0, 0, self.view.bounds.size.width, 90);
         for (CALayer *l in self.pendingTopGradient.layer.sublayers)
             l.frame = self.pendingTopGradient.bounds;
         self.pendingTopGradient.hidden = NO;
