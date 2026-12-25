@@ -3473,18 +3473,26 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
         cursor = CMTimeAdd(cursor, range.duration);
     }
     AVMutableVideoComposition *vc = [AVMutableVideoComposition videoComposition];
-    // v4.83 original frame rate: never force 30fps. Use the
-    // track's own minimum frame duration (60/120/240fps stay),
-    // falling back to nominalFrameRate, then 30 only if the
-    // track reports neither.
-    CMTime frameDur = track.minFrameDuration;
-    if (!CMTIME_IS_VALID(frameDur) || CMTIME_IS_INDEFINITE(frameDur) ||
-        CMTimeCompare(frameDur, kCMTimeZero) <= 0) {
-        float rate = track.nominalFrameRate;
-        frameDur = rate > 0 ? CMTimeMakeWithSeconds(1.0 / rate, 600)
-                            : CMTimeMake(1, 30);
+    // v4.84 original frame rate, normalized: never force
+    // 30fps, but never trust minFrameDuration raw either --
+    // on variable-rate / Dolby Vision tracks it can be a
+    // single timescale tick (e.g. 1/600), which v4.83 turned
+    // into a 500+fps export after cropping. Derive fps from
+    // nominalFrameRate, round it, clamp to a sane range
+    // (original rate, max 240), and use CMTimeMake(1, fps).
+    double rate = track.nominalFrameRate;
+    if (!(rate > 0)) {
+        CMTime minDur = track.minFrameDuration;
+        if (CMTIME_IS_VALID(minDur) && !CMTIME_IS_INDEFINITE(minDur) &&
+            CMTimeCompare(minDur, kCMTimeZero) > 0) {
+            double secs = CMTimeGetSeconds(minDur);
+            if (secs > 0) rate = 1.0 / secs;
+        }
     }
-    vc.frameDuration = frameDur;
+    NSInteger fps = rate > 0 ? (NSInteger)llround(rate) : 30;
+    if (fps < 1) fps = 30;
+    if (fps > 240) fps = 240;
+    vc.frameDuration = CMTimeMake(1, (int32_t)fps);
     // v4.83 original colour space (HDR stays tagged as source).
     CMFormatDescriptionRef fmt = (__bridge CMFormatDescriptionRef)
         track.formatDescriptions.firstObject;
