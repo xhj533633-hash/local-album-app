@@ -571,8 +571,15 @@ static NSInteger LADefaultFillModeForItem(NSDictionary *item) {
     if (b.size.width <= 0 || mw <= 0 || mh <= 0) return;
     self.mediaRect = LAMediaFitRect(b, avail, mw, mh, [self isVideo]);
     self.mediaBottomY = CGRectGetMaxY(self.mediaRect);
-    self.transform = CGAffineTransformIdentity; // v4.70 drag residue
-    self.layer.cornerRadius = 0;
+    // v4.71: do NOT clear self.transform/cornerRadius here.
+    // applyChromeFitAvailRect runs on every layout pass
+    // (cell layoutSubviews + viewer applyMediaFit from
+    // viewDidLayoutSubviews), and the v4.70 residue clear
+    // placed here wiped the pre-delete drag transform on
+    // the very next layout -- media stayed frozen while
+    // swiping up. Drag residue is cleared in
+    // prepareForReuse/configureWithItem instead, which
+    // never run mid-drag.
     self.scrollView.transform = CGAffineTransformIdentity;
     // v2.73: fill modes for every kind (image/Live/GIF/video).
     // Images open width-fill; double-tap toggles height-fill.
@@ -1560,6 +1567,9 @@ static NSInteger LADefaultFillModeForItem(NSDictionary *item) {
     self.mediaRect = CGRectZero;
     self.mediaBottomY = 0;
     self.chromeFitBoundsSize = CGSizeZero;
+    self.transform = CGAffineTransformIdentity; // v4.71 drag residue
+    self.layer.cornerRadius = 0;
+    self.clipsToBounds = NO;
     self.scrollView.transform = CGAffineTransformIdentity;
     self.programmaticZoom = YES;
     [self.scrollView setZoomScale:1.0 animated:NO];
@@ -2132,6 +2142,9 @@ static NSInteger LADefaultFillModeForItem(NSDictionary *item) {
 }
 - (void)prepareForReuse {
     [super prepareForReuse];
+    self.transform = CGAffineTransformIdentity; // v4.71 drag residue
+    self.layer.cornerRadius = 0;
+    self.clipsToBounds = NO;
     [self cancelMediaRequests]; // v2.82
     self.loadToken = nil; // cancels the pending async decode
     [self stopGIF];
