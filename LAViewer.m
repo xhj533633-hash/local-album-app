@@ -191,6 +191,7 @@ static NSInteger LADefaultFillModeForItem(NSDictionary *item) {
 - (BOOL)isGIF;
 - (void)playLive;
 - (void)togglePlayback;
+- (void)refreshPauseIndicator:(BOOL)scrubbing; // v4.83
 - (CGFloat)zoomScale;
 // Media gesture state (v2.61 video, v2.73 all kinds):
 // 0 = fill mode (swipe down closes), 1 = pinch-enlarged
@@ -2137,7 +2138,28 @@ static NSInteger LADefaultFillModeForItem(NSDictionary *item) {
     [self.player pause];
     if (self.player) {
         self.playButton.hidden = NO;
+        self.playButton.alpha = 1;
         [self setPlayIcon:@"play.circle.fill"];
+        [self.contentView bringSubviewToFront:self.playButton];
+    }
+}
+// v4.83: centre pause indicator is state-driven, not a
+// one-shot set in pause(). Pauses that bypass cell pause
+// (playback end, scrub, external rate change) or a later
+// layout/chrome pass could leave a paused video with no
+// indicator. The viewer tick re-asserts it from player.rate:
+// paused -> show, playing -> hide.
+- (void)refreshPauseIndicator:(BOOL)scrubbing {
+    if (![self isVideo] || !self.player) return;
+    if (self.player.rate > 0) {
+        self.playButton.hidden = YES;
+    } else if (!scrubbing && !self.loadingSpinner.isAnimating) {
+        if (self.playButton.hidden) {
+            [self setPlayIcon:@"play.circle.fill"];
+            [self.contentView bringSubviewToFront:self.playButton];
+        }
+        self.playButton.hidden = NO;
+        self.playButton.alpha = 1;
     }
 }
 - (void)prepareForReuse {
@@ -5638,6 +5660,7 @@ static NSInteger LADefaultFillModeForItem(NSDictionary *item) {
     // Icons only when state changes: rebuilding SF symbols every
     // display frame was a jank source.
     BOOL playing = player && player.rate > 0;
+    [[self currentCell] refreshPauseIndicator:self.scrubbing]; // v4.83
     if (player) self.viewerMuted = player.muted;
     NSInteger skip = [LAAppSettings sharedSettings].playerSkipSeconds;
     NSString *state = [NSString stringWithFormat:@"%d-%d-%ld",
