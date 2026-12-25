@@ -1979,8 +1979,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     for (NSInteger i = 0; i < 3; i++)
         [self.librarySessions addObject:[NSMutableDictionary dictionary]];
     self.prefetchTokens = [NSMutableDictionary dictionary];
-    self.expandedFolders = [NSMutableSet set];
-    self.collapsedSections = [NSMutableSet set];
+    [self loadSidebarExpansionState]; // v4.85
     self.unlockMode = LAUnlockLocked;
     LAAppSettings *settings = [LAAppSettings sharedSettings];
     self.lastBrowseOrder = settings.browseOrder;
@@ -8192,19 +8191,18 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         ^(BOOL done) { (void)done;
                        self.dimView.hidden = self.sidebarProgress <= 0; });
 }
-// v4.75: every sidebar entry resets expansion -- all
-// sections/folders collapsed except 系统图库 (syslib).
-- (void)resetSidebarExpansion {
-    self.collapsedSections = [NSMutableSet setWithArray:@[
-        @"syspin", @"sysalbums", @"sysshared", @"systypes",
-        @"library", @"pinned", @"local", @"private"]];
+// v4.85: sidebar expansion persists across entries/restarts.
+// First run: only 系统图库 (syslib) expanded, everything else
+// collapsed. New sections/external folders default collapsed.
+- (NSArray<NSString *> *)allSidebarSectionKeys {
+    NSMutableArray *keys = [NSMutableArray arrayWithArray:@[
+        @"syslib", @"syspin", @"sysalbums", @"sysshared",
+        @"systypes", @"library", @"pinned", @"local", @"private"]];
     for (NSDictionary *src in [LALibraries externalSources])
-        [self.collapsedSections addObject:
-            [@"ext-" stringByAppendingString:src[@"id"]]];
-    [self.expandedFolders removeAllObjects];
-    NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
-    [d setObject:@[] forKey:@"la_sysfolder_expanded"];
-    // External: collapse every root + subfolder key.
+        [keys addObject:[@"ext-" stringByAppendingString:src[@"id"]]];
+    return keys;
+}
+- (NSArray<NSString *> *)allExternalFolderKeys {
     NSMutableArray *ext = [NSMutableArray array];
     for (NSDictionary *src in [LALibraries externalSources]) {
         [ext addObject:[self externalCollapseKey:src[@"id"] subpath:@""]];
@@ -8237,16 +8235,88 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
             [ext addObject:[self externalCollapseKey:src[@"id"]
                                             subpath:sub]];
     }
-    [d setObject:ext forKey:@"la_extfolder_collapsed"];
-    // Force section rebuilds to pick the reset state up.
-    self.sidebarSigByMode = nil;
-    self.sidebarCacheByMode = nil;
-    self.sidebarLoadedByMode = [@[[NSNull null], [NSNull null],
-                                 [NSNull null]] mutableCopy];
+    return ext;
+}
+- (void)saveSidebarExpansionState {
+    NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
+    [d setObject:self.collapsedSections.allObjects
+          forKey:@"la_sidebar_collapsed_sections"];
+    [d setObject:self.expandedFolders.allObjects
+          forKey:@"la_sidebar_expanded_folders"];
+}
+- (void)loadSidebarExpansionState {
+    NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
+    NSArray *collapsed = [d arrayForKey:@"la_sidebar_collapsed_sections"];
+    if (collapsed) {
+        self.collapsedSections = [NSMutableSet setWithArray:collapsed];
+    } else {
+        // First run (or pre-v4.85): only syslib expanded.
+        self.collapsedSections = [NSMutableSet setWithArray:@[
+            @"syspin", @"sysalbums", @"sysshared", @"systypes",
+            @"library", @"pinned", @"local", @"private"]];
+        for (NSDictionary *src in [LALibraries externalSources])
+            [self.collapsedSections addObject:
+                [@"ext-" stringByAppendingString:src[@"id"]]];
+        if (![d objectForKey:@"la_sysfolder_expanded"])
+            [d setObject:@[] forKey:@"la_sysfolder_expanded"];
+        if (![d objectForKey:@"la_extfolder_collapsed"])
+            [d setObject:[self allExternalFolderKeys]
+                  forKey:@"la_extfolder_collapsed"];
+    }
+    self.expandedFolders = [NSMutableSet setWithArray:
+        [d arrayForKey:@"la_sidebar_expanded_folders"] ?: @[]];
+    [self saveSidebarExpansionState];
+    // Baseline known keys so later additions default collapsed
+    // without disturbing the state restored above.
+    if (![d arrayForKey:@"la_sidebar_known_sections"])
+        [d setObject:[self allSidebarSectionKeys]
+              forKey:@"la_sidebar_known_sections"];
+    if (![d arrayForKey:@"la_sidebar_known_extfolders"])
+        [d setObject:[self allExternalFolderKeys]
+              forKey:@"la_sidebar_known_extfolders"];
+}
+// On sidebar entry: keep last state; only brand-new sections /
+// external folders (never seen) start collapsed.
+- (void)prepareSidebarExpansion {
+    NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
+    BOOL changed = NO;
+    NSMutableSet *knownSec = [NSMutableSet setWithArray:
+        [d arrayForKey:@"la_sidebar_known_sections"] ?: @[]];
+    for (NSString *key in [self allSidebarSectionKeys]) {
+        if ([knownSec containsObject:key]) continue;
+        [knownSec addObject:key];
+        if (![key isEqualToString:@"syslib"])
+            [self.collapsedSections addObject:key];
+        changed = YES;
+    }
+    [d setObject:knownSec.allObjects
+          forKey:@"la_sidebar_known_sections"];
+    NSMutableSet *knownExt = [NSMutableSet setWithArray:
+        [d arrayForKey:@"la_sidebar_known_extfolders"] ?: @[]];
+    NSMutableArray *extCollapsed = [[d arrayForKey:
+        @"la_extfolder_collapsed"] mutableCopy]
+        ?: [NSMutableArray array];
+    for (NSString *key in [self allExternalFolderKeys]) {
+        if ([knownExt containsObject:key]) continue;
+        [knownExt addObject:key];
+        if (![extCollapsed containsObject:key])
+            [extCollapsed addObject:key];
+        changed = YES;
+    }
+    [d setObject:knownExt.allObjects
+          forKey:@"la_sidebar_known_extfolders"];
+    [d setObject:extCollapsed forKey:@"la_extfolder_collapsed"];
+    if (changed) {
+        [self saveSidebarExpansionState];
+        self.sidebarSigByMode = nil;
+        self.sidebarCacheByMode = nil;
+        self.sidebarLoadedByMode = [@[[NSNull null], [NSNull null],
+                                     [NSNull null]] mutableCopy];
+    }
 }
 - (void)openSidebar {
     [self stopZoneScroll]; // v4.51
-    [self resetSidebarExpansion]; // v4.75
+    [self prepareSidebarExpansion]; // v4.85 keep last state
     self.sidebarOpen = YES;
     [self showCachedSidebarSections];
     [self setSidebarProgress:1 animated:YES];
@@ -8343,7 +8413,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         }
         self.panStartProgress = self.sidebarProgress;
         if (self.sidebarProgress <= 0) {
-            [self resetSidebarExpansion]; // v4.75
+            [self prepareSidebarExpansion]; // v4.85 keep last state
             [self showCachedSidebarSections];
             [self scheduleSidebarRefresh];
         }
@@ -8954,6 +9024,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         [paths addObject:[NSIndexPath indexPathForRow:i inSection:section]];
     if (collapsing) [self.collapsedSections addObject:sec[@"key"]];
     else [self.collapsedSections removeObject:sec[@"key"]];
+    [self saveSidebarExpansionState]; // v4.85
     // Chevron rotates immediately, not after the row animation.
     UIView *header = sender.superview;
     UIButton *chev = (UIButton *)[header viewWithTag:1000 + section];
@@ -9308,6 +9379,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         } else {
             if (expanding) [self.expandedFolders addObject:row[@"id"]];
             else [self.expandedFolders removeObject:row[@"id"]];
+            [self saveSidebarExpansionState]; // v4.85
         }
         LASidebarCell *cell = (LASidebarCell *)
             [tableView cellForRowAtIndexPath:indexPath];
