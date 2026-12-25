@@ -946,14 +946,14 @@ static NSInteger LADefaultFillModeForItem(NSDictionary *item) {
 // video crops nothing horizontally
 // at height-fill, so it stays mode 0 either way.
 // v4.63: inset long image carries a system-Photos-style
-// corner radius, 14pt continuous curve (system album inset
-// media sits in the 12-16pt band). Only in the fitted
+// corner radius, 28pt continuous curve (measured system
+// album inset media ~27-28pt, user confirmed 28). Only in the fitted
 // display-area state (fillMode 0); double-tap fill removes
 // it, pinch scales it with the picture. Image/Live/GIF
 // share imageView/liveView, so all three match.
 - (void)updateLongFitCornerRadiusAnimated:(BOOL)animated {
     CGFloat r = ([self longImageFitActive] && self.fillMode == 0)
-        ? 14.0 : 0.0;
+        ? 28.0 : 0.0;
     NSArray<CALayer *> *layers = @[self.imageView.layer,
         self.liveView.layer ?: [CALayer layer]];
     for (CALayer *layer in layers) {
@@ -5807,7 +5807,7 @@ static CGRect LAAspectFitRect(CGSize imageSize, CGRect bounds) {
                     [viewer.currentItem[@"width"] doubleValue],
                     [viewer.currentItem[@"height"] doubleValue],
                     [viewer.currentItem[@"kind"]
-                        isEqualToString:@"video"]) ? 14.0 : 0;
+                        isEqualToString:@"video"]) ? 28.0 : 0;
             backdrop.alpha = 1;
         }, ^(BOOL done) {
             [flyer removeFromSuperview];
@@ -5847,7 +5847,7 @@ static CGRect LAAspectFitRect(CGSize imageSize, CGRect bounds) {
                 [viewer.currentItem[@"width"] doubleValue],
                 [viewer.currentItem[@"height"] doubleValue],
                 [viewer.currentItem[@"kind"]
-                    isEqualToString:@"video"]) ? 14.0 : 0);
+                    isEqualToString:@"video"]) ? 28.0 : 0);
         [container addSubview:flyer];
         if (itemID && self.owner.willFlyForItemID) self.owner.willFlyForItemID(itemID);
         void (^flyBack)(void) = ^{
