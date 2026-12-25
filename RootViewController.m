@@ -8192,8 +8192,61 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         ^(BOOL done) { (void)done;
                        self.dimView.hidden = self.sidebarProgress <= 0; });
 }
+// v4.75: every sidebar entry resets expansion -- all
+// sections/folders collapsed except 系统图库 (syslib).
+- (void)resetSidebarExpansion {
+    self.collapsedSections = [NSMutableSet setWithArray:@[
+        @"syspin", @"sysalbums", @"sysshared", @"systypes",
+        @"library", @"pinned", @"local", @"private"]];
+    for (NSDictionary *src in [LALibraries externalSources])
+        [self.collapsedSections addObject:
+            [@"ext-" stringByAppendingString:src[@"id"]]];
+    [self.expandedFolders removeAllObjects];
+    NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
+    [d setObject:@[] forKey:@"la_sysfolder_expanded"];
+    // External: collapse every root + subfolder key.
+    NSMutableArray *ext = [NSMutableArray array];
+    for (NSDictionary *src in [LALibraries externalSources]) {
+        [ext addObject:[self externalCollapseKey:src[@"id"] subpath:@""]];
+        NSString *root = [LALibraries externalRootPathForSourceID:src[@"id"]];
+        while (root.length > 1 && [root hasSuffix:@"/"])
+            root = [root substringToIndex:root.length - 1];
+        NSArray *items = [LALibraries cachedItemsForScope:
+            @{@"type": @"external", @"sourceId": src[@"id"]}];
+        NSMutableSet *subs = [NSMutableSet set];
+        for (NSDictionary *item in items) {
+            NSString *path = item[@"externalPath"] ?: @"";
+            NSString *rel = nil;
+            NSString *root2 = [root hasPrefix:@"/private/"]
+                ? [root substringFromIndex:8] : root;
+            for (NSString *pre in @[[root stringByAppendingString:@"/"],
+                    [root2 stringByAppendingString:@"/"]])
+                if ([path hasPrefix:pre]) {
+                    rel = [path substringFromIndex:pre.length]; break;
+                }
+            if (!rel) continue;
+            NSArray *comps = rel.pathComponents;
+            NSMutableString *acc = [NSMutableString string];
+            for (NSUInteger i = 0; i + 1 < comps.count; i++) {
+                if (i) [acc appendString:@"/"];
+                [acc appendString:comps[i]];
+                [subs addObject:[acc copy]];
+            }
+        }
+        for (NSString *sub in subs)
+            [ext addObject:[self externalCollapseKey:src[@"id"]
+                                            subpath:sub]];
+    }
+    [d setObject:ext forKey:@"la_extfolder_collapsed"];
+    // Force section rebuilds to pick the reset state up.
+    self.sidebarSigByMode = nil;
+    self.sidebarCacheByMode = nil;
+    self.sidebarLoadedByMode = [@[[NSNull null], [NSNull null],
+                                 [NSNull null]] mutableCopy];
+}
 - (void)openSidebar {
     [self stopZoneScroll]; // v4.51
+    [self resetSidebarExpansion]; // v4.75
     self.sidebarOpen = YES;
     [self showCachedSidebarSections];
     [self setSidebarProgress:1 animated:YES];
@@ -8290,6 +8343,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         }
         self.panStartProgress = self.sidebarProgress;
         if (self.sidebarProgress <= 0) {
+            [self resetSidebarExpansion]; // v4.75
             [self showCachedSidebarSections];
             [self scheduleSidebarRefresh];
         }
