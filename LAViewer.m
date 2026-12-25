@@ -6002,16 +6002,25 @@ static NSInteger LADefaultFillModeForItem(NSDictionary *item) {
     });
 }
 - (void)saveCurrentFrame {
+    // v4.86: the frame lands right after the video in the SAME
+    // library/album (creation time = video's + 1ms), never in
+    // the local library by default.
     AVPlayer *p = [self currentCell].player;
-    NSURL *url = [[LAStore sharedStore] fileURLForItem:self.currentItem];
-    AVAsset *playerAsset = [self.currentItem[@"phAssetID"] length]
+    NSDictionary *item = self.currentItem;
+    NSURL *url = [[LAStore sharedStore] fileURLForItem:item];
+    AVAsset *playerAsset = [item[@"phAssetID"] length]
         ? p.currentItem.asset : nil;
-    if (!playerAsset && ([self.currentItem[@"phAssetID"] length] || !url)) {
+    if (!playerAsset && ([item[@"phAssetID"] length] || !url)) {
         LAShowToast(self.view, @"视频尚未就绪");
         return;
     }
     double cur = p ? CMTimeGetSeconds(p.currentTime) : 0;
-    NSString *albumID = self.currentItem[@"albumId"] ?: @"";
+    double videoCreated = [item[@"createdAt"] doubleValue];
+    double frameCreated = videoCreated > 0 ? videoCreated + 0.001 : 0;
+    NSString *albumID = item[@"albumId"] ?: @"";
+    NSString *phID = item[@"phAssetID"] ?: @"";
+    NSString *extPath = item[@"externalPath"] ?: @"";
+    NSString *collectionID = self.systemCollectionID;
     __weak typeof(self) weakSelf = self;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         AVAsset *asset = playerAsset ?: [AVAsset assetWithURL:url];
@@ -6021,16 +6030,88 @@ static NSInteger LADefaultFillModeForItem(NSDictionary *item) {
         CGImageRef cg = [gen copyCGImageAtTime:
             CMTimeMakeWithSeconds(MAX(0, cur), NSEC_PER_SEC)
             actualTime:NULL error:NULL];
-        NSString *newID = nil;
+        NSData *jpeg = nil;
         if (cg) {
-            UIImage *img = [UIImage imageWithCGImage:cg];
+            jpeg = UIImageJPEGRepresentation(
+                [UIImage imageWithCGImage:cg], 0.92);
             CGImageRelease(cg);
-            NSData *jpeg = UIImageJPEGRepresentation(img, 0.92);
-            if (jpeg) newID = [[LAStore sharedStore] importImageData:jpeg
-                albumID:albumID originalName:@"视频帧.jpg"];
         }
+        if (!jpeg) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                LAShowToast(weakSelf.view, @"保存失败");
+            });
+            return;
+        }
+        if (phID.length) {
+            // System library: same album (when opened from one),
+            // creationDate just after the video's.
+            NSString *tmp = [NSTemporaryDirectory()
+                stringByAppendingPathComponent:
+                    [NSString stringWithFormat:@"%@-frame.jpg",
+                        [[NSUUID UUID] UUIDString]]];
+            if (![jpeg writeToFile:tmp atomically:YES]) {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    LAShowToast(weakSelf.view, @"保存失败");
+                });
+                return;
+            }
+            NSDictionary *g = @{@"url": [NSURL fileURLWithPath:tmp],
+                @"kind": @"image", @"createdAt": @(frameCreated)};
+            [LALibraries saveMediaGroups:@[g]
+                        toCollectionID:collectionID
+                            completion:^(BOOL ok, NSString *msg) {
+                [[NSFileManager defaultManager] removeItemAtPath:tmp
+                                                           error:nil];
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    LAShowToast(weakSelf.view,
+                        ok ? @"已保存到视频后面" : (msg ?: @"保存失败"));
+                    if (ok && weakSelf.onChange) weakSelf.onChange();
+                });
+            }];
+            return;
+        }
+        if (extPath.length) {
+            // External library: write beside the video file with
+            // mtime just after the video's; read-only folders fail
+            // explicitly instead of falling back to local.
+            [LALibraries ensureExternalAccessForPath:extPath];
+            NSString *dir = extPath.stringByDeletingLastPathComponent;
+            NSString *base = [[extPath.lastPathComponent
+                stringByDeletingPathExtension]
+                stringByAppendingString:@"-视频帧"];
+            NSString *dest = [dir stringByAppendingPathComponent:
+                [base stringByAppendingPathExtension:@"jpg"]];
+            for (NSInteger n = 2;
+                 [[NSFileManager defaultManager] fileExistsAtPath:dest];
+                 n++)
+                dest = [dir stringByAppendingPathComponent:
+                    [[NSString stringWithFormat:@"%@(%ld)", base, (long)n]
+                        stringByAppendingPathExtension:@"jpg"]];
+            BOOL ok = [jpeg writeToFile:dest atomically:YES];
+            if (ok && frameCreated > 0) {
+                NSDate *when = [NSDate
+                    dateWithTimeIntervalSince1970:frameCreated];
+                [[NSFileManager defaultManager] setAttributes:@{
+                    NSFileModificationDate: when,
+                    NSFileCreationDate: when}
+                    ofItemAtPath:dest error:nil];
+            }
+            dispatch_async(dispatch_get_main_queue(), ^{
+                LAShowToast(weakSelf.view, ok ? @"已保存到视频后面"
+                    : @"外部文件夹只读，无法保存到视频旁");
+                if (ok && weakSelf.onChange) weakSelf.onChange();
+            });
+            return;
+        }
+        // Local library: same album, createdAt just after video.
+        NSString *newID = [[LAStore sharedStore] importImageData:jpeg
+            albumID:albumID originalName:@"视频帧.jpg"];
+        if (newID && frameCreated > 0)
+            [[LAStore sharedStore] setItemID:newID
+                                   createdAt:frameCreated];
         dispatch_async(dispatch_get_main_queue(), ^{
-            LAShowToast(weakSelf.view, newID ? @"已保存到当前相册" : @"保存失败");
+            LAShowToast(weakSelf.view,
+                newID ? @"已保存到视频后面" : @"保存失败");
             if (newID && weakSelf.onChange) weakSelf.onChange();
         });
     });
