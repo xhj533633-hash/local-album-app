@@ -993,6 +993,17 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
     // and only the tap-to-revert path runs.
     [self.doneBtn addTarget:self action:@selector(doneTouchDown)
            forControlEvents:UIControlEventTouchDown];
+    // v4.66: press-and-hold enlarge feedback on 完成 only
+    // (measured from system Photos: ~1.30x, ~0.15s to settle,
+    // slight overshoot). Resting size unchanged; release
+    // springs back. Cancel button untouched.
+    [self.doneBtn addTarget:self action:@selector(donePressIn)
+           forControlEvents:UIControlEventTouchDragEnter];
+    [self.doneBtn addTarget:self action:@selector(donePressOut)
+           forControlEvents:UIControlEventTouchUpInside |
+                            UIControlEventTouchUpOutside |
+                            UIControlEventTouchCancel |
+                            UIControlEventTouchDragExit];
     UILongPressGestureRecognizer *doneLP =
         [[UILongPressGestureRecognizer alloc]
             initWithTarget:self action:@selector(doneLongPress:)];
@@ -1463,7 +1474,10 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
     CGFloat top = self.view.safeAreaInsets.top;
     CGFloat bottom = self.view.safeAreaInsets.bottom;
     [self.view viewWithTag:101].frame = CGRectMake(20, top + 8, 86, 34);
-    [self.view viewWithTag:102].frame = CGRectMake(b.size.width - 106, top + 8, 86, 34);
+    // bounds+center: done button carries press-scale transform
+    UIView *doneV = [self.view viewWithTag:102];
+    doneV.bounds = CGRectMake(0, 0, 86, 34);
+    doneV.center = CGPointMake(b.size.width - 63, top + 25);
     self.ambientView.frame = b;
     [self.view viewWithTag:98].frame = b;
     // v4.46: video pill carries five tools; widen it so the
@@ -1720,7 +1734,30 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
         [self.doneBtn addTarget:self action:@selector(doneTapped)
                forControlEvents:UIControlEventTouchUpInside];
 }
-- (void)doneTouchDown { self.doneLongPressFired = NO; }
+- (void)doneTouchDown {
+    self.doneLongPressFired = NO;
+    [self donePressIn];
+}
+- (void)donePressIn {
+    if (!self.doneBtn.enabled) return;
+    [UIView animateWithDuration:0.30 delay:0
+        usingSpringWithDamping:0.58 initialSpringVelocity:0.6
+        options:UIViewAnimationOptionBeginFromCurrentState |
+                UIViewAnimationOptionAllowUserInteraction
+        animations:^{
+            self.doneBtn.transform =
+                CGAffineTransformMakeScale(1.30, 1.30);
+        } completion:nil];
+}
+- (void)donePressOut {
+    [UIView animateWithDuration:0.30 delay:0
+        usingSpringWithDamping:0.62 initialSpringVelocity:0.4
+        options:UIViewAnimationOptionBeginFromCurrentState |
+                UIViewAnimationOptionAllowUserInteraction
+        animations:^{
+            self.doneBtn.transform = CGAffineTransformIdentity;
+        } completion:nil];
+}
 - (void)doneLongPress:(UILongPressGestureRecognizer *)g {
     if (g.state != UIGestureRecognizerStateBegan) return;
     if (!self.dirty || !self.doneBtn.enabled) return;
