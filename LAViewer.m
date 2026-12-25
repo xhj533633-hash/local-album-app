@@ -3219,8 +3219,13 @@ static NSInteger LADefaultFillModeForItem(NSDictionary *item) {
                                  animated:NO]; // v4.69 page pinned
         CGFloat p = MIN(1.0, fabs(dy) / 200.0);
         CGFloat scale = 1.0 - 0.70 * p; // v4.69 benchmark floor 0.30
+        // v4.82 damping (user-specified): media displacement is
+        // 3/4 of finger displacement, not 1:1. Scale/rotation/
+        // gradient progress still follow raw dy; fly-in starts
+        // from this damped pose, so no jump on release.
         CGAffineTransform tr = CGAffineTransformMakeTranslation(
-            self.dismissBaseTX + t.x, dy);
+            self.dismissBaseTX + t.x * 0.75,
+            self.dismissBaseTY + t.y * 0.75);
         tr = CGAffineTransformRotate(tr, 0.20 * p); // ~11.5deg
         tr = CGAffineTransformScale(tr, scale, scale);
         // v4.70 ROOT CAUSE of the runaway: the transform was on
