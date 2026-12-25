@@ -2,6 +2,7 @@
 #import "LALibraries.h"
 #import "LAStore.h"
 #import "LAPreviewCache.h"
+#import "LAAppSettings.h"
 #import <Photos/Photos.h>
 #import <AVFoundation/AVFoundation.h>
 #import <ImageIO/ImageIO.h>
@@ -2834,9 +2835,12 @@ static NSData *LAMakeBookmark(NSURL *url) {
     [self performSystemChange:^{
         [PHAssetChangeRequest deleteAssets:assets];
     } completion:^(BOOL ok, NSString *err) {
-        if (ok)
+        if (ok) {
             [[LAPreviewCache sharedCache]
                 removePreviewsForItems:items];
+            [[LAAppSettings sharedSettings]
+                clearPendingDeleteSource:@"system" itemIDs:ids];
+        }
         if (completion) completion(ok, err);
     }];
 }

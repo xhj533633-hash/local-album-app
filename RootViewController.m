@@ -41,6 +41,9 @@ static void LASidebarSetText(UILabel *label, NSString *text) {
 @property (nonatomic, strong) UIImageView *favBadge;
 @property (nonatomic, strong) UIImageView *checkBadge;
 @property (nonatomic, strong) UIView *selBorder;
+@property (nonatomic, strong) UIView *pendingOverlay; // v4.67 待删红罩
+@property (nonatomic, strong) UIImageView *pendingTrash;
+@property (nonatomic, assign) BOOL pendingDelete;
 @property (nonatomic, assign) BOOL cellSelected;
 @property (nonatomic, strong, nullable) NSUUID *thumbToken;
 @property (nonatomic, copy, nullable) NSString *itemID;
@@ -167,6 +170,24 @@ static void LASidebarSetText(UILabel *label, NSString *text) {
         self.selBorder.hidden = YES;
         [self.contentView addSubview:self.selBorder];
         [self.contentView addSubview:self.checkBadge];
+        // v4.67 待删: red wash + white trash bottom-left (fig1).
+        self.pendingOverlay = [[UIView alloc] init];
+        self.pendingOverlay.backgroundColor =
+            [[UIColor systemRedColor] colorWithAlphaComponent:0.42];
+        self.pendingOverlay.layer.cornerCurve = kCACornerCurveContinuous;
+        self.pendingOverlay.userInteractionEnabled = NO;
+        self.pendingOverlay.hidden = YES;
+        [self.contentView addSubview:self.pendingOverlay];
+        self.pendingTrash = [[UIImageView alloc] initWithImage:
+            LASymbolImage(@"trash", 20)];
+        self.pendingTrash.tintColor = [UIColor whiteColor];
+        self.pendingTrash.contentMode = UIViewContentModeCenter;
+        self.pendingTrash.layer.shadowColor = [UIColor blackColor].CGColor;
+        self.pendingTrash.layer.shadowOpacity = 0.35;
+        self.pendingTrash.layer.shadowRadius = 2;
+        self.pendingTrash.layer.shadowOffset = CGSizeZero;
+        self.pendingTrash.hidden = YES;
+        [self.contentView addSubview:self.pendingTrash];
     }
     return self;
 }
@@ -255,6 +276,13 @@ static void LASidebarSetText(UILabel *label, NSString *text) {
         self.imageView.layer.cornerRadius = self.effThumbCorner;
     self.selBorder.frame = r;
     self.selBorder.layer.cornerRadius = self.imageView.layer.cornerRadius;
+    self.pendingOverlay.frame = r;
+    self.pendingOverlay.layer.cornerRadius = self.imageView.layer.cornerRadius;
+    self.pendingOverlay.hidden = !self.pendingDelete;
+    self.pendingTrash.hidden = !self.pendingDelete;
+    CGFloat ptSize = MIN(24, MAX(14, r.size.width * 0.28));
+    self.pendingTrash.frame = CGRectMake(r.origin.x + 6,
+        MAX(r.origin.y, CGRectGetMaxY(r) - ptSize - 6), ptSize, ptSize);
     if (self.cellSelected) {
         self.checkBadge.frame = CGRectMake(
             MAX(r.origin.x, CGRectGetMaxX(r) - 30),
@@ -1710,6 +1738,10 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 @property (nonatomic, strong) UILabel *emptyLabel;
 @property (nonatomic, weak, nullable) LAGridFooterView *countFooter;
 @property (nonatomic, strong) UIButton *moreButton;
+@property (nonatomic, strong) UIVisualEffectView *pendingDeleteGlass; // v4.67
+@property (nonatomic, strong) UIButton *pendingDeleteButton;
+@property (nonatomic, strong) UILabel *pendingDeleteBadge;
+@property (nonatomic, strong) NSSet *pendingDeleteKeysCache;
 @property (nonatomic, assign) BOOL moreHiddenByTripleTap; // v3.74
 @property (nonatomic, assign) BOOL moreHiddenByScroll; // v3.81
 @property (nonatomic, assign) BOOL moreHiddenByZoneScroll; // v4.53
@@ -2214,6 +2246,13 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     self.importButton.frame = self.importGlass.frame;
     self.moreButton.bounds = self.moreGlass.bounds;
     self.moreButton.center = self.moreGlass.center;
+    // v4.67: pending-delete button mirrors the … circle.
+    self.pendingDeleteGlass.bounds = CGRectMake(0, 0, 50, 50);
+    self.pendingDeleteGlass.center = CGPointMake(b.size.width - 45,
+        b.size.height - safe.bottom - 25);
+    self.pendingDeleteButton.bounds = self.pendingDeleteGlass.bounds;
+    self.pendingDeleteButton.center = self.pendingDeleteGlass.center;
+    [self refreshPendingDeleteButton];
     // v4.31: arrows at the fig1 right-middle circled spot
     // (red annotation measured centre x387pt/y503pt on the
     // 440x956pt screen: 53pt from the right edge, 52.6% of
@@ -3923,6 +3962,13 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     [cell configureWithItem:item
                   selecting:self.selecting
                    selected:[self.selectedIDs containsObject:item[@"id"]]];
+    if (!self.pendingDeleteKeysCache)
+        self.pendingDeleteKeysCache =
+            [LAAppSettings sharedSettings].pendingDeleteKeys;
+    NSString *src = item[@"source"] ?: @"local";
+    cell.pendingDelete = [self.pendingDeleteKeysCache containsObject:
+        [NSString stringWithFormat:@"%@|%@", src, item[@"id"] ?: @""]];
+    [cell setNeedsLayout];
     return cell;
 }
 - (UICollectionReusableView *)collectionView:(UICollectionView *)collectionView
@@ -4769,6 +4815,8 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     return YES;
 }
 - (void)reloadGrid {
+    self.pendingDeleteKeysCache = nil; // v4.67 re-read marks
+    [self refreshPendingDeleteButton];
     [self refreshEffCache]; // v4.31 eff snapshot per reload
     [self syncEffectiveSortKey]; // v3.25 per-album sort
     // v2.31: reloadData + layout invalidation used to drop the
@@ -5149,6 +5197,29 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     // Frame/position unchanged (50pt, x=20, safe-area bottom).
     if (LAApplyNativeGlassButton(more, @"ellipsis", 17))
         [self.moreGlass removeFromSuperview];
+    // v4.67 待删删除按钮: same 50pt glass circle, mirrored right.
+    self.pendingDeleteGlass = LAGlassView(25, YES);
+    [self.view addSubview:self.pendingDeleteGlass];
+    UIButton *pdel = LAIconButtonSized(@"trash", [UIColor labelColor], 20);
+    LAIconButtonSetLabel(pdel, @"删除待删媒体");
+    [pdel addTarget:self action:@selector(pendingDeleteTapped)
+        forControlEvents:UIControlEventTouchUpInside];
+    [self.view addSubview:pdel];
+    self.pendingDeleteButton = pdel;
+    if (LAApplyNativeGlassButton(pdel, @"trash", 20))
+        [self.pendingDeleteGlass removeFromSuperview];
+    self.pendingDeleteBadge = [[UILabel alloc] init];
+    self.pendingDeleteBadge.backgroundColor = [UIColor systemRedColor];
+    self.pendingDeleteBadge.textColor = [UIColor whiteColor];
+    self.pendingDeleteBadge.font = [UIFont systemFontOfSize:11
+        weight:UIFontWeightBold];
+    self.pendingDeleteBadge.textAlignment = NSTextAlignmentCenter;
+    self.pendingDeleteBadge.layer.cornerRadius = 9;
+    self.pendingDeleteBadge.layer.cornerCurve = kCACornerCurveContinuous;
+    self.pendingDeleteBadge.clipsToBounds = YES;
+    self.pendingDeleteBadge.userInteractionEnabled = NO;
+    [self.view addSubview:self.pendingDeleteBadge];
+    [self refreshPendingDeleteButton];
     // v2.52: sustained-scroll jump arrows (glass circles matching
     // the bottom-left ... circle; bottom one mirrors it).
     self.scrollTopGlass = LAGlassView(25, YES);
@@ -7144,6 +7215,134 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         options:UIViewAnimationOptionCurveEaseOut
         animations:^{ mask.alpha = 0; }
         completion:^(BOOL done) { [mask removeFromSuperview]; }];
+}
+// v4.67 上滑预删除: badge button bottom-right, mirrored ….
+- (void)refreshPendingDeleteButton {
+    if (!self.pendingDeleteButton) return;
+    NSUInteger n = [LAAppSettings sharedSettings].pendingDeleteKeys.count;
+    BOOL show = n > 0 && !self.selecting;
+    self.pendingDeleteButton.hidden = !show;
+    self.pendingDeleteGlass.hidden = !show;
+    self.pendingDeleteBadge.hidden = !show;
+    if (!show) return;
+    self.pendingDeleteBadge.text =
+        [NSString stringWithFormat:@"%lu", (unsigned long)n];
+    CGFloat w = MAX(18, 12 + self.pendingDeleteBadge.text.length * 7);
+    CGPoint c = self.pendingDeleteButton.center;
+    self.pendingDeleteBadge.frame =
+        CGRectMake(c.x + 25 - w + 4, c.y - 25 - 4, w, 18);
+    [self.view bringSubviewToFront:self.pendingDeleteButton];
+    [self.view bringSubviewToFront:self.pendingDeleteBadge];
+}
+- (void)pendingDeleteTapped {
+    NSSet *keys = [LAAppSettings sharedSettings].pendingDeleteKeys;
+    if (!keys.count) return;
+    NSMutableArray *localIDs = [NSMutableArray array];
+    NSMutableArray *systemIDs = [NSMutableArray array];
+    NSMutableArray *externalKeys = [NSMutableArray array];
+    for (NSString *k in keys) {
+        NSRange r = [k rangeOfString:@"|"];
+        if (r.location == NSNotFound) continue;
+        NSString *src = [k substringToIndex:r.location];
+        NSString *iid = [k substringFromIndex:r.location + 1];
+        if ([src isEqualToString:@"system"]) [systemIDs addObject:iid];
+        else if ([src isEqualToString:@"external"])
+            [externalKeys addObject:k];
+        else [localIDs addObject:iid];
+    }
+    NSMutableArray *purgeIDs = [NSMutableArray array];
+    NSMutableArray *trashIDs = [NSMutableArray array];
+    NSMutableArray *goneIDs = [NSMutableArray array];
+    for (NSString *iid in localIDs) {
+        NSDictionary *it = [[LAStore sharedStore] itemWithID:iid];
+        if (!it) [goneIDs addObject:iid];
+        else if ([it[@"deletedAt"] doubleValue] > 0)
+            [purgeIDs addObject:iid];
+        else [trashIDs addObject:iid];
+    }
+    __weak typeof(self) weakSelf = self;
+    void (^proceed)(void) = ^{
+        LAAppSettings *settings = [LAAppSettings sharedSettings];
+        NSMutableSet *gridIDs = [NSMutableSet set];
+        if (trashIDs.count) {
+            [[LAStore sharedStore] trashItemIDs:trashIDs];
+            [settings clearPendingDeleteSource:@"local" itemIDs:trashIDs];
+            [gridIDs addObjectsFromArray:trashIDs];
+        }
+        if (purgeIDs.count) {
+            [[LAStore sharedStore] purgeItemIDs:purgeIDs];
+            [settings clearPendingDeleteSource:@"local" itemIDs:purgeIDs];
+            [gridIDs addObjectsFromArray:purgeIDs];
+        }
+        if (goneIDs.count)
+            [settings clearPendingDeleteSource:@"local" itemIDs:goneIDs];
+        if (gridIDs.count) {
+            weakSelf.pendingRestoreOffset =
+                @(weakSelf.collection.contentOffset.y);
+            weakSelf.pendingGridDeleteIDs = gridIDs;
+            [weakSelf animateGridDeletionOfIDs:gridIDs];
+        }
+        if (systemIDs.count) {
+            [LALibraries deleteSystemAssetIDs:systemIDs
+                completion:^(BOOL ok, NSString *err) {
+                if (ok) {
+                    [[LAAppSettings sharedSettings]
+                        clearPendingDeleteSource:@"system"
+                                         itemIDs:systemIDs];
+                    LAShowToast(weakSelf.view, @"已删除");
+                    weakSelf.pendingRestoreOffset =
+                        @(weakSelf.collection.contentOffset.y);
+                    weakSelf.pendingGridDeleteIDs =
+                        [NSSet setWithArray:systemIDs];
+                    [weakSelf animateGridDeletionOfIDs:
+                        [NSSet setWithArray:systemIDs]];
+                    [weakSelf scheduleSidebarRefresh];
+                } else if (err) {
+                    LAShowToast(weakSelf.view, err);
+                }
+                [weakSelf refreshPendingDeleteButton];
+            }];
+        } else if (trashIDs.count || purgeIDs.count) {
+            LAShowToast(weakSelf.view, @"已删除待删媒体");
+        }
+        if (externalKeys.count) {
+            UIAlertController *a = [UIAlertController
+                alertControllerWithTitle:@"外部媒体无法删除"
+                message:[NSString stringWithFormat:
+                    @"%lu 项外部媒体是只读的，原文件无法删除，待删标记已保留。",
+                    (unsigned long)externalKeys.count]
+                preferredStyle:UIAlertControllerStyleAlert];
+            [a addAction:[UIAlertAction actionWithTitle:@"清除待删标记"
+                style:UIAlertActionStyleDestructive
+                handler:^(UIAlertAction *act) {
+                    [[LAAppSettings sharedSettings]
+                        clearPendingDeleteKeys:
+                            [NSSet setWithArray:externalKeys]];
+                    [weakSelf reloadGrid];
+                }]];
+            [a addAction:[UIAlertAction actionWithTitle:@"保留"
+                style:UIAlertActionStyleCancel handler:nil]];
+            [weakSelf presentViewController:a animated:YES completion:nil];
+        }
+        [weakSelf refreshPendingDeleteButton];
+    };
+    if (purgeIDs.count) {
+        UIAlertController *a = [UIAlertController
+            alertControllerWithTitle:[NSString stringWithFormat:
+                @"永久删除 %lu 项？", (unsigned long)purgeIDs.count]
+            message:@"其中包含已在「最近删除」的媒体，文件将被永久删除，无法恢复。"
+            preferredStyle:UIAlertControllerStyleActionSheet];
+        [a addAction:[UIAlertAction actionWithTitle:@"永久删除"
+            style:UIAlertActionStyleDestructive
+            handler:^(UIAlertAction *act) { proceed(); }]];
+        [a addAction:[UIAlertAction actionWithTitle:@"取消"
+            style:UIAlertActionStyleCancel handler:nil]];
+        a.popoverPresentationController.sourceView =
+            self.pendingDeleteButton;
+        [self presentViewController:a animated:YES completion:nil];
+        return;
+    }
+    proceed();
 }
 - (void)deleteTapped {
     if ([self scopeExternal]) return; // originals read-only

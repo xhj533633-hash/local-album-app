@@ -372,6 +372,46 @@ NSString * const LAAppSettingsDidChangeNotification = @"LAAppSettingsDidChange";
 - (void)setSwipeDownDismiss:(BOOL)v { [self setBool:v forKey:@"la_swipe_dismiss"]; }
 - (BOOL)swipeDeleteNeedsConfirm { return [self boolForKey:@"la_swipe_delete_confirm" default:YES]; }
 - (void)setSwipeDeleteNeedsConfirm:(BOOL)v { [self setBool:v forKey:@"la_swipe_delete_confirm"]; }
+- (BOOL)swipePreDelete { return [self boolForKey:@"la_swipe_pre_delete" default:NO]; }
+- (void)setSwipePreDelete:(BOOL)v { [self setBool:v forKey:@"la_swipe_pre_delete"]; }
+- (NSString *)pendingDeleteKeySource:(NSString *)source itemID:(NSString *)itemID {
+    return [NSString stringWithFormat:@"%@|%@", source.length ? source : @"local", itemID ?: @""];
+}
+- (NSSet<NSString *> *)pendingDeleteKeys {
+    NSArray *a = [self.defaults arrayForKey:@"la_pending_delete_keys"];
+    NSMutableSet *s = [NSMutableSet set];
+    for (id v in a) if ([v isKindOfClass:[NSString class]]) [s addObject:v];
+    return s;
+}
+- (void)savePendingDeleteKeys:(NSSet<NSString *> *)keys {
+    [self.defaults setObject:[[keys allObjects] sortedArrayUsingSelector:@selector(compare:)]
+                      forKey:@"la_pending_delete_keys"];
+    [self changed];
+}
+- (BOOL)isPendingDeleteSource:(NSString *)source itemID:(NSString *)itemID {
+    if (!itemID.length) return NO;
+    return [[self pendingDeleteKeys] containsObject:
+        [self pendingDeleteKeySource:source itemID:itemID]];
+}
+- (void)setPendingDelete:(BOOL)pending source:(NSString *)source itemID:(NSString *)itemID {
+    if (!itemID.length) return;
+    NSMutableSet *s = [[self pendingDeleteKeys] mutableCopy];
+    NSString *k = [self pendingDeleteKeySource:source itemID:itemID];
+    if (pending) [s addObject:k]; else [s removeObject:k];
+    [self savePendingDeleteKeys:s];
+}
+- (void)clearPendingDeleteKeys:(NSSet<NSString *> *)keys {
+    if (!keys.count) return;
+    NSMutableSet *s = [[self pendingDeleteKeys] mutableCopy];
+    [s minusSet:keys];
+    [self savePendingDeleteKeys:s];
+}
+- (void)clearPendingDeleteSource:(NSString *)source itemIDs:(NSArray<NSString *> *)itemIDs {
+    NSMutableSet *ks = [NSMutableSet set];
+    for (NSString *i in itemIDs)
+        [ks addObject:[self pendingDeleteKeySource:source itemID:i]];
+    [self clearPendingDeleteKeys:ks];
+}
 - (BOOL)gridTitleBar { return [self boolForKey:@"la_grid_titlebar" default:YES]; }
 - (void)setGridTitleBar:(BOOL)v { [self setBool:v forKey:@"la_grid_titlebar"]; }
 - (NSInteger)thumbCorner { return [self intForKey:@"la_thumb_corner" default:1]; }

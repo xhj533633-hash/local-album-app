@@ -1623,6 +1623,8 @@ static NSDictionary *LAAppGroupDiagnostics(void) {
     return done;
 }
 - (void)trashItemIDs:(NSArray<NSString *> *)itemIDs {
+    [[LAAppSettings sharedSettings] clearPendingDeleteSource:@"local"
+                                                     itemIDs:itemIDs];
     double now = [[NSDate date] timeIntervalSince1970];
     for (NSString *itemID in itemIDs) {
         NSMutableDictionary *i = [self mutableItemWithID:itemID];
@@ -1640,6 +1642,8 @@ static NSDictionary *LAAppGroupDiagnostics(void) {
     [self save];
 }
 - (void)purgeItemIDs:(NSArray<NSString *> *)itemIDs {
+    [[LAAppSettings sharedSettings] clearPendingDeleteSource:@"local"
+                                                     itemIDs:itemIDs];
     NSFileManager *fm = [NSFileManager defaultManager];
     for (NSString *itemID in itemIDs) {
         NSMutableDictionary *i = [self mutableItemWithID:itemID];

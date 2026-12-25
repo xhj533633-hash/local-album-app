@@ -2496,6 +2496,8 @@ static NSInteger LADefaultFillModeForItem(NSDictionary *item) {
 @property (nonatomic, strong) UIView *deleteButtonGlass;
 @property (nonatomic, strong) CAShapeLayer *deleteRingLayer;
 @property (nonatomic) NSUInteger deleteButtonToken;
+@property (nonatomic, strong) UIButton *cancelPendingButton; // v4.67
+@property (nonatomic, strong) UIView *pendingTopGradient;
 // v2.6 video player bar + options menu
 @property (nonatomic, strong) UIView *playerWrap;
 @property (nonatomic, strong) UIVisualEffectView *playerBar;
@@ -2945,6 +2947,33 @@ static NSInteger LADefaultFillModeForItem(NSDictionary *item) {
     self.deleteRingLayer.strokeEnd = 0;
     [self.deleteButtonGlass.layer addSublayer:self.deleteRingLayer];
     [self.view addSubview:self.deleteButtonGlass];
+    // v4.67 待删: red top gradient + green 取消待删 capsule
+    // (fig2 measured 80x34pt, media top centre +8).
+    self.pendingTopGradient = [[UIView alloc] init];
+    CAGradientLayer *pg = [CAGradientLayer layer];
+    pg.colors = @[(id)[[UIColor systemRedColor]
+                        colorWithAlphaComponent:0.45].CGColor,
+                  (id)[UIColor clearColor].CGColor];
+    [self.pendingTopGradient.layer addSublayer:pg];
+    self.pendingTopGradient.userInteractionEnabled = NO;
+    self.pendingTopGradient.hidden = YES;
+    [self.view addSubview:self.pendingTopGradient];
+    self.cancelPendingButton = [UIButton buttonWithType:UIButtonTypeCustom];
+    [self.cancelPendingButton setTitle:@"取消待删"
+        forState:UIControlStateNormal];
+    [self.cancelPendingButton setTitleColor:[UIColor whiteColor]
+        forState:UIControlStateNormal];
+    self.cancelPendingButton.titleLabel.font =
+        [UIFont systemFontOfSize:15 weight:UIFontWeightSemibold];
+    self.cancelPendingButton.backgroundColor =
+        [UIColor colorWithRed:0.35 green:0.75 blue:0.10 alpha:1];
+    self.cancelPendingButton.layer.cornerRadius = 17;
+    self.cancelPendingButton.layer.cornerCurve = kCACornerCurveContinuous;
+    self.cancelPendingButton.hidden = YES;
+    [self.cancelPendingButton addTarget:self
+        action:@selector(cancelPendingTapped)
+        forControlEvents:UIControlEventTouchUpInside];
+    [self.view addSubview:self.cancelPendingButton];
 }
 
 #pragma mark Swipe-down dismiss (4.5.2)
@@ -2972,13 +3001,16 @@ static NSInteger LADefaultFillModeForItem(NSDictionary *item) {
         // for the whole gesture (hold, then down = still
         // moving, because this recognizer never begins).
         if (videoMode == 2) return NO;
-        if (self.readOnly) return NO;
+        if (self.readOnly &&
+            ![LAAppSettings sharedSettings].swipePreDelete) return NO;
         return v.y < 0; // fill mode swipe-up delete (v2.3)
     }
     if (cell && cell.zoomScale > 1.01) return NO; // zoomed: pan the image
     if (!vertical) return NO;
     if (v.y > 0) return [LAAppSettings sharedSettings].swipeDownDismiss;
-    if (self.readOnly) return NO; // external: no delete, no fake hint
+    if (self.readOnly &&
+        ![LAAppSettings sharedSettings].swipePreDelete)
+        return NO; // external: no delete, no fake hint
     return v.y < 0; // swipe-up delete (v2.3)
 }
 
@@ -3062,7 +3094,8 @@ static NSInteger LADefaultFillModeForItem(NSDictionary *item) {
     CGFloat dx = self.dismissBaseTX + t.x * 0.4;
     CGFloat progress = MIN(fabs(dy) / 150.0, 1.0);
     if (pan.state == UIGestureRecognizerStateChanged && dy < 0 &&
-        !self.readOnly) {
+        (!self.readOnly ||
+         [LAAppSettings sharedSettings].swipePreDelete)) {
         // v2.67 swipe-up delete: media fixed, no chrome/bg
         // change; only the trash circle rises, grows and its
         // ring fills toward the threshold (18pt since v2.71).
@@ -3168,12 +3201,124 @@ static NSInteger LADefaultFillModeForItem(NSDictionary *item) {
     [self restoreAfterDragWithVelocity:CGPointZero offset:CGPointZero];
 }
 
+// v4.67 上滑预删除
+- (NSString *)pendingSource {
+    if (self.systemLibrary) return @"system";
+    if (self.readOnly) return @"external";
+    return self.currentItem[@"source"] ?: @"local";
+}
+- (BOOL)currentPendingDelete {
+    return [[LAAppSettings sharedSettings]
+        isPendingDeleteSource:[self pendingSource]
+                       itemID:self.currentItem[@"id"]];
+}
+- (void)updatePendingDeleteUI {
+    if (!self.cancelPendingButton) return;
+    BOOL pending = [self currentPendingDelete];
+    self.cancelPendingButton.hidden = !pending;
+    self.pendingTopGradient.hidden = !pending;
+    if (!pending) return;
+    CGRect media = [self currentMediaDisplayRect];
+    CGFloat top = media.size.height > 0
+        ? CGRectGetMinY(media) + 8
+        : self.view.safeAreaInsets.top + 70;
+    top = MAX(top, self.view.safeAreaInsets.top + 62);
+    self.cancelPendingButton.frame = CGRectMake(
+        (self.view.bounds.size.width - 80) / 2, top, 80, 34);
+    self.pendingTopGradient.frame =
+        CGRectMake(0, 0, self.view.bounds.size.width, 140);
+    for (CALayer *l in self.pendingTopGradient.layer.sublayers)
+        l.frame = self.pendingTopGradient.bounds;
+    [self.view bringSubviewToFront:self.cancelPendingButton];
+}
+- (void)cancelPendingTapped {
+    [[LAAppSettings sharedSettings] setPendingDelete:NO
+        source:[self pendingSource] itemID:self.currentItem[@"id"]];
+    [self updatePendingDeleteUI];
+    if (self.onChange) self.onChange();
+    LAShowToast(self.view, @"已取消待删");
+}
+- (void)preDeleteCurrent {
+    NSDictionary *item = self.currentItem;
+    if (!item) { [self restoreAfterDrag]; return; }
+    [[LAAppSettings sharedSettings] setPendingDelete:YES
+        source:[self pendingSource] itemID:item[@"id"]];
+    LAHapticLight();
+    self.deleteHint.alpha = 0;
+    self.deleteHint.hidden = YES;
+    [self pauseAllCells];
+    // Benchmark animation (frame-measured): media shrinks,
+    // rotates ~8 degrees and flies to the top-right trash
+    // over ~0.35s under a red top gradient; the neighbour
+    // slides in from the right (left when going back).
+    UIImage *img = [self currentImage];
+    CGRect rect = [self currentMediaDisplayRect];
+    NSInteger oldIndex = self.index;
+    NSInteger newIndex = oldIndex;
+    if (self.items.count > 1)
+        newIndex = oldIndex + 1 < (NSInteger)self.items.count
+            ? oldIndex + 1 : oldIndex - 1;
+    BOOL forward = newIndex > oldIndex;
+    self.index = newIndex;
+    [self.collection reloadData];
+    [self.collection layoutIfNeeded];
+    [self.collection setContentOffset:
+        CGPointMake(self.index * self.view.bounds.size.width, 0)
+                             animated:NO];
+    [self refreshChrome];
+    [self activateCurrentCell];
+    if (self.onChange) self.onChange();
+    LAShowToast(self.view, @"已标记待删");
+    if (!img || rect.size.width <= 0) return;
+    UIImageView *snap = [[UIImageView alloc] initWithImage:img];
+    snap.frame = rect;
+    snap.contentMode = UIViewContentModeScaleToFill;
+    snap.clipsToBounds = YES;
+    snap.layer.cornerRadius = 14;
+    snap.layer.cornerCurve = kCACornerCurveContinuous;
+    [self.view addSubview:snap];
+    UIView *flash = [[UIView alloc] initWithFrame:
+        CGRectMake(0, 0, self.view.bounds.size.width, 160)];
+    CAGradientLayer *g = [CAGradientLayer layer];
+    g.frame = flash.bounds;
+    g.colors = @[(id)[[UIColor systemRedColor]
+                        colorWithAlphaComponent:0.55].CGColor,
+                 (id)[UIColor clearColor].CGColor];
+    [flash.layer addSublayer:g];
+    flash.userInteractionEnabled = NO;
+    [self.view addSubview:flash];
+    CGFloat w = self.view.bounds.size.width;
+    if (self.items.count > 1)
+        self.collection.transform = CGAffineTransformMakeTranslation(
+            forward ? w : -w, 0);
+    CGPoint target = CGPointMake(w - 45,
+        self.view.safeAreaInsets.top + 30);
+    [UIView animateWithDuration:0.35 delay:0
+        options:UIViewAnimationOptionCurveEaseIn
+        animations:^{
+            snap.center = target;
+            snap.transform = CGAffineTransformConcat(
+                CGAffineTransformMakeScale(0.12, 0.12),
+                CGAffineTransformMakeRotation(0.14));
+            snap.alpha = 0.2;
+            flash.alpha = 0;
+            self.collection.transform = CGAffineTransformIdentity;
+        } completion:^(BOOL done) {
+            [snap removeFromSuperview];
+            [flash removeFromSuperview];
+            [self updatePendingDeleteUI];
+        }];
+}
 // Swipe-up delete (v2.3): same confirm setting as the trash
 // button. Confirm on: spring back and show the confirm sheet.
 // Confirm off (or already-trashed still confirms permanent):
 // fly the page up and out, then remove and land on the next
 // item (previous if last, close if it was the only one).
 - (void)swipeUpDeleteWithVelocity:(CGFloat)vy offset:(CGFloat)dy {
+    if ([LAAppSettings sharedSettings].swipePreDelete) {
+        [self preDeleteCurrent];
+        return;
+    }
     if (self.readOnly) { [self restoreAfterDrag]; return; }
     if (![LAAppSettings sharedSettings].swipeDeleteNeedsConfirm) {
         // Direct mode: fly out and delete, no button, no sheet.
@@ -3363,6 +3508,7 @@ static NSInteger LADefaultFillModeForItem(NSDictionary *item) {
                                  animated:NO];
     }
     self.topBar.frame = CGRectMake(16, safe.top + 6, b.size.width - 32, 56);
+    [self updatePendingDeleteUI]; // v4.67
     self.viewerCloseGlass.frame = CGRectMake(16, safe.top + 6, 48, 48);
     CGFloat infoW = MIN(320, b.size.width - 48);
     self.immersiveInfo.frame = CGRectMake((b.size.width - infoW) / 2,
@@ -4047,6 +4193,7 @@ static NSInteger LADefaultFillModeForItem(NSDictionary *item) {
 - (void)refreshChrome {
     [self refreshChromeLight];
     [self refreshChromeHeavy];
+    [self updatePendingDeleteUI];
 }
 - (void)refreshChromeLight {
     NSDictionary *item = self.currentItem;

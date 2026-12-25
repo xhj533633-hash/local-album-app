@@ -37,6 +37,7 @@ extern NSString * const LAAppSettingsDidChangeNotification;
 @property (nonatomic, assign) NSInteger filmstripSize;  // 0 默认 1 大 2 超大
 @property (nonatomic, assign) BOOL swipeDownDismiss;    // default YES
 @property (nonatomic, assign) BOOL swipeDeleteNeedsConfirm; // default YES
+@property (nonatomic, assign) BOOL swipePreDelete; // default NO (v4.67 上滑预删除)
 @property (nonatomic, assign) BOOL gridTitleBar;        // default YES
 @property (nonatomic, assign) NSInteger thumbCorner;    // 0无 1小 2大, default 1
 @property (nonatomic, assign) BOOL rememberScroll;      // default NO
@@ -139,6 +140,14 @@ extern NSString * const LAAppSettingsDidChangeNotification;
 - (void)setSortKey:(NSString *)v forScopeKey:(NSString *)key;
 - (BOOL)hasViewOverrideForScopeKey:(nullable NSString *)key;
 - (void)clearViewOverrideForScopeKey:(NSString *)key;
+
+// v4.67 上滑预删除: pending-delete marks persisted as
+// "source|itemID" (source local/system/external), survive relaunch.
+- (NSSet<NSString *> *)pendingDeleteKeys;
+- (BOOL)isPendingDeleteSource:(nullable NSString *)source itemID:(nullable NSString *)itemID;
+- (void)setPendingDelete:(BOOL)pending source:(nullable NSString *)source itemID:(nullable NSString *)itemID;
+- (void)clearPendingDeleteKeys:(NSSet<NSString *> *)keys;
+- (void)clearPendingDeleteSource:(nullable NSString *)source itemIDs:(NSArray<NSString *> *)itemIDs;
 
 // Derived values
 - (CGFloat)gridSpacingPoints;   // inter-item spacing for the档位
