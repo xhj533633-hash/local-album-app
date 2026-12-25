@@ -3333,10 +3333,13 @@ static NSInteger LADefaultFillModeForItem(NSDictionary *item) {
     self.pendingTopGradient.hidden = !pending;
     if (!pending) return;
     CGRect media = [self currentMediaDisplayRect];
+    // v4.70: below the media bottom edge, symmetric to the
+    // old top position, centred below the media.
     CGFloat top = media.size.height > 0
-        ? CGRectGetMinY(media) + 8
-        : self.view.safeAreaInsets.top + 70;
-    top = MAX(top, self.view.safeAreaInsets.top + 62);
+        ? CGRectGetMaxY(media) + 8
+        : self.view.bounds.size.height - self.view.safeAreaInsets.bottom - 140;
+    top = MIN(top, self.view.bounds.size.height -
+              self.view.safeAreaInsets.bottom - 110);
     self.cancelPendingButton.frame = CGRectMake(
         (self.view.bounds.size.width - 80) / 2, top, 80, 34);
     self.pendingTopGradient.frame =

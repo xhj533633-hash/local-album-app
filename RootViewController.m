@@ -5336,7 +5336,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     dup.tag = 25;
     dup.tintColor = [UIColor labelColor];
     dup.accessibilityLabel = @"取消选择";
-    [dup setImage:LASymbolImage(@"xmark", 20)
+    [dup setImage:LASymbolImage(@"arrow.clockwise", 20) // v4.70 icon only, action unchanged
          forState:UIControlStateNormal];
     [dup addTarget:self action:@selector(exitSelectTapped)
         forControlEvents:UIControlEventTouchUpInside];
