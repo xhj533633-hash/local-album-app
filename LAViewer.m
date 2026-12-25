@@ -3467,7 +3467,7 @@ static NSInteger LADefaultFillModeForItem(NSDictionary *item) {
     NSInteger oldIndex = self.index;
     BOOL sole = self.items.count <= 1;
     __block BOOL fromRight = self.browseDir > 0;
-    // v4.81 benchmark timing (frame-measured, 30fps):
+    // v4.81 benchmark timing (retrigger) (frame-measured, 30fps):
     // release f19, fly f19-24 (~0.17-0.20s), next starts
     // sliding at f21 when fly is ~40% along (top third),
     // next slides f21-28 (~0.23s) to centre; total ~0.30s.
