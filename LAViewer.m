@@ -3467,14 +3467,13 @@ static NSInteger LADefaultFillModeForItem(NSDictionary *item) {
     NSInteger oldIndex = self.index;
     BOOL sole = self.items.count <= 1;
     __block BOOL fromRight = self.browseDir > 0;
-    // v4.79 simplest reliable sequence, ONE representation at
-    // a time: (1) hide real paging, only the fly snapshot of
-    // the marked media moves (rotate+shrink synchronous,
-    // 0.28s to top-right); the next media does not appear.
-    // (2) fly done -> remove marked item, reload, next media
-    // is the real paging cell only. (3) that cell slides in
-    // from its side (0.25s) and settles. No prep/underlay
-    // layer, no second copy, no ghosting.
+    // v4.81 benchmark timing (frame-measured, 30fps):
+    // release f19, fly f19-24 (~0.17-0.20s), next starts
+    // sliding at f21 when fly is ~40% along (top third),
+    // next slides f21-28 (~0.23s) to centre; total ~0.30s.
+    // Overlap, not sequential, not simultaneous: fly 0.22s,
+    // next starts at 0.09s (~41%), slides 0.20s, total
+    // 0.29s. ONE representation of next (real cell only).
     void (^landNext)(void) = ^{
         if (!sole) {
             [self.items removeObjectAtIndex:oldIndex];
@@ -3520,7 +3519,7 @@ static NSInteger LADefaultFillModeForItem(NSDictionary *item) {
             }
         }
         self.collection.hidden = NO;
-        [UIView animateWithDuration:0.25 delay:0
+        [UIView animateWithDuration:0.20 delay:0
             options:UIViewAnimationOptionCurveEaseOut
             animations:^{
                 cell.transform = CGAffineTransformIdentity;
@@ -3548,7 +3547,7 @@ static NSInteger LADefaultFillModeForItem(NSDictionary *item) {
     [self.view addSubview:snap];
     CGPoint target = self.pendingTrashGlass.center;
     CGFloat endAngle = self.pendingDragAngle + 0.45;
-    [UIView animateWithDuration:0.28 delay:0
+    [UIView animateWithDuration:0.22 delay:0
         options:UIViewAnimationOptionCurveEaseIn
         animations:^{
             snap.center = target;
@@ -3559,8 +3558,20 @@ static NSInteger LADefaultFillModeForItem(NSDictionary *item) {
             if (!sole) self.pendingTopGradient.alpha = 0;
         } completion:^(BOOL done) {
             [snap removeFromSuperview];
-            landNext();
         }];
+    if (sole) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+            (int64_t)(0.22 * NSEC_PER_SEC)),
+            dispatch_get_main_queue(), ^{ landNext(); });
+    } else {
+        // Next starts sliding when fly is ~41% along.
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+            (int64_t)(0.09 * NSEC_PER_SEC)),
+            dispatch_get_main_queue(), ^{
+                landNext();
+                [self.view bringSubviewToFront:snap];
+            });
+    }
 }
 // Swipe-up delete (v2.3): same confirm setting as the trash
 // button. Confirm on: spring back and show the confirm sheet.
