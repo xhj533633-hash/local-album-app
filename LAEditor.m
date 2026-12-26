@@ -1,4 +1,5 @@
 #import "LAEditor.h"
+#import "LAMarkEditor.h"
 #import "LAUI.h"
 #import "LAAppSettings.h"
 #import "LADiagnostics.h"
@@ -658,211 +659,6 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
 @end
 
 
-// v4.87 TextMark tools embedded in image editor. Elements
-// are dictionaries in normalized canvas coordinates so
-// preview and export share geometry at any resolution.
-@interface LAMarkOverlay : UIView
-@property (nonatomic, strong) NSMutableArray *elements;
-@property (nonatomic, assign) NSInteger tool; //0 hl 1 rect 2 arrow 3 text 4 blur 5 spot 6 number
-@property (nonatomic, strong) UIColor *color;
-@property (nonatomic, assign) CGFloat sizeVal; // 0..1
-@property (nonatomic, assign) CGFloat alphaVal;
-@property (nonatomic, copy) void (^changed)(void);
-@property (nonatomic, copy) void (^textAt)(CGPoint);
-@property (nonatomic, strong) UIImage *baseImage;
-- (void)drawElementsInRect:(CGRect)r context:(CGContextRef)ctx base:(UIImage *)base;
-@end
-@implementation LAMarkOverlay {
-    NSMutableDictionary *_cur;
-}
-- (instancetype)initWithFrame:(CGRect)f {
-    if ((self = [super initWithFrame:f])) {
-        _elements = [NSMutableArray array];
-        _color = [UIColor systemYellowColor];
-        _sizeVal = 0.4; _alphaVal = 0.45;
-        self.backgroundColor = [UIColor clearColor];
-        self.opaque = NO;
-    }
-    return self;
-}
-- (CGPoint)norm:(CGPoint)pt {
-    return CGPointMake(pt.x / MAX(1, self.bounds.size.width),
-                       pt.y / MAX(1, self.bounds.size.height));
-}
-- (void)touchesBegan:(NSSet *)t withEvent:(UIEvent *)e {
-    CGPoint pt = [t.anyObject locationInView:self];
-    CGPoint n = [self norm:pt];
-    if (self.tool == 3) { if (self.textAt) self.textAt(n); return; }
-    if (self.tool == 6) {
-        NSInteger num = 1;
-        for (NSDictionary *el in self.elements)
-            if ([el[@"type"] integerValue] == 6)
-                num = MAX(num, [el[@"number"] integerValue] + 1);
-        [self.elements addObject:[@{@"type": @6,
-            @"x": @(n.x), @"y": @(n.y), @"number": @(num),
-            @"color": self.color, @"size": @(self.sizeVal)} mutableCopy]];
-        [self setNeedsDisplay];
-        if (self.changed) self.changed();
-        return;
-    }
-    _cur = [@{@"type": @(self.tool), @"color": self.color,
-              @"size": @(self.sizeVal), @"alpha": @(self.alphaVal),
-              @"x": @(n.x), @"y": @(n.y),
-              @"x2": @(n.x), @"y2": @(n.y),
-              @"points": [NSMutableArray arrayWithObject:
-                  [NSValue valueWithCGPoint:n]]} mutableCopy];
-    [self.elements addObject:_cur];
-    [self setNeedsDisplay];
-}
-- (void)touchesMoved:(NSSet *)t withEvent:(UIEvent *)e {
-    if (!_cur) return;
-    CGPoint n = [self norm:[t.anyObject locationInView:self]];
-    _cur[@"x2"] = @(n.x); _cur[@"y2"] = @(n.y);
-    [_cur[@"points"] addObject:[NSValue valueWithCGPoint:n]];
-    [self setNeedsDisplay];
-}
-- (void)touchesEnded:(NSSet *)t withEvent:(UIEvent *)e {
-    if (!_cur) return;
-    _cur = nil;
-    if (self.changed) self.changed();
-}
-- (void)touchesCancelled:(NSSet *)t withEvent:(UIEvent *)e {
-    if (_cur) [self.elements removeObject:_cur];
-    _cur = nil; [self setNeedsDisplay];
-}
-- (void)drawRect:(CGRect)rect {
-    [self drawElementsInRect:self.bounds
-                     context:UIGraphicsGetCurrentContext()
-                        base:self.baseImage];
-}
-- (void)drawElementsInRect:(CGRect)r context:(CGContextRef)ctx
-                      base:(UIImage *)base {
-    CGFloat W = r.size.width, H = r.size.height;
-    CGFloat unit = MIN(W, H);
-    for (NSDictionary *el in self.elements) {
-        NSInteger type = [el[@"type"] integerValue];
-        UIColor *col = el[@"color"] ?: [UIColor systemYellowColor];
-        CGFloat sz = [el[@"size"] floatValue];
-        CGFloat al = el[@"alpha"] ? [el[@"alpha"] floatValue] : 0.45;
-        CGPoint a = CGPointMake(r.origin.x + [el[@"x"] floatValue] * W,
-                                r.origin.y + [el[@"y"] floatValue] * H);
-        CGPoint b = CGPointMake(r.origin.x + [el[@"x2"] floatValue] * W,
-                                r.origin.y + [el[@"y2"] floatValue] * H);
-        CGRect er = CGRectMake(MIN(a.x, b.x), MIN(a.y, b.y),
-                               fabs(b.x - a.x), fabs(b.y - a.y));
-        CGContextSaveGState(ctx);
-        if (type == 0) { // highlight freehand
-            CGContextSetStrokeColorWithColor(ctx,
-                [col colorWithAlphaComponent:al].CGColor);
-            CGContextSetLineWidth(ctx, unit * (0.02 + sz * 0.06));
-            CGContextSetLineCap(ctx, kCGLineCapRound);
-            CGContextSetLineJoin(ctx, kCGLineJoinRound);
-            NSArray *pts = el[@"points"];
-            for (NSInteger i = 0; i < (NSInteger)pts.count; i++) {
-                CGPoint n = [pts[i] CGPointValue];
-                CGPoint q = CGPointMake(r.origin.x + n.x * W,
-                                        r.origin.y + n.y * H);
-                if (i == 0) CGContextMoveToPoint(ctx, q.x, q.y);
-                else CGContextAddLineToPoint(ctx, q.x, q.y);
-            }
-            if (pts.count == 1) CGContextAddLineToPoint(ctx, a.x + 0.1, a.y);
-            CGContextStrokePath(ctx);
-        } else if (type == 1) { // rect
-            CGContextSetStrokeColorWithColor(ctx, col.CGColor);
-            CGContextSetLineWidth(ctx, unit * (0.004 + sz * 0.02));
-            CGContextStrokeRect(ctx, er);
-        } else if (type == 2) { // arrow
-            CGContextSetStrokeColorWithColor(ctx, col.CGColor);
-            CGContextSetFillColorWithColor(ctx, col.CGColor);
-            CGFloat lw = unit * (0.004 + sz * 0.02);
-            CGContextSetLineWidth(ctx, lw);
-            CGContextSetLineCap(ctx, kCGLineCapRound);
-            CGContextMoveToPoint(ctx, a.x, a.y);
-            CGContextAddLineToPoint(ctx, b.x, b.y);
-            CGContextStrokePath(ctx);
-            CGFloat ang = atan2(b.y - a.y, b.x - a.x);
-            CGFloat hl = unit * (0.03 + sz * 0.05);
-            CGContextMoveToPoint(ctx, b.x, b.y);
-            CGContextAddLineToPoint(ctx, b.x - hl * cos(ang - 0.45),
-                                    b.y - hl * sin(ang - 0.45));
-            CGContextAddLineToPoint(ctx, b.x - hl * cos(ang + 0.45),
-                                    b.y - hl * sin(ang + 0.45));
-            CGContextClosePath(ctx);
-            CGContextFillPath(ctx);
-        } else if (type == 3) { // text, one outline ring
-            NSString *txt = el[@"text"] ?: @"";
-            CGFloat fs = unit * (0.04 + sz * 0.10);
-            UIFont *font = [UIFont systemFontOfSize:fs
-                                             weight:UIFontWeightBold];
-            NSDictionary *attrs = @{
-                NSFontAttributeName: font,
-                NSForegroundColorAttributeName: col,
-                NSStrokeColorAttributeName: [UIColor whiteColor],
-                NSStrokeWidthAttributeName: @(-(2 + sz * 6))};
-            [txt drawAtPoint:a withAttributes:attrs];
-        } else if (type == 4) { // blur / mosaic
-            if (base && er.size.width > 2 && er.size.height > 2) {
-                CGContextSaveGState(ctx);
-                CGContextClipToRect(ctx, er);
-                // Pixelate: draw base tiny then stretched,
-                // interpolation off. Base maps to full rect r.
-                CGFloat px = MAX(4, unit * 0.02);
-                UIGraphicsBeginImageContextWithOptions(
-                    CGSizeMake(MAX(1, er.size.width / px),
-                               MAX(1, er.size.height / px)), YES, 1);
-                CGRect src = CGRectMake(
-                    (er.origin.x - r.origin.x) / W * base.size.width,
-                    (er.origin.y - r.origin.y) / H * base.size.height,
-                    er.size.width / W * base.size.width,
-                    er.size.height / H * base.size.height);
-                CGImageRef sub = CGImageCreateWithImageInRect(
-                    base.CGImage, CGRectMake(
-                        src.origin.x * base.scale, src.origin.y * base.scale,
-                        src.size.width * base.scale,
-                        src.size.height * base.scale));
-                if (sub) {
-                    UIImage *subImg = [UIImage imageWithCGImage:sub];
-                    [subImg drawInRect:CGRectMake(0, 0,
-                        MAX(1, er.size.width / px),
-                        MAX(1, er.size.height / px))];
-                    CGImageRelease(sub);
-                }
-                UIImage *tiny = UIGraphicsGetImageFromCurrentImageContext();
-                UIGraphicsEndImageContext();
-                CGContextSetInterpolationQuality(ctx, kCGInterpolationNone);
-                [tiny drawInRect:er];
-                CGContextRestoreGState(ctx);
-            }
-        } else if (type == 5) { // spotlight: dim outside
-            CGMutablePathRef path = CGPathCreateMutable();
-            CGPathAddRect(path, NULL, r);
-            CGPathAddRect(path, NULL, er);
-            CGContextAddPath(ctx, path);
-            CGPathRelease(path);
-            CGContextSetFillColorWithColor(ctx,
-                [UIColor colorWithWhite:0 alpha:al].CGColor);
-            CGContextEOFillPath(ctx);
-        } else if (type == 6) { // number badge
-            CGFloat rad = unit * (0.025 + sz * 0.04);
-            CGRect cr = CGRectMake(a.x - rad, a.y - rad, rad * 2, rad * 2);
-            CGContextSetFillColorWithColor(ctx, col.CGColor);
-            CGContextFillEllipseInRect(ctx, cr);
-            NSString *txt = [NSString stringWithFormat:@"%ld",
-                (long)[el[@"number"] integerValue]];
-            UIFont *font = [UIFont systemFontOfSize:rad * 1.1
-                                             weight:UIFontWeightBold];
-            NSDictionary *attrs = @{NSFontAttributeName: font,
-                NSForegroundColorAttributeName: [UIColor whiteColor]};
-            CGSize ts = [txt sizeWithAttributes:attrs];
-            [txt drawAtPoint:CGPointMake(a.x - ts.width / 2,
-                                         a.y - ts.height / 2)
-              withAttributes:attrs];
-        }
-        CGContextRestoreGState(ctx);
-    }
-}
-@end
-
 @interface LAEditorViewController () <UIScrollViewDelegate>
 @property (nonatomic, strong) NSURL *sourceURL;
 @property (nonatomic, assign) BOOL isVideo;
@@ -879,11 +675,7 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
 @property (nonatomic, strong) AVPlayer *player;
 @property (nonatomic, strong) AVPlayerLayer *playerLayer;
 @property (nonatomic, strong) UIView *cropOverlay;
-@property (nonatomic, strong) LAMarkOverlay *markOverlay;
-@property (nonatomic, strong) UIView *markBar;
-@property (nonatomic, strong) NSMutableArray<UIButton *> *markToolBtns;
-@property (nonatomic, strong) NSMutableArray<UIButton *> *markColorBtns;
-@property (nonatomic, strong) UISlider *markSlider;
+@property (nonatomic, strong) LAMarkViewController *markVC;
 @property (nonatomic, assign) BOOL markMode;
 @property (nonatomic, strong) UIButton *doneBtn;
 @property (nonatomic, assign) BOOL doneLongPressFired; // v4.65
@@ -1539,78 +1331,6 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
     // v4.08: ratio opens the fig2 sheet; the old ratio strip is
     // no longer built/shown.
 
-    // v4.87 mark overlay + toolbar (image only).
-    if (!self.isVideo) {
-        self.markOverlay = [[LAMarkOverlay alloc] init];
-        self.markOverlay.hidden = YES;
-        __weak typeof(self) ws = self;
-        self.markOverlay.changed = ^{ [ws markDirty:YES]; };
-        self.markOverlay.textAt = ^(CGPoint n) {
-            UIAlertController *ac = [UIAlertController
-                alertControllerWithTitle:@"文字" message:nil
-                preferredStyle:UIAlertControllerStyleAlert];
-            [ac addTextFieldWithConfigurationHandler:nil];
-            [ac addAction:[UIAlertAction actionWithTitle:@"取消"
-                style:UIAlertActionStyleCancel handler:nil]];
-            [ac addAction:[UIAlertAction actionWithTitle:@"确定"
-                style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
-                NSString *txt = ac.textFields.firstObject.text;
-                if (!txt.length) return;
-                [ws.markOverlay.elements addObject:[@{
-                    @"type": @3, @"x": @(n.x), @"y": @(n.y),
-                    @"text": txt, @"color": ws.markOverlay.color,
-                    @"size": @(ws.markOverlay.sizeVal)} mutableCopy]];
-                [ws.markOverlay setNeedsDisplay];
-                [ws markDirty:YES];
-            }]];
-            [ws presentViewController:ac animated:YES completion:nil];
-        };
-        [self.view addSubview:self.markOverlay];
-        UIVisualEffectView *bar = LAGlassView(24, YES);
-        bar.tag = 122; bar.hidden = YES;
-        [self.view addSubview:bar];
-        self.markBar = bar;
-        self.markToolBtns = [NSMutableArray array];
-        NSArray *mtools = @[@[@"荧光", @"highlighter"],
-            @[@"矩形", @"rectangle"], @[@"箭头", @"arrow.up.right"],
-            @[@"文字", @"textformat"], @[@"模糊", @"drop.halffull"],
-            @[@"聚光", @"flashlight.on.fill"],
-            @[@"编号", @"1.circle"], @[@"撤销", @"arrow.uturn.backward"]];
-        for (NSInteger i = 0; i < (NSInteger)mtools.count; i++) {
-            UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
-            b.tag = i; b.accessibilityLabel = mtools[i][0];
-            [b setImage:[UIImage systemImageNamed:mtools[i][1]]
-               forState:UIControlStateNormal];
-            [b addTarget:self action:@selector(markToolTapped:)
-                forControlEvents:UIControlEventTouchUpInside];
-            [bar.contentView addSubview:b];
-            [self.markToolBtns addObject:b];
-        }
-        self.markColorBtns = [NSMutableArray array];
-        NSArray *cols = @[[UIColor systemYellowColor],
-            [UIColor systemRedColor], [UIColor systemGreenColor],
-            [UIColor systemBlueColor], [UIColor systemOrangeColor],
-            [UIColor systemPinkColor], [UIColor blackColor],
-            [UIColor whiteColor]];
-        for (NSInteger i = 0; i < (NSInteger)cols.count; i++) {
-            UIButton *b = [UIButton buttonWithType:UIButtonTypeCustom];
-            b.tag = i; b.backgroundColor = cols[i];
-            b.layer.cornerRadius = 11;
-            b.layer.borderWidth = 1;
-            b.layer.borderColor = [UIColor separatorColor].CGColor;
-            [b addTarget:self action:@selector(markColorTapped:)
-                forControlEvents:UIControlEventTouchUpInside];
-            [bar.contentView addSubview:b];
-            [self.markColorBtns addObject:b];
-        }
-        self.markSlider = [[UISlider alloc] init];
-        self.markSlider.minimumValue = 0.05;
-        self.markSlider.maximumValue = 1;
-        self.markSlider.value = 0.4;
-        [self.markSlider addTarget:self action:@selector(markSliderChanged:)
-            forControlEvents:UIControlEventValueChanged];
-        [bar.contentView addSubview:self.markSlider];
-    }
     UIVisualEffectView *toastGlass = LAGlassView(15, NO);
     toastGlass.tag = 121; toastGlass.alpha = 0;
     toastGlass.userInteractionEnabled = NO;
@@ -1896,22 +1616,8 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
     t = CGAffineTransformScale(t, self.flipped ? -1 : 1, 1);
     self.mediaWrap.layer.transform = CATransform3DMakeAffineTransform(t);
     self.cropOverlay.frame = self.mediaRect;
-    if (self.markOverlay) {
-        self.markOverlay.frame = self.mediaRect;
-        self.markOverlay.baseImage = self.imageView.image;
-        CGFloat barW = MIN(b.size.width - 24, 420);
-        self.markBar.bounds = CGRectMake(0, 0, barW, 96);
-        self.markBar.center = CGPointMake(b.size.width / 2,
-            b.size.height - bottom - 62 - 56);
-        CGFloat tw4 = barW / MAX(1, (NSInteger)self.markToolBtns.count);
-        for (NSInteger i = 0; i < (NSInteger)self.markToolBtns.count; i++)
-            self.markToolBtns[i].frame = CGRectMake(i * tw4, 2, tw4, 40);
-        for (NSInteger i = 0; i < (NSInteger)self.markColorBtns.count; i++)
-            self.markColorBtns[i].frame = CGRectMake(
-                12 + i * 30, 52, 22, 22);
-        self.markSlider.frame = CGRectMake(12 + 8 * 30 + 8, 48,
-            barW - (12 + 8 * 30 + 8) - 12, 30);
-    }
+    if (self.markVC && self.markVC.view.superview == self.view)
+        self.markVC.view.frame = b;
     if (!CGSizeEqualToSize(self.lastDrawnSize, self.cropOverlay.bounds.size) ||
         !CGRectEqualToRect(self.lastDrawnCrop, self.cropNorm) ||
         self.lastDrawnAspect != self.aspect ||
@@ -3097,52 +2803,38 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
 - (void)applyMarkMode:(BOOL)on {
     if (self.isVideo) return;
     self.markMode = on;
-    self.markOverlay.hidden = !on;
-    self.markBar.hidden = !on;
     self.cropOverlay.hidden = on;
     self.cropOverlay.userInteractionEnabled = !on;
     if (on) {
         self.contentScale = 1; self.contentOffset = CGPointZero;
-        [self.view bringSubviewToFront:self.markOverlay];
-        [self.view bringSubviewToFront:self.markBar];
-        [self refreshMarkTools];
+        if (!self.markVC) {
+            // v4.89: the standalone TextMark module itself,
+            // fed the full-resolution original so OCR
+            // highlight snaps straight onto text lines.
+            self.markVC = [[LAMarkViewController alloc] init];
+            __weak typeof(self) ws = self;
+            self.markVC.onClose = ^{
+                ws.selTool = 1; // back to crop on the pill
+                [ws applyMarkMode:NO];
+                [ws refreshToolSelection];
+                if (ws.markVC.hasMarks) [ws markDirty:YES];
+            };
+            self.markVC.onChanged = ^{ [ws markDirty:YES]; };
+            UIImage *full = [UIImage imageWithContentsOfFile:
+                self.sourceURL.path];
+            [self.markVC loadImage:full ?: self.imageView.image];
+        }
+        [self addChildViewController:self.markVC];
+        self.markVC.view.frame = self.view.bounds;
+        [self.view addSubview:self.markVC.view];
+        [self.markVC didMoveToParentViewController:self];
+    } else if (self.markVC.parentViewController == self) {
+        [self.markVC willMoveToParentViewController:nil];
+        [self.markVC.view removeFromSuperview];
+        [self.markVC removeFromParentViewController];
     }
     [self updateAngleControlsVisibility];
     [self.view setNeedsLayout];
-}
-- (void)refreshMarkTools {
-    for (NSInteger i = 0; i < (NSInteger)self.markToolBtns.count; i++)
-        self.markToolBtns[i].tintColor =
-            (i == self.markOverlay.tool)
-                ? [UIColor systemYellowColor] : [UIColor labelColor];
-}
-- (void)markToolTapped:(UIButton *)b {
-    if (b.tag == 7) { // undo
-        if (self.markOverlay.elements.count) {
-            [self.markOverlay.elements removeLastObject];
-            [self.markOverlay setNeedsDisplay];
-            [self markDirty:YES];
-        }
-        return;
-    }
-    self.markOverlay.tool = b.tag;
-    self.markSlider.value = (b.tag == 0 || b.tag == 5)
-        ? self.markOverlay.alphaVal : self.markOverlay.sizeVal;
-    [self refreshMarkTools];
-}
-- (void)markColorTapped:(UIButton *)b {
-    NSArray *cols = @[[UIColor systemYellowColor],
-        [UIColor systemRedColor], [UIColor systemGreenColor],
-        [UIColor systemBlueColor], [UIColor systemOrangeColor],
-        [UIColor systemPinkColor], [UIColor blackColor],
-        [UIColor whiteColor]];
-    self.markOverlay.color = cols[b.tag];
-}
-- (void)markSliderChanged:(UISlider *)sl {
-    if (self.markOverlay.tool == 0 || self.markOverlay.tool == 5)
-        self.markOverlay.alphaVal = sl.value;
-    else
-        self.markOverlay.sizeVal = sl.value;
 }
 - (void)toolTapped:(UIButton *)b {
     [LADiagnostics log:[NSString stringWithFormat:
@@ -3715,6 +3407,21 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
         [img drawInRect:CGRectMake(0, 0, img.size.width, img.size.height)];
         img = UIGraphicsGetImageFromCurrentImageContext();
         UIGraphicsEndImageContext();
+        if (self.markVC.hasMarks) {
+            // v4.89: TextMark scene in original pixel coords,
+            // scaled onto the normalized image before any
+            // rotate/flip/perspective/crop transform.
+            CGSize px = self.markVC.markPixelSize;
+            UIGraphicsBeginImageContextWithOptions(img.size, YES, img.scale);
+            [img drawInRect:CGRectMake(0, 0, img.size.width, img.size.height)];
+            CGContextRef mctx = UIGraphicsGetCurrentContext();
+            if (px.width > 0 && px.height > 0)
+                CGContextScaleCTM(mctx, img.size.width / px.width,
+                                  img.size.height / px.height);
+            [self.markVC drawMarksInContext:mctx];
+            img = UIGraphicsGetImageFromCurrentImageContext();
+            UIGraphicsEndImageContext();
+        }
         CGFloat angle = turns * M_PI_2 + straighten * M_PI / 180.0;
         if (angle != 0 || flipped) {
             CGSize s = img.size;
@@ -3760,15 +3467,6 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
                                     orientation:UIImageOrientationUp];
                 CGImageRelease(outCG);
             }
-        }
-        if (self.markOverlay.elements.count) {
-            UIGraphicsBeginImageContextWithOptions(img.size, YES, img.scale);
-            [img drawInRect:CGRectMake(0, 0, img.size.width, img.size.height)];
-            [self.markOverlay drawElementsInRect:
-                CGRectMake(0, 0, img.size.width, img.size.height)
-                context:UIGraphicsGetCurrentContext() base:img];
-            img = UIGraphicsGetImageFromCurrentImageContext();
-            UIGraphicsEndImageContext();
         }
         CGRect px = CGRectMake(img.size.width * crop.origin.x * img.scale,
                                img.size.height * crop.origin.y * img.scale,

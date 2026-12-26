@@ -72,6 +72,7 @@ FRAMEWORKS=(
   -framework CoreLocation
   -framework SwiftUI
   -framework VisionKit
+  -framework Vision
 )
 CFLAGS=(
   -target arm64-apple-ios15.0
@@ -93,7 +94,7 @@ echo "=== Building main app ==="
 SWIFTC="$(xcrun --find swiftc)"
 echo "swiftc: $SWIFTC"
 mkdir -p build-obj
-MAIN_SOURCES=(main.m AppDelegate.m LADiagnostics.m RootViewController.m LAViewer.m LAEditor.m
+MAIN_SOURCES=(main.m AppDelegate.m LADiagnostics.m RootViewController.m LAViewer.m LAEditor.m LAMarkEditor.m
               LASettings.m LALibraries.m LAPreviewCache.m "${SHARED_SOURCES[@]}")
 MAIN_OBJECTS=()
 for src in "${MAIN_SOURCES[@]}"; do
