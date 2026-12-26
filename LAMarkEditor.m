@@ -433,6 +433,10 @@ static UIVisualEffectView *TMMakeGlassContainerView(CGFloat spacing) {
 @property (nonatomic, strong) UILabel *alphaLabel;
 @property (nonatomic, strong) UIColorWell *paletteButton; // v5.58 native
 @property (nonatomic, strong) UILabel *hintLabel;
+@property (nonatomic, strong) UIVisualEffectView *embeddedBar; // v4.90
+@property (nonatomic, strong) NSMutableArray<UIButton *> *embeddedToolBtns;
+@property (nonatomic, strong) NSMutableArray<UIButton *> *embeddedColorBtns;
+@property (nonatomic, strong) UISlider *embeddedSlider;
 
 @property (nonatomic, strong) UIImage *image;
 @property (nonatomic, strong) NSArray<NSDictionary *> *chars;   // @{rect, line}
@@ -611,6 +615,174 @@ static UIVisualEffectView *TMMakeGlassContainerView(CGFloat spacing) {
     [self refreshToolUI];
     [self syncColorDots];
     [self syncColorButton];
+    if (self.embedded) [self buildEmbeddedBar];
+}
+
+// v4.90: embedded presentation -- same original tool logic,
+// but no standalone home / image picking / top toolbar / tab
+// bar. A glass toolbar pops up above the editor pill (tool
+// icons row + colour dots + slider, per user screenshot);
+// tapping the selected tool again (or 格式) opens the
+// original options panel (text colour/outline/background).
+- (void)buildEmbeddedBar {
+    self.view.backgroundColor = [UIColor clearColor];
+    self.scrollView.backgroundColor = [UIColor clearColor];
+    self.topToolbar.hidden = YES;
+    self.toolTabBar.hidden = YES;
+    self.emptyView.hidden = YES;
+    self.embeddedBar = TMMakeGlassView(28);
+    [self.view addSubview:self.embeddedBar];
+    UIView *bar = self.embeddedBar.contentView;
+    self.embeddedToolBtns = [NSMutableArray array];
+    NSArray<NSString *> *symbols = @[@"pencil", @"rectangle",
+        @"arrow.up.right", @"", @"drop", @"flashlight.on.fill",
+        @"1.circle", @"arrow.uturn.backward"];
+    for (NSInteger i = 0; i < 8; i++) {
+        UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
+        b.tag = i; // 0-6 tools, 7 undo
+        if (i == 3) {
+            [b setTitle:@"格式" forState:UIControlStateNormal];
+            b.titleLabel.font = [UIFont systemFontOfSize:17
+                weight:UIFontWeightRegular];
+        } else {
+            UIImageSymbolConfiguration *cfg =
+                [UIImageSymbolConfiguration
+                    configurationWithPointSize:20
+                    weight:UIImageSymbolWeightRegular];
+            UIImage *img = [UIImage systemImageNamed:symbols[i]
+                withConfiguration:cfg];
+            if (!img && i == 5)
+                img = [UIImage systemImageNamed:@"rays"
+                    withConfiguration:cfg];
+            [b setImage:img forState:UIControlStateNormal];
+        }
+        b.tintColor = [UIColor colorWithWhite:0.08 alpha:1.0];
+        [b setTitleColor:[UIColor colorWithWhite:0.08 alpha:1.0]
+                forState:UIControlStateNormal];
+        [b addTarget:self action:@selector(embeddedToolTapped:)
+            forControlEvents:UIControlEventTouchUpInside];
+        [bar addSubview:b];
+        [self.embeddedToolBtns addObject:b];
+    }
+    self.embeddedColorBtns = [NSMutableArray array];
+    NSArray<UIColor *> *cols = @[
+        [UIColor systemYellowColor], [UIColor systemRedColor],
+        [UIColor systemGreenColor], [UIColor systemBlueColor],
+        [UIColor systemOrangeColor], [UIColor systemPinkColor],
+        [UIColor blackColor], [UIColor whiteColor]];
+    for (NSInteger i = 0; i < (NSInteger)cols.count; i++) {
+        UIButton *dot = [UIButton buttonWithType:UIButtonTypeCustom];
+        dot.tag = i;
+        UIView *v = [[UIView alloc] init];
+        v.backgroundColor = cols[i];
+        v.layer.cornerRadius = 13;
+        v.layer.borderWidth = 1;
+        v.layer.borderColor =
+            [UIColor colorWithWhite:0 alpha:0.18].CGColor;
+        v.userInteractionEnabled = NO;
+        v.tag = 77;
+        [dot addSubview:v];
+        [dot addTarget:self action:@selector(embeddedColorTapped:)
+            forControlEvents:UIControlEventTouchUpInside];
+        [bar addSubview:dot];
+        [self.embeddedColorBtns addObject:dot];
+    }
+    self.embeddedSlider = [[UISlider alloc] init];
+    [self.embeddedSlider addTarget:self
+        action:@selector(embeddedSliderChanged)
+        forControlEvents:UIControlEventValueChanged];
+    [bar addSubview:self.embeddedSlider];
+    [self syncEmbeddedBar];
+}
+- (NSArray<UIColor *> *)embeddedColors {
+    return @[[UIColor systemYellowColor], [UIColor systemRedColor],
+        [UIColor systemGreenColor], [UIColor systemBlueColor],
+        [UIColor systemOrangeColor], [UIColor systemPinkColor],
+        [UIColor blackColor], [UIColor whiteColor]];
+}
+- (void)syncEmbeddedBar {
+    if (!self.embeddedBar) return;
+    for (NSInteger i = 0; i < (NSInteger)self.embeddedToolBtns.count; i++) {
+        UIButton *b = self.embeddedToolBtns[i];
+        BOOL sel = (i == self.tool);
+        UIColor *c = sel ? [UIColor systemYellowColor]
+            : [UIColor colorWithWhite:0.08 alpha:1.0];
+        // yellow pencil on glass is low contrast for non-pencil;
+        // selected = black + underline dot via tint only for pencil
+        if (sel && i != 0) c = [UIColor blackColor];
+        b.tintColor = c;
+        [b setTitleColor:c forState:UIControlStateNormal];
+        b.alpha = (i == 7 && self.undoStack.count == 0) ? 0.35 : 1.0;
+    }
+    NSArray *cur = TMColorToRGBA(self.currentColor);
+    NSArray<UIColor *> *cols = [self embeddedColors];
+    for (NSInteger i = 0; i < (NSInteger)self.embeddedColorBtns.count; i++) {
+        UIView *v = [self.embeddedColorBtns[i] viewWithTag:77];
+        BOOL match = [TMColorToRGBA(cols[i]) isEqual:cur];
+        v.layer.borderWidth = match ? 2.5 : 1;
+        v.layer.borderColor = match
+            ? [UIColor colorWithWhite:0.1 alpha:1].CGColor
+            : [UIColor colorWithWhite:0 alpha:0.18].CGColor;
+    }
+    UISlider *sl = self.embeddedSlider;
+    if (self.tool == TMToolHighlight || self.tool == TMToolSpotlight) {
+        sl.minimumValue = 0.12; sl.maximumValue = 0.9;
+        sl.value = (self.tool == TMToolSpotlight)
+            ? self.spotlightAlpha : self.highlightAlpha;
+    } else if (self.tool == TMToolBlur) {
+        sl.minimumValue = 0; sl.maximumValue = 2;
+        sl.value = self.sizeIndex;
+    } else {
+        sl.minimumValue = 0.35; sl.maximumValue = 2.6;
+        sl.value = MIN(2.6, [self currentScale]);
+    }
+}
+- (void)embeddedToolTapped:(UIButton *)sender {
+    if (sender.tag == 7) { [self undo]; [self syncEmbeddedBar]; return; }
+    BOOL already = (sender.tag == self.tool);
+    for (UIButton *button in self.toolButtons) {
+        if (button.tag - 300 == sender.tag) {
+            [self toolTapped:button];
+            break;
+        }
+    }
+    [self syncEmbeddedBar];
+    if (already || sender.tag == TMToolText) {
+        if (self.optionsOpen && already && sender.tag != TMToolText)
+            [self hideOptionsPanel];
+        else if (!self.optionsOpen)
+            [self showOptionsPanel];
+    }
+}
+- (void)embeddedColorTapped:(UIButton *)sender {
+    [[[UISelectionFeedbackGenerator alloc] init] selectionChanged];
+    self.currentColor = [self embeddedColors][sender.tag];
+    self.toolColors[@(self.tool)] = TMColorToRGBA(self.currentColor);
+    [self saveSpecs];
+    [self syncColorDots];
+    [self applyColorToSelected];
+    if (self.editingMarkStyle && self.tool == TMToolHighlight) {
+        NSMutableDictionary *style = [self.editingMarkStyle mutableCopy];
+        style[@"rgba"] = TMColorToRGBA(self.currentColor);
+        [self applyToEditingMarks:style];
+    }
+    [self syncEmbeddedBar];
+}
+- (void)embeddedSliderChanged {
+    CGFloat v = self.embeddedSlider.value;
+    if (self.tool == TMToolHighlight || self.tool == TMToolSpotlight) {
+        self.alphaSlider.value = v;
+        [self alphaSliderChanged];
+    } else if (self.tool == TMToolBlur) {
+        NSInteger idx = MAX(0, MIN(2, (NSInteger)lround(v)));
+        if (idx != self.sizeIndex) {
+            self.sizeControl.selectedSegmentIndex = idx;
+            [self sizeChanged];
+        }
+    } else {
+        self.sizeSlider.value = v;
+        [self sizeSliderChanged];
+    }
 }
 
 - (UIStatusBarStyle)preferredStatusBarStyle {
@@ -1778,14 +1950,22 @@ static UIVisualEffectView *TMMakeGlassContainerView(CGFloat spacing) {
     vc.modalPresentationStyle = UIModalPresentationPopover;
     UIPopoverPresentationController *pop = vc.popoverPresentationController;
     pop.delegate = self;
-    pop.sourceView = self.toolTabBar;
-    pop.sourceRect = [self tmTabSlotRect:[self tmSelectedSlot]];
+    if (self.embedded && self.embeddedBar) {
+        pop.sourceView = self.embeddedBar;
+        UIButton *tb = self.tool < (NSInteger)self.embeddedToolBtns.count
+            ? self.embeddedToolBtns[self.tool] : nil;
+        pop.sourceRect = tb ? tb.frame : self.embeddedBar.bounds;
+    } else {
+        pop.sourceView = self.toolTabBar;
+        pop.sourceRect = [self tmTabSlotRect:[self tmSelectedSlot]];
+    }
     pop.permittedArrowDirections = UIPopoverArrowDirectionDown |
                                    UIPopoverArrowDirectionUp;
     // Tool bar + undo/delete stay tappable while panel is open
     // (double-tap switch/close, delete circle) like the old panel.
-    pop.passthroughViews = @[self.toolTabBar, self.actionGlassContainer,
-                             self.scrollView];
+    pop.passthroughViews = self.embedded
+        ? @[self.embeddedBar, self.actionGlassContainer, self.scrollView]
+        : @[self.toolTabBar, self.actionGlassContainer, self.scrollView];
     self.optionsVC = vc;
     [self presentViewController:vc animated:YES completion:nil];
     [self.overlay setNeedsDisplay];
@@ -2457,7 +2637,9 @@ static UIVisualEffectView *TMMakeGlassContainerView(CGFloat spacing) {
     CGFloat panelY = rowY - panelH - 12;
     // Undo/delete glass container above the tab bar's right end;
     // while options are open it lifts above the popover.
-    CGFloat actionY = self.optionsOpen ? panelY - 8 - 48 : rowY - 56;
+    CGFloat actionY = self.embedded
+        ? (b.size.height - safe.bottom - 58 - 10 - 90 - 56)
+        : (self.optionsOpen ? panelY - 8 - 48 : rowY - 56);
     [self layoutActionGlassAtY:actionY];
     if (self.optionsOpen) {
         if (self.optionsVC &&
@@ -2485,7 +2667,7 @@ static UIVisualEffectView *TMMakeGlassContainerView(CGFloat spacing) {
         self.needsFit = NO;
         CGSize pixelSize = self.contentView.bounds.size;
         if (pixelSize.width <= 0 || pixelSize.height <= 0) return;
-        CGFloat fit = MIN(b.size.width / pixelSize.width,
+        CGFloat fit = MIN((self.embedded ? b.size.width - 24 : b.size.width) / pixelSize.width,
                           [self visibleHeight] / pixelSize.height);
         // v5.58: after a crop (or undoing one) a small selection
         // must fill the available area like it did in the crop
@@ -2507,6 +2689,30 @@ static UIVisualEffectView *TMMakeGlassContainerView(CGFloat spacing) {
         sheen.frame = CGRectMake(0, 0, glass.bounds.size.width,
                                  glass.bounds.size.height * 0.55);
         sheen.layer.sublayers.firstObject.frame = sheen.bounds;
+    }
+    if (self.embedded) {
+        self.topToolbar.hidden = YES;
+        self.toolTabBar.hidden = YES;
+        self.emptyView.hidden = YES;
+        // pill: centre h-bottom-27, height 62 -> top h-bottom-58;
+        // toolbar 90 high, 10 gap above pill (screenshot measure)
+        CGFloat barW = b.size.width - 24;
+        CGFloat barY = b.size.height - safe.bottom - 58 - 10 - 90;
+        self.embeddedBar.frame = CGRectMake(12, barY, barW, 90);
+        UIView *bar = self.embeddedBar.contentView;
+        CGFloat tw = barW / 8.0;
+        for (NSInteger i = 0; i < (NSInteger)self.embeddedToolBtns.count; i++)
+            self.embeddedToolBtns[i].frame =
+                CGRectMake(i * tw, 2, tw, 42);
+        for (NSInteger i = 0; i < (NSInteger)self.embeddedColorBtns.count; i++) {
+            UIButton *dot = self.embeddedColorBtns[i];
+            dot.frame = CGRectMake(8 + i * 38, 48, 36, 36);
+            [dot viewWithTag:77].frame = CGRectMake(5, 5, 26, 26);
+        }
+        CGFloat sliderX = 8 + 8 * 38 + 4;
+        self.embeddedSlider.frame = CGRectMake(sliderX, 48,
+            MAX(40, barW - sliderX - 14), 36);
+        [self syncEmbeddedBar];
     }
     self.emptyView.frame = b;
     CGFloat cy = b.size.height * 0.30;
@@ -2597,7 +2803,7 @@ static UIVisualEffectView *TMMakeGlassContainerView(CGFloat spacing) {
 // No alpha/scale animation on the glass layers themselves.
 - (void)layoutActionGlassAtY:(CGFloat)actionY {
     CGFloat w = self.view.bounds.size.width;
-    BOOL showUndo = self.undoShown;
+    BOOL showUndo = self.embedded ? NO : self.undoShown;
     BOOL showDelete = self.deleteShown;
     CGFloat containerW = (showUndo && showDelete) ? 104 : 48;
     self.actionGlassContainer.frame =
@@ -2678,7 +2884,8 @@ static UIVisualEffectView *TMMakeGlassContainerView(CGFloat spacing) {
     CGSize displayed = CGSizeMake(pixelSize.width * fit,
                                   pixelSize.height * fit);
     CGSize boundsSize = self.scrollView.bounds.size;
-    CGFloat topVisible = self.view.safeAreaInsets.top + 65;
+    CGFloat topVisible = self.embedded ? self.view.safeAreaInsets.top + 56
+                                       : self.view.safeAreaInsets.top + 65;
     CGFloat originX = (boundsSize.width - displayed.width) / 2;
     CGFloat originY = topVisible +
         ([self visibleHeight] - displayed.height) / 2;
@@ -2686,6 +2893,12 @@ static UIVisualEffectView *TMMakeGlassContainerView(CGFloat spacing) {
 }
 
 - (CGFloat)visibleHeight {
+    if (self.embedded) {
+        CGFloat topV = self.view.safeAreaInsets.top + 56;
+        CGFloat botV = self.view.bounds.size.height -
+            self.view.safeAreaInsets.bottom - 58 - 10 - 90 - 12;
+        return MAX(100.0, botV - topV);
+    }
     CGFloat topVisible = self.view.safeAreaInsets.top + 65; // below native toolbar (v5.64: +7 shift)
     CGFloat bottomVisible = self.view.bounds.size.height - self.view.safeAreaInsets.bottom - 96;
     if (bottomVisible < 100) bottomVisible = self.view.bounds.size.height - 84;
@@ -2798,6 +3011,7 @@ static UIVisualEffectView *TMMakeGlassContainerView(CGFloat spacing) {
     }
     self.hintLabel.text = hint;
     self.hintLabel.hidden = (hint == nil) || needsColor;
+    [self syncEmbeddedBar];
     self.hintLabel.hidden = YES;
 }
 

@@ -2812,6 +2812,7 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
             // fed the full-resolution original so OCR
             // highlight snaps straight onto text lines.
             self.markVC = [[LAMarkViewController alloc] init];
+            self.markVC.embedded = YES; // v4.90 inline, no standalone home
             __weak typeof(self) ws = self;
             self.markVC.onClose = ^{
                 ws.selTool = 1; // back to crop on the pill
@@ -2826,9 +2827,14 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
         }
         [self addChildViewController:self.markVC];
         self.markVC.view.frame = self.view.bounds;
-        [self.view addSubview:self.markVC.view];
+        // below pill/cancel/done so editor chrome stays on top
+        UIView *pill = [self.view viewWithTag:120];
+        if (pill) [self.view insertSubview:self.markVC.view belowSubview:pill];
+        else [self.view addSubview:self.markVC.view];
         [self.markVC didMoveToParentViewController:self];
+        self.clipView.hidden = YES; // mark canvas shows the image
     } else if (self.markVC.parentViewController == self) {
+        self.clipView.hidden = NO;
         [self.markVC willMoveToParentViewController:nil];
         [self.markVC.view removeFromSuperview];
         [self.markVC removeFromParentViewController];

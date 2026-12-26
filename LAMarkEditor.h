@@ -6,6 +6,7 @@
 // tap-to-edit text and text colour/outline/background are
 // the standalone app's own code, not a reimplementation.
 @interface LAMarkViewController : UIViewController
+@property (nonatomic, assign) BOOL embedded; // v4.90 inline toolbar in editor, no standalone home
 @property (nonatomic, copy) void (^onClose)(void);
 @property (nonatomic, copy) void (^onChanged)(void);
 - (void)loadImage:(UIImage *)image;
