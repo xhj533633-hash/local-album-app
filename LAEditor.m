@@ -3586,7 +3586,7 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
         fabs(ecrop.size.height - 1) > 0.001;
     NSArray *compatible = [AVAssetExportSession
         exportPresetsCompatibleWithAsset:comp];
-    // v4.87 (trim speed): Passthrough is NEVER in the compatible-presets
+    // v4.87 trim speed: Passthrough is NEVER in the compatible-presets
     // array (Apple header: "not included in the arrays
     // returned by exportPresetsCompatibleWithAsset"), so the
     // old containsObject gate was always NO and every
