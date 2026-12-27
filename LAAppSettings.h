@@ -96,6 +96,7 @@ extern NSString * const LAAppSettingsDidChangeNotification;
 @property (nonatomic, copy, nullable) NSString *lastAlbumID; // for launch destination
 
 // 资料库
+@property (nonatomic, assign) BOOL mediaInDocuments; // v4.88 本地媒体存文件可见目录, default NO
 @property (nonatomic, assign) BOOL showTrash;           // default YES
 
 // 安全

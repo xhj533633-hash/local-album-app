@@ -561,6 +561,8 @@ NSString * const LAAppSettingsDidChangeNotification = @"LAAppSettingsDidChange";
 
 #pragma mark 资料库
 
+- (BOOL)mediaInDocuments { return [self boolForKey:@"la_media_in_documents" default:NO]; }
+- (void)setMediaInDocuments:(BOOL)v { [self setBool:v forKey:@"la_media_in_documents"]; }
 - (BOOL)showTrash { return [self boolForKey:@"la_show_trash" default:YES]; }
 - (void)setShowTrash:(BOOL)v { [self setBool:v forKey:@"la_show_trash"]; }
 

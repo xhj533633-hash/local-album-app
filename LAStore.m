@@ -147,6 +147,10 @@ static void LARemovePreviewCacheForItem(NSDictionary *item) {
 @property (nonatomic, strong) NSMutableDictionary *security;
 @property (nonatomic, strong, nullable) NSDictionary *statsCache; // v2.26 counts/covers
 @property (nonatomic, strong) NSURL *baseURL;
+@property (nonatomic, strong) NSURL *docsBaseURL;   // Documents/LocalAlbum (main app)
+@property (nonatomic, assign) BOOL mediaInDocs;     // effective: media/thumbs in Documents
+@property (nonatomic, assign) BOOL isExtension;
+@property (nonatomic, assign) BOOL migrating;
 @property (nonatomic, assign) BOOL groupAvailable;
 @property (nonatomic, copy, nullable) NSString *resolvedGroupID;
 @property (nonatomic, copy) NSArray<NSString *> *altAppGroups;
@@ -276,6 +280,26 @@ static NSDictionary *LAAppGroupDiagnostics(void) {
                                        inDomains:NSUserDomainMask] firstObject];
             _baseURL = [docs URLByAppendingPathComponent:@"LocalAlbum" isDirectory:YES];
         }
+        // v4.88 storage switch: metadata (library.json) always
+        // stays in the shared container so the share extension
+        // sees the same albums; Media/Thumbs move to the
+        // Files-visible Documents folder when the switch is on.
+        // The extension cannot reach the main app's Documents, so
+        // it keeps writing to the container (inbox) and the main
+        // app drains it on launch/foreground (reload).
+        _isExtension = [[NSBundle mainBundle].bundlePath
+            hasSuffix:@".appex"];
+        NSURL *docs = [[fm URLsForDirectory:NSDocumentDirectory
+                                   inDomains:NSUserDomainMask] firstObject];
+        _docsBaseURL = [docs URLByAppendingPathComponent:@"LocalAlbum"
+                                             isDirectory:YES];
+        BOOL wantDocs = NO;
+        if (_resolvedGroupID.length) {
+            NSUserDefaults *suite = [[NSUserDefaults alloc]
+                initWithSuiteName:_resolvedGroupID];
+            wantDocs = [suite boolForKey:@"la_media_in_documents"];
+        }
+        _mediaInDocs = wantDocs && !_isExtension && _groupAvailable;
         [fm createDirectoryAtURL:self.mediaURL withIntermediateDirectories:YES attributes:nil error:nil];
         [fm createDirectoryAtURL:self.thumbURL withIntermediateDirectories:YES attributes:nil error:nil];
         [self reload];
@@ -283,11 +307,116 @@ static NSDictionary *LAAppGroupDiagnostics(void) {
     return self;
 }
 
-- (NSURL *)mediaURL { return [self.baseURL URLByAppendingPathComponent:@"Media" isDirectory:YES]; }
-- (NSURL *)thumbURL { return [self.baseURL URLByAppendingPathComponent:@"Thumbs" isDirectory:YES]; }
+- (NSURL *)mediaBaseURL { return self.mediaInDocs ? self.docsBaseURL : self.baseURL; }
+- (NSURL *)mediaURL { return [self.mediaBaseURL URLByAppendingPathComponent:@"Media" isDirectory:YES]; }
+- (NSURL *)thumbURL { return [self.mediaBaseURL URLByAppendingPathComponent:@"Thumbs" isDirectory:YES]; }
+- (BOOL)mediaInDocuments { return self.mediaInDocs; }
+
+// Move every file in srcDir to dstDir (rename; same volume).
+// Returns moved names for rollback, or nil + error. A name that
+// already exists at the destination keeps the destination copy
+// and drops the source (same item re-imported via extension).
+- (NSArray<NSString *> *)moveContentsOf:(NSURL *)srcDir
+                                     to:(NSURL *)dstDir
+                                  error:(NSError **)error {
+    NSFileManager *fm = [NSFileManager defaultManager];
+    [fm createDirectoryAtURL:dstDir withIntermediateDirectories:YES
+                  attributes:nil error:nil];
+    NSMutableArray<NSString *> *moved = [NSMutableArray array];
+    for (NSString *name in [fm contentsOfDirectoryAtPath:srcDir.path
+                                                    error:nil]) {
+        NSURL *src = [srcDir URLByAppendingPathComponent:name];
+        NSURL *dst = [dstDir URLByAppendingPathComponent:name];
+        BOOL isDir = NO;
+        if ([fm fileExistsAtPath:src.path isDirectory:&isDir] && isDir)
+            continue;
+        if ([fm fileExistsAtPath:dst.path]) {
+            [fm removeItemAtURL:src error:nil];
+            continue;
+        }
+        NSError *e = nil;
+        if (![fm moveItemAtURL:src toURL:dst error:&e]) {
+            if (error) *error = e;
+            return nil;
+        }
+        [moved addObject:name];
+    }
+    return moved;
+}
+
+- (void)rollbackMoved:(NSArray<NSString *> *)names
+                 from:(NSURL *)dstDir to:(NSURL *)srcDir {
+    NSFileManager *fm = [NSFileManager defaultManager];
+    for (NSString *name in names)
+        [fm moveItemAtURL:[dstDir URLByAppendingPathComponent:name]
+                    toURL:[srcDir URLByAppendingPathComponent:name]
+                    error:nil];
+}
+
+// Extension inbox drain: when media lives in Documents, files
+// the share extension wrote into the container move over.
+- (void)drainExtensionInbox {
+    if (!self.mediaInDocs || self.isExtension || self.migrating) return;
+    for (NSString *sub in @[@"Media", @"Thumbs"])
+        [self moveContentsOf:[self.baseURL URLByAppendingPathComponent:sub isDirectory:YES]
+                          to:[self.docsBaseURL URLByAppendingPathComponent:sub isDirectory:YES]
+                       error:nil];
+}
+
+- (void)migrateMediaToDocuments:(BOOL)toDocuments
+                     completion:(void (^)(BOOL, NSString *))completion {
+    if (self.isExtension || !self.groupAvailable) {
+        if (completion) completion(NO, @"共享容器不可用，无法切换存储位置");
+        return;
+    }
+    if (toDocuments == self.mediaInDocs) {
+        if (completion) completion(YES, nil);
+        return;
+    }
+    self.migrating = YES;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSURL *srcBase = toDocuments ? self.baseURL : self.docsBaseURL;
+        NSURL *dstBase = toDocuments ? self.docsBaseURL : self.baseURL;
+        NSMutableDictionary<NSString *, NSArray *> *movedBySub =
+            [NSMutableDictionary dictionary];
+        NSError *error = nil;
+        for (NSString *sub in @[@"Media", @"Thumbs"]) {
+            NSArray *moved = [self moveContentsOf:
+                [srcBase URLByAppendingPathComponent:sub isDirectory:YES]
+                to:[dstBase URLByAppendingPathComponent:sub isDirectory:YES]
+                error:&error];
+            if (!moved) break;
+            movedBySub[sub] = moved;
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            self.migrating = NO;
+            if (error) {
+                // Roll back whatever already moved; switch stays.
+                for (NSString *sub in movedBySub)
+                    [self rollbackMoved:movedBySub[sub]
+                        from:[dstBase URLByAppendingPathComponent:sub isDirectory:YES]
+                          to:[srcBase URLByAppendingPathComponent:sub isDirectory:YES]];
+                if (completion)
+                    completion(NO, error.localizedDescription ?: @"迁移失败");
+                return;
+            }
+            self.mediaInDocs = toDocuments;
+            NSUserDefaults *suite = [[NSUserDefaults alloc]
+                initWithSuiteName:self.resolvedGroupID];
+            [suite setBool:toDocuments forKey:@"la_media_in_documents"];
+            if (!toDocuments)
+                [[NSFileManager defaultManager] removeItemAtURL:
+                    [self.docsBaseURL URLByAppendingPathComponent:@"library.json"]
+                    error:nil];
+            [self save]; // refresh sanitised index copy / notify
+            if (completion) completion(YES, nil);
+        });
+    });
+}
 - (NSURL *)metaURL { return [self.baseURL URLByAppendingPathComponent:@"library.json"]; }
 
 - (void)reload {
+    [self drainExtensionInbox];
     self.statsCache = nil;
     NSData *data = [NSData dataWithContentsOfURL:[self metaURL]];
     NSDictionary *root = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
@@ -339,6 +468,24 @@ static NSDictionary *LAAppGroupDiagnostics(void) {
                                                    options:NSJSONWritingPrettyPrinted
                                                      error:nil];
     if (data) [data writeToURL:[self metaURL] atomically:YES];
+    if (self.mediaInDocs && !self.isExtension) {
+        // Sanitised index copy beside the media (no password
+        // hashes) so a Files rescue keeps album structure.
+        NSDictionary *pub = @{@"version": @1,
+            @"albums": self.mutableAlbums ?: @[],
+            @"folders": self.mutableFolders ?: @[],
+            @"items": self.mutableItems ?: @[]};
+        NSData *pubData = [NSJSONSerialization
+            dataWithJSONObject:pub
+                       options:NSJSONWritingPrettyPrinted error:nil];
+        if (pubData) {
+            [[NSFileManager defaultManager]
+                createDirectoryAtURL:self.docsBaseURL
+                withIntermediateDirectories:YES attributes:nil error:nil];
+            [pubData writeToURL:[self.docsBaseURL
+                URLByAppendingPathComponent:@"library.json"] atomically:YES];
+        }
+    }
     [[NSNotificationCenter defaultCenter] postNotificationName:LAStoreDidChangeNotification object:self];
 }
 
@@ -1821,7 +1968,8 @@ static uint32_t LARead32(const uint8_t *p) {
     [entries addObject:@[@"library.json", meta]];
     NSFileManager *fm = [NSFileManager defaultManager];
     for (NSString *sub in @[@"Media", @"Thumbs"]) {
-        NSURL *dir = [self.baseURL URLByAppendingPathComponent:sub isDirectory:YES];
+        NSURL *dir = [sub isEqualToString:@"Media"] ? self.mediaURL
+                                                     : self.thumbURL;
         for (NSString *name in [fm contentsOfDirectoryAtPath:dir.path error:nil]) {
             NSData *data = [NSData dataWithContentsOfURL:
                 [dir URLByAppendingPathComponent:name]];

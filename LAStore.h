@@ -40,7 +40,13 @@ extern NSString * const LAUncategorizedAlbumID; // legacy v1 pseudo-id, migratio
 @property (nonatomic, readonly) NSArray<NSString *> *altAppGroups;
 @property (nonatomic, readonly) BOOL provisionPresent;
 @property (nonatomic, readonly) NSArray<NSString *> *provisionGroupIDs;
-@property (nonatomic, readonly) NSURL *baseURL;      // container root
+@property (nonatomic, readonly) NSURL *baseURL;      // container root (metadata)
+@property (nonatomic, readonly) BOOL mediaInDocuments; // v4.88 effective media location
+// v4.88: move Media+Thumbs between App Group container and the
+// Files-visible Documents folder. Completion on main queue;
+// on failure everything is rolled back and the switch stays.
+- (void)migrateMediaToDocuments:(BOOL)toDocuments
+                     completion:(void (^)(BOOL ok, NSString * _Nullable error))completion;
 @property (nonatomic, readonly) NSURL *mediaURL;     // original files
 @property (nonatomic, readonly) NSURL *thumbURL;     // thumbnail cache
 

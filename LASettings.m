@@ -702,6 +702,8 @@
                      detail:@"主界面与大图非沉浸时隐藏顶部状态栏"],
         ], @"footer": @"玻璃样式全 App 生效（侧边栏、按钮、底栏等），切换立即生效；纯透明模式下菜单同为纯透明玻璃，打开侧边栏或菜单时背景预览图会磨砂模糊（亮度由「磨砂亮度」统一控制，侧边栏与菜单一致），常规模式下菜单为系统常规玻璃、背景不模糊。"},
         @{@"title": @"资料库", @"rows": @[
+            [self switchRow:@"本地媒体存到文件可见目录" key:@"mediaInDocuments"
+                     detail:@"开：本地照片/视频存到「文件 → 我的iPhone → 本地相册」，签名失效也能直接挪走；私密相册文件在「文件」里同样可见。关：存 App 共享容器，文件里看不到。切换时已有媒体自动迁移"],
             [self switchRow:@"显示最近删除" key:@"showTrash"
                      detail:@"关则侧边栏不显示入口，数据仍保留"],
             [self infoRow:@"照片与视频"
@@ -893,6 +895,27 @@
     NSString *key = objc_getAssociatedObject(sw, "laKey");
     if ([key isEqualToString:@"faceID"]) {
         [LAStore sharedStore].faceIDEnabled = sw.on;
+    } else if ([key isEqualToString:@"mediaInDocuments"]) {
+        // Migration moves files first; the persisted switch only
+        // flips on success, failure rolls back and reverts UI.
+        sw.enabled = NO;
+        __weak typeof(self) weakSelf = self;
+        [[LAStore sharedStore] migrateMediaToDocuments:sw.on
+            completion:^(BOOL ok, NSString *error) {
+            sw.enabled = YES;
+            if (!ok) {
+                [sw setOn:!sw.on animated:YES];
+                LAShowToast(weakSelf.view,
+                    [NSString stringWithFormat:@"迁移失败，已回滚：%@",
+                        error ?: @"未知错误"]);
+            } else {
+                LAShowToast(weakSelf.view, sw.on
+                    ? @"本地媒体已移到文件可见目录"
+                    : @"本地媒体已移回 App 容器");
+                [weakSelf rebuild];
+                [weakSelf.table reloadData];
+            }
+        }];
     } else if (key.length) {
         [[LAAppSettings sharedSettings] setValue:@(sw.on) forKey:key];
     }
