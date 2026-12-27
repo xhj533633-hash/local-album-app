@@ -1,5 +1,4 @@
 #import "LAEditor.h"
-#import "LAMarkEditor.h"
 #import "LAUI.h"
 #import "LAAppSettings.h"
 #import "LADiagnostics.h"
@@ -658,7 +657,6 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
 }
 @end
 
-
 @interface LAEditorViewController () <UIScrollViewDelegate>
 @property (nonatomic, strong) NSURL *sourceURL;
 @property (nonatomic, assign) BOOL isVideo;
@@ -675,8 +673,6 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
 @property (nonatomic, strong) AVPlayer *player;
 @property (nonatomic, strong) AVPlayerLayer *playerLayer;
 @property (nonatomic, strong) UIView *cropOverlay;
-@property (nonatomic, strong) LAMarkViewController *markVC;
-@property (nonatomic, assign) BOOL markMode;
 @property (nonatomic, strong) UIButton *doneBtn;
 @property (nonatomic, assign) BOOL doneLongPressFired; // v4.65
 @property (nonatomic, strong) UILabel *angleLabel;
@@ -1287,7 +1283,6 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
             @[@"翻转", @"arrow.left.and.right.righttriangle.left.righttriangle.right"],
             @[@"旋转", @"rotate.left"]]
         : @[@[@"比例", @"rectangle.on.rectangle"], @[@"裁切", @"crop"],
-            @[@"标记", @"highlighter"],
             @[@"翻转", @"arrow.left.and.right.righttriangle.left.righttriangle.right"],
             @[@"旋转", @"rotate.left"]];
     for (NSInteger i = 0; i < (NSInteger)tools.count; i++) {
@@ -1330,7 +1325,6 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
     [pill.contentView addSubview:self.selDot];
     // v4.08: ratio opens the fig2 sheet; the old ratio strip is
     // no longer built/shown.
-
     UIVisualEffectView *toastGlass = LAGlassView(15, NO);
     toastGlass.tag = 121; toastGlass.alpha = 0;
     toastGlass.userInteractionEnabled = NO;
@@ -1489,7 +1483,7 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
     // v4.46: video pill carries five tools; widen it so the
     // measured 36.5pt inset / 48.3pt spacing stay unchanged
     // (73 + 4*48.3 = 266.2). Image pill stays 218.
-    CGFloat pillW = MIN(266, b.size.width - 120); // v4.87 image pill 5 keys too
+    CGFloat pillW = MIN(self.isVideo ? 266 : 218, b.size.width - 120);
     UIVisualEffectView *pill = [self.view viewWithTag:120];
     // bounds+center: pill carries entrance transform, frame is
     // undefined under a non-identity transform.
@@ -1616,8 +1610,6 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
     t = CGAffineTransformScale(t, self.flipped ? -1 : 1, 1);
     self.mediaWrap.layer.transform = CATransform3DMakeAffineTransform(t);
     self.cropOverlay.frame = self.mediaRect;
-    if (self.markVC && self.markVC.view.superview == self.view)
-        self.markVC.view.frame = b;
     if (!CGSizeEqualToSize(self.lastDrawnSize, self.cropOverlay.bounds.size) ||
         !CGRectEqualToRect(self.lastDrawnCrop, self.cropNorm) ||
         self.lastDrawnAspect != self.aspect ||
@@ -2799,49 +2791,6 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
             LATimelineSaveDisk(diskKey, snapshot);
         });
 }
-
-- (void)applyMarkMode:(BOOL)on {
-    if (self.isVideo) return;
-    self.markMode = on;
-    self.cropOverlay.hidden = on;
-    self.cropOverlay.userInteractionEnabled = !on;
-    if (on) {
-        self.contentScale = 1; self.contentOffset = CGPointZero;
-        if (!self.markVC) {
-            // v4.89: the standalone TextMark module itself,
-            // fed the full-resolution original so OCR
-            // highlight snaps straight onto text lines.
-            self.markVC = [[LAMarkViewController alloc] init];
-            self.markVC.embedded = YES; // v4.90 inline, no standalone home
-            __weak typeof(self) ws = self;
-            self.markVC.onClose = ^{
-                ws.selTool = 1; // back to crop on the pill
-                [ws applyMarkMode:NO];
-                [ws refreshToolSelection];
-                if (ws.markVC.hasMarks) [ws markDirty:YES];
-            };
-            self.markVC.onChanged = ^{ [ws markDirty:YES]; };
-            UIImage *full = [UIImage imageWithContentsOfFile:
-                self.sourceURL.path];
-            [self.markVC loadImage:full ?: self.imageView.image];
-        }
-        [self addChildViewController:self.markVC];
-        self.markVC.view.frame = self.view.bounds;
-        // below pill/cancel/done so editor chrome stays on top
-        UIView *pill = [self.view viewWithTag:120];
-        if (pill) [self.view insertSubview:self.markVC.view belowSubview:pill];
-        else [self.view addSubview:self.markVC.view];
-        [self.markVC didMoveToParentViewController:self];
-        self.clipView.hidden = YES; // mark canvas shows the image
-    } else if (self.markVC.parentViewController == self) {
-        self.clipView.hidden = NO;
-        [self.markVC willMoveToParentViewController:nil];
-        [self.markVC.view removeFromSuperview];
-        [self.markVC removeFromParentViewController];
-    }
-    [self updateAngleControlsVisibility];
-    [self.view setNeedsLayout];
-}
 - (void)toolTapped:(UIButton *)b {
     [LADiagnostics log:[NSString stringWithFormat:
         @"DANGER editor tool %ld tap", (long)b.tag]];
@@ -2875,11 +2824,10 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
         if (i == 3) [self flip];
         if (i == 4) [self rotate];
     } else {
-        if (i == 0) { self.selTool = i; [self applyMarkMode:NO]; [self showAspectSheet]; }
-        if (i == 1) { self.selTool = i; [self applyMarkMode:NO]; }
-        if (i == 2) { self.selTool = i; [self applyMarkMode:YES]; }
-        if (i == 3) [self flip];
-        if (i == 4) [self rotate];
+        if (i == 0) { self.selTool = i; [self showAspectSheet]; }
+        if (i == 1) { self.selTool = i; }
+        if (i == 2) [self flip];
+        if (i == 3) [self rotate];
     }
     [self refreshToolSelection];
 }
@@ -3146,7 +3094,7 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
 - (void)updateAngleControlsVisibility {
     // Image: always (ratio sheet hides via applyRatioOpen).
     // Video: only on the crop tool (duration tool has trimBox).
-    BOOL show = (!self.isVideo || self.trimBox.hidden) && !self.markMode;
+    BOOL show = !self.isVideo || self.trimBox.hidden;
     if (self.ratioOpen) show = NO;
     self.rulerBox.hidden = !show;
     for (UIButton *b in self.modeBtns) b.hidden = !show;
@@ -3413,21 +3361,6 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
         [img drawInRect:CGRectMake(0, 0, img.size.width, img.size.height)];
         img = UIGraphicsGetImageFromCurrentImageContext();
         UIGraphicsEndImageContext();
-        if (self.markVC.hasMarks) {
-            // v4.89: TextMark scene in original pixel coords,
-            // scaled onto the normalized image before any
-            // rotate/flip/perspective/crop transform.
-            CGSize px = self.markVC.markPixelSize;
-            UIGraphicsBeginImageContextWithOptions(img.size, YES, img.scale);
-            [img drawInRect:CGRectMake(0, 0, img.size.width, img.size.height)];
-            CGContextRef mctx = UIGraphicsGetCurrentContext();
-            if (px.width > 0 && px.height > 0)
-                CGContextScaleCTM(mctx, img.size.width / px.width,
-                                  img.size.height / px.height);
-            [self.markVC drawMarksInContext:mctx];
-            img = UIGraphicsGetImageFromCurrentImageContext();
-            UIGraphicsEndImageContext();
-        }
         CGFloat angle = turns * M_PI_2 + straighten * M_PI / 180.0;
         if (angle != 0 || flipped) {
             CGSize s = img.size;
@@ -3653,16 +3586,40 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
         fabs(ecrop.size.height - 1) > 0.001;
     NSArray *compatible = [AVAssetExportSession
         exportPresetsCompatibleWithAsset:comp];
-    BOOL passthrough = !visualChange &&
-        [compatible containsObject:AVAssetExportPresetPassthrough];
+    // v4.87: Passthrough is NEVER in the compatible-presets
+    // array (Apple header: "not included in the arrays
+    // returned by exportPresetsCompatibleWithAsset"), so the
+    // old containsObject gate was always NO and every
+    // trim-only export silently re-encoded at HEVC
+    // HighestQuality -- the "只剪时长也很慢" bug. Trim /
+    // splice with no visual change goes straight to
+    // passthrough remux; failure falls back to re-encode.
+    BOOL passthrough = !visualChange;
     NSString *preset = passthrough ? AVAssetExportPresetPassthrough
         : ([compatible containsObject:AVAssetExportPresetHEVCHighestQuality]
             ? AVAssetExportPresetHEVCHighestQuality
             : AVAssetExportPresetHighestQuality);
     __block void (^runExport)(NSString *, BOOL) = nil;
     runExport = ^(NSString *usePreset, BOOL isPassthrough) {
+        // Single range: remux the original asset directly with
+        // a timeRange -- no composition at all, sample copy
+        // only, near-instant like system Photos. Multiple
+        // ranges: composition + passthrough (segments are
+        // sample-copied in order). Re-encode keeps comp + vc.
+        BOOL singleTrim = isPassthrough && ranges.count == 1;
         AVAssetExportSession *ex = [[AVAssetExportSession alloc]
-            initWithAsset:comp presetName:usePreset];
+            initWithAsset:(singleTrim ? (AVAsset *)asset : (AVAsset *)comp)
+            presetName:usePreset];
+        if (singleTrim) {
+            double s = [ranges[0][@"s"] doubleValue];
+            double e = [ranges[0][@"e"] doubleValue];
+            double total = CMTimeGetSeconds(asset.duration);
+            if (total > 0) e = MIN(e, total);
+            s = MAX(0, MIN(s, MAX(0, e - 0.1)));
+            ex.timeRange = CMTimeRangeMake(
+                CMTimeMakeWithSeconds(s, 600),
+                CMTimeMakeWithSeconds(MAX(0.1, e - s), 600));
+        }
         AVFileType fileType = AVFileTypeMPEG4;
         NSString *ext = @"mp4";
         if (isPassthrough &&
@@ -3682,7 +3639,10 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
             vt.preferredTransform = CGAffineTransformIdentity;
             ex.videoComposition = vc;
         }
-        ex.shouldOptimizeForNetworkUse = YES;
+        // Optimize-for-network rewrites the whole file a
+        // second time to move the moov atom; pointless for a
+        // local save and it doubled trim export time.
+        ex.shouldOptimizeForNetworkUse = isPassthrough ? NO : YES;
         [ex exportAsynchronouslyWithCompletionHandler:^{
             if (ex.status == AVAssetExportSessionStatusCompleted) {
                 runExport = nil;
