@@ -420,27 +420,39 @@ static NSDictionary *LAAppGroupDiagnostics(void) {
               @"webp", @"tiff", @"bmp", @"mov", @"mp4", @"m4v",
               @"avi", @"mkv", @"webm"] containsObject:ext];
 }
-// v4.90: ensure album folders, place every item's files, then
-// scan Documents for files the user dropped in via Files (share
-// from Photos to the app folder) and register them in place.
+// v4.91: recursive Files-drop import. v4.90 only scanned the
+// app folder root, the LocalAlbum root and ONE level of album
+// folders, and a dropped folder only became an album when it
+// held media directly -- a folder whose media sits in
+// subfolders (any depth) was skipped entirely, and with the
+// storage switch off nothing was imported at all. Now the
+// whole Documents tree is walked to arbitrary depth on
+// launch/foreground: every folder holding media directly
+// becomes (or reuses) an album of that folder's name, nested
+// subfolders get their own albums, and files are moved into
+// the album folder (switch on) or the container Media folder
+// (switch off -- dropping files into the app folder is clear
+// intent to import, so they are imported either way).
 // Registered paths are skipped, so rescans never duplicate.
 - (void)syncDocumentsLayout {
-    if (!self.mediaInDocs || self.isExtension || self.migrating ||
+    if (self.isExtension || self.migrating ||
         self.syncingDocs) return;
     self.syncingDocs = YES;
     NSFileManager *fm = [NSFileManager defaultManager];
     BOOL changed = NO;
-    [self docsDirURLForAlbumID:@""];
-    for (NSDictionary *a in self.mutableAlbums)
-        [self docsDirURLForAlbumID:a[@"id"]];
-    for (NSMutableDictionary *item in self.mutableItems)
-        if ([self placeItemFiles:item]) changed = YES;
-    // Extension inbox leftovers (thumbs) still drain flat.
-    [self moveContentsOf:[self.baseURL
-            URLByAppendingPathComponent:@"Thumbs" isDirectory:YES]
-        to:[self.docsBaseURL
-            URLByAppendingPathComponent:@"Thumbs" isDirectory:YES]
-        error:nil];
+    if (self.mediaInDocs) {
+        [self docsDirURLForAlbumID:@""];
+        for (NSDictionary *a in self.mutableAlbums)
+            [self docsDirURLForAlbumID:a[@"id"]];
+        for (NSMutableDictionary *item in self.mutableItems)
+            if ([self placeItemFiles:item]) changed = YES;
+        // Extension inbox leftovers (thumbs) still drain flat.
+        [self moveContentsOf:[self.baseURL
+                URLByAppendingPathComponent:@"Thumbs" isDirectory:YES]
+            to:[self.docsBaseURL
+                URLByAppendingPathComponent:@"Thumbs" isDirectory:YES]
+            error:nil];
+    }
 
     NSMutableSet<NSString *> *known = [NSMutableSet set];
     for (NSDictionary *item in self.mutableItems)
@@ -451,50 +463,85 @@ static NSDictionary *LAAppGroupDiagnostics(void) {
                     .path stringByStandardizingPath]];
 
     NSURL *docs = [self.docsBaseURL URLByDeletingLastPathComponent];
-    // (dir, albumID or nil=derive from folder name)
-    NSMutableArray<NSArray *> *scanDirs = [NSMutableArray array];
-    [scanDirs addObject:@[docs, @""]];                 // app folder root
-    [scanDirs addObject:@[self.docsBaseURL, @""]];     // LocalAlbum root
-    for (NSString *name in [fm contentsOfDirectoryAtPath:
-            self.docsBaseURL.path error:nil]) {
-        if ([name isEqualToString:@"Thumbs"] ||
-            [name isEqualToString:@"Media"]) continue;
-        NSURL *dir = [self.docsBaseURL URLByAppendingPathComponent:name
-                                                       isDirectory:YES];
-        BOOL isDir = NO;
-        if (![fm fileExistsAtPath:dir.path isDirectory:&isDir] || !isDir)
-            continue;
-        NSString *albumID = nil;
-        if ([name isEqualToString:@"未分类"]) albumID = @"";
-        else for (NSDictionary *a in self.mutableAlbums)
-            if ([[self docsDirNameForAlbumID:a[@"id"]]
-                    isEqualToString:name]) { albumID = a[@"id"]; break; }
-        if (!albumID) {
-            // A folder the user made in Files becomes an album,
-            // but only once it actually holds media.
-            BOOL hasMedia = NO;
-            for (NSString *f in [fm contentsOfDirectoryAtPath:dir.path
-                                                        error:nil])
-                if ([self isScannableMediaName:f]) { hasMedia = YES; break; }
-            if (!hasMedia) continue;
-            albumID = [self createAlbumWithName:name private:NO
-                                          space:@"real" folderID:nil];
-            changed = YES;
+    NSString *docsPath = [docs.path stringByStandardizingPath];
+    NSString *basePath = [self.docsBaseURL.path
+        stringByStandardizingPath];
+    // Collect every directory under Documents, arbitrary depth.
+    // Thumbs (ours) is never scanned; hidden dirs are skipped.
+    NSMutableArray<NSURL *> *dirs = [NSMutableArray arrayWithObject:docs];
+    NSMutableArray<NSURL *> *stack = [NSMutableArray arrayWithObject:docs];
+    while (stack.count) {
+        NSURL *dir = stack.lastObject;
+        [stack removeLastObject];
+        for (NSString *name in [fm contentsOfDirectoryAtPath:dir.path
+                                                       error:nil]) {
+            if ([name hasPrefix:@"."] ||
+                [name isEqualToString:@"Thumbs"]) continue;
+            NSURL *sub = [dir URLByAppendingPathComponent:name
+                                             isDirectory:YES];
+            BOOL isDir = NO;
+            if (![fm fileExistsAtPath:sub.path isDirectory:&isDir] ||
+                !isDir) continue;
+            [dirs addObject:sub];
+            [stack addObject:sub];
         }
-        [scanDirs addObject:@[dir, albumID]];
     }
-    for (NSArray *pair in scanDirs) {
-        NSURL *dir = pair[0]; NSString *albumID = pair[1];
+    // Shallow first so a parent folder's album exists before its
+    // subfolders are considered (stable naming/dedup).
+    [dirs sortUsingComparator:^NSComparisonResult(NSURL *a, NSURL *b) {
+        NSUInteger da = [a.path componentsSeparatedByString:@"/"].count;
+        NSUInteger db = [b.path componentsSeparatedByString:@"/"].count;
+        if (da != db) return da < db ? NSOrderedAscending
+                                     : NSOrderedDescending;
+        return [a.path localizedStandardCompare:b.path];
+    }];
+
+    NSMutableSet<NSString *> *emptied = [NSMutableSet set];
+    for (NSURL *dir in dirs) {
+        NSString *dirPath = [dir.path stringByStandardizingPath];
         NSArray<NSString *> *names = [[fm
             contentsOfDirectoryAtPath:dir.path error:nil]
             sortedArrayUsingSelector:@selector(localizedStandardCompare:)];
+        NSMutableArray<NSString *> *media = [NSMutableArray array];
         for (NSString *name in names) {
             if ([name hasPrefix:@"."] ||
                 ![self isScannableMediaName:name]) continue;
-            NSURL *file = [dir URLByAppendingPathComponent:name];
             BOOL isDir = NO;
-            if (![fm fileExistsAtPath:file.path isDirectory:&isDir] ||
-                isDir) continue;
+            NSURL *f = [dir URLByAppendingPathComponent:name];
+            if ([fm fileExistsAtPath:f.path isDirectory:&isDir] && !isDir)
+                [media addObject:name];
+        }
+        if (!media.count) continue;
+        // Which album does this folder feed?
+        NSString *albumID = nil;
+        NSString *leaf = dir.lastPathComponent;
+        if ([dirPath isEqualToString:docsPath] ||
+            [dirPath isEqualToString:basePath] ||
+            [leaf isEqualToString:@"未分类"] ||
+            ([leaf isEqualToString:@"Media"] &&
+             [[dirPath stringByDeletingLastPathComponent]
+                 isEqualToString:basePath])) {
+            albumID = @"";
+        } else {
+            for (NSDictionary *a in self.mutableAlbums)
+                if (![a[@"private"] boolValue] &&
+                    ([[self docsDirNameForAlbumID:a[@"id"]]
+                        isEqualToString:leaf] ||
+                    [a[@"name"] isEqualToString:leaf])) {
+                    albumID = a[@"id"]; break;
+                }
+            if (!albumID) {
+                albumID = [self createAlbumWithName:leaf private:NO
+                                              space:@"real" folderID:nil];
+                changed = YES;
+            }
+        }
+        NSURL *targetDir = self.mediaInDocs
+            ? [self docsDirURLForAlbumID:albumID] : self.mediaURL;
+        [fm createDirectoryAtURL:targetDir
+            withIntermediateDirectories:YES attributes:nil error:nil];
+        for (NSString *name in media) {
+            NSURL *file = [dir URLByAppendingPathComponent:name];
             if ([known containsObject:
                     [file.path stringByStandardizingPath]]) continue;
             NSDictionary *attrs = [fm attributesOfItemAtPath:file.path
@@ -514,9 +561,6 @@ static NSDictionary *LAAppGroupDiagnostics(void) {
                         pairedStill = YES;
                 if (pairedStill) continue;
             }
-            // Files at the app/LocalAlbum root move into 未分类 so
-            // everything local lives in an album folder.
-            NSURL *targetDir = [self docsDirURLForAlbumID:albumID];
             NSURL *dest = [targetDir URLByAppendingPathComponent:name];
             if (![file.path isEqualToString:dest.path]) {
                 if ([fm fileExistsAtPath:dest.path]) {
@@ -530,6 +574,7 @@ static NSDictionary *LAAppGroupDiagnostics(void) {
                 }
                 if (![fm moveItemAtURL:file toURL:dest error:nil])
                     continue;
+                [emptied addObject:dirPath];
             }
             NSString *pairedName = nil;
             if (![self isVideoExtension:ext]) {
@@ -542,15 +587,36 @@ static NSDictionary *LAAppGroupDiagnostics(void) {
                         [movURL.path stringByStandardizingPath]]) {
                     NSURL *movDest = [targetDir
                         URLByAppendingPathComponent:mov];
+                    if ([fm fileExistsAtPath:movDest.path] &&
+                        ![movURL.path isEqualToString:movDest.path]) {
+                        NSString *stem =
+                            [mov stringByDeletingPathExtension];
+                        int n = 2;
+                        do {
+                            movDest = [targetDir
+                                URLByAppendingPathComponent:
+                                [NSString stringWithFormat:@"%@ (%d).mov",
+                                    stem, n++]];
+                        } while ([fm fileExistsAtPath:movDest.path]);
+                    }
                     if ([movURL.path isEqualToString:movDest.path] ||
-                        [fm moveItemAtURL:movURL toURL:movDest error:nil])
-                        pairedName = [self storedNameForAlbumID:albumID
-                                                       fileName:mov];
+                        [fm moveItemAtURL:movURL toURL:movDest error:nil]) {
+                        pairedName = self.mediaInDocs
+                            ? [self storedNameForAlbumID:albumID
+                                                fileName:movDest.lastPathComponent]
+                            : movDest.lastPathComponent;
+                        [known addObject:
+                            [movDest.path stringByStandardizingPath]];
+                        if (![movURL.path isEqualToString:movDest.path])
+                            [emptied addObject:dirPath];
+                    }
                 }
             }
             NSString *itemID = [[NSUUID UUID] UUIDString];
-            NSString *stored = [self storedNameForAlbumID:albumID
-                fileName:dest.lastPathComponent];
+            NSString *stored = self.mediaInDocs
+                ? [self storedNameForAlbumID:albumID
+                                    fileName:dest.lastPathComponent]
+                : dest.lastPathComponent;
             if ([self registerItemID:itemID fileName:stored
                              albumID:albumID originalName:name
                           pairedName:pairedName]) {
@@ -559,12 +625,48 @@ static NSDictionary *LAAppGroupDiagnostics(void) {
             }
         }
     }
-    // Drop the now-empty flat Media folder so Files shows only
-    // album folders (+ Thumbs/library.json).
-    NSURL *mediaDir = [self.docsBaseURL
-        URLByAppendingPathComponent:@"Media" isDirectory:YES];
-    if (![fm contentsOfDirectoryAtPath:mediaDir.path error:nil].count)
-        [fm removeItemAtURL:mediaDir error:nil];
+    // Remove folder shells this scan emptied (deepest first),
+    // never the roots or a live album folder.
+    NSMutableSet<NSString *> *keep = [NSMutableSet setWithObjects:
+        docsPath, basePath, nil];
+    if (self.mediaInDocs) {
+        [keep addObject:[[self docsDirURLForAlbumID:@""].path
+            stringByStandardizingPath]];
+        for (NSDictionary *a in self.mutableAlbums) {
+            NSURL *albumDir = [self.docsBaseURL
+                URLByAppendingPathComponent:
+                    [self docsDirNameForAlbumID:a[@"id"]]
+                               isDirectory:YES];
+            [keep addObject:[albumDir.path stringByStandardizingPath]];
+        }
+    }
+    NSArray<NSString *> *shells = [[emptied allObjects]
+        sortedArrayUsingComparator:^NSComparisonResult(NSString *a,
+                                                       NSString *b) {
+            NSUInteger da = [a componentsSeparatedByString:@"/"].count;
+            NSUInteger db = [b componentsSeparatedByString:@"/"].count;
+            return da > db ? NSOrderedAscending : NSOrderedDescending;
+        }];
+    for (NSString *path in shells) {
+        // Walk up: a dropped folder whose media all lived in
+        // subfolders leaves an empty parent shell too.
+        NSString *p = path;
+        while (p.length && ![keep containsObject:p] &&
+               [p hasPrefix:docsPath]) {
+            if ([fm contentsOfDirectoryAtPath:p error:nil].count)
+                break;
+            if (![fm removeItemAtPath:p error:nil]) break;
+            p = [p stringByDeletingLastPathComponent];
+        }
+    }
+    if (self.mediaInDocs) {
+        // Drop the now-empty flat Media folder so Files shows only
+        // album folders (+ Thumbs/library.json).
+        NSURL *mediaDir = [self.docsBaseURL
+            URLByAppendingPathComponent:@"Media" isDirectory:YES];
+        if (![fm contentsOfDirectoryAtPath:mediaDir.path error:nil].count)
+            [fm removeItemAtURL:mediaDir error:nil];
+    }
     self.syncingDocs = NO;
     if (changed) [self save];
 }
