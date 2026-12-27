@@ -152,6 +152,7 @@ static void LARemovePreviewCacheForItem(NSDictionary *item) {
 @property (nonatomic, assign) BOOL isExtension;
 @property (nonatomic, assign) BOOL migrating;
 @property (nonatomic, assign) BOOL syncingDocs;
+@property (nonatomic, assign) BOOL deferSave; // v4.92 batch index writes during scan import
 @property (nonatomic, assign) BOOL groupAvailable;
 @property (nonatomic, copy, nullable) NSString *resolvedGroupID;
 @property (nonatomic, copy) NSArray<NSString *> *altAppGroups;
@@ -438,8 +439,17 @@ static NSDictionary *LAAppGroupDiagnostics(void) {
     if (self.isExtension || self.migrating ||
         self.syncingDocs) return;
     self.syncingDocs = YES;
+    // v4.92: this runs on the main thread at launch/foreground.
+    // Importing a whole dropped folder synchronously (full image
+    // decode + thumbnail + index save per file) blocked launch
+    // until the watchdog/OOM killed the app, and every relaunch
+    // resumed the same pile. Batch the index save, cap each pass,
+    // and yield to the runloop between passes.
+    self.deferSave = YES;
     NSFileManager *fm = [NSFileManager defaultManager];
     BOOL changed = NO;
+    BOOL moreWork = NO;
+    NSUInteger importedThisPass = 0;
     if (self.mediaInDocs) {
         [self docsDirURLForAlbumID:@""];
         for (NSDictionary *a in self.mutableAlbums)
@@ -470,6 +480,8 @@ static NSDictionary *LAAppGroupDiagnostics(void) {
     // Thumbs (ours) is never scanned; hidden dirs are skipped.
     NSMutableArray<NSURL *> *dirs = [NSMutableArray arrayWithObject:docs];
     NSMutableArray<NSURL *> *stack = [NSMutableArray arrayWithObject:docs];
+    NSMutableSet<NSString *> *visitedDirs =
+        [NSMutableSet setWithObject:docsPath];
     while (stack.count) {
         NSURL *dir = stack.lastObject;
         [stack removeLastObject];
@@ -482,6 +494,12 @@ static NSDictionary *LAAppGroupDiagnostics(void) {
             BOOL isDir = NO;
             if (![fm fileExistsAtPath:sub.path isDirectory:&isDir] ||
                 !isDir) continue;
+            // v4.92: never follow a symlinked dir back into the
+            // tree -- a cycle would loop forever on launch.
+            NSString *canon = [[sub URLByResolvingSymlinksInPath].path
+                stringByStandardizingPath];
+            if ([visitedDirs containsObject:canon]) continue;
+            [visitedDirs addObject:canon];
             [dirs addObject:sub];
             [stack addObject:sub];
         }
@@ -498,6 +516,7 @@ static NSDictionary *LAAppGroupDiagnostics(void) {
 
     NSMutableSet<NSString *> *emptied = [NSMutableSet set];
     for (NSURL *dir in dirs) {
+        if (moreWork) break;
         NSString *dirPath = [dir.path stringByStandardizingPath];
         NSArray<NSString *> *names = [[fm
             contentsOfDirectoryAtPath:dir.path error:nil]
@@ -541,6 +560,7 @@ static NSDictionary *LAAppGroupDiagnostics(void) {
         [fm createDirectoryAtURL:targetDir
             withIntermediateDirectories:YES attributes:nil error:nil];
         for (NSString *name in media) {
+            if (importedThisPass >= 25) { moreWork = YES; break; }
             NSURL *file = [dir URLByAppendingPathComponent:name];
             if ([known containsObject:
                     [file.path stringByStandardizingPath]]) continue;
@@ -621,6 +641,7 @@ static NSDictionary *LAAppGroupDiagnostics(void) {
                              albumID:albumID originalName:name
                           pairedName:pairedName]) {
                 changed = YES;
+                importedThisPass++;
                 [known addObject:[dest.path stringByStandardizingPath]];
             }
         }
@@ -668,7 +689,14 @@ static NSDictionary *LAAppGroupDiagnostics(void) {
             [fm removeItemAtURL:mediaDir error:nil];
     }
     self.syncingDocs = NO;
+    self.deferSave = NO;
     if (changed) [self save];
+    if (moreWork)
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                     (int64_t)(0.15 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            [self syncDocumentsLayout];
+        });
 }
 
 
@@ -908,6 +936,7 @@ static NSDictionary *LAAppGroupDiagnostics(void) {
 }
 
 - (void)save {
+    if (self.deferSave) { self.statsCache = nil; return; }
     self.statsCache = nil;
     NSDictionary *root = @{
         @"version": @1,
@@ -1477,11 +1506,34 @@ static NSDictionary *LAAppGroupDiagnostics(void) {
                                     actualTime:nil error:nil];
         if (cg) { thumbSource = [UIImage imageWithCGImage:cg]; CGImageRelease(cg); }
     } else {
-        UIImage *img = [UIImage imageWithContentsOfFile:fileURL.path];
-        if (img) {
-            w = img.size.width * img.scale;
-            h = img.size.height * img.scale;
-            thumbSource = img;
+        // v4.92: downsampled thumbnail + header dimensions only.
+        // Decoding the full image here (a dropped folder imports
+        // on the launch path) could OOM on large photos.
+        CGImageSourceRef src = CGImageSourceCreateWithURL(
+            (__bridge CFURLRef)fileURL, NULL);
+        if (src) {
+            NSDictionary *props = (__bridge_transfer NSDictionary *)
+                CGImageSourceCopyPropertiesAtIndex(src, 0, NULL);
+            w = [props[(id)kCGImagePropertyPixelWidth] doubleValue];
+            h = [props[(id)kCGImagePropertyPixelHeight] doubleValue];
+            NSInteger orient =
+                [props[(id)kCGImagePropertyOrientation] integerValue];
+            if (orient >= 5 && orient <= 8) {
+                CGFloat t = w; w = h; h = t;
+            }
+            NSDictionary *opts = @{
+                (id)kCGImageSourceCreateThumbnailFromImageAlways: @YES,
+                (id)kCGImageSourceThumbnailMaxPixelSize:
+                    @(LAThumbMaxPixel),
+                (id)kCGImageSourceCreateThumbnailWithTransform: @YES,
+            };
+            CGImageRef cg = CGImageSourceCreateThumbnailAtIndex(
+                src, 0, (__bridge CFDictionaryRef)opts);
+            if (cg) {
+                thumbSource = [UIImage imageWithCGImage:cg];
+                CGImageRelease(cg);
+            }
+            CFRelease(src);
         }
     }
 
