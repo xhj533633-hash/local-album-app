@@ -8446,36 +8446,79 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 }
 
 - (NSDictionary *)rowForAlbum:(NSDictionary *)album indent:(BOOL)indent {
-    return @{@"kind": @"album", @"id": album[@"id"], @"name": album[@"name"],
-             @"private": album[@"private"] ?: @NO, @"indent": @(indent)};
+    return [self rowForAlbum:album depth:indent ? 1 : 0];
 }
-
+- (NSDictionary *)rowForAlbum:(NSDictionary *)album depth:(NSInteger)depth {
+    return @{@"kind": @"album", @"id": album[@"id"] ?: @"",
+             @"name": album[@"name"] ?: @"",
+             @"private": album[@"private"] ?: @NO,
+             @"indent": @(depth > 0), @"indentLevel": @(depth)};
+}
+// v4.93 nested folders: folder rows carry direct children
+// (subfolders first, then albums), expanded folders splice
+// their visible descendants in. Depth drives indentation.
 - (NSArray<NSDictionary *> *)rowsForAlbums:(NSArray<NSDictionary *> *)albums
                                    folders:(NSArray<NSDictionary *> *)folders {
     NSMutableArray *rows = [NSMutableArray array];
     if (![LAAppSettings sharedSettings].showFolders) {
-        // Settings 侧边栏·显示文件夹 off: folder rows disappear and
-        // their albums surface at top level, nothing unreachable.
         for (NSDictionary *album in albums)
             [rows addObject:[self rowForAlbum:album indent:NO]];
         return rows;
     }
-    for (NSDictionary *folder in folders) {
-        NSMutableArray *children = [NSMutableArray array];
-        for (NSDictionary *album in albums)
-            if ([album[@"folderId"] isEqualToString:folder[@"id"]])
-                [children addObject:[self rowForAlbum:album indent:YES]];
-        [rows addObject:@{@"kind": @"folder", @"id": folder[@"id"],
-                          @"name": folder[@"name"],
-                          @"private": folder[@"private"] ?: @NO,
-                          @"children": children}];
-        if ([self.expandedFolders containsObject:folder[@"id"]])
-            [rows addObjectsFromArray:children];
-    }
+    [self appendFolderRows:rows albums:albums folders:folders
+                  parentID:@"" depth:0];
     for (NSDictionary *album in albums) {
-        if (!album[@"folderId"]) [rows addObject:[self rowForAlbum:album indent:NO]];
+        NSString *fid = [album[@"folderId"]
+            isKindOfClass:[NSString class]] ? album[@"folderId"] : @"";
+        BOOL known = NO;
+        for (NSDictionary *f in folders)
+            if ([f[@"id"] isEqualToString:fid]) known = YES;
+        if (!fid.length || !known)
+            [rows addObject:[self rowForAlbum:album depth:0]];
     }
     return rows;
+}
+- (void)appendFolderRows:(NSMutableArray *)rows
+                  albums:(NSArray<NSDictionary *> *)albums
+                 folders:(NSArray<NSDictionary *> *)folders
+                parentID:(NSString *)parentID
+                   depth:(NSInteger)depth {
+    for (NSDictionary *folder in folders) {
+        NSString *pid = [folder[@"parentId"]
+            isKindOfClass:[NSString class]] ? folder[@"parentId"] : @"";
+        if (![pid isEqualToString:parentID]) continue;
+        NSMutableArray *children = [NSMutableArray array];
+        [self appendFolderRows:children albums:albums folders:folders
+                      parentID:folder[@"id"] ?: @"" depth:depth + 1];
+        for (NSDictionary *album in albums)
+            if ([album[@"folderId"] isEqualToString:folder[@"id"]])
+                [children addObject:[self rowForAlbum:album
+                                                depth:depth + 1]];
+        [rows addObject:@{@"kind": @"folder",
+                          @"id": folder[@"id"] ?: @"",
+                          @"name": folder[@"name"] ?: @"",
+                          @"private": folder[@"private"] ?: @NO,
+                          @"indent": @(depth > 0),
+                          @"indentLevel": @(depth),
+                          @"children": children}];
+        if ([self.expandedFolders containsObject:folder[@"id"]])
+            [rows addObjectsFromArray:
+                [self visibleChildRows:children]];
+    }
+}
+// Rows actually visible under an expanded folder: direct
+// children plus descendants of expanded subfolders.
+- (NSArray<NSDictionary *> *)visibleChildRows:
+        (NSArray<NSDictionary *> *)children {
+    NSMutableArray *out = [NSMutableArray array];
+    for (NSDictionary *child in children) {
+        [out addObject:child];
+        if ([child[@"kind"] isEqualToString:@"folder"] &&
+            [self.expandedFolders containsObject:child[@"id"]])
+            [out addObjectsFromArray:
+                [self visibleChildRows:child[@"children"] ?: @[]]];
+    }
+    return out;
 }
 
 // v4.41: external subfolders collapse from their chevron
@@ -9403,6 +9446,8 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         if (expanding) {
             NSArray *children = [row[@"children"]
                 isKindOfClass:[NSArray class]] ? row[@"children"] : @[];
+            if (!system)
+                children = [self visibleChildRows:children];
             NSUInteger at = indexPath.row + 1;
             for (NSDictionary *child in children) {
                 [rows insertObject:child atIndex:at];
@@ -9412,8 +9457,12 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
             }
         } else {
             NSUInteger at = indexPath.row + 1;
+            NSInteger parentDepth =
+                [row[@"indentLevel"] integerValue];
             while (at < rows.count &&
-                   [rows[at][@"indent"] boolValue]) {
+                   ([rows[at][@"indentLevel"] integerValue] >
+                        parentDepth ||
+                    (system && [rows[at][@"indent"] boolValue]))) {
                 [paths addObject:[NSIndexPath indexPathForRow:at
                     inSection:indexPath.section]];
                 at++;
