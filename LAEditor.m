@@ -746,6 +746,7 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
 @property (nonatomic, strong) NSMutableArray<UIButton *> *modeBtns;
 @property (nonatomic, strong) UIView *selDot;
 @property (nonatomic, strong) UIScrollView *ratioStrip;
+@property (nonatomic, strong) UIVisualEffectView *ratioBar;
 @property (nonatomic, strong) UIButton *orientBtn;
 @property (nonatomic, strong) UILabel *toastLabel;
 @property (nonatomic, assign) NSInteger selTool;
@@ -773,7 +774,7 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
     if ((self = [super init])) {
         _sourceURL = url; _isVideo = isVideo; _overwriteEnabled = YES;
         _cropNorm = CGRectMake(0, 0, 1, 1); _contentScale = 1;
-        _toolBtns = [NSMutableArray array]; _modeBtns = [NSMutableArray array]; _selTool = isVideo ? 0 : 1; // v4.30 image order: ratio/crop/flip/rotate
+        _toolBtns = [NSMutableArray array]; _modeBtns = [NSMutableArray array]; _selTool = 0; // v4.89 image crop/flip/rotate, video duration/crop/flip/rotate
         _segments = [NSMutableArray array]; _selectedSegment = -1;
         _barX = -1; _lastLabelTenth = -1;
         self.modalPresentationStyle = UIModalPresentationFullScreen;
@@ -1279,10 +1280,9 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
     // sits in the middle of the pill, same sheet as image.
     NSArray *tools = self.isVideo
         ? @[@[@"时长", @"timeline.selection"], @[@"裁切", @"crop"],
-            @[@"比例", @"rectangle.on.rectangle"],
             @[@"翻转", @"arrow.left.and.right.righttriangle.left.righttriangle.right"],
             @[@"旋转", @"rotate.left"]]
-        : @[@[@"比例", @"rectangle.on.rectangle"], @[@"裁切", @"crop"],
+        : @[@[@"裁切", @"crop"],
             @[@"翻转", @"arrow.left.and.right.righttriangle.left.righttriangle.right"],
             @[@"旋转", @"rotate.left"]];
     for (NSInteger i = 0; i < (NSInteger)tools.count; i++) {
@@ -1323,8 +1323,33 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
     tri.fillColor = [UIColor systemYellowColor].CGColor;
     [self.selDot.layer addSublayer:tri];
     [pill.contentView addSubview:self.selDot];
-    // v4.08: ratio opens the fig2 sheet; the old ratio strip is
-    // no longer built/shown.
+    // v4.89: ratio lives inside crop -- glass bar above pill,
+    // shown only while crop tool selected, tap applies directly.
+    self.ratioBar = LAGlassView(20, NO);
+    [self.view addSubview:self.ratioBar];
+    {
+        NSArray *rnames = @[@"还原", @"自由", @"16:9", @"3:2", @"4:3",
+                            @"1:1", @"3:4", @"2:3", @"9:16"];
+        NSArray *rvals = @[@-1, @0, @(16.0/9), @(3.0/2), @(4.0/3), @1,
+                           @(3.0/4), @(2.0/3), @(9.0/16)];
+        __weak typeof(self) ws = self;
+        for (NSInteger i = 0; i < (NSInteger)rnames.count; i++) {
+            UIButton *rb = [UIButton buttonWithType:UIButtonTypeSystem];
+            rb.tag = 500 + i;
+            [rb setTitle:rnames[i] forState:UIControlStateNormal];
+            rb.titleLabel.font = [UIFont systemFontOfSize:13
+                weight:UIFontWeightSemibold];
+            rb.layer.cornerRadius = 10;
+            rb.layer.cornerCurve = kCACornerCurveContinuous;
+            CGFloat v = [rvals[i] doubleValue];
+            [rb addAction:[UIAction actionWithHandler:^(__kindof UIAction *a) {
+                if (v < 0) [ws resetAll]; else [ws applyAspect:v];
+                [ws refreshRatioSelection];
+            }] forControlEvents:UIControlEventTouchUpInside];
+            [self.ratioBar.contentView addSubview:rb];
+        }
+    }
+    [self refreshRatioSelection];
     UIVisualEffectView *toastGlass = LAGlassView(15, NO);
     toastGlass.tag = 121; toastGlass.alpha = 0;
     toastGlass.userInteractionEnabled = NO;
@@ -1483,7 +1508,7 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
     // v4.46: video pill carries five tools; widen it so the
     // measured 36.5pt inset / 48.3pt spacing stay unchanged
     // (73 + 4*48.3 = 266.2). Image pill stays 218.
-    CGFloat pillW = MIN(self.isVideo ? 266 : 218, b.size.width - 120);
+    CGFloat pillW = MIN(self.isVideo ? 218 : 170, b.size.width - 120);
     UIVisualEffectView *pill = [self.view viewWithTag:120];
     // bounds+center: pill carries entrance transform, frame is
     // undefined under a non-identity transform.
@@ -1504,7 +1529,19 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
         [self.toolBtns[i] viewWithTag:402].frame =
             CGRectMake(0, 37, 48, 14);
     }
-    CGFloat rulerY = b.size.height - bottom - 60 - 66;
+    BOOL cropSel = self.isVideo ? (self.selTool == 1 && self.trimBox.hidden)
+                                : (self.selTool == 0);
+    self.ratioBar.hidden = !cropSel;
+    CGFloat ratioH = cropSel ? 52 : 0;
+    CGFloat pillTop = b.size.height - bottom - 58;
+    self.ratioBar.frame = CGRectMake(12, pillTop - 10 - 52,
+                                     b.size.width - 24, 52);
+    for (NSInteger i = 0; i < 9; i++) {
+        UIButton *rb = [self.ratioBar.contentView viewWithTag:500 + i];
+        CGFloat bw = (b.size.width - 24 - 20) / 9.0;
+        rb.frame = CGRectMake(10 + i * bw, 8, bw - 4, 36);
+    }
+    CGFloat rulerY = b.size.height - bottom - 60 - 66 - (ratioH ? ratioH + 10 : 0);
     self.rulerBox.frame = CGRectMake(24, rulerY, b.size.width - 48, 58);
     self.angleLabel.hidden = YES;
     for (int i = 0; i <= 40; i++) {
@@ -2806,13 +2843,13 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
     [fb impactOccurred];
     NSInteger i = b.tag;
     if (self.isVideo) {
-        // v4.46 order: duration/crop/ratio/flip/rotate.
+        // v4.89 order: duration/crop/flip/rotate.
         if (i == 0) { self.trimBox.hidden = NO; self.selTool = i; }
-        if (i == 1 || i == 2) {
+        if (i == 1) {
             [self cancelMarking];
             self.trimBox.hidden = YES; self.selTool = i;
         }
-        if (i == 0 || i == 1 || i == 2) {
+        if (i == 0 || i == 1) {
             [self updateAngleControlsVisibility];
             [self.view setNeedsLayout];
             [UIView animateWithDuration:0.35 delay:0
@@ -2820,15 +2857,14 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
                 options:0 animations:^{ [self.view layoutIfNeeded]; }
                 completion:nil];
         }
-        if (i == 2) [self showAspectSheet];
-        if (i == 3) [self flip];
-        if (i == 4) [self rotate];
-    } else {
-        if (i == 0) { self.selTool = i; [self showAspectSheet]; }
-        if (i == 1) { self.selTool = i; }
         if (i == 2) [self flip];
         if (i == 3) [self rotate];
+    } else {
+        if (i == 0) { self.selTool = i; }
+        if (i == 1) [self flip];
+        if (i == 2) [self rotate];
     }
+    [self.view setNeedsLayout];
     [self refreshToolSelection];
 }
 - (void)rotate {
@@ -2862,6 +2898,7 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
         if (!self.deleteSegmentBtn.hidden) [fade addObject:self.deleteSegmentBtn];
     } else {
         [fade addObject:self.rulerBox];
+        if (self.ratioBar) [fade addObject:self.ratioBar];
         [fade addObjectsFromArray:self.modeBtns];
     }
     [self.view setNeedsLayout];
@@ -3236,6 +3273,22 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
     self.ratioStrip.contentSize = CGSizeMake(x + 10, 44);
 }
 - (void)refreshRatioSelection {
+    {
+        NSArray *rvals = @[@-1, @0, @(16.0/9), @(3.0/2), @(4.0/3), @1,
+                           @(3.0/4), @(2.0/3), @(9.0/16)];
+        for (NSInteger i = 0; i < (NSInteger)rvals.count; i++) {
+            UIButton *rb = [self.ratioBar.contentView viewWithTag:500 + i];
+            if (!rb) continue;
+            CGFloat v = [rvals[i] doubleValue];
+            BOOL sel = (v == 0 && self.aspect == 0) ||
+                       (v > 0 && fabs(v - self.aspect) < 0.01);
+            rb.backgroundColor = sel ? [UIColor systemBlueColor]
+                                     : [UIColor clearColor];
+            [rb setTitleColor:sel ? [UIColor whiteColor]
+                                  : [UIColor labelColor]
+                     forState:UIControlStateNormal];
+        }
+    }
     // vals duplicated for matching only
     CGSize ms = [self mediaSize];
     NSArray *vals = @[@(ms.width / MAX(1, ms.height)), @0, @1, @(9.0/19.5),
@@ -3586,7 +3639,7 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
         fabs(ecrop.size.height - 1) > 0.001;
     NSArray *compatible = [AVAssetExportSession
         exportPresetsCompatibleWithAsset:comp];
-    // v4.87 trim speed: Passthrough is NEVER in the compatible-presets
+    // v4.87: Passthrough is NEVER in the compatible-presets
     // array (Apple header: "not included in the arrays
     // returned by exportPresetsCompatibleWithAsset"), so the
     // old containsObject gate was always NO and every
