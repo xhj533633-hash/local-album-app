@@ -3684,19 +3684,89 @@ static NSDictionary *LAAppGroupDiagnostics(void) {
     NSMutableDictionary *i = [self mutableItemWithID:itemID];
     if (i) { i[@"note"] = note ?: @""; [self save]; }
 }
-- (void)setItemID:(NSString *)itemID originalName:(NSString *)name {
-    NSMutableDictionary *i = [self mutableItemWithID:itemID];
-    if (i && name.length) { i[@"originalName"] = name; [self save]; }
-}
+// v4.98: rename syncs the actual file on disk (Files is the
+// source of truth; batch rename used to change only the
+// record, so Files kept the old names). Two-phase: every
+// file first moves to a temp name in its own folder, then to
+// its final name, so swaps/chains inside one batch cannot
+// collide; final names rename-avoid, never overwrite.
+// Paired/orig files follow the same stem.
 - (NSInteger)renameItemsWithNames:(NSDictionary<NSString *, NSString *> *)names {
-    NSInteger n = 0;
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSMutableArray<NSDictionary *> *jobs = [NSMutableArray array];
     for (NSString *itemID in names) {
         NSMutableDictionary *i = [self mutableItemWithID:itemID];
         NSString *name = names[itemID];
-        if (i && name.length) { i[@"originalName"] = name; n++; }
+        if (!i || !name.length) continue;
+        [jobs addObject:[@{@"item": i, @"name": name} mutableCopy]];
+    }
+    // Phase 1: park every file at a temp name.
+    for (NSMutableDictionary *job in jobs) {
+        NSMutableDictionary *i = job[@"item"];
+        NSMutableDictionary *parked = [NSMutableDictionary dictionary];
+        for (NSString *key in @[@"fileName", @"pairedVideoName",
+                                @"origFileName",
+                                @"origPairedVideoName"]) {
+            NSString *stored = i[key];
+            if (![stored isKindOfClass:[NSString class]] ||
+                !stored.length) continue;
+            NSURL *src = [self urlForStoredName:stored];
+            if (![fm fileExistsAtPath:src.path]) continue;
+            NSString *tmpName = [NSString stringWithFormat:
+                @".la-rename-%@.%@", NSUUID.UUID.UUIDString,
+                stored.pathExtension];
+            NSURL *tmp = [[src URLByDeletingLastPathComponent]
+                URLByAppendingPathComponent:tmpName];
+            if ([fm moveItemAtURL:src toURL:tmp error:nil])
+                parked[key] = tmp;
+        }
+        job[@"parked"] = parked;
+    }
+    // Phase 2: final names.
+    NSInteger n = 0;
+    for (NSDictionary *job in jobs) {
+        NSMutableDictionary *i = job[@"item"];
+        NSString *name = job[@"name"];
+        NSDictionary *parked = job[@"parked"];
+        NSString *stem = [name stringByDeletingPathExtension];
+        NSString *finalMain = nil;
+        for (NSString *key in @[@"fileName", @"pairedVideoName",
+                                @"origFileName",
+                                @"origPairedVideoName"]) {
+            NSURL *tmp = parked[key];
+            NSString *stored = i[key];
+            if (!tmp || ![stored isKindOfClass:[NSString class]])
+                continue;
+            NSString *ext = stored.pathExtension;
+            NSString *want = ext.length
+                ? [stem stringByAppendingPathExtension:ext] : stem;
+            NSURL *dst = [[tmp URLByDeletingLastPathComponent]
+                URLByAppendingPathComponent:want];
+            dst = [self uniqueURLForURL:dst];
+            if (![fm moveItemAtURL:tmp toURL:dst error:nil]) {
+                // Roll back to the original stored name.
+                NSURL *back = [self urlForStoredName:stored];
+                dst = [self uniqueURLForURL:back];
+                [fm moveItemAtURL:tmp toURL:dst error:nil];
+            }
+            // Stored name keeps its directory prefix.
+            NSString *dir = [stored stringByDeletingLastPathComponent];
+            i[key] = dir.length && ![dir isEqualToString:@"."]
+                ? [dir stringByAppendingPathComponent:
+                      dst.lastPathComponent]
+                : dst.lastPathComponent;
+            if ([key isEqualToString:@"fileName"])
+                finalMain = dst.lastPathComponent;
+        }
+        i[@"originalName"] = finalMain ?: name;
+        n++;
     }
     if (n) [self save];
     return n;
+}
+- (void)setItemID:(NSString *)itemID originalName:(NSString *)name {
+    if (itemID && name.length)
+        [self renameItemsWithNames:@{itemID: name}];
 }
 - (void)setItemID:(NSString *)itemID createdAt:(NSTimeInterval)createdAt {
     NSMutableDictionary *i = [self mutableItemWithID:itemID];
