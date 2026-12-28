@@ -3878,3 +3878,5 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
     runExport(preset, passthrough);
 }
 @end
+
+// v4.97 retrigger
