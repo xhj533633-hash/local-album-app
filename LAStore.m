@@ -661,6 +661,32 @@ static NSDictionary *LAAppGroupDiagnostics(void) {
     return nil;
 }
 
+// v4.98: never delete a source file on a name collision.
+// "IMG_0001.jpg" -> "IMG_0001 (2).jpg" until free.
+- (NSURL *)uniqueURLForURL:(NSURL *)url {
+    NSFileManager *fm = [NSFileManager defaultManager];
+    if (![fm fileExistsAtPath:url.path]) return url;
+    NSString *ext = url.pathExtension;
+    NSString *stem = [url.lastPathComponent
+        stringByDeletingPathExtension];
+    NSURL *dir = [url URLByDeletingLastPathComponent];
+    for (int n = 2; ; n++) {
+        NSString *name = ext.length
+            ? [NSString stringWithFormat:@"%@ (%d).%@", stem, n, ext]
+            : [NSString stringWithFormat:@"%@ (%d)", stem, n];
+        NSURL *cand = [dir URLByAppendingPathComponent:name];
+        if (![fm fileExistsAtPath:cand.path]) return cand;
+    }
+}
+- (BOOL)filesIdentical:(NSURL *)a other:(NSURL *)b {
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSDictionary *aa = [fm attributesOfItemAtPath:a.path error:nil];
+    NSDictionary *bb = [fm attributesOfItemAtPath:b.path error:nil];
+    if (!aa || !bb) return NO;
+    if (![aa[NSFileSize] isEqual:bb[NSFileSize]]) return NO;
+    return [fm contentsEqualAtPath:a.path andPath:b.path];
+}
+
 // Move one item's files (main/paired/orig) to its album folder,
 // rewriting stored names. Returns YES if anything changed.
 - (BOOL)placeItemFiles:(NSMutableDictionary *)item {
@@ -679,11 +705,34 @@ static NSDictionary *LAAppGroupDiagnostics(void) {
         NSURL *dst = [self urlForStoredName:want];
         [fm createDirectoryAtURL:[dst URLByDeletingLastPathComponent]
             withIntermediateDirectories:YES attributes:nil error:nil];
-        if ([fm fileExistsAtPath:dst.path]) {
-            // Same basename already in the album folder (e.g. the
-            // user moved it in Files): adopt it, drop the copy.
-            if (![src.path isEqualToString:dst.path])
+        if ([fm fileExistsAtPath:dst.path] &&
+            [fm fileExistsAtPath:src.path] &&
+            ![src.path isEqualToString:dst.path]) {
+            // v4.98: both exist. Identical bytes = same file
+            // re-placed, dropping the copy is safe. Different
+            // content (two albums each with IMG_0001.jpg, delete
+            // album landing in 未分类 on a same name) must NOT
+            // delete the source: rename-avoid instead.
+            if ([self filesIdentical:src other:dst]) {
                 [fm removeItemAtURL:src error:nil];
+                item[key] = want; changed = YES;
+            } else {
+                NSURL *uniq = [self uniqueURLForURL:dst];
+                if ([fm moveItemAtURL:src toURL:uniq error:nil]) {
+                    NSString *base = [self.docsBaseURL.path
+                        stringByStandardizingPath];
+                    NSString *p = [uniq.path
+                        stringByStandardizingPath];
+                    item[key] = [p hasPrefix:[base
+                        stringByAppendingString:@"/"]]
+                        ? [p substringFromIndex:base.length + 1]
+                        : uniq.lastPathComponent;
+                    changed = YES;
+                }
+            }
+        } else if ([fm fileExistsAtPath:dst.path]) {
+            // Source gone, file already at destination (user
+            // moved it in Files): adopt it.
             item[key] = want; changed = YES;
         } else if ([fm fileExistsAtPath:src.path]) {
             if ([fm moveItemAtURL:src toURL:dst error:nil]) {
@@ -990,6 +1039,10 @@ static NSDictionary *LAAppGroupDiagnostics(void) {
     return YES;
 }
 - (void)scheduleDocumentsSync {
+    // v4.98: switch off = no Files sync at all. Scanning while
+    // off hauled Documents media into the container, built
+    // album records and deleted the emptied folders.
+    if (!self.mediaInDocs) return;
     if (self.isExtension || self.migrating || self.scanScheduled)
         return;
     self.scanScheduled = YES;
@@ -1001,6 +1054,7 @@ static NSDictionary *LAAppGroupDiagnostics(void) {
     });
 }
 - (void)syncDocumentsLayout {
+    if (!self.mediaInDocs) return; // v4.98 gate, see above
     if (self.isExtension || self.migrating || self.syncingDocs)
         return;
     self.syncingDocs = YES;
@@ -1621,15 +1675,20 @@ static NSDictionary *LAAppGroupDiagnostics(void) {
         if ([fm fileExistsAtPath:src.path isDirectory:&isDir] && isDir)
             continue;
         if ([fm fileExistsAtPath:dst.path]) {
-            [fm removeItemAtURL:src error:nil];
-            continue;
+            // v4.98: identical = drop copy; different content
+            // rename-avoids, never deletes the source.
+            if ([self filesIdentical:src other:dst]) {
+                [fm removeItemAtURL:src error:nil];
+                continue;
+            }
+            dst = [self uniqueURLForURL:dst];
         }
         NSError *e = nil;
         if (![fm moveItemAtURL:src toURL:dst error:&e]) {
             if (error) *error = e;
             return nil;
         }
-        [moved addObject:name];
+        [moved addObject:dst.lastPathComponent];
     }
     return moved;
 }
@@ -1681,21 +1740,30 @@ static NSDictionary *LAAppGroupDiagnostics(void) {
                     item[@"origPairedVideoName"] ?: @""}];
         NSMutableArray<NSArray<NSURL *> *> *movedPairs =
             [NSMutableArray array]; // @[src, dst]
-        BOOL (^moveFile)(NSURL *, NSURL *) = ^BOOL(NSURL *src, NSURL *dst) {
-            if ([src.path isEqualToString:dst.path]) return YES;
+        // v4.98: returns the actual destination (rename-avoided
+        // on a same-name collision), nil on failure. Turning
+        // the switch off flattens album folders into Media/, so
+        // same basenames from different albums collided and the
+        // old code deleted the source.
+        NSURL *(^moveFile)(NSURL *, NSURL *) =
+            ^NSURL *(NSURL *src, NSURL *dst) {
+            if ([src.path isEqualToString:dst.path]) return dst;
             [fm createDirectoryAtURL:[dst URLByDeletingLastPathComponent]
                 withIntermediateDirectories:YES attributes:nil error:nil];
+            if (![fm fileExistsAtPath:src.path]) return dst;
             if ([fm fileExistsAtPath:dst.path]) {
-                [fm removeItemAtURL:src error:nil];
-                return YES;
+                if ([self filesIdentical:src other:dst]) {
+                    [fm removeItemAtURL:src error:nil];
+                    return dst;
+                }
+                dst = [self uniqueURLForURL:dst];
             }
-            if (![fm fileExistsAtPath:src.path]) return YES;
             NSError *e = nil;
             if (![fm moveItemAtURL:src toURL:dst error:&e]) {
-                error = e; return NO;
+                error = e; return nil;
             }
             [movedPairs addObject:@[src, dst]];
-            return YES;
+            return dst;
         };
         // Thumbs stay flat on both sides.
         NSURL *srcThumbs = [(toDocuments ? self.baseURL : self.docsBaseURL)
@@ -1733,7 +1801,20 @@ static NSDictionary *LAAppGroupDiagnostics(void) {
                                             isDirectory:YES]
                             URLByAppendingPathComponent:base];
                     }
-                    if (!moveFile(src, dst)) break;
+                    NSURL *actual = moveFile(src, dst);
+                    if (!actual) break;
+                    if (toDocuments) {
+                        NSString *base = [self.docsBaseURL.path
+                            stringByStandardizingPath];
+                        NSString *p = [actual.path
+                            stringByStandardizingPath];
+                        newName = [p hasPrefix:[base
+                            stringByAppendingString:@"/"]]
+                            ? [p substringFromIndex:base.length + 1]
+                            : actual.lastPathComponent;
+                    } else {
+                        newName = actual.lastPathComponent;
+                    }
                     item[key] = newName;
                 }
                 if (error) break;

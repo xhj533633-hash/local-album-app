@@ -806,6 +806,9 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
 @property (nonatomic, strong) UISlider *precisionSlider; // v4.17 stepless timeline zoom
 @property (nonatomic, strong) LASpeedControl *speedControl; // v4.97
 @property (nonatomic, assign) double speed; // v4.97 0.1-5, 1 = passthrough
+@property (nonatomic, assign) BOOL exportInFlight; // v4.98
+@property (nonatomic, assign) BOOL exportCancelled; // v4.98
+@property (nonatomic, strong) AVAssetExportSession *exportSession; // v4.98
 @property (nonatomic, strong) UIButton *exportBtn;
 @property (nonatomic, strong) UIButton *playPauseBtn;
 @property (nonatomic, assign) BOOL userPaused; // v4.15 explicit pause
@@ -1886,7 +1889,7 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
     BOOL revert = !d && self.revertAvailable;
     [self.doneBtn setTitle:revert ? @"复原" : @"完成"
                   forState:UIControlStateNormal];
-    self.doneBtn.enabled = d || revert;
+    self.doneBtn.enabled = (d || revert) && !self.exportInFlight; // v4.98
     self.doneBtn.backgroundColor = d
         ? [[UIColor systemYellowColor] colorWithAlphaComponent:0.88]
         : [UIColor clearColor];
@@ -2568,6 +2571,10 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
     [self.player pause];
 }
 - (void)speedChanged:(LASpeedControl *)c {
+    if (self.exportInFlight) { // v4.98: no edits mid-export
+        c.speedValue = self.speed;
+        return;
+    }
     self.speed = c.speedValue;
     // Live preview at the chosen rate; rebase the strip
     // interpolation so the playhead does not jump.
@@ -2698,6 +2705,9 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
     [self presentViewController:sheet animated:YES completion:nil];
 }
 - (void)setExporting:(BOOL)on {
+    self.exportInFlight = on; // v4.98
+    if (on) self.exportCancelled = NO;
+    self.speedControl.userInteractionEnabled = !on;
     self.exportBtn.enabled = !on;
     self.startEndBtn.enabled = !on;
     self.playPauseBtn.enabled = !on;
@@ -2727,6 +2737,12 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
     [self exportSeparateAt:0 urls:urls];
 }
 - (void)exportSeparateAt:(NSInteger)idx urls:(NSMutableArray *)urls {
+    if (self.exportCancelled) { // v4.98
+        for (NSURL *u in urls)
+            [[NSFileManager defaultManager] removeItemAtURL:u
+                                                      error:nil];
+        return;
+    }
     if (idx >= (NSInteger)self.segments.count) {
         if (self.onSaveMultiple) self.onSaveMultiple(urls);
         else for (NSURL *u in urls) if (self.onSave) self.onSave(u);
@@ -2738,6 +2754,12 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
         dispatch_async(dispatch_get_main_queue(), ^{
             if (!url) {
                 [ws setExporting:NO];
+                if (ws.exportCancelled) { // v4.98: save nothing
+                    for (NSURL *u in urls)
+                        [[NSFileManager defaultManager]
+                            removeItemAtURL:u error:nil];
+                    return;
+                }
                 [ws showToast:idx ? @"部分导出失败" : @"导出失败"];
                 if (urls.count) {
                     if (ws.onSaveMultiple) ws.onSaveMultiple(urls);
@@ -3088,6 +3110,11 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
     self.angleSlider.value = 0; self.angleLabel.text = @"0°";
     [self applyRatioOpen:NO]; [self refreshModeCircles];
     if (self.isVideo) {
+        // v4.98: 还原 clears speed too (slider, preview rate).
+        self.speed = 1.0;
+        self.speedControl.speedValue = 1.0;
+        if (!self.userPaused && self.player.rate > 0)
+            self.player.rate = 1.0;
         [self cancelMarking];
         [self.segments removeAllObjects];
         self.selectedSegment = -1;
@@ -3099,6 +3126,13 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
 }
 - (void)autoTapped { [self resetAll]; }
 - (void)cancelTapped {
+    // v4.98: cancel during export really cancels: kill the
+    // session and make finishSave drop the result, so a 0.1x
+    // export no longer overwrites the original after dismiss.
+    if (self.exportInFlight) {
+        self.exportCancelled = YES;
+        [self.exportSession cancelExport];
+    }
     // v4.08 user: cancel mid-edit exits directly, no confirm.
     [self dismissViewControllerAnimated:YES completion:nil];
 }
@@ -3512,6 +3546,10 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
             @"edited-%@.%@", NSUUID.UUID.UUIDString, ext]]];
 }
 - (void)startSaveOverwrite:(BOOL)overwrite {
+    if (self.exportInFlight) return; // v4.98: no concurrent export
+    self.exportInFlight = YES;
+    self.exportCancelled = NO;
+    self.speedControl.userInteractionEnabled = NO;
     self.pendingOverwrite = overwrite;
     self.doneBtn.enabled = NO;
     [self.player pause];
@@ -3527,6 +3565,16 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
 }
 - (void)finishSave:(NSURL *)url {
     dispatch_async(dispatch_get_main_queue(), ^{
+        self.exportInFlight = NO;
+        self.exportSession = nil;
+        self.speedControl.userInteractionEnabled = YES;
+        if (self.exportCancelled) {
+            // v4.98: user cancelled mid-export; drop the file,
+            // never overwrite / save a copy behind their back.
+            if (url) [[NSFileManager defaultManager]
+                removeItemAtURL:url error:nil];
+            return;
+        }
         if (!url) {
             // Export failed: stay in the editor, let them retry
             // instead of dismissing silently (pre-v4.33 did).
@@ -3853,8 +3901,13 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
         // second time to move the moov atom; pointless for a
         // local save and it doubled trim export time.
         ex.shouldOptimizeForNetworkUse = isPassthrough ? NO : YES;
+        self.exportSession = ex; // v4.98: cancel reaches it
         [ex exportAsynchronouslyWithCompletionHandler:^{
-            if (ex.status == AVAssetExportSessionStatusCompleted) {
+            if (self.exportCancelled ||
+                ex.status == AVAssetExportSessionStatusCancelled) {
+                runExport = nil;
+                completion(nil);
+            } else if (ex.status == AVAssetExportSessionStatusCompleted) {
                 runExport = nil;
                 completion(out);
             } else if (isPassthrough) {

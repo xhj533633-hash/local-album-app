@@ -2090,9 +2090,15 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         [self lockNow];
     }
     self.backgroundedAt = 0;
+    // v4.98: re-read the index on foreground. The share
+    // extension may have saved new items while backgrounded;
+    // without this the main app kept its stale in-memory
+    // index and the next save overwrote the extension's
+    // records. Also picks up Files-side changes + sync.
+    [[LAStore sharedStore] reload];
     // v3.04: folders shared from Files while backgrounded.
-    if ([LALibraries consumePendingExternalFolders] > 0)
-        [self reloadAll];
+    [LALibraries consumePendingExternalFolders];
+    [self reloadAll];
 }
 - (void)settingsChanged {
     if (![LAAppSettings sharedSettings].hideDotsOnScroll &&
