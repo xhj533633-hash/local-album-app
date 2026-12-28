@@ -317,7 +317,11 @@ static NSDictionary *LAAppGroupDiagnostics(void) {
             wantDocs = [suite boolForKey:@"la_media_in_documents"];
         }
         _mediaInDocs = wantDocs && !_isExtension && _groupAvailable;
-        [fm createDirectoryAtURL:self.mediaURL withIntermediateDirectories:YES attributes:nil error:nil];
+        // v4.96: in Documents mode media lives in album folders;
+        // creating a flat Media/ here left an empty internal
+        // directory that the scan mistook for a user folder.
+        if (!_mediaInDocs)
+            [fm createDirectoryAtURL:self.mediaURL withIntermediateDirectories:YES attributes:nil error:nil];
         [fm createDirectoryAtURL:self.thumbURL withIntermediateDirectories:YES attributes:nil error:nil];
         [self reload];
     }
@@ -365,7 +369,12 @@ static NSDictionary *LAAppGroupDiagnostics(void) {
     NSString *base = [self sanitizedDirName:
         [name isKindOfClass:[NSString class]] ? name : @""];
     NSMutableSet<NSString *> *used = [NSMutableSet set];
-    if (!parentID.length) [used addObject:@"未分类"];
+    if (!parentID.length) {
+        // Internal root directories are reserved (v4.96).
+        [used addObject:@"未分类"];
+        [used addObject:@"Media"];
+        [used addObject:@"Thumbs"];
+    }
     for (NSDictionary *f in self.mutableFolders) {
         NSString *pid = [f[@"parentId"] isKindOfClass:[NSString class]]
             ? f[@"parentId"] : @"";
@@ -465,6 +474,193 @@ static NSDictionary *LAAppGroupDiagnostics(void) {
         withIntermediateDirectories:YES attributes:nil error:nil];
     return dir;
 }
+// v4.96: internal root directories (未分类 for uncategorized
+// media, legacy flat Media/, Thumbs/) are app plumbing, never
+// user folders/albums. The scan used to turn the empty ones
+// into folder records (未分类 / Media), whose own directory
+// names then spawned 未分类 (2) / Media相册, and deleting the
+// record left the directory behind so the next scan recreated
+// it. Reserved names never become records, junk records the
+// scan already made are cleaned up (media preserved), and
+// deleting/renaming a record retires its Files directory.
+- (BOOL)isReservedRootDirName:(NSString *)name {
+    return [@[@"未分类", @"Media", @"Thumbs"] containsObject:name];
+}
+// Directory names derived from reserved ones by sanitising /
+// de-duplication: Media相册, Thumbs相册, 未分类 (2), ...
+- (BOOL)isInternalDerivedRootDirName:(NSString *)name {
+    if ([name isEqualToString:@"Media相册"] ||
+        [name isEqualToString:@"Thumbs相册"]) return YES;
+    if ([name hasPrefix:@"未分类 ("] && [name hasSuffix:@")"]) {
+        NSString *mid = [name substringWithRange:
+            NSMakeRange(5, name.length - 6)];
+        return mid.length &&
+            [mid rangeOfCharacterFromSet:
+                [[NSCharacterSet decimalDigitCharacterSet]
+                    invertedSet]].location == NSNotFound;
+    }
+    return NO;
+}
+- (BOOL)isJunkReservedName:(NSString *)name scan:(BOOL)scan {
+    // A record literally named 未分类 duplicates the pseudo
+    // uncategorized album whatever its origin; the derived
+    // names are only junk when the scan created them (a user
+    // album named Media is legitimate, its directory is
+    // Media相册 and exact-dir matching reuses it).
+    if ([name isEqualToString:@"未分类"]) return YES;
+    if (!scan) return NO;
+    return [self isReservedRootDirName:name] ||
+        [self isInternalDerivedRootDirName:name];
+}
+- (BOOL)cleanupReservedRecords {
+    BOOL changed = NO;
+    for (int round = 0; round < 8; round++) {
+        BOOL roundChanged = NO;
+        for (NSMutableDictionary *f in [self.mutableFolders copy]) {
+            if ([f[@"private"] boolValue]) continue;
+            NSString *pid = [f[@"parentId"]
+                isKindOfClass:[NSString class]] ? f[@"parentId"] : @"";
+            if (pid.length) continue;
+            if (![self isJunkReservedName:f[@"name"] ?: @""
+                                     scan:[f[@"scan"] boolValue]])
+                continue;
+            for (NSMutableDictionary *o in self.mutableFolders)
+                if ([o[@"parentId"] isEqualToString:f[@"id"]])
+                    [o removeObjectForKey:@"parentId"];
+            for (NSMutableDictionary *a in self.mutableAlbums)
+                if ([a[@"folderId"] isEqualToString:f[@"id"]])
+                    [a removeObjectForKey:@"folderId"];
+            [self.mutableFolders removeObject:f];
+            roundChanged = YES;
+        }
+        for (NSMutableDictionary *a in [self.mutableAlbums copy]) {
+            if ([a[@"private"] boolValue]) continue;
+            NSString *fid = [a[@"folderId"]
+                isKindOfClass:[NSString class]] ? a[@"folderId"] : @"";
+            if (fid.length) continue;
+            if (![self isJunkReservedName:a[@"name"] ?: @""
+                                     scan:[a[@"scan"] boolValue]])
+                continue;
+            // Media is never lost: it falls back to 未分类 and
+            // placeItemFiles moves the files there.
+            for (NSMutableDictionary *item in self.mutableItems)
+                if ([item[@"albumId"] isEqualToString:a[@"id"]])
+                    item[@"albumId"] = @"";
+            [self.mutableAlbums removeObject:a];
+            roundChanged = YES;
+        }
+        if (!roundChanged) break;
+        changed = YES;
+    }
+    return changed;
+}
+// Directories vacated by delete/rename/move that still hold
+// files we do not own: remember them so the scan does not
+// resurrect a record from the leftover shell. Cleared when
+// the directory gains media (media wins) or disappears.
+- (NSMutableSet<NSString *> *)tombstonedDirs {
+    return [NSMutableSet setWithArray:
+        [[NSUserDefaults standardUserDefaults]
+            arrayForKey:@"la_deleted_dirs"] ?: @[]];
+}
+- (void)saveTombstonedDirs:(NSSet<NSString *> *)dirs {
+    [[NSUserDefaults standardUserDefaults]
+        setObject:dirs.allObjects forKey:@"la_deleted_dirs"];
+}
+- (void)tombstoneDocsDirRel:(NSString *)rel {
+    if (!rel.length) return;
+    if (![rel containsString:@"/"] &&
+        [self isReservedRootDirName:rel]) return;
+    NSMutableSet *dirs = [self tombstonedDirs];
+    [dirs addObject:rel];
+    [self saveTombstonedDirs:dirs];
+}
+- (void)clearTombstoneDocsDirRel:(NSString *)rel {
+    if (!rel.length) return;
+    NSMutableSet *dirs = [self tombstonedDirs];
+    if ([dirs containsObject:rel]) {
+        [dirs removeObject:rel];
+        [self saveTombstonedDirs:dirs];
+    }
+}
+- (BOOL)removeDocsDirIfNoFiles:(NSURL *)dir {
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSDirectoryEnumerator *en = [fm enumeratorAtURL:dir
+        includingPropertiesForKeys:@[NSURLIsDirectoryKey]
+                           options:0 errorHandler:nil];
+    for (NSURL *url in en) {
+        NSNumber *isDir = nil;
+        [url getResourceValue:&isDir forKey:NSURLIsDirectoryKey
+                        error:nil];
+        if (!isDir.boolValue &&
+            ![url.lastPathComponent hasPrefix:@"."])
+            return NO;
+    }
+    return [fm removeItemAtURL:dir error:nil];
+}
+- (void)retireDocsDirRel:(NSString *)rel {
+    if (!rel.length || self.isExtension) return;
+    if (![rel containsString:@"/"] &&
+        [self isReservedRootDirName:rel]) return;
+    NSURL *dir = [self.docsBaseURL URLByAppendingPathComponent:rel
+                                                   isDirectory:YES];
+    if (![[NSFileManager defaultManager] fileExistsAtPath:dir.path])
+        return;
+    if (![self removeDocsDirIfNoFiles:dir])
+        [self tombstoneDocsDirRel:rel];
+}
+- (void)moveDocsDirFromRel:(NSString *)oldRel toRel:(NSString *)newRel {
+    if (!oldRel.length || !newRel.length ||
+        [oldRel isEqualToString:newRel] || self.isExtension) return;
+    if (![oldRel containsString:@"/"] &&
+        [self isReservedRootDirName:oldRel]) return;
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSURL *oldDir = [self.docsBaseURL
+        URLByAppendingPathComponent:oldRel isDirectory:YES];
+    NSURL *newDir = [self.docsBaseURL
+        URLByAppendingPathComponent:newRel isDirectory:YES];
+    if (![fm fileExistsAtPath:oldDir.path]) return;
+    if ([fm fileExistsAtPath:newDir.path]) {
+        // Destination already there: items merge via
+        // placeItemFiles, the old shell must not come back.
+        [self tombstoneDocsDirRel:oldRel];
+        return;
+    }
+    [fm createDirectoryAtURL:[newDir URLByDeletingLastPathComponent]
+        withIntermediateDirectories:YES attributes:nil error:nil];
+    if (![fm moveItemAtURL:oldDir toURL:newDir error:nil])
+        [self tombstoneDocsDirRel:oldRel];
+}
+// Exact directory -> record reuse. An album/folder whose
+// directory name differs from its record name (sanitised or
+// de-duplicated, e.g. album Media -> Media相册/, album
+// 未分类 -> 未分类 (2)/) must be recognised as itself, not
+// duplicated under the directory's name.
+- (NSString *)albumIDForDocsDirPath:(NSString *)path {
+    for (NSDictionary *a in self.mutableAlbums) {
+        if ([a[@"private"] boolValue]) continue;
+        NSString *p = [[self.docsBaseURL
+            URLByAppendingPathComponent:
+                [self docsDirNameForAlbumID:a[@"id"]]
+                           isDirectory:YES].path
+            stringByStandardizingPath];
+        if ([p isEqualToString:path]) return a[@"id"];
+    }
+    return nil;
+}
+- (NSString *)folderIDForDocsDirPath:(NSString *)path {
+    for (NSDictionary *f in self.mutableFolders) {
+        if ([f[@"private"] boolValue]) continue;
+        NSString *rel = [self docsDirNameForFolderID:f[@"id"]];
+        if (!rel.length) continue;
+        NSString *p = [[self.docsBaseURL
+            URLByAppendingPathComponent:rel isDirectory:YES].path
+            stringByStandardizingPath];
+        if ([p isEqualToString:path]) return f[@"id"];
+    }
+    return nil;
+}
+
 // Move one item's files (main/paired/orig) to its album folder,
 // rewriting stored names. Returns YES if anything changed.
 - (BOOL)placeItemFiles:(NSMutableDictionary *)item {
@@ -708,7 +904,12 @@ static NSDictionary *LAAppGroupDiagnostics(void) {
                            options:NSDirectoryEnumerationSkipsHiddenFiles
                       errorHandler:nil];
     for (NSURL *url in en) {
-        if ([url.lastPathComponent isEqualToString:@"Thumbs"]) {
+        // Only the internal root Thumbs/ is skipped (v4.96).
+        if ([url.lastPathComponent isEqualToString:@"Thumbs"] &&
+            [[url.path stringByStandardizingPath] isEqualToString:
+                [[self.docsBaseURL URLByAppendingPathComponent:
+                    @"Thumbs" isDirectory:YES].path
+                    stringByStandardizingPath]]) {
             [en skipDescendants]; continue;
         }
         NSNumber *isDir = nil;
@@ -822,6 +1023,22 @@ static NSDictionary *LAAppGroupDiagnostics(void) {
             [d removeObjectForKey:@"la_scan_inprogress"];
         }
 
+        if ([self cleanupReservedRecords]) changed = YES;
+        // Prune tombstones whose directory is gone.
+        {
+            NSMutableSet *dirs = [self tombstonedDirs];
+            NSMutableSet *gone = [NSMutableSet set];
+            for (NSString *rel in dirs) {
+                NSURL *dir = [self.docsBaseURL
+                    URLByAppendingPathComponent:rel isDirectory:YES];
+                if (![fm fileExistsAtPath:dir.path])
+                    [gone addObject:rel];
+            }
+            if (gone.count) {
+                [dirs minusSet:gone];
+                [self saveTombstonedDirs:dirs];
+            }
+        }
         if ([self reconcileScanStructure]) changed = YES;
 
         if (self.mediaInDocs) {
@@ -920,8 +1137,11 @@ static NSDictionary *LAAppGroupDiagnostics(void) {
             NSMutableArray<NSString *> *subs = [NSMutableArray array];
             for (NSString *name in
                  [fm contentsOfDirectoryAtPath:dir error:nil]) {
-                if ([name hasPrefix:@"."] ||
-                    [name isEqualToString:@"Thumbs"]) continue;
+                if ([name hasPrefix:@"."]) continue;
+                // Only the root Thumbs/ is internal (v4.96); a
+                // nested user folder named Thumbs is theirs.
+                if ([name isEqualToString:@"Thumbs"] &&
+                    [dir isEqualToString:basePath]) continue;
                 NSString *path = [dir stringByAppendingPathComponent:name];
                 BOOL isDir = NO;
                 if (![fm fileExistsAtPath:path isDirectory:&isDir])
@@ -984,18 +1204,39 @@ static NSDictionary *LAAppGroupDiagnostics(void) {
             [NSMutableDictionary dictionary];
         NSMutableDictionary<NSString *, NSString *> *albumIDByDir =
             [NSMutableDictionary dictionary];
+        NSSet<NSString *> *tombstones = [self tombstonedDirs];
         for (NSString *dir in shallowFirst) {
             if ([dir isEqualToString:docsPath] ||
                 [dir isEqualToString:basePath]) {
                 if (mediaByDir[dir].count) albumIDByDir[dir] = @"";
                 continue;
             }
+            NSString *parentDir = [dir stringByDeletingLastPathComponent];
+            NSString *leaf = dir.lastPathComponent;
+            BOOL atRoot = [parentDir isEqualToString:basePath];
+            // v4.96: internal root directories never become
+            // records, empty or not; their media is 未分类.
+            if (atRoot && [self isReservedRootDirName:leaf]) {
+                if (mediaByDir[dir].count) albumIDByDir[dir] = @"";
+                continue;
+            }
+            NSString *rel = [dir hasPrefix:
+                [basePath stringByAppendingString:@"/"]]
+                ? [dir substringFromIndex:basePath.length + 1] : nil;
+            BOOL tombstoned = rel &&
+                [tombstones containsObject:rel];
             if (![hasMediaBelow containsObject:dir]) {
                 // Empty folder created in Files inside the
                 // container shows as a folder in the app too,
-                // unless it is an existing album's directory.
-                if ([dir hasPrefix:[basePath
-                        stringByAppendingString:@"/"]]) {
+                // unless it is an existing album's directory,
+                // an internal-derived shell, a directory the
+                // user deleted in the app, or a leftover shell
+                // whose parent no longer maps to a folder.
+                if (rel && !tombstoned &&
+                    !(atRoot &&
+                      [self isInternalDerivedRootDirName:leaf] &&
+                      ![self folderIDForDocsDirPath:dir] &&
+                      ![self albumIDForDocsDirPath:dir])) {
                     BOOL isAlbumDir = NO;
                     for (NSDictionary *a in self.mutableAlbums) {
                         NSString *p = [[self.docsBaseURL
@@ -1005,27 +1246,29 @@ static NSDictionary *LAAppGroupDiagnostics(void) {
                             stringByStandardizingPath];
                         if ([p isEqualToString:dir]) isAlbumDir = YES;
                     }
-                    NSString *parentDir0 =
-                        [dir stringByDeletingLastPathComponent];
-                    if (!isAlbumDir &&
-                        !albumIDByDir[parentDir0]) {
+                    BOOL parentMapped = atRoot ||
+                        folderIDByDir[parentDir] != nil;
+                    if (!isAlbumDir && parentMapped &&
+                        !albumIDByDir[parentDir]) {
                         NSString *parentFolderID0 =
-                            folderIDByDir[parentDir0] ?: @"";
-                        NSString *leaf0 = dir.lastPathComponent;
-                        NSString *fid0 = nil;
-                        for (NSDictionary *f in self.mutableFolders) {
-                            NSString *pid = [f[@"parentId"]
-                                isKindOfClass:[NSString class]]
-                                ? f[@"parentId"] : @"";
-                            if (![f[@"private"] boolValue] &&
-                                [pid isEqualToString:
-                                    parentFolderID0] &&
-                                [f[@"name"] isEqualToString:leaf0]) {
-                                fid0 = f[@"id"]; break;
+                            folderIDByDir[parentDir] ?: @"";
+                        NSString *fid0 =
+                            [self folderIDForDocsDirPath:dir];
+                        if (!fid0)
+                            for (NSDictionary *f in
+                                 self.mutableFolders) {
+                                NSString *pid = [f[@"parentId"]
+                                    isKindOfClass:[NSString class]]
+                                    ? f[@"parentId"] : @"";
+                                if (![f[@"private"] boolValue] &&
+                                    [pid isEqualToString:
+                                        parentFolderID0] &&
+                                    [f[@"name"] isEqualToString:leaf]) {
+                                    fid0 = f[@"id"]; break;
+                                }
                             }
-                        }
                         if (!fid0) {
-                            fid0 = [self createFolderWithName:leaf0
+                            fid0 = [self createFolderWithName:leaf
                                                      parentID:
                                                          parentFolderID0
                                                       private:NO
@@ -1041,39 +1284,33 @@ static NSDictionary *LAAppGroupDiagnostics(void) {
                 }
                 continue;
             }
+            // Media present: any tombstone for this directory
+            // is void, the media wins.
+            if (tombstoned) [self clearTombstoneDocsDirRel:rel];
             BOOL subHasMedia = NO;
             for (NSString *sub in subsByDir[dir])
                 if ([hasMediaBelow containsObject:sub])
                     subHasMedia = YES;
-            NSString *parentDir = [dir stringByDeletingLastPathComponent];
             NSString *parentFolderID = folderIDByDir[parentDir] ?: @"";
-            NSString *leaf = dir.lastPathComponent;
-            if ([leaf isEqualToString:@"未分类"] &&
-                [parentDir isEqualToString:basePath]) {
-                if (mediaByDir[dir].count) albumIDByDir[dir] = @"";
-                continue;
-            }
-            if ([leaf isEqualToString:@"Media"] &&
-                [parentDir isEqualToString:basePath]) {
-                if (mediaByDir[dir].count) albumIDByDir[dir] = @"";
-                continue;
-            }
             // Rule (v4.94): direct media only -> album;
             // media-bearing subfolders only -> folder; both ->
             // folder + same-name child album (below).
             if (subHasMedia) {
-                // Folder layer.
-                NSString *fid = nil;
-                for (NSDictionary *f in self.mutableFolders) {
-                    NSString *pid = [f[@"parentId"]
-                        isKindOfClass:[NSString class]]
-                        ? f[@"parentId"] : @"";
-                    if (![f[@"private"] boolValue] &&
-                        [pid isEqualToString:parentFolderID] &&
-                        [f[@"name"] isEqualToString:leaf]) {
-                        fid = f[@"id"]; break;
+                // Folder layer; exact-dir match first so a
+                // sanitised/de-duplicated directory name does
+                // not duplicate its folder (v4.96).
+                NSString *fid = [self folderIDForDocsDirPath:dir];
+                if (!fid)
+                    for (NSDictionary *f in self.mutableFolders) {
+                        NSString *pid = [f[@"parentId"]
+                            isKindOfClass:[NSString class]]
+                            ? f[@"parentId"] : @"";
+                        if (![f[@"private"] boolValue] &&
+                            [pid isEqualToString:parentFolderID] &&
+                            [f[@"name"] isEqualToString:leaf]) {
+                            fid = f[@"id"]; break;
+                        }
                     }
-                }
                 if (!fid) {
                     fid = [self createFolderWithName:leaf
                                             parentID:parentFolderID
@@ -1088,20 +1325,23 @@ static NSDictionary *LAAppGroupDiagnostics(void) {
                 folderIDByDir[dir] = fid;
                 if (mediaByDir[dir].count) {
                     // Direct media: child album of the same name.
-                    NSString *aid = [self albumIDForScanName:leaf
-                                                  folderID:fid];
+                    NSDictionary *folder = [self folderWithID:fid];
+                    NSString *aid = [self albumIDForScanName:
+                        folder[@"name"] ?: leaf folderID:fid];
                     if (aid) albumIDByDir[dir] = aid;
                     changed = YES;
                 }
             } else if (mediaByDir[dir].count) {
-                // Innermost layer: album.
-                NSString *aid = [self albumIDForScanName:leaf
-                                              folderID:parentFolderID];
+                // Innermost layer: album. Exact-dir match first
+                // (album Media lives in Media相册/ etc.).
+                NSString *aid = [self albumIDForDocsDirPath:dir];
+                if (!aid)
+                    aid = [self albumIDForScanName:leaf
+                                          folderID:parentFolderID];
                 if (aid) albumIDByDir[dir] = aid;
                 changed = YES;
             }
         }
-
         // Import files, chunked and isolated per file.
         for (NSString *dir in shallowFirst) {
             if (moreWork) break;
@@ -1334,6 +1574,10 @@ static NSDictionary *LAAppGroupDiagnostics(void) {
 // the folder instead of duplicating it.
 - (NSString *)albumIDForScanName:(NSString *)name
                         folderID:(NSString *)folderID {
+    // v4.96: a reserved root name is internal plumbing; its
+    // media belongs to 未分类, never to a record of that name.
+    if (!folderID.length && [self isReservedRootDirName:name])
+        return @"";
     NSMutableDictionary *adopt = nil;
     for (NSMutableDictionary *a in self.mutableAlbums) {
         if ([a[@"private"] boolValue]) continue;
@@ -1677,6 +1921,9 @@ static NSDictionary *LAAppGroupDiagnostics(void) {
         }
     }
     if ([self sanitizeRecords]) migrated = YES;
+    // v4.96: drop junk records the scan made from internal
+    // directories (未分类 / 未分类 (2) / Media相册 ...).
+    if ([self cleanupReservedRecords]) migrated = YES;
     if (migrated) [self save];
     // v4.93: never scan synchronously on the launch path.
     [self scheduleDocumentsSync];
@@ -1967,16 +2214,26 @@ static NSDictionary *LAAppGroupDiagnostics(void) {
         [self.mutableAlbums addObject:a];
     }
     [self save];
-    if (self.mediaInDocs && !self.isExtension)
+    if (self.mediaInDocs && !self.isExtension) {
         [self docsDirURLForAlbumID:albumID];
+        [self clearTombstoneDocsDirRel:
+            [self docsDirNameForAlbumID:albumID]];
+    }
     return albumID;
 }
 - (void)renameAlbumID:(NSString *)albumID name:(NSString *)name {
     NSMutableDictionary *a = [self mutableAlbumWithID:albumID];
     if (!a || !name.length) return;
+    NSString *oldRel = self.mediaInDocs && !self.isExtension
+        ? [self docsDirNameForAlbumID:albumID] : nil;
     a[@"name"] = name;
     [self save];
-    // Files follow via the deferred scan's placeItemFiles.
+    // Move the Files directory with the rename (v4.96);
+    // leaving the old shell behind let the scan resurrect it
+    // as a folder with the old name.
+    if (oldRel)
+        [self moveDocsDirFromRel:oldRel
+                           toRel:[self docsDirNameForAlbumID:albumID]];
     [self scheduleDocumentsSync];
 }
 - (void)setAlbumID:(NSString *)albumID pinned:(BOOL)pinned {
@@ -1986,8 +2243,13 @@ static NSDictionary *LAAppGroupDiagnostics(void) {
 - (void)setAlbumID:(NSString *)albumID folderID:(NSString *)folderID {
     NSMutableDictionary *a = [self mutableAlbumWithID:albumID];
     if (!a) return;
+    NSString *oldRel = self.mediaInDocs && !self.isExtension
+        ? [self docsDirNameForAlbumID:albumID] : nil;
     if (folderID) a[@"folderId"] = folderID; else [a removeObjectForKey:@"folderId"];
     [self save];
+    if (oldRel)
+        [self moveDocsDirFromRel:oldRel
+                           toRel:[self docsDirNameForAlbumID:albumID]];
     [self scheduleDocumentsSync];
 }
 - (void)deleteAlbumID:(NSString *)albumID {
@@ -2007,13 +2269,9 @@ static NSDictionary *LAAppGroupDiagnostics(void) {
         [self placeItemFiles:i];
     }
     [self.mutableAlbums removeObject:(id)album];
-    if (dirName) {
-        NSURL *dir = [self.docsBaseURL
-            URLByAppendingPathComponent:dirName isDirectory:YES];
-        NSFileManager *fm = [NSFileManager defaultManager];
-        if (![fm contentsOfDirectoryAtPath:dir.path error:nil].count)
-            [fm removeItemAtURL:dir error:nil];
-    }
+    // v4.96: retire the Files directory too, or the scan
+    // resurrects the deleted album from the leftover shell.
+    if (dirName) [self retireDocsDirRel:dirName];
     [self save];
 }
 
@@ -2038,8 +2296,11 @@ static NSDictionary *LAAppGroupDiagnostics(void) {
     [self save];
     // Bidirectional sync: a folder made in the app appears in
     // Files immediately, even while still empty.
-    if (self.mediaInDocs && !self.isExtension && !isPrivate)
+    if (self.mediaInDocs && !self.isExtension && !isPrivate) {
         [self docsDirURLForFolderID:folderID];
+        [self clearTombstoneDocsDirRel:
+            [self docsDirNameForFolderID:folderID]];
+    }
     return folderID;
 }
 - (void)renameFolderID:(NSString *)folderID name:(NSString *)name {
@@ -2047,30 +2308,16 @@ static NSDictionary *LAAppGroupDiagnostics(void) {
         if ([f[@"id"] isEqualToString:folderID] && name.length) {
             // Move the Files directory with the rename so an
             // empty folder renames in Files too, not just albums
-            // under it via placeItemFiles.
-            NSURL *oldDir = nil;
-            if (self.mediaInDocs && !self.isExtension) {
-                NSString *rel = [self docsDirNameForFolderID:folderID];
-                if (rel.length)
-                    oldDir = [self.docsBaseURL
-                        URLByAppendingPathComponent:rel
-                                        isDirectory:YES];
-            }
+            // under it via placeItemFiles. On a name conflict
+            // the old shell is tombstoned (v4.96) instead of
+            // being resurrected by the scan.
+            NSString *oldRel = self.mediaInDocs && !self.isExtension
+                ? [self docsDirNameForFolderID:folderID] : nil;
             f[@"name"] = name; [self save];
-            if (oldDir) {
-                NSString *rel = [self docsDirNameForFolderID:folderID];
-                NSURL *newDir = [self.docsBaseURL
-                    URLByAppendingPathComponent:rel isDirectory:YES];
-                NSFileManager *fm = [NSFileManager defaultManager];
-                if ([fm fileExistsAtPath:oldDir.path] &&
-                    ![fm fileExistsAtPath:newDir.path]) {
-                    [fm createDirectoryAtURL:
-                        [newDir URLByDeletingLastPathComponent]
-                        withIntermediateDirectories:YES
-                                         attributes:nil error:nil];
-                    [fm moveItemAtURL:oldDir toURL:newDir error:nil];
-                }
-            }
+            if (oldRel.length)
+                [self moveDocsDirFromRel:oldRel
+                                   toRel:[self
+                                       docsDirNameForFolderID:folderID]];
             [self scheduleDocumentsSync];
             return;
         }
@@ -2078,7 +2325,11 @@ static NSDictionary *LAAppGroupDiagnostics(void) {
 }
 - (void)deleteFolderID:(NSString *)folderID {
     // Children move up to the deleted folder's parent.
-    NSString *parentID = [self folderWithID:folderID][@"parentId"];
+    NSDictionary *folder = [self folderWithID:folderID];
+    NSString *dirRel = self.mediaInDocs && !self.isExtension &&
+        ![folder[@"private"] boolValue]
+        ? [self docsDirNameForFolderID:folderID] : nil;
+    NSString *parentID = folder[@"parentId"];
     if (![parentID isKindOfClass:[NSString class]]) parentID = nil;
     for (NSMutableDictionary *f in self.mutableFolders) {
         if ([f[@"parentId"] isEqualToString:folderID]) {
@@ -2097,6 +2348,9 @@ static NSDictionary *LAAppGroupDiagnostics(void) {
         if (![f[@"id"] isEqualToString:folderID]) [keep addObject:f];
     self.mutableFolders = keep;
     [self save];
+    // v4.96: retire the Files directory too, or the scan
+    // resurrects the deleted folder from the leftover shell.
+    if (dirRel.length) [self retireDocsDirRel:dirRel];
     [self scheduleDocumentsSync];
 }
 
