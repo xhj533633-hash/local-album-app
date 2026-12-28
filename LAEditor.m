@@ -1463,10 +1463,11 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
     self.ratioBar = LAGlassView(20, NO);
     [self.view addSubview:self.ratioBar];
     {
-        NSArray *rnames = @[@"还原", @"自由", @"16:9", @"3:2", @"4:3",
-                            @"1:1", @"3:4", @"2:3", @"9:16"];
-        NSArray *rvals = @[@-1, @0, @(16.0/9), @(3.0/2), @(4.0/3), @1,
-                           @(3.0/4), @(2.0/3), @(9.0/16)];
+        NSArray *rnames = @[@"还原", @"自由", @"全屏", @"16:9", @"3:2",
+                            @"4:3", @"1:1", @"3:4", @"2:3", @"9:16"];
+        // -2 = full screen, resolved at tap time (orientation)
+        NSArray *rvals = @[@-1, @0, @-2, @(16.0/9), @(3.0/2), @(4.0/3),
+                           @1, @(3.0/4), @(2.0/3), @(9.0/16)];
         __weak typeof(self) ws = self;
         for (NSInteger i = 0; i < (NSInteger)rnames.count; i++) {
             UIButton *rb = [UIButton buttonWithType:UIButtonTypeSystem];
@@ -1478,7 +1479,8 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
             rb.layer.cornerCurve = kCACornerCurveContinuous;
             CGFloat v = [rvals[i] doubleValue];
             [rb addAction:[UIAction actionWithHandler:^(__kindof UIAction *a) {
-                if (v < 0) [ws resetAll]; else [ws applyAspect:v];
+                if (v == -1) [ws resetAll];
+                else [ws applyAspect:(v == -2 ? [ws fullScreenAspect] : v)];
                 [ws refreshRatioSelection];
             }] forControlEvents:UIControlEventTouchUpInside];
             [self.ratioBar.contentView addSubview:rb];
@@ -1671,9 +1673,9 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
     CGFloat pillTop = b.size.height - bottom - 58;
     self.ratioBar.frame = CGRectMake(12, pillTop - 10 - 52,
                                      b.size.width - 24, 52);
-    for (NSInteger i = 0; i < 9; i++) {
+    for (NSInteger i = 0; i < 10; i++) {
         UIButton *rb = [self.ratioBar.contentView viewWithTag:500 + i];
-        CGFloat bw = (b.size.width - 24 - 20) / 9.0;
+        CGFloat bw = (b.size.width - 24 - 20) / 10.0;
         rb.frame = CGRectMake(10 + i * bw, 8, bw - 4, 36);
     }
     CGFloat rulerY = b.size.height - bottom - 60 - 66 - (ratioH ? ratioH + 10 : 0);
@@ -3160,6 +3162,13 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
     c.origin.y = MAX(0, MIN(c.origin.y, 1 - c.size.height));
     self.cropNorm = c;
 }
+- (CGFloat)fullScreenAspect {
+    // v4.99: full screen 9:19.5 (iPhone 16/17/18 Pro Max),
+    // fixed ratio; landscape media gets the reciprocal.
+    CGSize ms = [self canvasSize];
+    CGFloat r = 9.0 / 19.5;
+    return ms.width > ms.height ? 1.0 / r : r;
+}
 - (void)applyAspect:(CGFloat)aspect {
     self.aspect = aspect;
     if (aspect <= 0) { self.cropNorm = CGRectMake(0, 0, 1, 1); }
@@ -3200,10 +3209,10 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
     UIScrollView *scroll = [[UIScrollView alloc] init];
     scroll.showsHorizontalScrollIndicator = NO; scroll.tag = 3;
     [sheet.view addSubview:scroll];
-    NSArray *names = @[@"还原", @"自由", @"16:9", @"3:2", @"4:3", @"1:1",
-                       @"3:4", @"2:3", @"9:16"];
-    NSArray *vals = @[@-1, @0, @(16.0/9), @(3.0/2), @(4.0/3), @1,
-                      @(3.0/4), @(2.0/3), @(9.0/16)];
+    NSArray *names = @[@"还原", @"自由", @"全屏", @"16:9", @"3:2", @"4:3",
+                       @"1:1", @"3:4", @"2:3", @"9:16"];
+    NSArray *vals = @[@-1, @0, @([self fullScreenAspect]), @(16.0/9),
+                      @(3.0/2), @(4.0/3), @1, @(3.0/4), @(2.0/3), @(9.0/16)];
     __weak typeof(self) ws = self;
     __weak UIViewController *weakSheet = sheet;
     CGFloat x = 12;
@@ -3226,7 +3235,7 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
         LASetDynamicBorderColor(b, [UIColor labelColor]);
         // v4.09: shrunk so all nine fit one row, no scrolling
         // to reach the right side (fig4 proportions).
-        CGFloat widths[] = {36, 42, 44, 40, 40, 36, 30, 28, 36};
+        CGFloat widths[] = {36, 42, 42, 44, 40, 40, 36, 30, 28, 36};
         CGFloat w = widths[i], h = 36;
         if (v > 0) h = MAX(34, MIN(56, w / v));
         if (v < 0) { b.layer.borderWidth = 0; }
@@ -3453,7 +3462,8 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
 }
 - (void)refreshRatioSelection {
     {
-        NSArray *rvals = @[@-1, @0, @(16.0/9), @(3.0/2), @(4.0/3), @1,
+        NSArray *rvals = @[@-1, @0, @([self fullScreenAspect]),
+                           @(16.0/9), @(3.0/2), @(4.0/3), @1,
                            @(3.0/4), @(2.0/3), @(9.0/16)];
         for (NSInteger i = 0; i < (NSInteger)rvals.count; i++) {
             UIButton *rb = [self.ratioBar.contentView viewWithTag:500 + i];
