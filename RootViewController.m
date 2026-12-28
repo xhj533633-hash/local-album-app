@@ -1713,6 +1713,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 @property (nonatomic, strong) NSDictionary *scope;
 @property (nonatomic, strong) NSArray<NSDictionary *> *items;
 @property (nonatomic, strong) NSMutableSet<NSString *> *selectedIDs;
+@property (nonatomic, strong) AVAssetExportSession *batchCropExport; // v5.00
 @property (nonatomic, assign) BOOL selecting;
 @property (nonatomic, assign) NSInteger columns;
 @property (nonatomic, copy) NSString *sortKey;
@@ -6634,6 +6635,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         [children addObject:LAMenuAction(@"批量重命名",
             @"textformat.abc", nil, NO, NO,
             ^{ [weakSelf batchRenameSelected]; })];
+    [children addObject:[self batchCropMenu]];
     [children addObjectsFromArray:@[addTo,
             LAMenuAction(allHidden ? @"取消隐藏" : @"隐藏",
                          @"eye.slash", nil, NO, NO,
@@ -6645,6 +6647,380 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         ]];
     LAAttachSystemMenu(button, [UIMenu menuWithTitle:@""
                                             children:children]);
+}
+// v5.00: batch center-crop selected media to one ratio.
+// Local: overwrite via replaceItemID (original backup kept,
+// revertible in editor). System: PhotoKit content-editing
+// output (revertible in Photos); Live saves a copy. External
+// read-only: cropped copy into local 未分类.
+- (UIMenu *)batchCropMenu {
+    __weak typeof(self) weakSelf = self;
+    NSArray *names = @[@"全屏", @"16:9", @"3:2", @"4:3", @"1:1",
+                       @"3:4", @"2:3", @"9:16"];
+    NSArray *vals = @[@-2, @(16.0/9), @(3.0/2), @(4.0/3), @1,
+                      @(3.0/4), @(2.0/3), @(9.0/16)];
+    NSMutableArray *rows = [NSMutableArray array];
+    for (NSInteger i = 0; i < (NSInteger)names.count; i++) {
+        CGFloat v = [vals[i] doubleValue];
+        NSString *name = names[i];
+        [rows addObject:LAMenuAction(name, @"crop", nil, NO, NO,
+            ^{ [weakSelf batchCropSelectedAspect:v name:name]; })];
+    }
+    // Upward submenu shows children reversed: encode reversed
+    // so 全屏 sits on top like the editor ratio bar.
+    return LAMenuSubmenu(@"批量裁切", @"crop", nil,
+        [[rows reverseObjectEnumerator] allObjects]);
+}
+- (CGSize)batchCropDimsOfURL:(NSURL *)url isVideo:(BOOL)isVideo {
+    if (isVideo) {
+        AVURLAsset *a = [AVURLAsset URLAssetWithURL:url options:nil];
+        AVAssetTrack *t = [a tracksWithMediaType:AVMediaTypeVideo].firstObject;
+        if (!t) return CGSizeZero;
+        CGSize s = CGSizeApplyAffineTransform(t.naturalSize,
+                                              t.preferredTransform);
+        return CGSizeMake(fabs(s.width), fabs(s.height));
+    }
+    CGImageSourceRef src = CGImageSourceCreateWithURL(
+        (__bridge CFURLRef)url, NULL);
+    if (!src) return CGSizeZero;
+    NSDictionary *p = (__bridge_transfer NSDictionary *)
+        CGImageSourceCopyPropertiesAtIndex(src, 0, NULL);
+    CFRelease(src);
+    CGFloat w = [p[(id)kCGImagePropertyPixelWidth] doubleValue];
+    CGFloat h = [p[(id)kCGImagePropertyPixelHeight] doubleValue];
+    NSInteger o = [p[(id)kCGImagePropertyOrientation] integerValue];
+    if (o >= 5 && o <= 8) { CGFloat tmp = w; w = h; h = tmp; }
+    return CGSizeMake(w, h);
+}
+- (CGFloat)batchCropAspect:(CGFloat)v dims:(CGSize)dims {
+    if (v != -2) return v; // 全屏 9:19.5, landscape reciprocal
+    CGFloat r = 9.0 / 19.5;
+    return dims.width > dims.height ? 1.0 / r : r;
+}
+- (NSURL *)batchCropImageURL:(NSURL *)url aspect:(CGFloat)aspect {
+    UIImage *img = [UIImage imageWithContentsOfFile:url.path];
+    if (!img) return nil;
+    UIGraphicsBeginImageContextWithOptions(img.size, YES, img.scale);
+    [[UIColor whiteColor] setFill];
+    UIRectFill(CGRectMake(0, 0, img.size.width, img.size.height));
+    [img drawInRect:CGRectMake(0, 0, img.size.width, img.size.height)];
+    img = UIGraphicsGetImageFromCurrentImageContext();
+    UIGraphicsEndImageContext();
+    CGFloat W = img.size.width * img.scale;
+    CGFloat H = img.size.height * img.scale;
+    CGFloat cw = W, ch = W / aspect;
+    if (ch > H) { ch = H; cw = H * aspect; }
+    CGRect px = CGRectMake((W - cw) / 2, (H - ch) / 2, cw, ch);
+    CGImageRef cg = CGImageCreateWithImageInRect(img.CGImage, px);
+    if (!cg) return nil;
+    img = [UIImage imageWithCGImage:cg scale:img.scale
+                        orientation:UIImageOrientationUp];
+    CGImageRelease(cg);
+    NSData *data = UIImageJPEGRepresentation(img, 0.92);
+    if (!data) return nil;
+    NSURL *out = [NSURL fileURLWithPath:[NSTemporaryDirectory()
+        stringByAppendingPathComponent:[NSString stringWithFormat:
+            @"batchcrop-%@.jpg", NSUUID.UUID.UUIDString]]];
+    return [data writeToURL:out atomically:YES] ? out : nil;
+}
+- (void)batchCropVideoURL:(NSURL *)url aspect:(CGFloat)aspect
+               completion:(void (^)(NSURL *))completion {
+    AVURLAsset *asset = [AVURLAsset URLAssetWithURL:url options:nil];
+    AVAssetTrack *track =
+        [asset tracksWithMediaType:AVMediaTypeVideo].firstObject;
+    if (!track) { completion(nil); return; }
+    CGSize natural = CGSizeApplyAffineTransform(track.naturalSize,
+                                                track.preferredTransform);
+    natural = CGSizeMake(fabs(natural.width), fabs(natural.height));
+    CGFloat cw = natural.width, ch = natural.width / aspect;
+    if (ch > natural.height) { ch = natural.height; cw = ch * aspect; }
+    cw = MAX(2, floor(cw / 2) * 2);
+    ch = MAX(2, floor(ch / 2) * 2);
+    CGRect cropPx = CGRectMake((natural.width - cw) / 2,
+                               (natural.height - ch) / 2, cw, ch);
+    AVMutableComposition *comp = [AVMutableComposition composition];
+    AVMutableCompositionTrack *vt = [comp
+        addMutableTrackWithMediaType:AVMediaTypeVideo
+        preferredTrackID:kCMPersistentTrackID_Invalid];
+    AVAssetTrack *at =
+        [asset tracksWithMediaType:AVMediaTypeAudio].firstObject;
+    AVMutableCompositionTrack *ct = at ? [comp
+        addMutableTrackWithMediaType:AVMediaTypeAudio
+        preferredTrackID:kCMPersistentTrackID_Invalid] : nil;
+    NSError *err = nil;
+    if (![vt insertTimeRange:track.timeRange ofTrack:track
+                      atTime:kCMTimeZero error:&err]) {
+        completion(nil); return;
+    }
+    if (ct) [ct insertTimeRange:at.timeRange ofTrack:at
+                         atTime:kCMTimeZero error:nil];
+    AVMutableVideoComposition *vc =
+        [AVMutableVideoComposition videoComposition];
+    double rate = track.nominalFrameRate;
+    if (!(rate > 0)) {
+        CMTime md = track.minFrameDuration;
+        if (CMTIME_IS_VALID(md) && CMTimeCompare(md, kCMTimeZero) > 0) {
+            double secs = CMTimeGetSeconds(md);
+            if (secs > 0) rate = 1.0 / secs;
+        }
+    }
+    NSInteger fps = rate > 0 ? (NSInteger)llround(rate) : 30;
+    if (fps < 1) fps = 30;
+    if (fps > 240) fps = 240;
+    vc.frameDuration = CMTimeMake(1, (int32_t)fps);
+    CMFormatDescriptionRef fmt = (__bridge CMFormatDescriptionRef)
+        track.formatDescriptions.firstObject;
+    if (fmt) {
+        NSDictionary *ext = (__bridge NSDictionary *)
+            CMFormatDescriptionGetExtensions(fmt);
+        vc.colorPrimaries =
+            ext[(id)kCMFormatDescriptionExtension_ColorPrimaries];
+        vc.colorTransferFunction =
+            ext[(id)kCMFormatDescriptionExtension_TransferFunction];
+        vc.colorYCbCrMatrix =
+            ext[(id)kCMFormatDescriptionExtension_YCbCrMatrix];
+    }
+    vc.renderSize = CGSizeMake(cw, ch);
+    AVMutableVideoCompositionInstruction *ins =
+        [AVMutableVideoCompositionInstruction
+            videoCompositionInstruction];
+    ins.timeRange = CMTimeRangeMake(kCMTimeZero, comp.duration);
+    AVMutableVideoCompositionLayerInstruction *layer =
+        [AVMutableVideoCompositionLayerInstruction
+            videoCompositionLayerInstructionWithAssetTrack:vt];
+    CGAffineTransform t = CGAffineTransformConcat(
+        track.preferredTransform,
+        CGAffineTransformMakeTranslation(-cropPx.origin.x,
+                                         -cropPx.origin.y));
+    [layer setTransform:t atTime:kCMTimeZero];
+    ins.layerInstructions = @[layer];
+    vc.instructions = @[ins];
+    NSArray *compatible = [AVAssetExportSession
+        exportPresetsCompatibleWithAsset:comp];
+    NSString *preset =
+        [compatible containsObject:AVAssetExportPresetHEVCHighestQuality]
+        ? AVAssetExportPresetHEVCHighestQuality
+        : AVAssetExportPresetHighestQuality;
+    AVAssetExportSession *ex = [[AVAssetExportSession alloc]
+        initWithAsset:comp presetName:preset];
+    NSURL *out = [NSURL fileURLWithPath:[NSTemporaryDirectory()
+        stringByAppendingPathComponent:[NSString stringWithFormat:
+            @"batchcrop-%@.mp4", NSUUID.UUID.UUIDString]]];
+    ex.outputURL = out;
+    ex.outputFileType = AVFileTypeMPEG4;
+    ex.metadata = asset.metadata;
+    ex.videoComposition = vc;
+    ex.shouldOptimizeForNetworkUse = YES;
+    self.batchCropExport = ex;
+    [ex exportAsynchronouslyWithCompletionHandler:^{
+        dispatch_async(dispatch_get_main_queue(), ^{
+            completion(ex.status ==
+                AVAssetExportSessionStatusCompleted ? out : nil);
+        });
+    }];
+}
+- (void)batchCropOverwriteSystemItem:(NSDictionary *)item
+                           editedURL:(NSURL *)edited
+                             isVideo:(BOOL)isVideo
+                          completion:(void (^)(BOOL))completion {
+    PHAsset *asset = [PHAsset fetchAssetsWithLocalIdentifiers:
+        @[item[@"id"] ?: @""] options:nil].firstObject;
+    if (!asset) { completion(NO); return; }
+    if ([item[@"pairedVideoName"] length] > 0) {
+        // System Live: no still-only overwrite, save a copy.
+        [[PHPhotoLibrary sharedPhotoLibrary] performChanges:^{
+            [PHAssetChangeRequest
+                creationRequestForAssetFromImageAtFileURL:edited];
+        } completionHandler:^(BOOL ok, NSError *e) {
+            dispatch_async(dispatch_get_main_queue(),
+                           ^{ completion(ok); });
+        }];
+        return;
+    }
+    PHContentEditingInputRequestOptions *opts =
+        [[PHContentEditingInputRequestOptions alloc] init];
+    opts.networkAccessAllowed = YES;
+    opts.canHandleAdjustmentData = ^BOOL(PHAdjustmentData *d) {
+        (void)d; return YES;
+    };
+    [asset requestContentEditingInputWithOptions:opts
+        completionHandler:^(PHContentEditingInput *input,
+                            NSDictionary *info) {
+        (void)info;
+        if (!input) {
+            dispatch_async(dispatch_get_main_queue(),
+                           ^{ completion(NO); });
+            return;
+        }
+        PHContentEditingOutput *output = [[PHContentEditingOutput alloc]
+            initWithContentEditingInput:input];
+        output.adjustmentData = [[PHAdjustmentData alloc]
+            initWithFormatIdentifier:@"app.celery2320.parsnip828.edit"
+                       formatVersion:@"1.0"
+                                data:[@"edit" dataUsingEncoding:
+                                      NSUTF8StringEncoding]];
+        NSURL *rendered = output.renderedContentURL;
+        dispatch_async(dispatch_get_global_queue(
+            QOS_CLASS_USER_INITIATED, 0), ^{
+            NSFileManager *fm = [NSFileManager defaultManager];
+            [fm removeItemAtURL:rendered error:nil];
+            BOOL ok = NO;
+            NSString *ext = rendered.pathExtension.lowercaseString;
+            if (!isVideo && ([ext isEqualToString:@"heic"] ||
+                             [ext isEqualToString:@"heif"] ||
+                             [ext isEqualToString:@"png"])) {
+                UIImage *img =
+                    [UIImage imageWithContentsOfFile:edited.path];
+                if (img) {
+                    NSString *type = [ext isEqualToString:@"png"]
+                        ? @"public.png" : @"public.heic";
+                    CGImageDestinationRef dest =
+                        CGImageDestinationCreateWithURL(
+                            (__bridge CFURLRef)rendered,
+                            (__bridge CFStringRef)type, 1, NULL);
+                    if (dest) {
+                        CGImageDestinationAddImage(dest,
+                                                   img.CGImage, NULL);
+                        ok = CGImageDestinationFinalize(dest);
+                        CFRelease(dest);
+                    }
+                }
+            } else {
+                ok = [fm copyItemAtURL:edited toURL:rendered error:nil];
+            }
+            if (!ok) {
+                dispatch_async(dispatch_get_main_queue(),
+                               ^{ completion(NO); });
+                return;
+            }
+            [[PHPhotoLibrary sharedPhotoLibrary] performChanges:^{
+                PHAssetChangeRequest *req = [PHAssetChangeRequest
+                    changeRequestForAsset:asset];
+                req.contentEditingOutput = output;
+            } completionHandler:^(BOOL done, NSError *e) {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    if (done) [[LAPreviewCache sharedCache]
+                        removePreviewForItem:item];
+                    completion(done);
+                });
+            }];
+        });
+    }];
+}
+- (void)batchCropSelectedAspect:(CGFloat)value name:(NSString *)name {
+    NSArray<NSDictionary *> *items = [self selectedItems];
+    if (!items.count) return;
+    BOOL system = [self scopeSystem];
+    BOOL external = [self scopeExternal];
+    __weak typeof(self) weakSelf = self;
+    __block BOOL cancelled = NO;
+    __block NSInteger done = 0, skipped = 0, failed = 0;
+    UIAlertController *alert = [UIAlertController
+        alertControllerWithTitle:[NSString stringWithFormat:
+            @"批量裁切 %@", name]
+        message:[NSString stringWithFormat:@"0 / %lu",
+                 (unsigned long)items.count]
+        preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:@"取消"
+        style:UIAlertActionStyleCancel handler:^(UIAlertAction *a) {
+        cancelled = YES;
+        [weakSelf.batchCropExport cancelExport];
+    }]];
+    [self presentViewController:alert animated:YES completion:nil];
+    __block void (^step)(NSInteger) = nil;
+    void (^finish)(void) = ^{
+        [alert dismissViewControllerAnimated:YES completion:nil];
+        NSMutableString *msg = [NSMutableString stringWithFormat:
+            @"已裁切 %ld 项", (long)done];
+        if (skipped) [msg appendFormat:@"，跳过 %ld 项", (long)skipped];
+        if (failed) [msg appendFormat:@"，失败 %ld 项", (long)failed];
+        if (external && done)
+            [msg appendString:@"，副本在本地未分类"];
+        if (cancelled) [msg appendString:@"（已取消）"];
+        [weakSelf finishSelectionAction:msg];
+        step = nil;
+    };
+    step = ^(NSInteger idx) {
+        if (cancelled || idx >= (NSInteger)items.count) {
+            finish(); return;
+        }
+        alert.message = [NSString stringWithFormat:@"%ld / %lu",
+            (long)idx, (unsigned long)items.count];
+        NSDictionary *item = items[idx];
+        BOOL isVideo = [item[@"kind"] isEqualToString:@"video"];
+        if ([LAStore isGIFItem:item]) {
+            skipped++; step(idx + 1); return;
+        }
+        void (^process)(NSURL *) = ^(NSURL *src) {
+            if (!src) { failed++; step(idx + 1); return; }
+            dispatch_async(dispatch_get_global_queue(
+                QOS_CLASS_USER_INITIATED, 0), ^{
+                CGSize dims = [weakSelf batchCropDimsOfURL:src
+                                                   isVideo:isVideo];
+                CGFloat aspect = [weakSelf batchCropAspect:value
+                                                      dims:dims];
+                BOOL already = dims.width > 0 && dims.height > 0 &&
+                    fabs(dims.width / dims.height - aspect) / aspect
+                        < 0.005;
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    if (cancelled) { finish(); return; }
+                    if (already || dims.width <= 0) {
+                        if (already) skipped++; else failed++;
+                        step(idx + 1); return;
+                    }
+                    void (^save)(NSURL *) = ^(NSURL *edited) {
+                        if (!edited) { failed++; step(idx + 1); return; }
+                        if (system) {
+                            [weakSelf batchCropOverwriteSystemItem:item
+                                editedURL:edited isVideo:isVideo
+                                completion:^(BOOL ok) {
+                                if (ok) done++; else failed++;
+                                step(idx + 1);
+                            }];
+                        } else if (external) {
+                            NSString *nid = [[LAStore sharedStore]
+                                importFileAtURL:edited albumID:@""
+                                originalName:item[@"originalName"]
+                                    ?: edited.lastPathComponent];
+                            if (nid) done++; else failed++;
+                            step(idx + 1);
+                        } else {
+                            BOOL ok = [[LAStore sharedStore]
+                                replaceItemID:item[@"id"]
+                                withFileAtURL:edited];
+                            if (ok) done++; else failed++;
+                            step(idx + 1);
+                        }
+                    };
+                    if (isVideo) {
+                        [weakSelf batchCropVideoURL:src aspect:aspect
+                                         completion:save];
+                    } else {
+                        dispatch_async(dispatch_get_global_queue(
+                            QOS_CLASS_USER_INITIATED, 0), ^{
+                            NSURL *edited = [weakSelf
+                                batchCropImageURL:src aspect:aspect];
+                            dispatch_async(dispatch_get_main_queue(),
+                                           ^{ save(edited); });
+                        });
+                    }
+                });
+            });
+        };
+        if (system) {
+            [LALibraries exportSystemAssetID:item[@"id"]
+                completion:^(NSURL *url, NSString *msg) {
+                dispatch_async(dispatch_get_main_queue(),
+                               ^{ process(url); });
+            }];
+        } else if (external) {
+            process([item[@"externalPath"] length]
+                ? [NSURL fileURLWithPath:item[@"externalPath"]] : nil);
+        } else {
+            process([[LAStore sharedStore] fileURLForItem:item]);
+        }
+    };
+    step(0);
 }
 - (void)batchRenameSelected {
     NSArray<NSDictionary *> *items = [self selectedItems];
