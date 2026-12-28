@@ -3093,11 +3093,17 @@ static NSInteger LADefaultFillModeForItem(NSDictionary *item) {
     // side) is delete, never paging: |x| <= |y| while moving up.
     BOOL upWithin45 = v.y < 0 && fabs(v.x) <= fabs(v.y);
     if (upWithin45) vertical = YES;
-    // v4.69 pre-delete: benchmark drag goes up-and-sideways;
-    // accept up-dominant diagonals so paging never steals it.
-    if (gesture == self.preDeletePan && v.y < 0 &&
-        fabs(v.y) > fabs(v.x) * 0.6)
-        vertical = YES;
+    // v5.01 pre-delete angle tightened (user: too easy to
+    // trigger, it is the angle; user-specified 30 degrees):
+    // only up swipes within 30 degrees of vertical begin
+    // pre-delete -- |vy| > |vx| / tan(30deg) = 1.732|vx|
+    // (was 0.6, ~59 degrees, so diagonal up-swipes meant for
+    // paging also triggered). More diagonal swipes now fail
+    // here and page normally. This overrides the wider
+    // vertical/upWithin45 gates above for this recognizer
+    // only; dismiss/delete pan is unchanged.
+    if (gesture == self.preDeletePan && v.y < 0)
+        vertical = fabs(v.y) > fabs(v.x) * 1.732;
     NSInteger videoMode = cell ? [cell videoPanMode] : -1;
     if (videoMode >= 0) {
         // v2.61 video gestures. Enlarged past fill: single
