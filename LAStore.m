@@ -435,6 +435,35 @@ static NSDictionary *LAAppGroupDiagnostics(void) {
         withIntermediateDirectories:YES attributes:nil error:nil];
     return dir;
 }
+// Files path for a folder record (chain of folder names).
+- (NSString *)docsDirNameForFolderID:(NSString *)folderID {
+    NSMutableArray<NSString *> *parts = [NSMutableArray array];
+    NSMutableSet<NSString *> *seen = [NSMutableSet set];
+    NSString *fid = folderID ?: @"";
+    while (fid.length && ![seen containsObject:fid]) {
+        [seen addObject:fid];
+        NSDictionary *f = [self folderWithID:fid];
+        if (!f) break;
+        NSString *pid = [f[@"parentId"] isKindOfClass:[NSString class]]
+            ? f[@"parentId"] : @"";
+        [parts insertObject:[self siblingDirName:f[@"name"]
+                                        parentID:pid
+                                       excludeID:fid
+                                        isFolder:YES]
+                    atIndex:0];
+        fid = pid;
+    }
+    return [parts componentsJoinedByString:@"/"];
+}
+- (NSURL *)docsDirURLForFolderID:(NSString *)folderID {
+    NSString *rel = [self docsDirNameForFolderID:folderID];
+    if (!rel.length) return self.docsBaseURL;
+    NSURL *dir = [self.docsBaseURL URLByAppendingPathComponent:rel
+                                                   isDirectory:YES];
+    [[NSFileManager defaultManager] createDirectoryAtURL:dir
+        withIntermediateDirectories:YES attributes:nil error:nil];
+    return dir;
+}
 // Move one item's files (main/paired/orig) to its album folder,
 // rewriting stored names. Returns YES if anything changed.
 - (BOOL)placeItemFiles:(NSMutableDictionary *)item {
@@ -655,12 +684,57 @@ static NSDictionary *LAAppGroupDiagnostics(void) {
     NSFileManager *fm = [NSFileManager defaultManager];
     BOOL changed = NO;
     NSMutableSet<NSString *> *emptiedAlbums = [NSMutableSet set];
+    // Candidates for a Files-side move/rename: media files in
+    // the tree that no record points at. A ghost matching one
+    // by basename+size is kept; scan import reassigns it,
+    // preserving identity/metadata instead of delete+reimport.
+    NSMutableSet<NSString *> *knownPaths = [NSMutableSet set];
+    for (NSDictionary *item in self.mutableItems)
+        for (NSString *key in @[@"fileName", @"pairedVideoName",
+                                @"origFileName",
+                                @"origPairedVideoName"])
+            if ([item[key] isKindOfClass:[NSString class]] &&
+                [item[key] length])
+                [knownPaths addObject:[[self
+                    urlForStoredName:item[key]].path
+                    stringByStandardizingPath]];
+    NSMutableSet<NSString *> *candidates = [NSMutableSet set];
+    NSURL *docsRoot = [self.docsBaseURL
+        URLByDeletingLastPathComponent];
+    NSDirectoryEnumerator *en = [fm enumeratorAtURL:docsRoot
+        includingPropertiesForKeys:@[NSURLIsDirectoryKey,
+                                     NSURLFileSizeKey]
+                           options:NSDirectoryEnumerationSkipsHiddenFiles
+                      errorHandler:nil];
+    for (NSURL *url in en) {
+        if ([url.lastPathComponent isEqualToString:@"Thumbs"]) {
+            [en skipDescendants]; continue;
+        }
+        NSNumber *isDir = nil;
+        [url getResourceValue:&isDir forKey:NSURLIsDirectoryKey
+                        error:nil];
+        if (isDir.boolValue) continue;
+        if (![self isScannableMediaName:url.lastPathComponent])
+            continue;
+        if ([knownPaths containsObject:
+                [url.path stringByStandardizingPath]]) continue;
+        NSNumber *size = nil;
+        [url getResourceValue:&size forKey:NSURLFileSizeKey
+                        error:nil];
+        [candidates addObject:[NSString stringWithFormat:@"%@|%@",
+            url.lastPathComponent, size ?: @0]];
+    }
     for (NSMutableDictionary *item in [self.mutableItems copy]) {
         NSString *name = item[@"fileName"];
         if (![name isKindOfClass:[NSString class]] || !name.length)
             continue;
         if ([fm fileExistsAtPath:[self urlForStoredName:name].path])
             continue;
+        NSString *candKey = [NSString stringWithFormat:@"%@|%@",
+            name.lastPathComponent, item[@"fileSize"] ?: @0];
+        if ([item[@"fileSize"] longLongValue] > 0 &&
+            [candidates containsObject:candKey])
+            continue; // moved/renamed in Files; import reassigns
         NSURL *thumb = [self thumbURLForItem:item];
         if (thumb) [fm removeItemAtURL:thumb error:nil];
         LARemovePreviewCacheForItem(item);
@@ -750,6 +824,48 @@ static NSDictionary *LAAppGroupDiagnostics(void) {
         if ([self reconcileScanStructure]) changed = YES;
 
         if (self.mediaInDocs) {
+            // Files is the source of truth: an empty album or
+            // childless folder whose directory was deleted in
+            // Files loses its record instead of the directory
+            // being recreated below.
+            NSFileManager *fm0 = [NSFileManager defaultManager];
+            for (NSMutableDictionary *a in
+                 [self.mutableAlbums copy]) {
+                if ([a[@"private"] boolValue]) continue;
+                NSUInteger count = 0;
+                for (NSDictionary *item in self.mutableItems)
+                    if ([item[@"albumId"] isEqualToString:a[@"id"]])
+                        count++;
+                if (count) continue;
+                NSURL *dir = [self.docsBaseURL
+                    URLByAppendingPathComponent:
+                        [self docsDirNameForAlbumID:a[@"id"]]
+                                   isDirectory:YES];
+                if (![fm0 fileExistsAtPath:dir.path]) {
+                    [self.mutableAlbums removeObject:a];
+                    changed = YES;
+                }
+            }
+            for (NSMutableDictionary *f in
+                 [self.mutableFolders copy]) {
+                if ([f[@"private"] boolValue]) continue;
+                BOOL hasChild = NO;
+                for (NSDictionary *o in self.mutableFolders)
+                    if ([o[@"parentId"] isEqualToString:f[@"id"]])
+                        hasChild = YES;
+                for (NSDictionary *a in self.mutableAlbums)
+                    if ([a[@"folderId"] isEqualToString:f[@"id"]])
+                        hasChild = YES;
+                if (hasChild) continue;
+                NSString *rel = [self docsDirNameForFolderID:f[@"id"]];
+                if (!rel.length) continue;
+                NSURL *dir = [self.docsBaseURL
+                    URLByAppendingPathComponent:rel isDirectory:YES];
+                if (![fm0 fileExistsAtPath:dir.path]) {
+                    [self.mutableFolders removeObject:f];
+                    changed = YES;
+                }
+            }
             [self docsDirURLForAlbumID:@""];
             for (NSDictionary *a in self.mutableAlbums)
                 [self docsDirURLForAlbumID:a[@"id"]];
@@ -873,7 +989,57 @@ static NSDictionary *LAAppGroupDiagnostics(void) {
                 if (mediaByDir[dir].count) albumIDByDir[dir] = @"";
                 continue;
             }
-            if (![hasMediaBelow containsObject:dir]) continue;
+            if (![hasMediaBelow containsObject:dir]) {
+                // Empty folder created in Files inside the
+                // container shows as a folder in the app too,
+                // unless it is an existing album's directory.
+                if ([dir hasPrefix:[basePath
+                        stringByAppendingString:@"/"]]) {
+                    BOOL isAlbumDir = NO;
+                    for (NSDictionary *a in self.mutableAlbums) {
+                        NSString *p = [[self.docsBaseURL
+                            URLByAppendingPathComponent:
+                                [self docsDirNameForAlbumID:a[@"id"]]
+                                           isDirectory:YES].path
+                            stringByStandardizingPath];
+                        if ([p isEqualToString:dir]) isAlbumDir = YES;
+                    }
+                    NSString *parentDir0 =
+                        [dir stringByDeletingLastPathComponent];
+                    if (!isAlbumDir &&
+                        !albumIDByDir[parentDir0]) {
+                        NSString *parentFolderID0 =
+                            folderIDByDir[parentDir0] ?: @"";
+                        NSString *leaf0 = dir.lastPathComponent;
+                        NSString *fid0 = nil;
+                        for (NSDictionary *f in self.mutableFolders) {
+                            NSString *pid = [f[@"parentId"]
+                                isKindOfClass:[NSString class]]
+                                ? f[@"parentId"] : @"";
+                            if (![f[@"private"] boolValue] &&
+                                [pid isEqualToString:
+                                    parentFolderID0] &&
+                                [f[@"name"] isEqualToString:leaf0]) {
+                                fid0 = f[@"id"]; break;
+                            }
+                        }
+                        if (!fid0) {
+                            fid0 = [self createFolderWithName:leaf0
+                                                     parentID:
+                                                         parentFolderID0
+                                                      private:NO
+                                                        space:@"real"];
+                            for (NSMutableDictionary *f in
+                                 self.mutableFolders)
+                                if ([f[@"id"] isEqualToString:fid0])
+                                    f[@"scan"] = @YES;
+                            changed = YES;
+                        }
+                        folderIDByDir[dir] = fid0;
+                    }
+                }
+                continue;
+            }
             BOOL subHasMedia = NO;
             for (NSString *sub in subsByDir[dir])
                 if ([hasMediaBelow containsObject:sub])
@@ -1042,18 +1208,50 @@ static NSDictionary *LAAppGroupDiagnostics(void) {
                             }
                         }
                     }
-                    NSString *itemID = [[NSUUID UUID] UUIDString];
                     NSString *stored = self.mediaInDocs
                         ? [self storedNameForAlbumID:albumID
                             fileName:dest.lastPathComponent]
                         : dest.lastPathComponent;
-                    if ([self registerItemID:itemID fileName:stored
-                                     albumID:albumID
-                                originalName:name
-                                  pairedName:pairedName]) {
+                    // Files-side move/rename: reassign the ghost
+                    // record (same basename+size, old file gone)
+                    // instead of importing a fresh item.
+                    NSMutableDictionary *ghost = nil;
+                    long long destSize = [attrs[NSFileSize]
+                        longLongValue];
+                    if (destSize > 0)
+                        for (NSMutableDictionary *item in
+                             self.mutableItems) {
+                            NSString *fn = item[@"fileName"];
+                            if (![fn isKindOfClass:[NSString class]] ||
+                                ![fn.lastPathComponent
+                                    isEqualToString:name])
+                                continue;
+                            if ([item[@"fileSize"] longLongValue] !=
+                                destSize) continue;
+                            if ([fm fileExistsAtPath:
+                                    [self urlForStoredName:fn].path])
+                                continue;
+                            ghost = item; break;
+                        }
+                    if (ghost) {
+                        ghost[@"albumId"] = albumID ?: @"";
+                        ghost[@"fileName"] = stored;
+                        if (pairedName)
+                            ghost[@"pairedVideoName"] = pairedName;
                         changed = YES;
                         [known addObject:[dest.path
                             stringByStandardizingPath]];
+                    } else {
+                        NSString *itemID = [[NSUUID UUID] UUIDString];
+                        if ([self registerItemID:itemID
+                                        fileName:stored
+                                         albumID:albumID
+                                    originalName:name
+                                      pairedName:pairedName]) {
+                            changed = YES;
+                            [known addObject:[dest.path
+                                stringByStandardizingPath]];
+                        }
                     }
                 } @catch (NSException *e) {
                     (void)e;
@@ -1076,6 +1274,14 @@ static NSDictionary *LAAppGroupDiagnostics(void) {
         if (self.mediaInDocs) {
             [keep addObject:[[self docsDirURLForAlbumID:@""].path
                 stringByStandardizingPath]];
+            for (NSDictionary *f in self.mutableFolders) {
+                NSString *rel = [self docsDirNameForFolderID:f[@"id"]];
+                if (rel.length)
+                    [keep addObject:[[self.docsBaseURL
+                        URLByAppendingPathComponent:rel
+                                       isDirectory:YES].path
+                        stringByStandardizingPath]];
+            }
             for (NSDictionary *a in self.mutableAlbums) {
                 NSString *p = [[self.docsBaseURL
                     URLByAppendingPathComponent:
@@ -1827,12 +2033,41 @@ static NSDictionary *LAAppGroupDiagnostics(void) {
     if (parentID.length) f[@"parentId"] = parentID;
     [self.mutableFolders addObject:f];
     [self save];
+    // Bidirectional sync: a folder made in the app appears in
+    // Files immediately, even while still empty.
+    if (self.mediaInDocs && !self.isExtension && !isPrivate)
+        [self docsDirURLForFolderID:folderID];
     return folderID;
 }
 - (void)renameFolderID:(NSString *)folderID name:(NSString *)name {
     for (NSMutableDictionary *f in self.mutableFolders) {
         if ([f[@"id"] isEqualToString:folderID] && name.length) {
+            // Move the Files directory with the rename so an
+            // empty folder renames in Files too, not just albums
+            // under it via placeItemFiles.
+            NSURL *oldDir = nil;
+            if (self.mediaInDocs && !self.isExtension) {
+                NSString *rel = [self docsDirNameForFolderID:folderID];
+                if (rel.length)
+                    oldDir = [self.docsBaseURL
+                        URLByAppendingPathComponent:rel
+                                        isDirectory:YES];
+            }
             f[@"name"] = name; [self save];
+            if (oldDir) {
+                NSString *rel = [self docsDirNameForFolderID:folderID];
+                NSURL *newDir = [self.docsBaseURL
+                    URLByAppendingPathComponent:rel isDirectory:YES];
+                NSFileManager *fm = [NSFileManager defaultManager];
+                if ([fm fileExistsAtPath:oldDir.path] &&
+                    ![fm fileExistsAtPath:newDir.path]) {
+                    [fm createDirectoryAtURL:
+                        [newDir URLByDeletingLastPathComponent]
+                        withIntermediateDirectories:YES
+                                         attributes:nil error:nil];
+                    [fm moveItemAtURL:oldDir toURL:newDir error:nil];
+                }
+            }
             [self scheduleDocumentsSync];
             return;
         }
