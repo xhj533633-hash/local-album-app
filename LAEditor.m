@@ -85,6 +85,131 @@ static CATransform3D LAPerspectiveTransform(CGSize size,
     return t;
 }
 
+
+// v4.97 speed slider, measured from the reference recording
+// (1320px wide = 440pt): track x 77-363pt, white thumb
+// diameter 62px = 20.7pt, grey 2pt track, red segment from
+// the 1x position to the thumb, red current value centred
+// above the thumb following the drag, endpoint values at
+// both ends. Range here 0.10x-5.00x, log mapping so the
+// low end stays fine-grained; small snap at exactly 1x.
+@interface LASpeedControl : UIControl
+@property (nonatomic, assign) double speedValue;
+@end
+@implementation LASpeedControl
+- (instancetype)init {
+    if ((self = [super init])) {
+        _speedValue = 1.0;
+        self.backgroundColor = [UIColor clearColor];
+        self.accessibilityLabel = @"倍速";
+        self.isAccessibilityElement = YES;
+        self.accessibilityTraits = UIAccessibilityTraitAdjustable;
+    }
+    return self;
+}
+- (CGFloat)trackLeft { return 52; }
+- (CGFloat)trackRight { return self.bounds.size.width - 52; }
+- (CGFloat)xForSpeed:(double)v {
+    double f = log(v / 0.1) / log(50.0);
+    return [self trackLeft] + f * ([self trackRight] - [self trackLeft]);
+}
+- (double)speedForX:(CGFloat)x {
+    double f = (x - [self trackLeft]) /
+        MAX(1, [self trackRight] - [self trackLeft]);
+    f = MAX(0, MIN(1, f));
+    double v = 0.1 * pow(50.0, f);
+    if (fabs(v - 1.0) < 0.02) v = 1.0; // snap: 1x = passthrough
+    return MAX(0.1, MIN(5.0, v));
+}
+- (void)setSpeedValue:(double)v {
+    _speedValue = MAX(0.1, MIN(5.0, v));
+    self.accessibilityValue =
+        [NSString stringWithFormat:@"%.2f倍", _speedValue];
+    [self setNeedsDisplay];
+}
+- (void)drawRect:(CGRect)rect {
+    CGFloat cy = 32;
+    CGFloat lx = [self trackLeft], rx = [self trackRight];
+    CGFloat tx = [self xForSpeed:self.speedValue];
+    CGFloat oneX = [self xForSpeed:1.0];
+    CGContextRef ctx = UIGraphicsGetCurrentContext();
+    // endpoint values
+    NSDictionary *attr = @{
+        NSFontAttributeName: [UIFont systemFontOfSize:13],
+        NSForegroundColorAttributeName: [UIColor labelColor]};
+    NSString *lo = @"0.10X", *hi = @"5.00X";
+    CGSize ls = [lo sizeWithAttributes:attr];
+    CGSize hs = [hi sizeWithAttributes:attr];
+    [lo drawAtPoint:CGPointMake(lx - 8 - ls.width, cy - ls.height / 2)
+     withAttributes:attr];
+    [hi drawAtPoint:CGPointMake(rx + 8, cy - hs.height / 2)
+     withAttributes:attr];
+    // grey track
+    CGContextSetStrokeColorWithColor(ctx,
+        [UIColor tertiaryLabelColor].CGColor);
+    CGContextSetLineWidth(ctx, 2);
+    CGContextSetLineCap(ctx, kCGLineCapRound);
+    CGContextMoveToPoint(ctx, lx, cy);
+    CGContextAddLineToPoint(ctx, rx, cy);
+    CGContextStrokePath(ctx);
+    // red deviation segment from 1x to thumb
+    CGContextSetStrokeColorWithColor(ctx,
+        [UIColor systemRedColor].CGColor);
+    CGContextMoveToPoint(ctx, oneX, cy);
+    CGContextAddLineToPoint(ctx, tx, cy);
+    CGContextStrokePath(ctx);
+    // white thumb, diameter 21pt (measured 20.7)
+    CGRect thumb = CGRectMake(tx - 10.5, cy - 10.5, 21, 21);
+    CGContextSetShadowWithColor(ctx, CGSizeMake(0, 1), 3,
+        [UIColor colorWithWhite:0 alpha:0.25].CGColor);
+    CGContextSetFillColorWithColor(ctx, [UIColor whiteColor].CGColor);
+    CGContextFillEllipseInRect(ctx, thumb);
+    CGContextSetShadowWithColor(ctx, CGSizeZero, 0, NULL);
+    CGContextSetStrokeColorWithColor(ctx,
+        [UIColor colorWithWhite:0 alpha:0.12].CGColor);
+    CGContextSetLineWidth(ctx, 0.5);
+    CGContextStrokeEllipseInRect(ctx, thumb);
+    // red current value above thumb, follows drag
+    NSDictionary *vattr = @{
+        NSFontAttributeName: [UIFont systemFontOfSize:15
+            weight:UIFontWeightSemibold],
+        NSForegroundColorAttributeName: [UIColor systemRedColor]};
+    NSString *val = [NSString stringWithFormat:@"%.2fX",
+        self.speedValue];
+    CGSize vs = [val sizeWithAttributes:vattr];
+    CGFloat vx = MAX(lx - 20, MIN(rx + 20 - vs.width,
+                                  tx - vs.width / 2));
+    [val drawAtPoint:CGPointMake(vx, 0) withAttributes:vattr];
+}
+- (BOOL)beginTrackingWithTouch:(UITouch *)touch
+                     withEvent:(UIEvent *)event {
+    [self applyTouch:touch];
+    return YES;
+}
+- (BOOL)continueTrackingWithTouch:(UITouch *)touch
+                        withEvent:(UIEvent *)event {
+    [self applyTouch:touch];
+    return YES;
+}
+- (void)applyTouch:(UITouch *)touch {
+    double v = [self speedForX:
+        [touch locationInView:self].x];
+    if (v != self.speedValue) {
+        self.speedValue = v;
+        [self sendActionsForControlEvents:
+            UIControlEventValueChanged];
+    }
+}
+- (void)accessibilityIncrement {
+    self.speedValue = MIN(5.0, self.speedValue * 1.1);
+    [self sendActionsForControlEvents:UIControlEventValueChanged];
+}
+- (void)accessibilityDecrement {
+    self.speedValue = MAX(0.1, self.speedValue / 1.1);
+    [self sendActionsForControlEvents:UIControlEventValueChanged];
+}
+@end
+
 // v4.20 instant thumbnail strip. The old path generated up to
 // 96 frames one generator at a time with +-0.5s tolerance
 // (near-exact seeks into long-GOP video), copied the slot
@@ -679,6 +804,8 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
 @property (nonatomic, strong) UISlider *angleSlider;
 @property (nonatomic, strong) UILabel *trimTimeLabel;
 @property (nonatomic, strong) UISlider *precisionSlider; // v4.17 stepless timeline zoom
+@property (nonatomic, strong) LASpeedControl *speedControl; // v4.97
+@property (nonatomic, assign) double speed; // v4.97 0.1-5, 1 = passthrough
 @property (nonatomic, strong) UIButton *exportBtn;
 @property (nonatomic, strong) UIButton *playPauseBtn;
 @property (nonatomic, assign) BOOL userPaused; // v4.15 explicit pause
@@ -775,7 +902,7 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
         _sourceURL = url; _isVideo = isVideo; _overwriteEnabled = YES;
         _cropNorm = CGRectMake(0, 0, 1, 1); _contentScale = 1;
         _toolBtns = [NSMutableArray array]; _modeBtns = [NSMutableArray array]; _selTool = 0; // v4.89 image crop/flip/rotate, video duration/crop/flip/rotate
-        _segments = [NSMutableArray array]; _selectedSegment = -1;
+        _segments = [NSMutableArray array]; _selectedSegment = -1; _speed = 1.0;
         _barX = -1; _lastLabelTenth = -1;
         self.modalPresentationStyle = UIModalPresentationFullScreen;
     }
@@ -1178,6 +1305,11 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
     self.timelineScroll.delegate = self;
     self.timelineScroll.panGestureRecognizer.maximumNumberOfTouches = 1;
     [self.trimBox addSubview:self.timelineScroll];
+    // v4.97: speed row under the timeline, pill unchanged.
+    self.speedControl = [[LASpeedControl alloc] init];
+    [self.speedControl addTarget:self action:@selector(speedChanged:)
+        forControlEvents:UIControlEventValueChanged];
+    [self.trimBox addSubview:self.speedControl];
     // v4.16 stationary white bar: fixed in the panel while the
     // strip scrolls under it; drag it to move its position.
     // 44pt wide hit area, 2pt white line + 12pt dot on top.
@@ -1568,16 +1700,17 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
     // v4.17 annotated layout: 4=current/total top-left,
     // 5=precision slider top-centre, strip, then bottom row
     // 3=pause left, 1=开始/结束 centre, 2=导出 right.
-    CGFloat trimH = 178;
+    CGFloat trimH = 222; // v4.97 +44 speed row
     self.trimBox.frame = CGRectMake(16, b.size.height - bottom - 68 - trimH,
                                     b.size.width - 32, trimH);
     CGFloat tw3 = self.trimBox.bounds.size.width;
     self.trimTimeLabel.frame = CGRectMake(16, 10, 150, 22);
     self.precisionSlider.frame = CGRectMake(176, 4, tw3 - 192, 32);
     self.timelineScroll.frame = CGRectMake(12, 42, tw3 - 24, 72);
-    self.playPauseBtn.frame = CGRectMake(12, 122, 44, 44);
-    self.startEndBtn.frame = CGRectMake((tw3 - 116) / 2, 122, 116, 44);
-    self.exportBtn.frame = CGRectMake(tw3 - 104, 122, 92, 44);
+    self.speedControl.frame = CGRectMake(12, 116, tw3 - 24, 46);
+    self.playPauseBtn.frame = CGRectMake(12, 166, 44, 44);
+    self.startEndBtn.frame = CGRectMake((tw3 - 116) / 2, 166, 116, 44);
+    self.exportBtn.frame = CGRectMake(tw3 - 104, 166, 92, 44);
     [self layoutTimelineContent];
     [self layoutPlayheadBar];
     [self syncStripToPlayhead];
@@ -2434,9 +2567,21 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
     }
     [self.player pause];
 }
+- (void)speedChanged:(LASpeedControl *)c {
+    self.speed = c.speedValue;
+    // Live preview at the chosen rate; rebase the strip
+    // interpolation so the playhead does not jump.
+    [self rebaseTick:self.playheadTime];
+    if (!self.userPaused && self.player.rate > 0)
+        self.player.rate = (float)self.speed;
+    [self markDirty:YES];
+}
 - (void)resumePlaybackIfWanted {
     [self rebaseTick:self.playheadTime];
-    if (self.isVideo && !self.userPaused) [self.player play];
+    if (self.isVideo && !self.userPaused) {
+        [self.player play];
+        self.player.rate = (float)self.speed;
+    }
     [self refreshPlayPauseBtn];
 }
 - (void)playPauseTapped {
@@ -2446,7 +2591,7 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
     self.userPaused = !self.userPaused;
     [self rebaseTick:self.playheadTime];
     if (self.userPaused) [self.player pause];
-    else [self.player play];
+    else { [self.player play]; self.player.rate = (float)self.speed; }
     [self refreshPlayPauseBtn];
 }
 - (void)refreshStartEndBtn {
@@ -3525,6 +3670,15 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
         }
         cursor = CMTimeAdd(cursor, range.duration);
     }
+    // v4.97: retime the whole composition (segments/splice
+    // included). Audio pitch is preserved at export via
+    // audioTimePitchAlgorithm below.
+    BOOL speedChange = fabs(self.speed - 1.0) > 0.001;
+    if (speedChange && CMTimeCompare(cursor, kCMTimeZero) > 0) {
+        [comp scaleTimeRange:CMTimeRangeMake(kCMTimeZero, cursor)
+                  toDuration:CMTimeMakeWithSeconds(
+                      CMTimeGetSeconds(cursor) / self.speed, 600)];
+    }
     AVMutableVideoComposition *vc = [AVMutableVideoComposition videoComposition];
     // v4.84 original frame rate, normalized: never force
     // 30fps, but never trust minFrameDuration raw either --
@@ -3647,7 +3801,7 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
     // HighestQuality -- the "只剪时长也很慢" bug. Trim /
     // splice with no visual change goes straight to
     // passthrough remux; failure falls back to re-encode.
-    BOOL passthrough = !visualChange;
+    BOOL passthrough = !visualChange && !speedChange; // v4.97 1x only
     NSString *preset = passthrough ? AVAssetExportPresetPassthrough
         : ([compatible containsObject:AVAssetExportPresetHEVCHighestQuality]
             ? AVAssetExportPresetHEVCHighestQuality
@@ -3685,6 +3839,9 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
         ex.outputURL = out;
         ex.outputFileType = fileType;
         ex.metadata = asset.metadata;
+        // v4.97: speed change without pitch shift.
+        ex.audioTimePitchAlgorithm =
+            AVAudioTimePitchAlgorithmSpectral;
         if (isPassthrough) {
             // Orientation lives on the track when remuxing.
             vt.preferredTransform = track.preferredTransform;
