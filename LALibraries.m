@@ -1818,7 +1818,12 @@ static NSData *LAMakeBookmark(NSURL *url) {
         double now = [NSDate date].timeIntervalSince1970;
         NSArray *snapshot = nil;
         [lock lock];
-        BOOL due = force || firstMs < 0 || now - lastEarlyAt >= 0.4;
+        // v4.98: first batch immediately, then at most one
+        // intermediate delivery per second. Every delivery
+        // reloads the grid/sidebar on the main thread, so
+        // 0.4s snapshots made counts creep and scroll stutter
+        // while enumeration itself was already parallel.
+        BOOL due = force || firstMs < 0 || now - lastEarlyAt >= 1.0;
         if (due && items.count) {
             snapshot = [items copy];
             lastEarlyAt = now;

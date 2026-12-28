@@ -1396,7 +1396,26 @@ static NSDictionary *LAAppGroupDiagnostics(void) {
                 changed = YES;
             }
         }
-        // Import files, chunked and isolated per file.
+        // v4.98: ghost lookup index (basename|size -> records
+        // whose file is gone). The old per-file linear scan of
+        // every record made import O(n*m).
+        NSMutableDictionary<NSString *, NSMutableArray *> *ghostByKey =
+            [NSMutableDictionary dictionary];
+        for (NSMutableDictionary *item in self.mutableItems) {
+            NSString *fn = item[@"fileName"];
+            if (![fn isKindOfClass:[NSString class]] || !fn.length)
+                continue;
+            if ([fm fileExistsAtPath:
+                    [self urlForStoredName:fn].path]) continue;
+            NSString *gk = [NSString stringWithFormat:@"%@|%lld",
+                fn.lastPathComponent,
+                [item[@"fileSize"] longLongValue]];
+            NSMutableArray *bucket = ghostByKey[gk];
+            if (!bucket) { bucket = [NSMutableArray array];
+                           ghostByKey[gk] = bucket; }
+            [bucket addObject:item];
+        }
+        // Import files, isolated per file, whole tree one pass.
         for (NSString *dir in shallowFirst) {
             if (moreWork) break;
             NSString *albumID = albumIDByDir[dir];
@@ -1409,7 +1428,14 @@ static NSDictionary *LAAppGroupDiagnostics(void) {
                 withIntermediateDirectories:YES attributes:nil
                                       error:nil];
             for (NSString *name in media) {
-                if (importedThisPass >= 10) { moreWork = YES; break; }
+                // v4.98: whole tree in ONE pass. The old
+                // 10-per-pass chunk re-walked the tree, re-ran
+                // reconcile/prune/place and saved+notified
+                // (full UI reload) every 0.15s, so counts
+                // crept up and the app stuttered. Registration
+                // is now truly lightweight (below) and thumbs/
+                // posters/dimensions backfill in background,
+                // so one pass is seconds even for thousands.
                 NSString *filePath =
                     [dir stringByAppendingPathComponent:name];
                 if ([known containsObject:
@@ -1436,7 +1462,10 @@ static NSDictionary *LAAppGroupDiagnostics(void) {
                     if (pairedStill) continue;
                 }
                 [d setObject:relKey forKey:@"la_scan_inprogress"];
-                [d synchronize];
+                // v4.98: synchronize per file was a disk flush
+                // per item; batch it (quarantine still works,
+                // worst case re-imports a few after a crash).
+                if (importedThisPass % 256 == 0) [d synchronize];
                 @try {
                     NSURL *file = [NSURL fileURLWithPath:filePath];
                     NSURL *dest = [targetDir
@@ -1513,21 +1542,16 @@ static NSDictionary *LAAppGroupDiagnostics(void) {
                     NSMutableDictionary *ghost = nil;
                     long long destSize = [attrs[NSFileSize]
                         longLongValue];
-                    if (destSize > 0)
-                        for (NSMutableDictionary *item in
-                             self.mutableItems) {
-                            NSString *fn = item[@"fileName"];
-                            if (![fn isKindOfClass:[NSString class]] ||
-                                ![fn.lastPathComponent
-                                    isEqualToString:name])
-                                continue;
-                            if ([item[@"fileSize"] longLongValue] !=
-                                destSize) continue;
-                            if ([fm fileExistsAtPath:
-                                    [self urlForStoredName:fn].path])
-                                continue;
-                            ghost = item; break;
+                    if (destSize > 0) {
+                        NSString *gk = [NSString
+                            stringWithFormat:@"%@|%lld", name,
+                            destSize];
+                        NSMutableArray *bucket = ghostByKey[gk];
+                        if (bucket.count) {
+                            ghost = bucket.firstObject;
+                            [bucket removeObjectAtIndex:0];
                         }
+                    }
                     if (ghost) {
                         ghost[@"albumId"] = albumID ?: @"";
                         ghost[@"fileName"] = stored;
@@ -1620,8 +1644,10 @@ static NSDictionary *LAAppGroupDiagnostics(void) {
                        dispatch_get_main_queue(), ^{
             [self syncDocumentsLayout];
         });
-    else
+    else {
         [self backfillMissingThumbs]; // v4.95 covers for scan imports
+        [self backfillMissingDimensions]; // v4.98 async, see below
+    }
 }
 // Reuse or create the album for a scanned innermost folder;
 // adopts a same-named top-level album (v4.91 flat import) into
@@ -2584,8 +2610,10 @@ static NSDictionary *LAAppGroupDiagnostics(void) {
     UIImage *thumbSource = nil;
     BOOL isGIF = [fileName.pathExtension.lowercaseString isEqualToString:@"gif"];
     NSNumber *latitude = nil, *longitude = nil;
-    if (!isVideo) {
+    if (!isVideo && !self.lightweightRegister) {
         // EXIF: capture date + GPS for the viewer title (v1.9).
+        // v4.98: scan import skips EXIF (file date stands in);
+        // per-file EXIF+thumb decode was the import cost.
         // Missing EXIF simply leaves createdAt as the file date and
         // no coordinates — a place name is never invented.
         CGImageSourceRef src = CGImageSourceCreateWithURL(
@@ -2614,7 +2642,10 @@ static NSDictionary *LAAppGroupDiagnostics(void) {
             }
         }
     }
-    if (isVideo) {
+    if (isVideo && self.lightweightRegister) {
+        // v4.98: no AVURLAsset per file on scan import;
+        // duration/dimensions/poster backfill in background.
+    } else if (isVideo) {
         AVURLAsset *asset = [AVURLAsset URLAssetWithURL:fileURL options:nil];
         duration = CMTimeGetSeconds(asset.duration);
         if (!isfinite(duration)) duration = 0;
@@ -2649,17 +2680,21 @@ static NSDictionary *LAAppGroupDiagnostics(void) {
             if (orient >= 5 && orient <= 8) {
                 CGFloat t = w; w = h; h = t;
             }
-            NSDictionary *opts = @{
-                (id)kCGImageSourceCreateThumbnailFromImageAlways: @YES,
-                (id)kCGImageSourceThumbnailMaxPixelSize:
-                    @(LAThumbMaxPixel),
-                (id)kCGImageSourceCreateThumbnailWithTransform: @YES,
-            };
-            CGImageRef cg = CGImageSourceCreateThumbnailAtIndex(
-                src, 0, (__bridge CFDictionaryRef)opts);
-            if (cg) {
-                thumbSource = [UIImage imageWithCGImage:cg];
-                CGImageRelease(cg);
+            if (!self.lightweightRegister) {
+                // v4.98: scan import reads header dimensions
+                // only; thumbnail decode backfills async.
+                NSDictionary *opts = @{
+                    (id)kCGImageSourceCreateThumbnailFromImageAlways: @YES,
+                    (id)kCGImageSourceThumbnailMaxPixelSize:
+                        @(LAThumbMaxPixel),
+                    (id)kCGImageSourceCreateThumbnailWithTransform: @YES,
+                };
+                CGImageRef cg = CGImageSourceCreateThumbnailAtIndex(
+                    src, 0, (__bridge CFDictionaryRef)opts);
+                if (cg) {
+                    thumbSource = [UIImage imageWithCGImage:cg];
+                    CGImageRelease(cg);
+                }
             }
             CFRelease(src);
         }
@@ -3440,48 +3475,84 @@ static NSDictionary *LAAppGroupDiagnostics(void) {
 }
 
 - (void)backfillMissingDimensions {
-    BOOL changed = NO;
-    for (NSMutableDictionary *item in self.mutableItems) {
-        if ([item[@"width"] doubleValue] > 0 &&
-            [item[@"height"] doubleValue] > 0) continue;
-        CGFloat w = 0, h = 0;
-        NSURL *thumbURL = [self thumbURLForItem:item];
-        NSURL *fileURL = [self fileURLForItem:item];
-        for (NSURL *url in @[thumbURL ?: [NSNull null], fileURL]) {
-            if (![url isKindOfClass:[NSURL class]]) continue;
-            CGImageSourceRef src =
-                CGImageSourceCreateWithURL((__bridge CFURLRef)url, NULL);
-            if (!src) continue;
-            NSDictionary *props = (__bridge_transfer NSDictionary *)
-                CGImageSourceCopyPropertiesAtIndex(src, 0, NULL);
-            CFRelease(src);
-            w = [props[(id)kCGImagePropertyPixelWidth] doubleValue];
-            h = [props[(id)kCGImagePropertyPixelHeight] doubleValue];
-            NSInteger orientation =
-                [props[(id)kCGImagePropertyOrientation] integerValue];
-            if (orientation >= 5 && orientation <= 8) {
-                CGFloat t = w; w = h; h = t;
-            }
-            if (w > 0 && h > 0) break;
-        }
-        if ((w <= 0 || h <= 0) &&
-            [item[@"kind"] isEqualToString:@"video"]) {
-            AVURLAsset *asset = [AVURLAsset URLAssetWithURL:fileURL options:nil];
-            AVAssetTrack *track =
-                [asset tracksWithMediaType:AVMediaTypeVideo].firstObject;
-            if (track) {
-                CGSize sz = CGSizeApplyAffineTransform(track.naturalSize,
-                                                       track.preferredTransform);
-                w = fabs(sz.width); h = fabs(sz.height);
-            }
-        }
-        if (w > 0 && h > 0) {
-            item[@"width"] = @(w);
-            item[@"height"] = @(h);
-            changed = YES;
-        }
+    // v4.98: background. Scan-imported videos carry no
+    // duration/dimensions; probing thousands on the main
+    // thread (old code, also at launch) froze the UI.
+    NSMutableArray<NSDictionary *> *jobs = [NSMutableArray array];
+    for (NSDictionary *item in self.mutableItems) {
+        BOOL noDims = [item[@"width"] doubleValue] <= 0 ||
+                      [item[@"height"] doubleValue] <= 0;
+        BOOL noDur = [item[@"kind"] isEqualToString:@"video"] &&
+                     [item[@"duration"] doubleValue] <= 0;
+        if (!noDims && !noDur) continue;
+        NSURL *url = [self fileURLForItem:item];
+        if (url && item[@"id"])
+            [jobs addObject:@{@"id": item[@"id"], @"url": url,
+                              @"kind": item[@"kind"] ?: @""}];
+        if (jobs.count >= 500) break;
     }
-    if (changed) [self save];
+    if (!jobs.count) return;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        NSMutableDictionary *updates = [NSMutableDictionary dictionary];
+        for (NSDictionary *job in jobs) {
+            @autoreleasepool {
+                NSURL *url = job[@"url"];
+                CGFloat w = 0, h = 0; double dur = 0;
+                if ([job[@"kind"] isEqualToString:@"video"]) {
+                    AVURLAsset *asset =
+                        [AVURLAsset URLAssetWithURL:url options:nil];
+                    dur = CMTimeGetSeconds(asset.duration);
+                    if (!isfinite(dur)) dur = 0;
+                    AVAssetTrack *track = [asset
+                        tracksWithMediaType:AVMediaTypeVideo].firstObject;
+                    if (track) {
+                        CGSize sz = CGSizeApplyAffineTransform(
+                            track.naturalSize, track.preferredTransform);
+                        w = fabs(sz.width); h = fabs(sz.height);
+                    }
+                } else {
+                    CGImageSourceRef src = CGImageSourceCreateWithURL(
+                        (__bridge CFURLRef)url, NULL);
+                    if (src) {
+                        NSDictionary *props =
+                            (__bridge_transfer NSDictionary *)
+                            CGImageSourceCopyPropertiesAtIndex(
+                                src, 0, NULL);
+                        CFRelease(src);
+                        w = [props[(id)kCGImagePropertyPixelWidth]
+                                doubleValue];
+                        h = [props[(id)kCGImagePropertyPixelHeight]
+                                doubleValue];
+                        NSInteger o = [props[
+                            (id)kCGImagePropertyOrientation]
+                            integerValue];
+                        if (o >= 5 && o <= 8) {
+                            CGFloat t = w; w = h; h = t;
+                        }
+                    }
+                }
+                if (w > 0 && h > 0)
+                    updates[job[@"id"]] = @{@"w": @(w), @"h": @(h),
+                                            @"d": @(dur)};
+            }
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            BOOL changed = NO;
+            for (NSString *iid in updates) {
+                NSMutableDictionary *item =
+                    [self mutableItemWithID:iid];
+                if (!item) continue;
+                item[@"width"] = updates[iid][@"w"];
+                item[@"height"] = updates[iid][@"h"];
+                if ([updates[iid][@"d"] doubleValue] > 0)
+                    item[@"duration"] = updates[iid][@"d"];
+                changed = YES;
+            }
+            if (changed) [self save];
+            if (jobs.count >= 500)
+                [self backfillMissingDimensions];
+        });
+    });
 }
 
 - (NSString *)contentHashForItem:(NSDictionary *)item {
