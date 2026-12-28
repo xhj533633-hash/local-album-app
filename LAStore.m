@@ -484,8 +484,12 @@ static NSDictionary *LAAppGroupDiagnostics(void) {
 - (BOOL)isScannableMediaName:(NSString *)name {
     NSString *ext = name.pathExtension.lowercaseString;
     return [@[@"jpg", @"jpeg", @"png", @"heic", @"heif", @"gif",
-              @"webp", @"tiff", @"bmp", @"mov", @"mp4", @"m4v",
-              @"avi", @"mkv", @"webm"] containsObject:ext];
+              @"webp", @"tiff", @"tif", @"bmp", @"avif", @"dng",
+              @"raw", @"cr2", @"cr3", @"nef", @"arw", @"orf",
+              @"rw2", @"mov", @"mp4", @"m4v", @"avi", @"mkv",
+              @"webm", @"ts", @"mts", @"m2ts", @"flv", @"wmv",
+              @"3gp", @"mpg", @"mpeg", @"vob", @"asf"]
+              containsObject:ext];
 }
 // v4.93: scan import is deferred off the launch path and fully
 // isolated. v4.91/v4.92 ran it synchronously inside reload during
@@ -501,6 +505,142 @@ static NSDictionary *LAAppGroupDiagnostics(void) {
 // an album. A folder with both direct media and media-bearing
 // subfolders gets a child album of its own name for the direct
 // media. Files layout mirrors the record tree.
+
+// v4.94: deterministic folder/album classification + self-heal.
+// Rule: a directory directly containing media is an album; only
+// subfolders (no direct media) is a folder; both is a folder
+// with a same-name child album for the direct media. v4.93
+// judged each scan pass from the files still present, so a tree
+// copied in gradually, chunked import moving files out, or
+// records left by older flat imports could leave the same shape
+// classified two ways (album beside same-name folder, folder
+// whose only child is a same-name album, duplicates). Reconcile
+// the record tree to the rule before mapping directories;
+// items are always preserved, only records merge/move.
+- (BOOL)reconcileScanStructure {
+    BOOL changed = NO;
+    for (int round = 0; round < 8; round++) {
+        BOOL roundChanged = NO;
+        // Duplicate folders (same parent + name): merge children.
+        for (NSUInteger i = 0; i < self.mutableFolders.count; i++) {
+            NSMutableDictionary *keep = self.mutableFolders[i];
+            if ([keep[@"private"] boolValue]) continue;
+            NSString *kpid = [keep[@"parentId"]
+                isKindOfClass:[NSString class]] ? keep[@"parentId"] : @"";
+            for (NSUInteger j = self.mutableFolders.count; j-- > i + 1;) {
+                NSMutableDictionary *dup = self.mutableFolders[j];
+                if ([dup[@"private"] boolValue]) continue;
+                NSString *dpid = [dup[@"parentId"]
+                    isKindOfClass:[NSString class]]
+                    ? dup[@"parentId"] : @"";
+                if (![dpid isEqualToString:kpid] ||
+                    ![dup[@"name"] isEqualToString:keep[@"name"]])
+                    continue;
+                for (NSMutableDictionary *f in self.mutableFolders)
+                    if ([f[@"parentId"] isEqualToString:dup[@"id"]])
+                        f[@"parentId"] = keep[@"id"];
+                for (NSMutableDictionary *a in self.mutableAlbums)
+                    if ([a[@"folderId"] isEqualToString:dup[@"id"]])
+                        a[@"folderId"] = keep[@"id"];
+                [self.mutableFolders removeObjectAtIndex:j];
+                roundChanged = YES;
+            }
+        }
+        // Duplicate albums (same folder + name): merge items.
+        for (NSUInteger i = 0; i < self.mutableAlbums.count; i++) {
+            NSMutableDictionary *keep = self.mutableAlbums[i];
+            if ([keep[@"private"] boolValue]) continue;
+            NSString *kfid = [keep[@"folderId"]
+                isKindOfClass:[NSString class]] ? keep[@"folderId"] : @"";
+            for (NSUInteger j = self.mutableAlbums.count; j-- > i + 1;) {
+                NSMutableDictionary *dup = self.mutableAlbums[j];
+                if ([dup[@"private"] boolValue]) continue;
+                NSString *dfid = [dup[@"folderId"]
+                    isKindOfClass:[NSString class]]
+                    ? dup[@"folderId"] : @"";
+                if (![dfid isEqualToString:kfid] ||
+                    ![dup[@"name"] isEqualToString:keep[@"name"]])
+                    continue;
+                for (NSMutableDictionary *item in self.mutableItems)
+                    if ([item[@"albumId"] isEqualToString:dup[@"id"]])
+                        item[@"albumId"] = keep[@"id"];
+                [self.mutableAlbums removeObjectAtIndex:j];
+                roundChanged = YES;
+            }
+        }
+        // Album beside a same-name folder (same parent): the
+        // both-media-and-subfolders shape; the album belongs
+        // inside the folder as its same-name child album.
+        for (NSMutableDictionary *a in
+             [self.mutableAlbums copy]) {
+            if ([a[@"private"] boolValue]) continue;
+            NSString *fid = [a[@"folderId"]
+                isKindOfClass:[NSString class]] ? a[@"folderId"] : @"";
+            NSMutableDictionary *folder = nil;
+            for (NSMutableDictionary *f in self.mutableFolders) {
+                if ([f[@"private"] boolValue]) continue;
+                NSString *pid = [f[@"parentId"]
+                    isKindOfClass:[NSString class]]
+                    ? f[@"parentId"] : @"";
+                if ([pid isEqualToString:fid] &&
+                    [f[@"name"] isEqualToString:a[@"name"]]) {
+                    folder = f; break;
+                }
+            }
+            if (!folder) continue;
+            NSMutableDictionary *child = nil;
+            for (NSMutableDictionary *o in self.mutableAlbums) {
+                if (o == a || [o[@"private"] boolValue]) continue;
+                if ([o[@"folderId"] isEqualToString:folder[@"id"]] &&
+                    [o[@"name"] isEqualToString:a[@"name"]]) {
+                    child = o; break;
+                }
+            }
+            if (child) {
+                for (NSMutableDictionary *item in self.mutableItems)
+                    if ([item[@"albumId"] isEqualToString:a[@"id"]])
+                        item[@"albumId"] = child[@"id"];
+                [self.mutableAlbums removeObject:a];
+            } else {
+                a[@"folderId"] = folder[@"id"];
+            }
+            roundChanged = YES;
+        }
+        // Folder whose only child is a same-name album and no
+        // subfolders: a leaf album misclassified as a folder.
+        // Promote the album to the folder's parent, drop folder.
+        // Scan-created folders left with no children go too;
+        // user-created empty folders are kept.
+        for (NSMutableDictionary *f in
+             [self.mutableFolders copy]) {
+            if ([f[@"private"] boolValue]) continue;
+            NSMutableArray *childAlbums = [NSMutableArray array];
+            NSUInteger childFolders = 0;
+            for (NSDictionary *o in self.mutableFolders)
+                if ([o[@"parentId"] isEqualToString:f[@"id"]])
+                    childFolders++;
+            for (NSMutableDictionary *a in self.mutableAlbums)
+                if ([a[@"folderId"] isEqualToString:f[@"id"]])
+                    [childAlbums addObject:a];
+            NSString *pid = [f[@"parentId"]
+                isKindOfClass:[NSString class]] ? f[@"parentId"] : @"";
+            if (!childFolders && childAlbums.count == 1 &&
+                [childAlbums[0][@"name"] isEqualToString:f[@"name"]]) {
+                if (pid.length) childAlbums[0][@"folderId"] = pid;
+                else [childAlbums[0] removeObjectForKey:@"folderId"];
+                [self.mutableFolders removeObject:f];
+                roundChanged = YES;
+            } else if (!childFolders && !childAlbums.count &&
+                       [f[@"scan"] boolValue]) {
+                [self.mutableFolders removeObject:f];
+                roundChanged = YES;
+            }
+        }
+        if (!roundChanged) break;
+        changed = YES;
+    }
+    return changed;
+}
 - (void)scheduleDocumentsSync {
     if (self.isExtension || self.migrating || self.scanScheduled)
         return;
@@ -534,6 +674,8 @@ static NSDictionary *LAAppGroupDiagnostics(void) {
                   forKey:@"la_scan_quarantine"];
             [d removeObjectForKey:@"la_scan_inprogress"];
         }
+
+        if ([self reconcileScanStructure]) changed = YES;
 
         if (self.mediaInDocs) {
             [self docsDirURLForAlbumID:@""];
@@ -674,6 +816,9 @@ static NSDictionary *LAAppGroupDiagnostics(void) {
                 if (mediaByDir[dir].count) albumIDByDir[dir] = @"";
                 continue;
             }
+            // Rule (v4.94): direct media only -> album;
+            // media-bearing subfolders only -> folder; both ->
+            // folder + same-name child album (below).
             if (subHasMedia) {
                 // Folder layer.
                 NSString *fid = nil;
@@ -692,6 +837,10 @@ static NSDictionary *LAAppGroupDiagnostics(void) {
                                             parentID:parentFolderID
                                              private:NO
                                                space:@"real"];
+                    for (NSMutableDictionary *f in
+                         self.mutableFolders)
+                        if ([f[@"id"] isEqualToString:fid])
+                            f[@"scan"] = @YES;
                     changed = YES;
                 }
                 folderIDByDir[dir] = fid;
@@ -912,10 +1061,16 @@ static NSDictionary *LAAppGroupDiagnostics(void) {
     }
     if (adopt) {
         if (folderID.length) adopt[@"folderId"] = folderID;
+        adopt[@"scan"] = @YES;
         return adopt[@"id"];
     }
-    return [self createAlbumWithName:name private:NO space:@"real"
-                            folderID:folderID.length ? folderID : nil];
+    NSString *aid = [self createAlbumWithName:name private:NO
+                                        space:@"real"
+                                     folderID:folderID.length
+                                                  ? folderID : nil];
+    for (NSMutableDictionary *a in self.mutableAlbums)
+        if ([a[@"id"] isEqualToString:aid]) a[@"scan"] = @YES;
+    return aid;
 }
 
 
@@ -1635,7 +1790,10 @@ static NSDictionary *LAAppGroupDiagnostics(void) {
 #pragma mark - Import
 
 - (BOOL)isVideoExtension:(NSString *)ext {
-    return [@[@"mov", @"mp4", @"m4v", @"avi", @"mkv", @"webm"] containsObject:ext.lowercaseString];
+    return [@[@"mov", @"mp4", @"m4v", @"avi", @"mkv", @"webm",
+              @"ts", @"mts", @"m2ts", @"flv", @"wmv", @"3gp",
+              @"mpg", @"mpeg", @"vob", @"asf"]
+              containsObject:ext.lowercaseString];
 }
 
 - (NSString *)importFileAtURL:(NSURL *)srcURL
@@ -3077,3 +3235,4 @@ static NSDictionary<NSString *, NSData *> *LAUnzip(NSData *zip) {
 // v4.93 retrigger
 // v4.93 retrigger 2
 // v4.93 retrigger 3
+// v4.93 retrigger 4
