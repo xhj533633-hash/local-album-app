@@ -4175,6 +4175,10 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         if (self.gridDeleteAnimating) { [self refreshTopBar]; return; }
         NSArray *visible = [self.collection indexPathsForVisibleItems];
         if (visible.count) [self.collection reloadItemsAtIndexPaths:visible];
+        // v4.95: reloadItems recycles cells (prepareForReuse stops
+        // preview playback); without this, poster-less videos
+        // (Files scan imports) stayed blank until the next scroll.
+        [self scheduleThumbPlayback];
         [self refreshTopBar];
     });
 }

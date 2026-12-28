@@ -155,6 +155,7 @@ static void LARemovePreviewCacheForItem(NSDictionary *item) {
 @property (nonatomic, assign) BOOL deferSave; // v4.92 batch index writes during scan import
 @property (nonatomic, assign) BOOL scanScheduled; // v4.93 deferred scan
 @property (nonatomic, assign) BOOL lightweightRegister; // v4.93 scan import: no video thumb gen
+@property (nonatomic, assign) BOOL thumbBackfillRunning; // v4.95
 @property (nonatomic, assign) BOOL groupAvailable;
 @property (nonatomic, copy, nullable) NSString *resolvedGroupID;
 @property (nonatomic, copy) NSArray<NSString *> *altAppGroups;
@@ -1325,6 +1326,8 @@ static NSDictionary *LAAppGroupDiagnostics(void) {
                        dispatch_get_main_queue(), ^{
             [self syncDocumentsLayout];
         });
+    else
+        [self backfillMissingThumbs]; // v4.95 covers for scan imports
 }
 // Reuse or create the album for a scanned innermost folder;
 // adopts a same-named top-level album (v4.91 flat import) into
@@ -2613,6 +2616,11 @@ static NSDictionary *LAAppGroupDiagnostics(void) {
 }
 - (NSURL *)thumbURLForItem:(NSDictionary *)item {
     NSString *name = item[@"thumbName"];
+    // v4.95: scan-imported videos registered lightweight with an
+    // empty thumbName; their poster lives (once generated) at the
+    // conventional <id>.jpg, so covers/grid can find it.
+    if (!name.length && [item[@"id"] length])
+        name = [item[@"id"] stringByAppendingPathExtension:@"jpg"];
     if (!name.length) return nil;
     return [self.thumbURL URLByAppendingPathComponent:name];
 }
@@ -2983,6 +2991,29 @@ static NSDictionary *LAAppGroupDiagnostics(void) {
         if (!thumb && thumbExists) { // video poster fallback
             thumb = LADownsampledImage(thumbURL, LAThumbMaxPixel);
         }
+        if (!thumb && isVideo) {
+            // v4.95: lightweight scan import skipped poster
+            // generation; extract one frame here (background) and
+            // persist it so covers and later loads have a poster.
+            AVURLAsset *asset = [AVURLAsset URLAssetWithURL:fileURL
+                                                    options:nil];
+            double dur = CMTimeGetSeconds(asset.duration);
+            if (!isfinite(dur)) dur = 0;
+            AVAssetImageGenerator *gen =
+                [AVAssetImageGenerator assetImageGeneratorWithAsset:asset];
+            gen.appliesPreferredTrackTransform = YES;
+            gen.maximumSize = CGSizeMake(LAThumbMaxPixel,
+                                         LAThumbMaxPixel);
+            CGImageRef cg = [gen copyCGImageAtTime:
+                CMTimeMakeWithSeconds(MIN(0.5, dur / 2), 600)
+                actualTime:nil error:nil];
+            if (cg) { thumb = [UIImage imageWithCGImage:cg];
+                      CGImageRelease(cg); }
+            if (thumb && thumbURL) {
+                NSData *jpeg = UIImageJPEGRepresentation(thumb, 0.9);
+                [jpeg writeToURL:thumbURL atomically:YES];
+            }
+        }
         BOOL cancelled;
         @synchronized ([LAStore cancelledThumbLoads]) {
             cancelled = [[LAStore cancelledThumbLoads] containsObject:token];
@@ -2998,6 +3029,80 @@ static NSDictionary *LAAppGroupDiagnostics(void) {
     return token;
 }
 
+
+// v4.95: albums whose newest item is a scan-imported video had
+// no cover (lightweight register, empty thumbName, no poster
+// file). Generate missing posters in the background, chunked,
+// then notify so sidebar covers/grid refresh.
+- (void)backfillMissingThumbs {
+    if (self.isExtension || self.thumbBackfillRunning) return;
+    NSMutableArray<NSDictionary *> *missing = [NSMutableArray array];
+    NSFileManager *fm = [NSFileManager defaultManager];
+    for (NSDictionary *item in self.mutableItems) {
+        if ([item[@"deletedAt"] doubleValue] > 0) continue;
+        if ([item[@"phAssetID"] length] ||
+            [item[@"externalPath"] length]) continue;
+        NSURL *t = [self thumbURLForItem:item];
+        if (t && ![fm fileExistsAtPath:t.path])
+            [missing addObject:[item copy]];
+        if (missing.count >= 200) break;
+    }
+    if (!missing.count) return;
+    self.thumbBackfillRunning = YES;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        NSUInteger done = 0;
+        for (NSDictionary *item in missing) {
+            NSURL *t = [self thumbURLForItem:item];
+            NSURL *fileURL = [self fileURLForItem:item];
+            if (!t || !fileURL) continue;
+            [fm createDirectoryAtURL:self.thumbURL
+                withIntermediateDirectories:YES attributes:nil
+                                      error:nil];
+            UIImage *thumb = nil;
+            if ([item[@"kind"] isEqualToString:@"video"]) {
+                AVURLAsset *asset = [AVURLAsset URLAssetWithURL:fileURL
+                                                        options:nil];
+                double dur = CMTimeGetSeconds(asset.duration);
+                if (!isfinite(dur)) dur = 0;
+                AVAssetImageGenerator *gen = [AVAssetImageGenerator
+                    assetImageGeneratorWithAsset:asset];
+                gen.appliesPreferredTrackTransform = YES;
+                gen.maximumSize = CGSizeMake(LAThumbMaxPixel,
+                                             LAThumbMaxPixel);
+                CGImageRef cg = [gen copyCGImageAtTime:
+                    CMTimeMakeWithSeconds(MIN(0.5, dur / 2), 600)
+                    actualTime:nil error:nil];
+                if (cg) { thumb = [UIImage imageWithCGImage:cg];
+                          CGImageRelease(cg); }
+            } else {
+                thumb = LADownsampledImage(fileURL, LAThumbMaxPixel);
+            }
+            if (thumb) {
+                NSData *jpeg = UIImageJPEGRepresentation(
+                    [self scaledImage:thumb maxSide:LAThumbMaxPixel],
+                    0.9);
+                if ([jpeg writeToURL:t atomically:YES]) {
+                    done++;
+                    if (item[@"id"])
+                        [[LAStore thumbCache] setObject:thumb
+                            forKey:item[@"id"]
+                              cost:[LAStore thumbCost:thumb]];
+                }
+            }
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            self.thumbBackfillRunning = NO;
+            if (done) {
+                self.statsCache = nil;
+                [[NSNotificationCenter defaultCenter]
+                    postNotificationName:LAStoreDidChangeNotification
+                                  object:self];
+            }
+            // More than one chunk missing: keep draining.
+            if (missing.count >= 200) [self backfillMissingThumbs];
+        });
+    });
+}
 
 - (void)backfillMissingDimensions {
     BOOL changed = NO;
