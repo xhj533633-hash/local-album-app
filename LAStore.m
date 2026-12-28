@@ -641,6 +641,78 @@ static NSDictionary *LAAppGroupDiagnostics(void) {
     }
     return changed;
 }
+
+// v4.94: media moved out of the Files-visible directory (user
+// dragged it away in the Files app) must not leave ghosts: the
+// item record, its thumbnail/preview cache, and albums/folders
+// emptied by the move are removed on the next scan. A cached
+// thumbnail must never stand in for a missing original (images
+// looked openable from cache while videos failed). Only runs
+// when media lives in Documents; container media cannot be
+// moved externally, so a missing file there is not pruned.
+- (BOOL)pruneMovedOutItems {
+    if (!self.mediaInDocs) return NO;
+    NSFileManager *fm = [NSFileManager defaultManager];
+    BOOL changed = NO;
+    NSMutableSet<NSString *> *emptiedAlbums = [NSMutableSet set];
+    for (NSMutableDictionary *item in [self.mutableItems copy]) {
+        NSString *name = item[@"fileName"];
+        if (![name isKindOfClass:[NSString class]] || !name.length)
+            continue;
+        if ([fm fileExistsAtPath:[self urlForStoredName:name].path])
+            continue;
+        NSURL *thumb = [self thumbURLForItem:item];
+        if (thumb) [fm removeItemAtURL:thumb error:nil];
+        LARemovePreviewCacheForItem(item);
+        if ([item[@"albumId"] length])
+            [emptiedAlbums addObject:item[@"albumId"]];
+        [self.mutableItems removeObject:item];
+        changed = YES;
+    }
+    if (!changed) return NO;
+    // Albums emptied by the move (or scan-created and empty)
+    // go too; user-created empty albums stay.
+    NSMutableSet<NSString *> *touchedFolders = [NSMutableSet set];
+    for (NSMutableDictionary *a in [self.mutableAlbums copy]) {
+        if ([a[@"private"] boolValue]) continue;
+        NSUInteger count = 0;
+        for (NSDictionary *item in self.mutableItems)
+            if ([item[@"albumId"] isEqualToString:a[@"id"]]) count++;
+        if (count) continue;
+        if (![a[@"scan"] boolValue] &&
+            ![emptiedAlbums containsObject:a[@"id"]]) continue;
+        NSString *fid = [a[@"folderId"]
+            isKindOfClass:[NSString class]] ? a[@"folderId"] : @"";
+        while (fid.length) {
+            [touchedFolders addObject:fid];
+            NSDictionary *f = [self folderWithID:fid];
+            fid = [f[@"parentId"] isKindOfClass:[NSString class]]
+                ? f[@"parentId"] : @"";
+        }
+        [self.mutableAlbums removeObject:a];
+    }
+    // Folders left childless by the pruning collapse upward.
+    BOOL again = YES;
+    while (again) {
+        again = NO;
+        for (NSMutableDictionary *f in [self.mutableFolders copy]) {
+            if ([f[@"private"] boolValue]) continue;
+            BOOL hasChild = NO;
+            for (NSDictionary *o in self.mutableFolders)
+                if ([o[@"parentId"] isEqualToString:f[@"id"]])
+                    hasChild = YES;
+            for (NSDictionary *a in self.mutableAlbums)
+                if ([a[@"folderId"] isEqualToString:f[@"id"]])
+                    hasChild = YES;
+            if (hasChild) continue;
+            if (![f[@"scan"] boolValue] &&
+                ![touchedFolders containsObject:f[@"id"]]) continue;
+            [self.mutableFolders removeObject:f];
+            again = YES;
+        }
+    }
+    return YES;
+}
 - (void)scheduleDocumentsSync {
     if (self.isExtension || self.migrating || self.scanScheduled)
         return;
@@ -693,6 +765,9 @@ static NSDictionary *LAAppGroupDiagnostics(void) {
                                     isDirectory:YES]
                 error:nil];
         }
+
+        if ([self pruneMovedOutItems]) changed = YES;
+        if ([self reconcileScanStructure]) changed = YES;
 
         NSMutableSet<NSString *> *known = [NSMutableSet set];
         for (NSDictionary *item in self.mutableItems)
