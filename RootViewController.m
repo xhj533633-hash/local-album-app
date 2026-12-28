@@ -1447,7 +1447,23 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
                 });
             }];
     } else {
+        // v4.95: async load (generates+persist poster for
+        // scan-imported videos); sync thumbnailForItem left
+        // those cells blank in the cover picker.
         iv.image = [[LAStore sharedStore] thumbnailForItem:item];
+        if (!iv.image) {
+            NSInteger row = indexPath.row;
+            __weak typeof(self) weakSelf = self;
+            [[LAStore sharedStore] loadThumbnailForItem:item
+                completion:^(UIImage *img) {
+                    if (!img) return;
+                    UICollectionViewCell *c = [weakSelf.collectionView
+                        cellForItemAtIndexPath:
+                            [NSIndexPath indexPathForRow:row inSection:0]];
+                    UIImageView *v = [c.contentView viewWithTag:7];
+                    if (v) v.image = img;
+                }];
+        }
     }
     return cell;
 }
