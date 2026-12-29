@@ -6822,18 +6822,21 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 - (void)batchCropOverwriteSystemItem:(NSDictionary *)item
                            editedURL:(NSURL *)edited
                              isVideo:(BOOL)isVideo
-                          completion:(void (^)(BOOL))completion {
+                          completion:(void (^)(BOOL, NSString *))completion {
     PHAsset *asset = [PHAsset fetchAssetsWithLocalIdentifiers:
         @[item[@"id"] ?: @""] options:nil].firstObject;
-    if (!asset) { completion(NO); return; }
+    if (!asset) { completion(NO, nil); return; }
     if ([item[@"pairedVideoName"] length] > 0) {
         // System Live: no still-only overwrite, save a copy.
+        __block NSString *createdID = nil;
         [[PHPhotoLibrary sharedPhotoLibrary] performChanges:^{
-            [PHAssetChangeRequest
+            PHAssetChangeRequest *req = [PHAssetChangeRequest
                 creationRequestForAssetFromImageAtFileURL:edited];
+            createdID =
+                req.placeholderForCreatedAsset.localIdentifier;
         } completionHandler:^(BOOL ok, NSError *e) {
             dispatch_async(dispatch_get_main_queue(),
-                           ^{ completion(ok); });
+                           ^{ completion(ok, ok ? createdID : nil); });
         }];
         return;
     }
@@ -6849,7 +6852,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         (void)info;
         if (!input) {
             dispatch_async(dispatch_get_main_queue(),
-                           ^{ completion(NO); });
+                           ^{ completion(NO, nil); });
             return;
         }
         PHContentEditingOutput *output = [[PHContentEditingOutput alloc]
@@ -6890,7 +6893,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
             }
             if (!ok) {
                 dispatch_async(dispatch_get_main_queue(),
-                               ^{ completion(NO); });
+                               ^{ completion(NO, nil); });
                 return;
             }
             [[PHPhotoLibrary sharedPhotoLibrary] performChanges:^{
@@ -6901,20 +6904,121 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
                 dispatch_async(dispatch_get_main_queue(), ^{
                     if (done) [[LAPreviewCache sharedCache]
                         removePreviewForItem:item];
-                    completion(done);
+                    completion(done, nil);
                 });
             }];
         });
     }];
 }
+// v5.02: confirm before batch crop (counts + Live warning),
+// snapshot each item pre-crop, offer whole-batch undo.
 - (void)batchCropSelectedAspect:(CGFloat)value name:(NSString *)name {
+    NSArray<NSDictionary *> *items = [self selectedItems];
+    if (!items.count) return;
+    BOOL system = [self scopeSystem];
+    BOOL external = [self scopeExternal];
+    NSInteger crop = 0, skip = 0, live = 0;
+    for (NSDictionary *item in items) {
+        if ([LAStore isGIFItem:item]) { skip++; continue; }
+        CGFloat w = [item[@"width"] doubleValue];
+        CGFloat h = [item[@"height"] doubleValue];
+        if (w > 0 && h > 0) {
+            CGFloat aspect = [self batchCropAspect:value
+                dims:CGSizeMake(w, h)];
+            if (fabs(w / h - aspect) / aspect < 0.005) {
+                skip++; continue;
+            }
+        }
+        crop++;
+        if ([item[@"pairedVideoName"] length] > 0) live++;
+    }
+    NSMutableString *msg = [NSMutableString stringWithFormat:
+        @"将裁切 %ld 项", (long)crop];
+    if (!external) [msg appendString:@"（覆盖原图）"];
+    else [msg appendString:@"（副本存本地未分类，原图不动）"];
+    if (skip) [msg appendFormat:@"\n跳过 %ld 项（GIF/已是该比例）",
+        (long)skip];
+    if (live) {
+        if (system) [msg appendFormat:
+            @"\n其中实况 %ld 项另存静态拷贝，原图不动", (long)live];
+        else if (external) [msg appendFormat:
+            @"\n其中实况 %ld 项副本为静态图", (long)live];
+        else [msg appendFormat:
+            @"\n其中实况 %ld 项将变静态图", (long)live];
+    }
+    [msg appendString:@"\n裁完可撤销整批，恢复裁切前版本"];
+    UIAlertController *alert = [UIAlertController
+        alertControllerWithTitle:[NSString stringWithFormat:
+            @"批量裁切 %@", name]
+        message:msg preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:@"取消"
+        style:UIAlertActionStyleCancel handler:nil]];
+    __weak typeof(self) weakSelf = self;
+    [alert addAction:[UIAlertAction actionWithTitle:@"开始裁切"
+        style:UIAlertActionStyleDestructive
+        handler:^(UIAlertAction *a) {
+            [weakSelf batchCropRunAspect:value name:name];
+        }]];
+    [self presentViewController:alert animated:YES completion:nil];
+}
+- (void)batchCropUndoSnapshots:(NSArray<NSDictionary *> *)snaps
+                    completion:(void (^)(NSInteger, NSInteger))done {
+    BOOL system = [self scopeSystem];
+    BOOL external = [self scopeExternal];
+    __weak typeof(self) weakSelf = self;
+    __block NSInteger ok = 0, bad = 0;
+    __block void (^step)(NSInteger) = nil;
+    step = ^(NSInteger idx) {
+        if (idx < 0) { done(ok, bad); step = nil; return; }
+        NSDictionary *snap = snaps[idx];
+        NSDictionary *item = snap[@"item"];
+        void (^next)(BOOL) = ^(BOOL good) {
+            if (good) ok++; else bad++;
+            step(idx - 1);
+        };
+        if (external) {
+            NSString *nid = snap[@"importedID"];
+            if (nid.length)
+                [[LAStore sharedStore] purgeItemIDs:@[nid]];
+            next(nid.length > 0);
+        } else if (system) {
+            NSString *created = snap[@"createdID"];
+            if (created.length) {
+                PHFetchResult *fr = [PHAsset
+                    fetchAssetsWithLocalIdentifiers:@[created]
+                    options:nil];
+                [[PHPhotoLibrary sharedPhotoLibrary]
+                    performChanges:^{
+                        [PHAssetChangeRequest deleteAssets:fr];
+                    } completionHandler:^(BOOL good, NSError *e) {
+                        dispatch_async(dispatch_get_main_queue(),
+                                       ^{ next(good); });
+                    }];
+            } else {
+                [weakSelf batchCropOverwriteSystemItem:item
+                    editedURL:snap[@"snapshotURL"]
+                    isVideo:[snap[@"isVideo"] boolValue]
+                    completion:^(BOOL good, NSString *cid) {
+                        next(good);
+                    }];
+            }
+        } else {
+            next([[LAStore sharedStore] restoreItemID:item[@"id"]
+                withFileAtURL:snap[@"snapshotURL"]
+                pairedVideoURL:snap[@"pairedURL"]]);
+        }
+    };
+    step((NSInteger)snaps.count - 1);
+}
+- (void)batchCropRunAspect:(CGFloat)value name:(NSString *)name {
     NSArray<NSDictionary *> *items = [self selectedItems];
     if (!items.count) return;
     BOOL system = [self scopeSystem];
     BOOL external = [self scopeExternal];
     __weak typeof(self) weakSelf = self;
     __block BOOL cancelled = NO;
-    __block NSInteger done = 0, skipped = 0, failed = 0;
+    __block NSInteger done = 0, skipped = 0, failed = 0, liveDone = 0;
+    NSMutableArray<NSDictionary *> *snapshots = [NSMutableArray array];
     UIAlertController *alert = [UIAlertController
         alertControllerWithTitle:[NSString stringWithFormat:
             @"批量裁切 %@", name]
@@ -6936,8 +7040,58 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         if (failed) [msg appendFormat:@"，失败 %ld 项", (long)failed];
         if (external && done)
             [msg appendString:@"，副本在本地未分类"];
+        if (liveDone) {
+            if (system) [msg appendFormat:
+                @"\n实况 %ld 项已另存静态拷贝，原图未动",
+                (long)liveDone];
+            else if (external) [msg appendFormat:
+                @"\n实况 %ld 项副本为静态图", (long)liveDone];
+            else [msg appendFormat:
+                @"\n实况 %ld 项已变静态图", (long)liveDone];
+        }
         if (cancelled) [msg appendString:@"（已取消）"];
-        [weakSelf finishSelectionAction:msg];
+        [weakSelf finishSelectionAction:nil];
+        NSMutableArray *doneSnaps = [NSMutableArray array];
+        for (NSDictionary *snap in snapshots)
+            if ([snap[@"done"] boolValue]) [doneSnaps addObject:snap];
+        NSArray<NSDictionary *> *snaps = [doneSnaps copy];
+        void (^cleanup)(void) = ^{
+            NSFileManager *fm = [NSFileManager defaultManager];
+            for (NSDictionary *snap in snapshots) {
+                [fm removeItemAtURL:snap[@"snapshotURL"] error:nil];
+                if (snap[@"pairedURL"])
+                    [fm removeItemAtURL:snap[@"pairedURL"] error:nil];
+            }
+        };
+        if (!done || !snaps.count) {
+            cleanup();
+            LAShowToast(weakSelf.view, msg);
+            step = nil;
+            return;
+        }
+        UIAlertController *result = [UIAlertController
+            alertControllerWithTitle:@"批量裁切完成" message:msg
+            preferredStyle:UIAlertControllerStyleAlert];
+        [result addAction:[UIAlertAction actionWithTitle:@"完成"
+            style:UIAlertActionStyleCancel
+            handler:^(UIAlertAction *a) { cleanup(); }]];
+        [result addAction:[UIAlertAction actionWithTitle:@"撤销整批"
+            style:UIAlertActionStyleDestructive
+            handler:^(UIAlertAction *a) {
+                [weakSelf batchCropUndoSnapshots:snaps
+                    completion:^(NSInteger ok, NSInteger bad) {
+                        cleanup();
+                        [weakSelf reloadGrid];
+                        [weakSelf rebuildSidebar];
+                        LAShowToast(weakSelf.view, bad
+                            ? [NSString stringWithFormat:
+                                @"已撤销 %ld 项，%ld 项失败",
+                                (long)ok, (long)bad]
+                            : @"已撤销整批，恢复裁切前版本");
+                    }];
+            }]];
+        [weakSelf presentViewController:result animated:YES
+                             completion:nil];
         step = nil;
     };
     step = ^(NSInteger idx) {
@@ -6968,27 +7122,89 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
                         if (already) skipped++; else failed++;
                         step(idx + 1); return;
                     }
+                    // v5.02: pre-crop snapshot for whole-batch
+                    // undo; no snapshot, no crop.
+                    NSFileManager *fm = [NSFileManager defaultManager];
+                    NSString *sext = src.pathExtension.length
+                        ? src.pathExtension : (isVideo ? @"mp4" : @"jpg");
+                    NSURL *snapURL = [NSURL fileURLWithPath:
+                        [NSTemporaryDirectory()
+                        stringByAppendingPathComponent:
+                        [NSString stringWithFormat:@"batchsnap-%@.%@",
+                            NSUUID.UUID.UUIDString, sext]]];
+                    if (![fm copyItemAtURL:src toURL:snapURL
+                                     error:nil]) {
+                        failed++; step(idx + 1); return;
+                    }
+                    NSMutableDictionary *snap = [@{
+                        @"item": item, @"snapshotURL": snapURL,
+                        @"isVideo": @(isVideo)} mutableCopy];
+                    if (!system && !external) {
+                        NSURL *paired = [[LAStore sharedStore]
+                            pairedVideoURLForItem:item];
+                        if (paired) {
+                            NSURL *psnap = [NSURL fileURLWithPath:
+                                [NSTemporaryDirectory()
+                                stringByAppendingPathComponent:
+                                [NSString stringWithFormat:
+                                    @"batchsnap-%@.%@",
+                                    NSUUID.UUID.UUIDString,
+                                    paired.pathExtension.length
+                                        ? paired.pathExtension : @"mov"]]];
+                            if ([fm copyItemAtURL:paired toURL:psnap
+                                            error:nil])
+                                snap[@"pairedURL"] = psnap;
+                        }
+                    }
+                    [snapshots addObject:snap];
                     void (^save)(NSURL *) = ^(NSURL *edited) {
                         if (!edited) { failed++; step(idx + 1); return; }
                         if (system) {
                             [weakSelf batchCropOverwriteSystemItem:item
                                 editedURL:edited isVideo:isVideo
-                                completion:^(BOOL ok) {
-                                if (ok) done++; else failed++;
+                                completion:^(BOOL ok, NSString *cid) {
+                                if (ok) {
+                                    done++; snap[@"done"] = @YES;
+                                    if ([item[@"pairedVideoName"]
+                                            length] > 0) liveDone++;
+                                    if (cid.length)
+                                        snap[@"createdID"] = cid;
+                                } else failed++;
                                 step(idx + 1);
                             }];
                         } else if (external) {
+                            // v5.02: ratio suffix, no same-name pile.
+                            NSString *suffix = [name isEqualToString:@"全屏"]
+                                ? @"9x19.5"
+                                : [name stringByReplacingOccurrencesOfString:@":"
+                                    withString:@"x"];
+                            NSString *orig = item[@"originalName"]
+                                ?: edited.lastPathComponent;
+                            NSString *base = [orig
+                                stringByDeletingPathExtension];
+                            NSString *copyName = [NSString stringWithFormat:
+                                @"%@-%@.%@", base, suffix,
+                                edited.pathExtension.length
+                                    ? edited.pathExtension : @"jpg"];
                             NSString *nid = [[LAStore sharedStore]
                                 importFileAtURL:edited albumID:@""
-                                originalName:item[@"originalName"]
-                                    ?: edited.lastPathComponent];
-                            if (nid) done++; else failed++;
+                                originalName:copyName];
+                            if (nid) {
+                                done++; snap[@"done"] = @YES;
+                                snap[@"importedID"] = nid;
+                                if ([item[@"pairedVideoName"]
+                                        length] > 0) liveDone++;
+                            } else failed++;
                             step(idx + 1);
                         } else {
                             BOOL ok = [[LAStore sharedStore]
                                 replaceItemID:item[@"id"]
                                 withFileAtURL:edited];
-                            if (ok) done++; else failed++;
+                            if (ok) {
+                                done++; snap[@"done"] = @YES;
+                                if ([item[@"pairedVideoName"]
+                                        length] > 0) liveDone++;
+                            } else failed++;
                             step(idx + 1);
                         }
                     };

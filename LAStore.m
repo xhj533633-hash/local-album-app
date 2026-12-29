@@ -2954,6 +2954,30 @@ static NSDictionary *LAAppGroupDiagnostics(void) {
     [self save];
     return YES;
 }
+- (BOOL)restoreItemID:(NSString *)itemID
+      withFileAtURL:(NSURL *)srcURL
+     pairedVideoURL:(NSURL *)pairedURL {
+    if (![self replaceItemID:itemID withFileAtURL:srcURL]) return NO;
+    if (!pairedURL) return YES;
+    NSMutableDictionary *item = [self mutableItemWithID:itemID];
+    if (!item) return NO;
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSString *pext = pairedURL.pathExtension.lowercaseString;
+    if (!pext.length) pext = @"mov";
+    NSString *pairedName = [self storedNameForAlbumID:
+        item[@"albumId"] ?: @""
+        fileName:[NSString stringWithFormat:@"%@-live.%@",
+            itemID, pext]];
+    NSURL *dest = [self urlForStoredName:pairedName];
+    [fm removeItemAtURL:dest error:nil];
+    if (![fm copyItemAtURL:pairedURL toURL:dest error:nil]) return NO;
+    item[@"pairedVideoName"] = pairedName;
+    NSDictionary *attrs = [fm attributesOfItemAtPath:dest.path error:nil];
+    item[@"pairedVideoSize"] = @([attrs[NSFileSize] longLongValue]);
+    [LAStore evictCachesForItemID:itemID];
+    [self save];
+    return YES;
+}
 - (NSURL *)fileURLForItem:(NSDictionary *)item {
     // v2.24 external library: item points at the original file in
     // the user-picked folder (security scope kept open by

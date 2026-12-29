@@ -134,6 +134,10 @@ extern NSString * const LAUncategorizedAlbumID; // legacy v1 pseudo-id, migratio
 // (origFileName); revert restores it and drops the backup.
 - (BOOL)hasOriginalBackupForItemID:(NSString *)itemID;
 - (BOOL)revertItemID:(NSString *)itemID;
+// v5.02 batch-crop undo: restore pre-crop file + Live pair.
+- (BOOL)restoreItemID:(NSString *)itemID
+      withFileAtURL:(NSURL *)srcURL
+     pairedVideoURL:(nullable NSURL *)pairedURL;
 // Drop id-keyed thumb/viewer caches after an overwrite so the
 // grid and viewer stop showing the pre-edit image.
 + (void)evictCachesForItemID:(NSString *)itemID;
