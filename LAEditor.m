@@ -1,4 +1,5 @@
 #import "LAEditor.h"
+#import "LAInpaint.h"
 #import "LAUI.h"
 #import "LAAppSettings.h"
 #import "LADiagnostics.h"
@@ -881,6 +882,10 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
 @property (nonatomic, strong) UIView *selDot;
 @property (nonatomic, strong) UIScrollView *ratioStrip;
 @property (nonatomic, strong) UIVisualEffectView *ratioBar;
+@property (nonatomic, strong) UIVisualEffectView *inpaintBar; // v5.04
+@property (nonatomic, strong) LAInpaintOverlay *inpaintOverlay; // v5.04
+@property (nonatomic, strong) UIImage *inpaintedImage; // v5.04 full-res result
+@property (nonatomic, strong) LAProgressHUD *inpaintHUD; // v5.04
 @property (nonatomic, strong) UIButton *orientBtn;
 @property (nonatomic, strong) UILabel *toastLabel;
 @property (nonatomic, assign) NSInteger selTool;
@@ -1421,7 +1426,7 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
         ? @[@[@"时长", @"timeline.selection"], @[@"裁切", @"crop"],
             @[@"翻转", @"arrow.left.and.right.righttriangle.left.righttriangle.right"],
             @[@"旋转", @"rotate.left"]]
-        : @[@[@"裁切", @"crop"],
+        : @[@[@"裁切", @"crop"], @[@"去水印", @"wand.and.stars"],
             @[@"翻转", @"arrow.left.and.right.righttriangle.left.righttriangle.right"],
             @[@"旋转", @"rotate.left"]];
     for (NSInteger i = 0; i < (NSInteger)tools.count; i++) {
@@ -1491,6 +1496,32 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
         }
     }
     [self refreshRatioSelection];
+    // v5.04: inpaint controls bar above pill (image only),
+    // same slot as ratioBar; mask overlay over the media.
+    self.inpaintOverlay = [[LAInpaintOverlay alloc] init];
+    self.inpaintOverlay.hidden = YES;
+    [self.view addSubview:self.inpaintOverlay];
+    self.inpaintBar = LAGlassView(20, NO);
+    self.inpaintBar.hidden = YES;
+    [self.view addSubview:self.inpaintBar];
+    {
+        NSArray *names = @[@"涂抹", @"框选", @"清除", @"开始去水印"];
+        __weak typeof(self) ws = self;
+        for (NSInteger i = 0; i < 4; i++) {
+            UIButton *ib = [UIButton buttonWithType:UIButtonTypeSystem];
+            ib.tag = 600 + i;
+            [ib setTitle:names[i] forState:UIControlStateNormal];
+            ib.titleLabel.font = [UIFont systemFontOfSize:14
+                weight:UIFontWeightSemibold];
+            ib.layer.cornerRadius = 10;
+            ib.layer.cornerCurve = kCACornerCurveContinuous;
+            [ib addAction:[UIAction actionWithHandler:^(__kindof UIAction *a) {
+                [ws inpaintBarTapped:i];
+            }] forControlEvents:UIControlEventTouchUpInside];
+            [self.inpaintBar.contentView addSubview:ib];
+        }
+    }
+    [self refreshInpaintBar];
     UIVisualEffectView *toastGlass = LAGlassView(15, NO);
     toastGlass.tag = 121; toastGlass.alpha = 0;
     toastGlass.userInteractionEnabled = NO;
@@ -1649,7 +1680,7 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
     // v4.46: video pill carries five tools; widen it so the
     // measured 36.5pt inset / 48.3pt spacing stay unchanged
     // (73 + 4*48.3 = 266.2). Image pill stays 218.
-    CGFloat pillW = MIN(self.isVideo ? 218 : 170, b.size.width - 120);
+    CGFloat pillW = MIN(218, b.size.width - 120); // v5.04 image pill 4 tools
     UIVisualEffectView *pill = [self.view viewWithTag:120];
     // bounds+center: pill carries entrance transform, frame is
     // undefined under a non-identity transform.
@@ -1681,6 +1712,16 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
         UIButton *rb = [self.ratioBar.contentView viewWithTag:500 + i];
         CGFloat bw = (b.size.width - 24 - 20) / 10.0;
         rb.frame = CGRectMake(10 + i * bw, 8, bw - 4, 36);
+    }
+    BOOL inpaintSel = !self.isVideo && self.selTool == 1;
+    self.inpaintBar.hidden = !inpaintSel;
+    self.inpaintOverlay.hidden = !inpaintSel;
+    self.inpaintBar.frame = CGRectMake(12, pillTop - 10 - 52,
+                                       b.size.width - 24, 52);
+    for (NSInteger i = 0; i < 4; i++) {
+        UIButton *ib = [self.inpaintBar.contentView viewWithTag:600 + i];
+        CGFloat bw = (b.size.width - 24 - 20) / 4.0;
+        ib.frame = CGRectMake(10 + i * bw, 8, bw - 4, 36);
     }
     CGFloat rulerY = b.size.height - bottom - 60 - 66 - (ratioH ? ratioH + 10 : 0);
     self.rulerBox.frame = CGRectMake(24, rulerY, b.size.width - 48, 58);
@@ -1727,7 +1768,9 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
     [self positionDeleteButton];
     CGFloat mediaBottom = self.isVideo && !self.trimBox.hidden
         ? self.trimBox.frame.origin.y - 52
-        : rulerY - 72; // v4.31 video crop shows circles+ruler
+        : (!self.isVideo && self.selTool == 1)
+            ? pillTop - 10 - 52 - 12 // v5.04 inpaint: no ruler
+            : rulerY - 72; // v4.31 video crop shows circles+ruler
     CGRect avail = CGRectMake(12, top + 56, b.size.width - 24,
                               mediaBottom - top - 66);
     // v4.23: fit the rotated bounding-box canvas, not the
@@ -1741,6 +1784,7 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
     self.mediaRect = CGRectMake((b.size.width - fit.width) / 2,
         avail.origin.y + (avail.size.height - fit.height) / 2, fit.width, fit.height);
     self.clipView.frame = self.mediaRect;
+    self.inpaintOverlay.frame = self.mediaRect; // v5.04
     // Clamp pan so the crop frame always stays inside the
     // zoomed canvas; effectiveCropNorm then never has to clamp
     // (which would shift the saved crop away from the preview).
@@ -3039,9 +3083,18 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
         if (i == 2) [self flip];
         if (i == 3) [self rotate];
     } else {
-        if (i == 0) { self.selTool = i; }
-        if (i == 1) [self flip];
-        if (i == 2) [self rotate];
+        // v5.04 order: crop/inpaint/flip/rotate.
+        if (i == 0 || i == 1) {
+            self.selTool = i;
+            [self updateAngleControlsVisibility];
+            [self.view setNeedsLayout];
+            [UIView animateWithDuration:0.35 delay:0
+                usingSpringWithDamping:0.86 initialSpringVelocity:0.2
+                options:0 animations:^{ [self.view layoutIfNeeded]; }
+                completion:nil];
+        }
+        if (i == 2) [self flip];
+        if (i == 3) [self rotate];
     }
     [self.view setNeedsLayout];
     [self refreshToolSelection];
@@ -3115,6 +3168,21 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
     [self markDirty:YES];
 }
 - (void)resetAll {
+    if (self.inpaintedImage) { // v5.04 还原 drops inpaint result
+        self.inpaintedImage = nil;
+        [self.inpaintOverlay clearMask];
+        UIImage *full = [UIImage imageWithContentsOfFile:self.sourceURL.path];
+        CGFloat longest = MAX(full.size.width, full.size.height);
+        if (longest > 1600) {
+            CGFloat k = 1600 / longest;
+            CGSize sz = CGSizeMake(full.size.width * k, full.size.height * k);
+            UIGraphicsBeginImageContextWithOptions(sz, NO, 1);
+            [full drawInRect:CGRectMake(0, 0, sz.width, sz.height)];
+            full = UIGraphicsGetImageFromCurrentImageContext();
+            UIGraphicsEndImageContext();
+        }
+        self.imageView.image = full;
+    }
     self.cropNorm = CGRectMake(0, 0, 1, 1);
     self.quarterTurns = 0; self.flipped = NO; self.aspect = 0;
     self.straighten = 0; self.vertTilt = 0; self.horizTilt = 0;
@@ -3329,7 +3397,8 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
 - (void)updateAngleControlsVisibility {
     // Image: always (ratio sheet hides via applyRatioOpen).
     // Video: only on the crop tool (duration tool has trimBox).
-    BOOL show = !self.isVideo || self.trimBox.hidden;
+    BOOL show = (!self.isVideo && self.selTool != 1) ||
+        (self.isVideo && self.trimBox.hidden); // v5.04
     if (self.ratioOpen) show = NO;
     self.rulerBox.hidden = !show;
     for (UIButton *b in self.modeBtns) b.hidden = !show;
@@ -3630,6 +3699,69 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
         [self dismissViewControllerAnimated:YES completion:nil];
     });
 }
+- (void)refreshInpaintBar {
+    for (NSInteger i = 0; i < 4; i++) {
+        UIButton *ib = [self.inpaintBar.contentView viewWithTag:600 + i];
+        BOOL sel = (i == 0 && !self.inpaintOverlay.boxMode) ||
+                   (i == 1 && self.inpaintOverlay.boxMode);
+        ib.backgroundColor = sel ? [UIColor systemBlueColor]
+                                 : [UIColor clearColor];
+        [ib setTitleColor:sel ? [UIColor whiteColor] : [UIColor labelColor]
+                 forState:UIControlStateNormal];
+    }
+}
+- (void)inpaintBarTapped:(NSInteger)i {
+    if (i == 0) self.inpaintOverlay.boxMode = NO;
+    else if (i == 1) self.inpaintOverlay.boxMode = YES;
+    else if (i == 2) [self.inpaintOverlay clearMask];
+    else [self startInpaint];
+    [self refreshInpaintBar];
+}
+- (void)startInpaint {
+    if (!self.inpaintOverlay.hasMask) {
+        [self showToast:@"先涂抹或框选水印"];
+        return;
+    }
+    // Mask coords are in untransformed media space.
+    if (self.quarterTurns % 4 != 0 || self.flipped ||
+        self.straighten != 0 || self.vertTilt != 0 || self.horizTilt != 0 ||
+        !CGRectEqualToRect(self.cropNorm, CGRectMake(0, 0, 1, 1))) {
+        [self showToast:@"先点还原再去水印"];
+        return;
+    }
+    UIImage *src = self.inpaintedImage ?:
+        [UIImage imageWithContentsOfFile:self.sourceURL.path];
+    if (!src) { [self showToast:@"图片读取失败"]; return; }
+    __weak typeof(self) ws = self;
+    self.inpaintHUD = [LAProgressHUD showOn:self.view title:@"正在去水印"
+        cancel:^{ [LAInpaint cancelCurrent]; }];
+    [LAInpaint inpaintImage:src overlay:self.inpaintOverlay
+        progress:^(double f, NSString *detail) {
+            [ws.inpaintHUD update:f detail:detail];
+        } completion:^(UIImage *result, NSString *error) {
+            [ws.inpaintHUD dismiss]; ws.inpaintHUD = nil;
+            if (!result) {
+                [ws showToast:error ?: @"去水印失败"];
+                return;
+            }
+            ws.inpaintedImage = result;
+            [ws.inpaintOverlay clearMask];
+            UIImage *preview = result;
+            CGFloat longest = MAX(result.size.width, result.size.height);
+            if (longest > 1600) {
+                CGFloat k = 1600 / longest;
+                CGSize sz = CGSizeMake(result.size.width * k,
+                                       result.size.height * k);
+                UIGraphicsBeginImageContextWithOptions(sz, NO, 1);
+                [result drawInRect:CGRectMake(0, 0, sz.width, sz.height)];
+                preview = UIGraphicsGetImageFromCurrentImageContext();
+                UIGraphicsEndImageContext();
+            }
+            ws.imageView.image = preview;
+            [ws markDirty:YES];
+            [ws showToast:@"去水印完成"];
+        }];
+}
 - (void)exportImage {
     NSURL *src = self.sourceURL;
     CGRect crop = [self effectiveCropNorm];
@@ -3637,9 +3769,10 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
     BOOL flipped = self.flipped;
     CGFloat straighten = self.straighten;
     CGFloat vert = self.vertTilt, horiz = self.horizTilt;
+    UIImage *inpainted = self.inpaintedImage; // v5.04
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         [self.exportHUD update:0.15 detail:nil];
-        UIImage *img = [UIImage imageWithContentsOfFile:src.path];
+        UIImage *img = inpainted ?: [UIImage imageWithContentsOfFile:src.path];
         if (!img) { [self finishSave:nil]; return; }
         [self.exportHUD update:0.45 detail:nil];
         // Normalize orientation onto white (preview shows the

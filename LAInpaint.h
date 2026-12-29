@@ -1,0 +1,42 @@
+#import <UIKit/UIKit.h>
+
+NS_ASSUME_NONNULL_BEGIN
+
+// v5.04 image watermark removal with on-device LaMa
+// (advimman/lama, Apache-2.0; Core ML conversion
+// mlboydaisuke/LaMa-CoreML, 800x800 image+mask -> image).
+// The FP32 weights are 215MB -- far too large to bundle in
+// the IPA or push through the repo -- so the model package
+// downloads once on first use (sha256-verified), compiles
+// on device and is cached in Application Support. After
+// that first download everything runs fully offline.
+
+// Stroke/rect mask overlay. Coordinates are normalized to
+// the overlay bounds (= displayed media rect), so the same
+// mask renders at any resolution.
+@interface LAInpaintOverlay : UIView
+@property (nonatomic, assign) BOOL boxMode; // NO brush, YES rect
+// Each stroke: @{@"pts": [NSValue CGPoint normalized],
+//                @"w":   @(normalized width vs overlay width)}
+@property (nonatomic, strong, readonly) NSMutableArray *strokes;
+// NSValue CGRect normalized.
+@property (nonatomic, strong, readonly) NSMutableArray *rects;
+- (BOOL)hasMask;
+- (void)clearMask;
+@end
+
+@interface LAInpaint : NSObject
+// Downloads/compiles the model if needed, then inpaints.
+// progress: 0..1 overall (download dominates first run),
+// called on the main queue. completion on main queue;
+// image nil + error text on failure/cancel.
++ (void)inpaintImage:(UIImage *)image
+             overlay:(LAInpaintOverlay *)overlay
+            progress:(void (^)(double fraction, NSString *detail))progress
+          completion:(void (^)(UIImage *_Nullable result,
+                               NSString *_Nullable error))completion;
++ (void)cancelCurrent;
++ (BOOL)modelReady;
+@end
+
+NS_ASSUME_NONNULL_END
