@@ -199,6 +199,9 @@ extern NSString * const LAUncategorizedAlbumID; // legacy v1 pseudo-id, migratio
 // Thumbs/. Restore merges: records whose id already exists are
 // skipped, existing data is never overwritten or deleted.
 - (BOOL)exportBackupToURL:(NSURL *)url error:(NSError **)error;
+- (BOOL)exportBackupToURL:(NSURL *)url
+                 progress:(nullable void (^)(double))progress
+                    error:(NSError **)error; // v5.03
 // Returns @{albums, folders, items, skipped} counts, or nil on error.
 - (nullable NSDictionary *)restoreBackupAtURL:(NSURL *)url
                                         error:(NSError **)error;

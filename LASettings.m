@@ -1031,11 +1031,18 @@
     NSURL *url = [[NSURL fileURLWithPath:NSTemporaryDirectory()]
         URLByAppendingPathComponent:name];
     __weak typeof(self) weakSelf = self;
+    __block BOOL cancelled = NO;
+    LAProgressHUD *hud = [LAProgressHUD showOn:self.view
+        title:@"正在导出备份" cancel:^{ cancelled = YES; }];
     // Zipping a large library can take a while; keep the UI alive.
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         NSError *error = nil;
-        BOOL ok = [[LAStore sharedStore] exportBackupToURL:url error:&error];
+        BOOL ok = [[LAStore sharedStore] exportBackupToURL:url
+            progress:^(double f) { [hud update:f detail:nil]; }
+            error:&error];
         dispatch_async(dispatch_get_main_queue(), ^{
+            [hud dismiss];
+            if (cancelled) return;
             if (!ok) {
                 LAShowToast(weakSelf.view,
                     [NSString stringWithFormat:@"备份失败：%@",
@@ -1048,7 +1055,6 @@
             [weakSelf presentViewController:share animated:YES completion:nil];
         });
     });
-    LAShowToast(self.view, @"正在打包备份…");
 }
 
 - (void)restoreTapped {

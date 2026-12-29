@@ -146,6 +146,15 @@ void LAPresentAnchoredConfirm(UIButton *button,
 // Short toast pinned above the bottom bar.
 void LAShowToast(UIView *host, NSString *text);
 
+// v5.03: export progress HUD (real fraction + percent +
+// tappable cancel). Every export path shows one.
+@interface LAProgressHUD : UIView
++ (instancetype)showOn:(UIView *)host title:(NSString *)title
+                cancel:(void (^)(void))cancel;
+- (void)update:(double)fraction detail:(nullable NSString *)detail;
+- (void)dismiss;
+@end
+
 UIImage *LAResizedImage(UIImage *image, CGSize size);
 NSString *LAFormatBytes(long long bytes);   // 5.9 MB / 205 kB style
 NSString *LAFormatDuration(double seconds);

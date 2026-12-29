@@ -3912,6 +3912,11 @@ static uint32_t LARead32(const uint8_t *p) {
 }
 
 - (BOOL)exportBackupToURL:(NSURL *)url error:(NSError **)error {
+    return [self exportBackupToURL:url progress:nil error:error];
+}
+- (BOOL)exportBackupToURL:(NSURL *)url
+                 progress:(void (^)(double))progress
+                    error:(NSError **)error {
     // Sanitised metadata: albums/folders/items only. The security
     // section (password hashes) is never exported.
     NSDictionary *root = @{
@@ -3951,7 +3956,13 @@ static uint32_t LARead32(const uint8_t *p) {
     }
     NSMutableData *zip = [NSMutableData data];
     NSMutableData *central = [NSMutableData data];
+    unsigned long long totalBytes = 0, doneBytes = 0;
+    for (NSArray *entry in entries)
+        totalBytes += ((NSData *)entry[1]).length;
     for (NSArray *entry in entries) {
+        if (progress && totalBytes)
+            progress((double)doneBytes / totalBytes);
+        doneBytes += ((NSData *)entry[1]).length;
         NSData *nameData = [entry[0] dataUsingEncoding:NSUTF8StringEncoding];
         NSData *data = entry[1];
         uint32_t crc = LACRC32(data);
@@ -3986,6 +3997,7 @@ static uint32_t LARead32(const uint8_t *p) {
     LAAppend32(zip, (uint32_t)central.length);
     LAAppend32(zip, centralOffset);
     LAAppend16(zip, 0);
+    if (progress) progress(1);
     return [zip writeToURL:url options:NSDataWritingAtomic error:error];
 }
 

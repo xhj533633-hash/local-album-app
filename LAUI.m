@@ -1508,6 +1508,90 @@ void LAPresentAnchoredConfirmRect(UIView *sourceView, CGRect sourceRect,
     [presenter presentViewController:vc animated:YES completion:nil];
 }
 
+@interface LAProgressHUD ()
+@property (nonatomic, strong) UILabel *titleLabel;
+@property (nonatomic, strong) UILabel *detailLabel;
+@property (nonatomic, strong) UIProgressView *bar;
+@property (nonatomic, strong) UIButton *cancelBtn;
+@property (nonatomic, copy) void (^onCancel)(void);
+@end
+@implementation LAProgressHUD
++ (instancetype)showOn:(UIView *)host title:(NSString *)title
+                cancel:(void (^)(void))cancel {
+    if (!host) return nil;
+    LAProgressHUD *hud = [[LAProgressHUD alloc] init];
+    hud.frame = host.bounds;
+    hud.autoresizingMask = UIViewAutoresizingFlexibleWidth |
+        UIViewAutoresizingFlexibleHeight;
+    hud.backgroundColor = [[UIColor blackColor]
+        colorWithAlphaComponent:0.25];
+    hud.onCancel = cancel;
+    UIVisualEffectView *card = LAGlassView(24, NO);
+    card.tag = 77;
+    [hud addSubview:card];
+    hud.titleLabel = [[UILabel alloc] init];
+    hud.titleLabel.text = title;
+    hud.titleLabel.font = [UIFont systemFontOfSize:16
+        weight:UIFontWeightSemibold];
+    hud.titleLabel.textColor = [UIColor labelColor];
+    hud.titleLabel.textAlignment = NSTextAlignmentCenter;
+    [card.contentView addSubview:hud.titleLabel];
+    hud.bar = [[UIProgressView alloc]
+        initWithProgressViewStyle:UIProgressViewStyleDefault];
+    hud.bar.progressTintColor = [UIColor systemBlueColor];
+    [card.contentView addSubview:hud.bar];
+    hud.detailLabel = [[UILabel alloc] init];
+    hud.detailLabel.text = @"0%";
+    hud.detailLabel.font = [UIFont monospacedDigitSystemFontOfSize:14
+        weight:UIFontWeightMedium];
+    hud.detailLabel.textColor = [UIColor secondaryLabelColor];
+    hud.detailLabel.textAlignment = NSTextAlignmentCenter;
+    [card.contentView addSubview:hud.detailLabel];
+    if (cancel) {
+        hud.cancelBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+        [hud.cancelBtn setTitle:@"取消" forState:UIControlStateNormal];
+        hud.cancelBtn.titleLabel.font = [UIFont systemFontOfSize:15
+            weight:UIFontWeightMedium];
+        __weak LAProgressHUD *weakHud = hud;
+        [hud.cancelBtn addAction:[UIAction
+            actionWithHandler:^(__kindof UIAction *a) {
+                void (^cb)(void) = weakHud.onCancel;
+                [weakHud dismiss];
+                if (cb) cb();
+            }] forControlEvents:UIControlEventTouchUpInside];
+        [card.contentView addSubview:hud.cancelBtn];
+    }
+    [host addSubview:hud];
+    [hud setNeedsLayout];
+    return hud;
+}
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    UIView *card = [self viewWithTag:77];
+    CGFloat w = MIN(300, self.bounds.size.width - 64);
+    CGFloat h = self.cancelBtn ? 168 : 128;
+    card.frame = CGRectMake((self.bounds.size.width - w) / 2,
+        (self.bounds.size.height - h) / 2, w, h);
+    self.titleLabel.frame = CGRectMake(16, 20, w - 32, 24);
+    self.bar.frame = CGRectMake(24, 62, w - 48, 4);
+    self.detailLabel.frame = CGRectMake(16, 76, w - 32, 22);
+    self.cancelBtn.frame = CGRectMake((w - 88) / 2, 108, 88, 44);
+}
+- (void)update:(double)fraction detail:(NSString *)detail {
+    double f = MAX(0, MIN(1, fraction));
+    dispatch_async(dispatch_get_main_queue(), ^{
+        self.bar.progress = (float)f;
+        self.detailLabel.text = detail.length ? detail
+            : [NSString stringWithFormat:@"%d%%", (int)llround(f * 100)];
+    });
+}
+- (void)dismiss {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [self removeFromSuperview];
+    });
+}
+@end
+
 void LAShowToast(UIView *host, NSString *text) {
     if (!host) return;
     UIVisualEffectView *glass = LAGlassView(18, NO);

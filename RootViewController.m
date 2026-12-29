@@ -6724,6 +6724,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     return [data writeToURL:out atomically:YES] ? out : nil;
 }
 - (void)batchCropVideoURL:(NSURL *)url aspect:(CGFloat)aspect
+                 progress:(void (^)(float))progress
                completion:(void (^)(NSURL *))completion {
     AVURLAsset *asset = [AVURLAsset URLAssetWithURL:url options:nil];
     AVAssetTrack *track =
@@ -6812,8 +6813,17 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     ex.videoComposition = vc;
     ex.shouldOptimizeForNetworkUse = YES;
     self.batchCropExport = ex;
+    // v5.03: real export progress polled for the HUD.
+    __block NSTimer *timer = nil;
+    if (progress) {
+        timer = [NSTimer scheduledTimerWithTimeInterval:0.1
+            repeats:YES block:^(NSTimer *t) { progress(ex.progress); }];
+    }
     [ex exportAsynchronouslyWithCompletionHandler:^{
         dispatch_async(dispatch_get_main_queue(), ^{
+            [timer invalidate];
+            if (progress && ex.status ==
+                AVAssetExportSessionStatusCompleted) progress(1);
             completion(ex.status ==
                 AVAssetExportSessionStatusCompleted ? out : nil);
         });
@@ -7019,21 +7029,17 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     __block BOOL cancelled = NO;
     __block NSInteger done = 0, skipped = 0, failed = 0, liveDone = 0;
     NSMutableArray<NSDictionary *> *snapshots = [NSMutableArray array];
-    UIAlertController *alert = [UIAlertController
-        alertControllerWithTitle:[NSString stringWithFormat:
-            @"批量裁切 %@", name]
-        message:[NSString stringWithFormat:@"0 / %lu",
-                 (unsigned long)items.count]
-        preferredStyle:UIAlertControllerStyleAlert];
-    [alert addAction:[UIAlertAction actionWithTitle:@"取消"
-        style:UIAlertActionStyleCancel handler:^(UIAlertAction *a) {
-        cancelled = YES;
-        [weakSelf.batchCropExport cancelExport];
-    }]];
-    [self presentViewController:alert animated:YES completion:nil];
+    // v5.03: progress HUD with percent + tappable cancel.
+    LAProgressHUD *hud = [LAProgressHUD showOn:self.view
+        title:[NSString stringWithFormat:@"批量裁切 %@", name]
+        cancel:^{
+            cancelled = YES;
+            [weakSelf.batchCropExport cancelExport];
+        }];
     __block void (^step)(NSInteger) = nil;
     void (^finish)(void) = ^{
-        [alert dismissViewControllerAnimated:YES completion:nil];
+        [hud update:1 detail:@"100%"];
+        [hud dismiss];
         NSMutableString *msg = [NSMutableString stringWithFormat:
             @"已裁切 %ld 项", (long)done];
         if (skipped) [msg appendFormat:@"，跳过 %ld 项", (long)skipped];
@@ -7058,7 +7064,8 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         void (^cleanup)(void) = ^{
             NSFileManager *fm = [NSFileManager defaultManager];
             for (NSDictionary *snap in snapshots) {
-                [fm removeItemAtURL:snap[@"snapshotURL"] error:nil];
+                if (snap[@"snapshotURL"])
+                    [fm removeItemAtURL:snap[@"snapshotURL"] error:nil];
                 if (snap[@"pairedURL"])
                     [fm removeItemAtURL:snap[@"pairedURL"] error:nil];
             }
@@ -7098,8 +7105,11 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         if (cancelled || idx >= (NSInteger)items.count) {
             finish(); return;
         }
-        alert.message = [NSString stringWithFormat:@"%ld / %lu",
-            (long)idx, (unsigned long)items.count];
+        [hud update:items.count ? (double)idx / items.count : 0
+             detail:[NSString stringWithFormat:@"%ld / %lu · %d%%",
+                 (long)idx, (unsigned long)items.count,
+                 items.count ? (int)llround(100.0 * idx /
+                     items.count) : 0]];
         NSDictionary *item = items[idx];
         BOOL isVideo = [item[@"kind"] isEqualToString:@"video"];
         if ([LAStore isGIFItem:item]) {
@@ -7116,46 +7126,50 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
                 BOOL already = dims.width > 0 && dims.height > 0 &&
                     fabs(dims.width / dims.height - aspect) / aspect
                         < 0.005;
+                // v5.03: snapshot on this background queue,
+                // hard link first (instant, no extra space),
+                // copy fallback. External and system-Live undo
+                // never reads the snapshot, so skip it there.
+                // Local Live paired snapshot failure skips item.
+                BOOL isLive = [item[@"pairedVideoName"] length] > 0;
+                BOOL needSnap = !external && !(system && isLive);
+                NSMutableDictionary *snap = [@{
+                    @"item": item, @"isVideo": @(isVideo)} mutableCopy];
+                BOOL snapOK = YES;
+                if (needSnap && !already && dims.width > 0) {
+                    NSFileManager *fm = [NSFileManager defaultManager];
+                    BOOL (^snapFile)(NSURL *, NSString *) =
+                        ^BOOL(NSURL *from, NSString *key) {
+                        NSString *sext = from.pathExtension.length
+                            ? from.pathExtension
+                            : (isVideo ? @"mp4" : @"jpg");
+                        NSURL *to = [NSURL fileURLWithPath:
+                            [NSTemporaryDirectory()
+                            stringByAppendingPathComponent:
+                            [NSString stringWithFormat:
+                                @"batchsnap-%@.%@",
+                                NSUUID.UUID.UUIDString, sext]]];
+                        BOOL ok = [fm linkItemAtURL:from toURL:to
+                                              error:nil] ||
+                            [fm copyItemAtURL:from toURL:to error:nil];
+                        if (ok) snap[key] = to;
+                        return ok;
+                    };
+                    snapOK = snapFile(src, @"snapshotURL");
+                    if (snapOK && !system && !external) {
+                        NSURL *paired = [[LAStore sharedStore]
+                            pairedVideoURLForItem:item];
+                        if (paired)
+                            snapOK = snapFile(paired, @"pairedURL");
+                    }
+                }
                 dispatch_async(dispatch_get_main_queue(), ^{
                     if (cancelled) { finish(); return; }
                     if (already || dims.width <= 0) {
                         if (already) skipped++; else failed++;
                         step(idx + 1); return;
                     }
-                    // v5.02: pre-crop snapshot for whole-batch
-                    // undo; no snapshot, no crop.
-                    NSFileManager *fm = [NSFileManager defaultManager];
-                    NSString *sext = src.pathExtension.length
-                        ? src.pathExtension : (isVideo ? @"mp4" : @"jpg");
-                    NSURL *snapURL = [NSURL fileURLWithPath:
-                        [NSTemporaryDirectory()
-                        stringByAppendingPathComponent:
-                        [NSString stringWithFormat:@"batchsnap-%@.%@",
-                            NSUUID.UUID.UUIDString, sext]]];
-                    if (![fm copyItemAtURL:src toURL:snapURL
-                                     error:nil]) {
-                        failed++; step(idx + 1); return;
-                    }
-                    NSMutableDictionary *snap = [@{
-                        @"item": item, @"snapshotURL": snapURL,
-                        @"isVideo": @(isVideo)} mutableCopy];
-                    if (!system && !external) {
-                        NSURL *paired = [[LAStore sharedStore]
-                            pairedVideoURLForItem:item];
-                        if (paired) {
-                            NSURL *psnap = [NSURL fileURLWithPath:
-                                [NSTemporaryDirectory()
-                                stringByAppendingPathComponent:
-                                [NSString stringWithFormat:
-                                    @"batchsnap-%@.%@",
-                                    NSUUID.UUID.UUIDString,
-                                    paired.pathExtension.length
-                                        ? paired.pathExtension : @"mov"]]];
-                            if ([fm copyItemAtURL:paired toURL:psnap
-                                            error:nil])
-                                snap[@"pairedURL"] = psnap;
-                        }
-                    }
+                    if (!snapOK) { failed++; step(idx + 1); return; }
                     [snapshots addObject:snap];
                     void (^save)(NSURL *) = ^(NSURL *edited) {
                         if (!edited) { failed++; step(idx + 1); return; }
@@ -7210,6 +7224,17 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
                     };
                     if (isVideo) {
                         [weakSelf batchCropVideoURL:src aspect:aspect
+                            progress:^(float pr) {
+                                double f = items.count
+                                    ? (idx + MAX(0, MIN(1, pr))) /
+                                        items.count : 0;
+                                [hud update:f detail:
+                                    [NSString stringWithFormat:
+                                        @"%ld / %lu · %d%%",
+                                        (long)idx,
+                                        (unsigned long)items.count,
+                                        (int)llround(f * 100)]];
+                            }
                                          completion:save];
                     } else {
                         dispatch_async(dispatch_get_global_queue(
@@ -10543,10 +10568,21 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         LAShowToast(self.view, @"文件夹里没有相册"); return;
     }
     __weak typeof(self) weakSelf = self;
-    LAShowToast(self.view, @"正在导出…");
+    __block BOOL cancelled = NO;
+    LAProgressHUD *hud = [LAProgressHUD showOn:self.view
+        title:@"正在导出" cancel:^{ cancelled = YES; }];
     dispatch_async(dispatch_get_global_queue(
         QOS_CLASS_USER_INITIATED, 0), ^{
         NSMutableArray *allURLs = [NSMutableArray array];
+        __block NSInteger total = 0, finished = 0;
+        for (NSDictionary *album in albums) {
+            NSString *cid0 = album[@"scope"][@"collectionID"];
+            PHAssetCollection *col0 = [PHAssetCollection
+                fetchAssetCollectionsWithLocalIdentifiers:@[cid0]
+                options:nil].firstObject;
+            if (col0) total += [PHAsset
+                fetchAssetsInAssetCollection:col0 options:nil].count;
+        }
         NSMutableDictionary *urlsByAlbum = [NSMutableDictionary dictionary];
         for (NSDictionary *album in albums) {
             NSString *cid = album[@"scope"][@"collectionID"];
@@ -10583,6 +10619,14 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
                         if (!err) @synchronized (urls) {
                             [urls addObject:tmp];
                         }
+                        NSInteger f;
+                        @synchronized (urls) { f = ++finished; }
+                        [hud update:total ? (double)f / total : 0
+                             detail:[NSString stringWithFormat:
+                                 @"%ld / %ld · %d%%", (long)f,
+                                 (long)total, total
+                                     ? (int)llround(100.0 * f / total)
+                                     : 0]];
                         dispatch_group_leave(group);
                     }];
             }];
@@ -10591,6 +10635,8 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
             [allURLs addObjectsFromArray:urls];
         }
         dispatch_async(dispatch_get_main_queue(), ^{
+            [hud dismiss];
+            if (cancelled) return;
             if (!allURLs.count) {
                 LAShowToast(weakSelf.view, @"没有可导出的内容");
                 return;
@@ -10838,18 +10884,23 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 // then share sheet, or copy into a same-name local album.
 - (void)exportSystemRow:(NSDictionary *)row toLocal:(BOOL)toLocal {
     __weak typeof(self) weakSelf = self;
-    LAShowToast(self.view, @"正在导出…");
+    __block BOOL cancelled = NO;
+    LAProgressHUD *hud = [LAProgressHUD showOn:self.view
+        title:@"正在导出" cancel:^{ cancelled = YES; }];
     [LALibraries refreshItemsForScope:row[@"scope"]
         completion:^(NSArray *items) {
         NSMutableArray *ids = [NSMutableArray array];
         for (NSDictionary *it in items)
             if (it[@"phAssetID"]) [ids addObject:it[@"phAssetID"]];
         if (!ids.count) {
+            [hud dismiss];
             LAShowToast(weakSelf.view, @"没有可导出的内容"); return;
         }
         dispatch_async(dispatch_get_global_queue(
             QOS_CLASS_USER_INITIATED, 0), ^{
             NSMutableArray *urls = [NSMutableArray array];
+            __block NSInteger finished = 0;
+            NSInteger total = ids.count;
             PHFetchResult<PHAsset *> *assets =
                 [PHAsset fetchAssetsWithLocalIdentifiers:ids options:nil];
             dispatch_group_t group = dispatch_group_create();
@@ -10873,11 +10924,21 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
                     writeDataForAssetResource:res toFile:tmp options:o
                     completionHandler:^(NSError *err) {
                         if (!err) @synchronized (urls) { [urls addObject:tmp]; }
+                        NSInteger f;
+                        @synchronized (urls) { f = ++finished; }
+                        [hud update:total ? (double)f / total : 0
+                             detail:[NSString stringWithFormat:
+                                 @"%ld / %ld · %d%%", (long)f,
+                                 (long)total, total
+                                     ? (int)llround(100.0 * f / total)
+                                     : 0]];
                         dispatch_group_leave(group);
                     }];
             }];
             dispatch_group_wait(group, DISPATCH_TIME_FOREVER);
             dispatch_async(dispatch_get_main_queue(), ^{
+                [hud dismiss];
+                if (cancelled) return;
                 if (!urls.count) {
                     LAShowToast(weakSelf.view, @"导出失败"); return;
                 }

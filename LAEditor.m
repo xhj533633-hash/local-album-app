@@ -809,6 +809,10 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
 @property (nonatomic, assign) BOOL exportInFlight; // v4.98
 @property (nonatomic, assign) BOOL exportCancelled; // v4.98
 @property (nonatomic, strong) AVAssetExportSession *exportSession; // v4.98
+@property (nonatomic, strong) LAProgressHUD *exportHUD; // v5.03
+@property (nonatomic, strong) NSTimer *exportTimer; // v5.03
+@property (nonatomic, assign) double exportBase; // v5.03 segment offset
+@property (nonatomic, assign) double exportSpan; // v5.03 segment share
 @property (nonatomic, strong) UIButton *exportBtn;
 @property (nonatomic, strong) UIButton *playPauseBtn;
 @property (nonatomic, assign) BOOL userPaused; // v4.15 explicit pause
@@ -2718,8 +2722,8 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
     self.doneBtn.enabled = !on && self.dirty;
     [self.exportBtn setTitle:on ? @"导出中…" : @"导出"
         forState:UIControlStateNormal];
-    if (on) [self.player pause];
-    else [self resumePlaybackIfWanted];
+    if (on) { [self.player pause]; [self showExportProgress]; }
+    else { [self hideExportProgress]; [self resumePlaybackIfWanted]; }
 }
 - (void)exportSpliced {
     self.pendingOverwrite = NO; // 导出 always saves a copy
@@ -2746,11 +2750,17 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
         return;
     }
     if (idx >= (NSInteger)self.segments.count) {
+        [self.exportHUD update:1 detail:@"100%"];
+        [self hideExportProgress];
         if (self.onSaveMultiple) self.onSaveMultiple(urls);
         else for (NSURL *u in urls) if (self.onSave) self.onSave(u);
         [self dismissViewControllerAnimated:YES completion:nil];
         return;
     }
+    self.exportBase = self.segments.count
+        ? (double)idx / self.segments.count : 0;
+    self.exportSpan = self.segments.count
+        ? 1.0 / self.segments.count : 1;
     __weak typeof(self) ws = self;
     [self exportVideoRanges:@[self.segments[idx]] completion:^(NSURL *url) {
         dispatch_async(dispatch_get_main_queue(), ^{
@@ -3555,6 +3565,26 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
         stringByAppendingPathComponent:[NSString stringWithFormat:
             @"edited-%@.%@", NSUUID.UUID.UUIDString, ext]]];
 }
+- (void)showExportProgress {
+    if (self.exportHUD) return;
+    self.exportBase = 0; self.exportSpan = 1;
+    __weak typeof(self) ws = self;
+    self.exportHUD = [LAProgressHUD showOn:self.view title:@"正在导出"
+        cancel:^{ [ws cancelTapped]; }];
+    [self.exportTimer invalidate];
+    self.exportTimer = [NSTimer scheduledTimerWithTimeInterval:0.1
+        repeats:YES block:^(NSTimer *t) {
+            AVAssetExportSession *ex = ws.exportSession;
+            if (!ex) return;
+            double f = ws.exportBase +
+                ws.exportSpan * MAX(0, MIN(1, ex.progress));
+            [ws.exportHUD update:f detail:nil];
+        }];
+}
+- (void)hideExportProgress {
+    [self.exportTimer invalidate]; self.exportTimer = nil;
+    [self.exportHUD dismiss]; self.exportHUD = nil;
+}
 - (void)startSaveOverwrite:(BOOL)overwrite {
     if (self.exportInFlight) return; // v4.98: no concurrent export
     self.exportInFlight = YES;
@@ -3562,6 +3592,7 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
     self.speedControl.userInteractionEnabled = NO;
     self.pendingOverwrite = overwrite;
     self.doneBtn.enabled = NO;
+    [self showExportProgress]; // v5.03
     [self.player pause];
     if (self.isVideo) {
         NSArray *ranges = self.segments.count ? self.segments
@@ -3577,6 +3608,7 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
     dispatch_async(dispatch_get_main_queue(), ^{
         self.exportInFlight = NO;
         self.exportSession = nil;
+        [self hideExportProgress]; // v5.03
         self.speedControl.userInteractionEnabled = YES;
         if (self.exportCancelled) {
             // v4.98: user cancelled mid-export; drop the file,
@@ -3606,8 +3638,10 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
     CGFloat straighten = self.straighten;
     CGFloat vert = self.vertTilt, horiz = self.horizTilt;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        [self.exportHUD update:0.15 detail:nil];
         UIImage *img = [UIImage imageWithContentsOfFile:src.path];
         if (!img) { [self finishSave:nil]; return; }
+        [self.exportHUD update:0.45 detail:nil];
         // Normalize orientation onto white (preview shows the
         // image over a white canvas, so transparent pixels and
         // the rotated corners save white, not black/transparent).
@@ -3673,7 +3707,9 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
                                 orientation:UIImageOrientationUp];
             CGImageRelease(cg);
         }
+        [self.exportHUD update:0.8 detail:nil];
         NSData *data = UIImageJPEGRepresentation(img, 0.92);
+        [self.exportHUD update:0.95 detail:nil];
         NSURL *out = [self tempURL:@"jpg"];
         [data writeToURL:out atomically:YES];
         [self finishSave:out];
@@ -3950,3 +3986,4 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
 // retrigger v4.99
 // retrigger v5.00
 // retrigger v5.00 2
+// retrigger v5.00 3
