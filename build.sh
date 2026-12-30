@@ -110,14 +110,33 @@ for src in "${MAIN_SOURCES[@]}"; do
   MAIN_OBJECTS+=("$obj")
 done
 # v3.32: LALiveText.swift (VisionKit Live Text shim) joins too.
-for swift_src in LAFolderPicker.swift LALiveText.swift \
-    LASttnModels.swift LASttnGlass.swift LASttnManifest.swift \
-    LASttnModelStore.swift LASttnProcessor.swift LASttnCrop.swift \
-    LASttnProcessing.swift LASttnFactory.swift; do
+for swift_src in LAFolderPicker.swift LALiveText.swift; do
   "$SWIFTC" -target arm64-apple-ios15.0 -sdk "$SDK" -O \
     -swift-version 5 -parse-as-library -c "$swift_src" \
     -o "build-obj/$(basename "${swift_src%.swift}").o"
 done
+# v5.09: LASttn*.swift files reference each other, so they
+# compile as one module with an output file map (one object
+# per source), unlike the standalone shims above.
+STTN_SOURCES=(LASttnModels.swift LASttnGlass.swift \
+  LASttnManifest.swift LASttnModelStore.swift \
+  LASttnProcessor.swift LASttnCrop.swift \
+  LASttnProcessing.swift LASttnFactory.swift)
+{
+  printf '{'
+  first=1
+  for swift_src in "${STTN_SOURCES[@]}"; do
+    if [ $first -eq 0 ]; then printf ','; fi
+    first=0
+    printf '"%s":{"object":"build-obj/%s.o"}' \
+      "$swift_src" "${swift_src%.swift}"
+  done
+  printf '}'
+} > build-obj/sttn-output-map.json
+"$SWIFTC" -target arm64-apple-ios15.0 -sdk "$SDK" -O \
+  -swift-version 5 -parse-as-library -module-name LASttn \
+  -c "${STTN_SOURCES[@]}" \
+  -output-file-map build-obj/sttn-output-map.json
 # swiftc records the deployment target as the SDK version in
 # LC_BUILD_VERSION; force the real SDK version or Liquid Glass
 # falls back to opaque material (SDK < 26 marker).
