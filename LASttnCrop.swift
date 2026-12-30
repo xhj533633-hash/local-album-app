@@ -15,8 +15,8 @@ final class LASttnCropViewController: UIViewController {
     /// own size. Empty/single = original single flow.
     private let batchInfos: [LASttnVideoInfo]
     private let importFailures: [String]
-    private let onItemDone: LASttnItemDone
-    private let onFinish: LASttnFinish
+    private let onItemDone: (Int, URL, Bool, @escaping (Bool, String?) -> Void) -> Void
+    private let onFinish: (Int, [String], Bool) -> Void
     private var isBatch: Bool { batchInfos.count > 1 }
     private let scrollView = UIScrollView()
     private let contentView = UIView()
@@ -35,8 +35,8 @@ final class LASttnCropViewController: UIViewController {
 
     init(info: LASttnVideoInfo, batchInfos: [LASttnVideoInfo] = [],
          importFailures: [String] = [],
-         onItemDone: @escaping LASttnItemDone,
-         onFinish: @escaping LASttnFinish) {
+         onItemDone: @escaping (Int, URL, Bool, @escaping (Bool, String?) -> Void) -> Void,
+         onFinish: @escaping (Int, [String], Bool) -> Void) {
         self.info = info
         self.batchInfos = batchInfos
         self.importFailures = importFailures

@@ -168,8 +168,7 @@ enum LASttnLog {
     static func clearBreadcrumb() {}
 }
 
-/// Host callbacks: save one finished item (overwrite or copy,
-/// decided by the host library), then report the whole job.
-typealias LASttnItemDone = (Int, URL, Bool,
-    (Bool, String?) -> Void) -> Void
-typealias LASttnFinish = (Int, [String], Bool) -> Void
+// Host callbacks (explicit closure types at every site:
+// @escaping does not propagate through a typealias):
+// onItemDone saves one finished item (overwrite or copy,
+// decided by the host library), onFinish reports the job.

@@ -14,8 +14,8 @@ final class LASttnProcessingViewController: UIViewController {
     private let requests: [LASttnRequest]
     private let importFailures: [String]
     private let saveCopy: Bool
-    private let onItemDone: LASttnItemDone
-    private let onFinish: LASttnFinish
+    private let onItemDone: (Int, URL, Bool, @escaping (Bool, String?) -> Void) -> Void
+    private let onFinish: (Int, [String], Bool) -> Void
     private var modelsReady = false
     private var currentIndex = 0
     private var successCount = 0
@@ -48,8 +48,8 @@ final class LASttnProcessingViewController: UIViewController {
     private var doneCardHeight: NSLayoutConstraint!
 
     init(requests: [LASttnRequest], importFailures: [String] = [],
-         saveCopy: Bool, onItemDone: @escaping LASttnItemDone,
-         onFinish: @escaping LASttnFinish) {
+         saveCopy: Bool, onItemDone: @escaping (Int, URL, Bool, @escaping (Bool, String?) -> Void) -> Void,
+         onFinish: @escaping (Int, [String], Bool) -> Void) {
         self.requests = requests
         self.importFailures = importFailures
         self.saveCopy = saveCopy

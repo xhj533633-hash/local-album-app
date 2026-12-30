@@ -42,13 +42,13 @@ public final class LASttnFactory: NSObject {
 private final class LASttnLoadingViewController: UIViewController {
     private let urls: [URL]
     private let names: [String]
-    private let onItemDone: LASttnItemDone
-    private let onFinish: LASttnFinish
+    private let onItemDone: (Int, URL, Bool, @escaping (Bool, String?) -> Void) -> Void
+    private let onFinish: (Int, [String], Bool) -> Void
     private var started = false
 
     init(urls: [URL], names: [String],
-         onItemDone: @escaping LASttnItemDone,
-         onFinish: @escaping LASttnFinish) {
+         onItemDone: @escaping (Int, URL, Bool, @escaping (Bool, String?) -> Void) -> Void,
+         onFinish: @escaping (Int, [String], Bool) -> Void) {
         self.urls = urls
         self.names = names
         self.onItemDone = onItemDone
