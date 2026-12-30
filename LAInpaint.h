@@ -23,6 +23,9 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, strong, readonly) NSMutableArray *rects;
 - (BOOL)hasMask;
 - (void)clearMask;
+// v5.13: add a centred box (drag to move, corner to resize);
+// any number of boxes accumulate into the one mask.
+- (void)addBox;
 @end
 
 @interface LAInpaint : NSObject
@@ -44,3 +47,4 @@ NS_ASSUME_NONNULL_END
 // retrigger build
 // retrigger 2
 // retrigger 3
+// retrigger 4

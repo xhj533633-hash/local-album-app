@@ -13,6 +13,11 @@
 @property (nonatomic, strong) NSMutableArray *currentPts;
 @property (nonatomic, assign) CGPoint boxStart;
 @property (nonatomic, assign) CGRect currentBox; // normalized, w<0 none
+@property (nonatomic, assign) NSInteger selBox; // index or -1
+@property (nonatomic, assign) NSInteger dragBox; // index or -1
+@property (nonatomic, assign) NSInteger dragCorner; // 0-3 or -1 move
+@property (nonatomic, assign) CGPoint dragStart;
+@property (nonatomic, assign) CGRect dragOrig;
 @end
 
 @implementation LAInpaintOverlay
@@ -21,6 +26,7 @@
         _strokes = [NSMutableArray array];
         _rects = [NSMutableArray array];
         _currentBox = CGRectMake(0, 0, -1, -1);
+        _selBox = -1; _dragBox = -1; _dragCorner = -1;
         self.backgroundColor = [UIColor clearColor];
         self.opaque = NO;
     }
@@ -32,6 +38,17 @@
     [self.rects removeAllObjects];
     self.currentPts = nil;
     self.currentBox = CGRectMake(0, 0, -1, -1);
+    self.selBox = -1; self.dragBox = -1;
+    [self setNeedsDisplay];
+}
+- (void)addBox {
+    // Offset successive boxes so they do not stack invisibly.
+    CGFloat off = (self.rects.count % 5) * 0.04;
+    CGRect r = CGRectMake(0.25 + off, 0.42 + off, 0.5, 0.16);
+    r.origin.x = MIN(r.origin.x, 1 - r.size.width);
+    r.origin.y = MIN(r.origin.y, 1 - r.size.height);
+    [self.rects addObject:[NSValue valueWithCGRect:r]];
+    self.selBox = (NSInteger)self.rects.count - 1;
     [self setNeedsDisplay];
 }
 - (CGPoint)norm:(CGPoint)p {
@@ -42,8 +59,37 @@
 - (void)touchesBegan:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)e {
     CGPoint p = [self norm:[touches.anyObject locationInView:self]];
     if (self.boxMode) {
-        self.boxStart = p;
-        self.currentBox = CGRectMake(p.x, p.y, 0, 0);
+        // Touch inside an existing box moves it; near a corner
+        // resizes it. Touch outside draws a new box.
+        self.dragBox = -1; self.dragCorner = -1;
+        CGSize sz = self.bounds.size;
+        for (NSInteger i = (NSInteger)self.rects.count - 1; i >= 0; i--) {
+            CGRect r = [self.rects[i] CGRectValue];
+            CGPoint corners[4] = {
+                {r.origin.x, r.origin.y},
+                {CGRectGetMaxX(r), r.origin.y},
+                {r.origin.x, CGRectGetMaxY(r)},
+                {CGRectGetMaxX(r), CGRectGetMaxY(r)}};
+            for (int c = 0; c < 4; c++) {
+                if (fabs(p.x - corners[c].x) * sz.width < 30 &&
+                    fabs(p.y - corners[c].y) * sz.height < 30) {
+                    self.dragBox = i; self.dragCorner = c;
+                    break;
+                }
+            }
+            if (self.dragBox < 0 && CGRectContainsPoint(r, p))
+                self.dragBox = i;
+            if (self.dragBox >= 0) {
+                self.selBox = i;
+                self.dragStart = p;
+                self.dragOrig = r;
+                break;
+            }
+        }
+        if (self.dragBox < 0) {
+            self.boxStart = p;
+            self.currentBox = CGRectMake(p.x, p.y, 0, 0);
+        }
     } else {
         self.currentPts = [NSMutableArray arrayWithObject:
             [NSValue valueWithCGPoint:p]];
@@ -52,7 +98,27 @@
 }
 - (void)touchesMoved:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)e {
     CGPoint p = [self norm:[touches.anyObject locationInView:self]];
-    if (self.boxMode) {
+    if (self.boxMode && self.dragBox >= 0) {
+        CGRect o = self.dragOrig;
+        CGFloat dx = p.x - self.dragStart.x;
+        CGFloat dy = p.y - self.dragStart.y;
+        CGRect r = o;
+        if (self.dragCorner < 0) {
+            r.origin.x = MAX(0, MIN(1 - o.size.width, o.origin.x + dx));
+            r.origin.y = MAX(0, MIN(1 - o.size.height, o.origin.y + dy));
+        } else {
+            CGFloat x0 = o.origin.x, y0 = o.origin.y;
+            CGFloat x1 = CGRectGetMaxX(o), y1 = CGRectGetMaxY(o);
+            if (self.dragCorner == 0 || self.dragCorner == 2)
+                x0 = MAX(0, MIN(x1 - 0.02, x0 + dx));
+            else x1 = MIN(1, MAX(x0 + 0.02, x1 + dx));
+            if (self.dragCorner < 2)
+                y0 = MAX(0, MIN(y1 - 0.02, y0 + dy));
+            else y1 = MIN(1, MAX(y0 + 0.02, y1 + dy));
+            r = CGRectMake(x0, y0, x1 - x0, y1 - y0);
+        }
+        self.rects[self.dragBox] = [NSValue valueWithCGRect:r];
+    } else if (self.boxMode) {
         self.currentBox = CGRectMake(
             MIN(self.boxStart.x, p.x), MIN(self.boxStart.y, p.y),
             fabs(p.x - self.boxStart.x), fabs(p.y - self.boxStart.y));
@@ -64,10 +130,14 @@
 - (void)touchesEnded:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)e {
     [self touchesMoved:touches withEvent:e];
     if (self.boxMode) {
-        if (self.currentBox.size.width > 0.005 &&
-            self.currentBox.size.height > 0.005)
+        if (self.dragBox >= 0) {
+            self.dragBox = -1; self.dragCorner = -1;
+        } else if (self.currentBox.size.width > 0.005 &&
+            self.currentBox.size.height > 0.005) {
             [self.rects addObject:
                 [NSValue valueWithCGRect:self.currentBox]];
+            self.selBox = (NSInteger)self.rects.count - 1;
+        }
         self.currentBox = CGRectMake(0, 0, -1, -1);
     } else if (self.currentPts.count) {
         // Brush width ~7% of overlay width: covers typical
@@ -80,6 +150,7 @@
 }
 - (void)touchesCancelled:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)e {
     self.currentPts = nil;
+    self.dragBox = -1; self.dragCorner = -1;
     self.currentBox = CGRectMake(0, 0, -1, -1);
     [self setNeedsDisplay];
 }
@@ -106,11 +177,27 @@
         }
         CGContextStrokePath(ctx);
     }
-    for (NSValue *v in self.rects) {
-        CGRect r = [v CGRectValue];
-        UIRectFill(CGRectMake(r.origin.x * s.width, r.origin.y * s.height,
-                              r.size.width * s.width,
-                              r.size.height * s.height));
+    for (NSInteger i = 0; i < (NSInteger)self.rects.count; i++) {
+        CGRect r = [self.rects[i] CGRectValue];
+        CGRect dr = CGRectMake(r.origin.x * s.width,
+                               r.origin.y * s.height,
+                               r.size.width * s.width,
+                               r.size.height * s.height);
+        UIRectFill(dr);
+        if (i == self.selBox) {
+            [[UIColor systemRedColor] setStroke];
+            CGContextSetLineWidth(ctx, 2);
+            CGContextStrokeRect(ctx, dr);
+            [[UIColor whiteColor] setFill];
+            CGPoint cs[4] = {{dr.origin.x, dr.origin.y},
+                {CGRectGetMaxX(dr), dr.origin.y},
+                {dr.origin.x, CGRectGetMaxY(dr)},
+                {CGRectGetMaxX(dr), CGRectGetMaxY(dr)}};
+            for (int c = 0; c < 4; c++)
+                CGContextFillEllipseInRect(ctx, CGRectMake(
+                    cs[c].x - 7, cs[c].y - 7, 14, 14));
+            [fill setFill]; [fill setStroke];
+        }
     }
     if (self.currentBox.size.width >= 0) {
         CGRect r = self.currentBox;

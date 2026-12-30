@@ -1511,7 +1511,7 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
     self.inpaintBar.hidden = YES;
     [self.view addSubview:self.inpaintBar];
     {
-        NSArray *names = @[@"涂抹", @"框选", @"清除", @"开始去水印"];
+        NSArray *names = @[@"涂抹", @"框选", @"新增选框", @"开始去水印"];
         __weak typeof(self) ws = self;
         for (NSInteger i = 0; i < 4; i++) {
             UIButton *ib = [UIButton buttonWithType:UIButtonTypeSystem];
@@ -3866,7 +3866,10 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
 - (void)inpaintBarTapped:(NSInteger)i {
     if (i == 0) self.inpaintOverlay.boxMode = NO;
     else if (i == 1) self.inpaintOverlay.boxMode = YES;
-    else if (i == 2) [self.inpaintOverlay clearMask];
+    else if (i == 2) {
+        self.inpaintOverlay.boxMode = YES;
+        [self.inpaintOverlay addBox];
+    }
     else [self startInpaint];
     [self refreshInpaintBar];
 }
