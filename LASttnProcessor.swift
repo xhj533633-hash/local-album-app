@@ -1,4 +1,4 @@
-// Ported from QuZimu v1.10 (~/workspace/quzimu-cloud),
+// Ported from QuZimu v1.15 (~/workspace/quzimu-cloud),
 // renamed LASttn* for LocalAlbum. Parity port: keep in
 // sync with the standalone app when fixing the engine.
 import AVFoundation
@@ -10,9 +10,13 @@ import UIKit
 @available(iOS 17.0, *)
 struct LASttnRequest {
     var info: LASttnVideoInfo
-    /// User selection in display-pixel coordinates (not yet expanded).
-    var selectionPx: CGRect
+    /// User selections in display-pixel coordinates (not yet
+    /// expanded). One or more regions, repaired in a single pass.
+    var selectionsPx: [CGRect]
     var quality: LASttnQuality
+    /// Batch per-item mode: selections are filled by automatic
+    /// detection right before this item is processed.
+    var autoDetect: Bool = false
 }
 
 @available(iOS 17.0, *)
@@ -65,8 +69,9 @@ final class LASttnProcessor {
     private let ciContext = CIContext(options: [.cacheIntermediates: false])
     private let srgb = CGColorSpaceCreateDeviceRGB()
 
-    /// EMA-smoothed colour offset (RGB) for the composite.
-    private var smoothedOffset: (r: Float, g: Float, b: Float)?
+    /// EMA-smoothed colour offset (RGB) per region.
+    private var smoothedOffsets:
+        [Int: (r: Float, g: Float, b: Float)] = [:]
     private(set) var repairedFrames = 0
     /// Set when the post-encode audio mux failed: the silent
     /// video is still delivered, UI alerts with this reason.
@@ -146,18 +151,45 @@ final class LASttnProcessor {
 
     // MARK: Entry
 
+    /// One Geometry per region. Regions whose expanded rects
+    /// overlap are merged (union) first so no area is repaired
+    /// twice in the same pass.
+    static func geometries(displaySize: CGSize,
+                           selectionsPx: [CGRect]) -> [Geometry] {
+        var merged: [CGRect] = []
+        for rect in selectionsPx where rect.width >= 4 && rect.height >= 4 {
+            let expanded = rect.insetBy(dx: -expandPx, dy: -expandPx)
+            if let i = merged.firstIndex(where: {
+                $0.insetBy(dx: -expandPx, dy: -expandPx)
+                    .intersects(expanded)
+            }) {
+                merged[i] = merged[i].union(rect)
+            } else {
+                merged.append(rect)
+            }
+        }
+        return merged.map {
+            geometry(displaySize: displaySize, selectionPx: $0)
+        }
+    }
+
     func run() async throws -> URL {
         let info = request.info
-        let geo = Self.geometry(displaySize: info.displaySize,
-                                selectionPx: request.selectionPx)
-        guard geo.expanded.width >= 4, geo.expanded.height >= 4 else {
+        let geos = Self.geometries(displaySize: info.displaySize,
+                                   selectionsPx: request.selectionsPx)
+        guard !geos.isEmpty,
+              geos.allSatisfy({
+                  $0.expanded.width >= 4 && $0.expanded.height >= 4
+              }) else {
             throw LASttnError.message("选框太小，框大一点再试。")
         }
+        let geo = geos[0]
         totalFrames = max(1, Int((info.duration * info.fps).rounded()))
         LASttnLog.breadcrumb(
-            "开始处理 \(geo.width)x\(geo.height) 选区\(geo.expanded) "
-            + "条带\(geo.stripTops.count) 档位\(request.quality.title) "
-            + "预计\(totalFrames)帧")
+            "开始处理 \(geo.width)x\(geo.height) 区域\(geos.count)个 "
+            + "选区\(geos.map(\.expanded)) "
+            + "条带\(geos.reduce(0) { $0 + $1.stripTops.count }) "
+            + "档位\(request.quality.title) 预计\(totalFrames)帧")
         defer { LASttnLog.clearBreadcrumb() }
 
         let model = try loadModel()
@@ -167,10 +199,10 @@ final class LASttnProcessor {
         defer { try? FileManager.default.removeItem(at: patchURL) }
 
         let patchBytesPerFrame = try repairPass(
-            model: model, geo: geo, patchURL: patchURL)
+            model: model, geos: geos, patchURL: patchURL)
         try token.check()
         let outputURL = try await encodePass(
-            geo: geo, patchURL: patchURL,
+            geos: geos, patchURL: patchURL,
             patchBytesPerFrame: patchBytesPerFrame)
         report(fraction: 1, done: totalFrames, preview: nil)
         return outputURL
@@ -178,7 +210,7 @@ final class LASttnProcessor {
 
     private func loadModel() throws -> MLModel {
         // Models are downloaded + assembled on first use
-        // (LASttnModelStore), never bundled: LocalAlbum is a
+        // (ModelStore), never bundled: LocalAlbum is a
         // public repo/package.
         guard let url = LASttnModelStore.compiledURL(
             for: request.quality) else {
@@ -214,7 +246,7 @@ final class LASttnProcessor {
 
     private func makeReader(geo: Geometry,
                             includeAudio: Bool) async throws -> ReaderBundle {
-        let asset = AVURLAsset(url: request.info.url)
+        let asset = request.info.retainedAsset ?? AVURLAsset(url: request.info.url)
         let videoTracks: [AVAssetTrack]
         let audioTracks: [AVAssetTrack]
         let duration: CMTime
@@ -301,14 +333,32 @@ final class LASttnProcessor {
     // MARK: Pass 1 - repair
 
     /// Returns patch bytes written per frame.
-    private func repairPass(model: MLModel, geo: Geometry,
-                            patchURL: URL) throws -> Int {
-        // Patch rect per strip: expanded ∩ strip, in frame coords.
-        let patchRects: [CGRect] = geo.stripTops.map { top in
-            geo.expanded.intersection(
-                CGRect(x: 0, y: top, width: geo.width,
-                       height: geo.stripHeightPx)).integral
+    /// Flattened repair units: one per (region, strip).
+    private struct StripUnit {
+        var geoIndex: Int
+        var stripTop: Int
+        var patchRect: CGRect
+    }
+
+    private func stripUnits(geos: [Geometry]) -> [StripUnit] {
+        var units: [StripUnit] = []
+        for (index, geo) in geos.enumerated() {
+            for top in geo.stripTops {
+                units.append(StripUnit(
+                    geoIndex: index, stripTop: top,
+                    patchRect: geo.expanded.intersection(
+                        CGRect(x: 0, y: top, width: geo.width,
+                               height: geo.stripHeightPx)).integral))
+            }
         }
+        return units
+    }
+
+    private func repairPass(model: MLModel, geos: [Geometry],
+                            patchURL: URL) throws -> Int {
+        let geo = geos[0]
+        let units = stripUnits(geos: geos)
+        let patchRects = units.map(\.patchRect)
         let patchBytesPerFrame = patchRects.reduce(0) {
             $0 + Int($1.width) * Int($1.height) * 4
         }
@@ -334,7 +384,7 @@ final class LASttnProcessor {
         // sums, and the upscaled patch bytes (huge at 4K).
         // Floor is T so window/stride logic stays valid.
         let plane = Self.stripWidth * Self.stripHeight
-        let perFrameBytes = geo.stripTops.count * plane * (3 * 2 + 4)
+        let perFrameBytes = units.count * plane * (3 * 2 + 4)
             + plane * 3 * 4 + patchBytesPerFrame
         // 4K still died at 0% with a 120 MB cap (model GPU working
         // set ~536 MB + 4K decode buffers on top), so cap buffers
@@ -356,9 +406,11 @@ final class LASttnProcessor {
                 else { continue }
                 autoreleasepool {
                     var perStrip: [[Float16]] = []
-                    for top in geo.stripTops {
+                    for unit in units {
                         perStrip.append(extractStrip(
-                            pixelBuffer: pixelBuffer, geo: geo, stripTop: top))
+                            pixelBuffer: pixelBuffer,
+                            geo: geos[unit.geoIndex],
+                            stripTop: unit.stripTop))
                     }
                     segment.append(perStrip)
                     if segment.count == segmentLength || exhausted {
@@ -373,8 +425,8 @@ final class LASttnProcessor {
 
             // Repair each strip, accumulate averaged outputs.
             let count = segment.count
-            var repairedStrips: [[[UInt8]]] = [] // [strip][frame][RGBA 640x120]
-            for stripIndex in geo.stripTops.indices {
+            var repairedStrips: [[[UInt8]]] = [] // [unit][frame][RGBA 640x120]
+            for stripIndex in units.indices {
                 let frames = segment.map { $0[stripIndex] }
                 let averaged = try repairSegment(
                     model: model, input: input, frames: frames, window: t)
@@ -388,10 +440,11 @@ final class LASttnProcessor {
               try autoreleasepool {
                 var frameData = Data()
                 frameData.reserveCapacity(patchBytesPerFrame)
-                for stripIndex in geo.stripTops.indices {
+                for stripIndex in units.indices {
                     let patch = upscaleCrop(
                         rgba640: repairedStrips[stripIndex][f],
-                        geo: geo, stripTop: geo.stripTops[stripIndex],
+                        geo: geos[units[stripIndex].geoIndex],
+                        stripTop: units[stripIndex].stripTop,
                         patchRect: patchRects[stripIndex])
                     frameData.append(patch.data)
                     if f == count - 1, let image = patch.image {
@@ -754,14 +807,12 @@ final class LASttnProcessor {
 
     // MARK: Pass 2 - composite + encode
 
-    private func encodePass(geo: Geometry, patchURL: URL,
+    private func encodePass(geos: [Geometry], patchURL: URL,
                             patchBytesPerFrame: Int) async throws -> URL {
         let info = request.info
-        let patchRects: [CGRect] = geo.stripTops.map { top in
-            geo.expanded.intersection(
-                CGRect(x: 0, y: top, width: geo.width,
-                       height: geo.stripHeightPx)).integral
-        }
+        let geo = geos[0]
+        let units = stripUnits(geos: geos)
+        let patchRects = units.map(\.patchRect)
         let patchHandle: FileHandle
         do {
             patchHandle = try FileHandle(forReadingFrom: patchURL)
@@ -778,7 +829,8 @@ final class LASttnProcessor {
         LASttnLog.breadcrumb(
             "第二遍合成编码开始 patch每帧\(patchBytesPerFrame)字节 "
             + "patch帧数\(patchFrames) 画面\(geo.width)x\(geo.height) "
-            + "选区\(geo.expanded) 条带\(geo.stripTops)")
+            + "区域\(geos.count)个 选区\(geos.map(\.expanded)) "
+            + "条带\(units.map(\.stripTop))")
         // Video only in pass 2. Feeding audio and video into one
         // AVAssetWriter deadlocked on interleave (writer waits for
         // audio, audio input never ready: stuck at 97/105 frames,
@@ -919,8 +971,8 @@ final class LASttnProcessor {
                 let outBuffer = copyToWriterPool(
                     pixelBuffer, adaptor: adaptor) ?? pixelBuffer
                 autoreleasepool {
-                    composite(pixelBuffer: outBuffer, geo: geo,
-                              patchRects: patchRects,
+                    composite(pixelBuffer: outBuffer, geos: geos,
+                              units: units,
                               patchHandle: patchHandle,
                               patchBytesPerFrame: patchBytesPerFrame,
                               frameIndex: min(frameIndex,
@@ -1052,7 +1104,7 @@ final class LASttnProcessor {
     /// is inserted at its offset, so relative timing is kept.
     private func muxAudio(videoOnlyURL: URL, finalURL: URL,
                           sessionOffset: CMTime) async throws -> Bool {
-        let source = AVURLAsset(url: request.info.url)
+        let source = request.info.retainedAsset ?? AVURLAsset(url: request.info.url)
         let audioTracks = try await source.loadTracks(
             withMediaType: .audio)
         guard let audioTrack = audioTracks.first else {
@@ -1192,8 +1244,8 @@ final class LASttnProcessor {
     /// conversions are finite/range checked, and the result is
     /// copied back with a single bounded memcpy. No raw pointer
     /// arithmetic on src/dst.
-    private func composite(pixelBuffer: CVPixelBuffer, geo: Geometry,
-                           patchRects: [CGRect],
+    private func composite(pixelBuffer: CVPixelBuffer,
+                           geos: [Geometry], units: [StripUnit],
                            patchHandle: FileHandle,
                            patchBytesPerFrame: Int, frameIndex: Int) {
         guard patchBytesPerFrame > 0 else { return }
@@ -1220,20 +1272,13 @@ final class LASttnProcessor {
             if frameIndex == 0 {
                 LASttnLog.breadcrumb(
                     "首帧合成尺寸 帧\(frameW)x\(frameH) 行字节\(rowBytes) "
-                    + "选区\(geo.expanded) patchRects\(patchRects) "
+                    + "区域\(geos.count)个 选区\(geos.map(\.expanded)) "
+                    + "patchRects\(units.map(\.patchRect)) "
                     + "每帧字节\(patchBytesPerFrame) data\(data.count)")
             }
-            guard frameW > 0, frameH > 0, rowBytes >= frameW * 4,
-                  let ex0 = safeInt(geo.expanded.minX),
-                  let ey0 = safeInt(geo.expanded.minY),
-                  let ex1 = safeInt(geo.expanded.maxX),
-                  let ey1 = safeInt(geo.expanded.maxY),
-                  ex1 > ex0, ey1 > ey0,
-                  ex0 >= 0, ey0 >= 0,
-                  ex1 <= frameW, ey1 <= frameH else {
+            guard frameW > 0, frameH > 0, rowBytes >= frameW * 4 else {
                 LASttnLog.breadcrumb(
-                    "合成跳过：选区\(geo.expanded) 帧\(frameW)x\(frameH) "
-                    + "行字节\(rowBytes) 不匹配")
+                    "合成跳过：帧\(frameW)x\(frameH) 行字节\(rowBytes) 不匹配")
                 return
             }
             let total = rowBytes.multipliedReportingOverflow(by: frameH)
@@ -1248,178 +1293,202 @@ final class LASttnProcessor {
             let feather: Float = 8
             var skipped = 0
 
-            // Colour offset: mean of the original ring just
-            // outside the selection vs the repaired band just
-            // inside its edge. Skipped when the selection covers
-            // the whole frame (no ring to match to).
-            var offset = smoothedOffset ?? (r: Float(0), g: Float(0), b: Float(0))
-            var outSum = [Double](repeating: 0, count: 3)
-            var outCount = 0
-            let ring = 6
-            for y in max(0, ey0 - ring)..<min(frameH, ey1 + ring) {
-                for x in Swift.stride(from: max(0, ex0 - ring),
-                                to: min(frameW, ex1 + ring), by: 4)
-                where x < ex0 || x >= ex1 || y < ey0 || y >= ey1 {
-                    let i = y * rowBytes + x * 4 // BGRA
-                    guard i >= 0, i + 2 < dst.count else {
-                        skipped += 1
-                        continue
-                    }
-                    outSum[0] += Double(dst[i + 2])
-                    outSum[1] += Double(dst[i + 1])
-                    outSum[2] += Double(dst[i])
-                    outCount += 1
-                }
-            }
-            var inSum = [Double](repeating: 0, count: 3)
-            var inCount = 0
-            var bandOffset = 0
-            for rect in patchRects {
-                guard let pw = safeInt(rect.width),
-                      let ph = safeInt(rect.height),
-                      let x0 = safeInt(rect.minX),
-                      let y0 = safeInt(rect.minY),
-                      pw > 0, ph > 0,
-                      bandOffset + pw * ph * 4 <= src.count else {
-                    if let pw = safeInt(rect.width),
-                       let ph = safeInt(rect.height), pw > 0, ph > 0 {
-                        bandOffset += pw * ph * 4
-                    }
-                    skipped += 1
-                    continue
-                }
-                for row in Swift.stride(from: 0, to: ph, by: 4) {
-                    let gy = y0 + row
-                    for x in Swift.stride(from: 0, to: pw, by: 4) {
-                        let gx = x0 + x
-                        let edgeDist = min(gx - ex0, ex1 - 1 - gx,
-                                           gy - ey0, ey1 - 1 - gy)
-                        if edgeDist < ring {
-                            let i = bandOffset + (row * pw + x) * 4
-                            guard i >= 0, i + 2 < src.count else {
-                                skipped += 1
-                                continue
-                            }
-                            inSum[0] += Double(src[i])
-                            inSum[1] += Double(src[i + 1])
-                            inSum[2] += Double(src[i + 2])
-                            inCount += 1
-                        }
-                    }
-                }
-                bandOffset += pw * ph * 4
-            }
-            if outCount >= 50, inCount >= 50 {
-                func clampOffset(_ v: Double) -> Float {
-                    Float(min(24, max(-24, v)))
-                }
-                let rawOffset = (
-                    r: clampOffset(outSum[0] / Double(outCount)
-                        - inSum[0] / Double(inCount)),
-                    g: clampOffset(outSum[1] / Double(outCount)
-                        - inSum[1] / Double(inCount)),
-                    b: clampOffset(outSum[2] / Double(outCount)
-                        - inSum[2] / Double(inCount)))
-                if let prev = smoothedOffset {
-                    offset = (r: prev.r * 0.7 + rawOffset.r * 0.3,
-                              g: prev.g * 0.7 + rawOffset.g * 0.3,
-                              b: prev.b * 0.7 + rawOffset.b * 0.3)
-                } else {
-                    offset = rawOffset
-                }
-                smoothedOffset = offset
-            }
-            if !offset.r.isFinite || !offset.g.isFinite
-                || !offset.b.isFinite {
-                offset = (r: 0, g: 0, b: 0)
-                smoothedOffset = nil
+            // Byte offset of each unit's patch inside src.
+            var unitOffsets: [Int] = []
+            var running = 0
+            for unit in units {
+                unitOffsets.append(running)
+                let pw = safeInt(unit.patchRect.width) ?? 0
+                let ph = safeInt(unit.patchRect.height) ?? 0
+                if pw > 0, ph > 0 { running += pw * ph * 4 }
             }
 
-            func alphaX(at gx: Int) -> Float {
-                var d = Float.greatestFiniteMagnitude
-                if ex0 > 0 { d = min(d, Float(gx - ex0)) }
-                if ex1 < frameW { d = min(d, Float(ex1 - 1 - gx)) }
-                if d < feather {
-                    return min(1, (d + 0.5) / feather)
-                }
-                return 1
-            }
-
-            var offsetBytes = 0
-            // 0, not Int.min: overlapRows subtracts y0 from this,
-            // and Int.min - y0 underflows (trap) when y0 > 0.
-            var prevMaxY = 0
-            for rect in patchRects {
-                guard let pw = safeInt(rect.width),
-                      let ph = safeInt(rect.height),
-                      let x0 = safeInt(rect.minX),
-                      let y0 = safeInt(rect.minY),
-                      pw > 0, ph > 0, x0 >= 0, y0 >= 0,
-                      x0 + pw <= frameW, y0 + ph <= frameH,
-                      offsetBytes + pw * ph * 4 <= src.count else {
+            // Regions never overlap (merged in geometries()), so
+            // each composites independently into the same frame.
+            for (geoIndex, geo) in geos.enumerated() {
+                guard let ex0 = safeInt(geo.expanded.minX),
+                      let ey0 = safeInt(geo.expanded.minY),
+                      let ex1 = safeInt(geo.expanded.maxX),
+                      let ey1 = safeInt(geo.expanded.maxY),
+                      ex1 > ex0, ey1 > ey0,
+                      ex0 >= 0, ey0 >= 0,
+                      ex1 <= frameW, ey1 <= frameH else {
                     LASttnLog.breadcrumb(
-                        "合成跳过条带：rect\(rect) 帧\(frameW)x\(frameH) "
-                        + "patch偏移\(offsetBytes)/\(src.count)")
-                    if let pw = safeInt(rect.width),
-                       let ph = safeInt(rect.height), pw > 0, ph > 0 {
-                        offsetBytes += pw * ph * 4
-                    }
+                        "合成跳过区域\(geoIndex)：选区\(geo.expanded) "
+                        + "帧\(frameW)x\(frameH) 不匹配")
                     continue
                 }
-                let overlapRows = max(0, prevMaxY - y0)
-                for row in 0..<ph {
-                    let gy = y0 + row
-                    var rowAlpha: Float = 1
-                    if row < overlapRows {
-                        rowAlpha = (Float(row) + 0.5)
-                            / Float(overlapRows)
-                    }
-                    if ey0 > 0 {
-                        rowAlpha = min(rowAlpha, min(
-                            1, (Float(gy - ey0) + 0.5) / feather))
-                    }
-                    if ey1 < frameH {
-                        rowAlpha = min(rowAlpha, min(
-                            1, (Float(ey1 - 1 - gy) + 0.5) / feather))
-                    }
-                    let dstRow = gy * rowBytes + x0 * 4
-                    let srcRow = offsetBytes + row * pw * 4
-                    for x in 0..<pw {
-                        let gx = x0 + x
-                        let a = rowAlpha
-                            * ((gx >= ex0 && gx < ex1)
-                                ? alphaX(at: gx) : 1)
-                        let si = srcRow + x * 4
-                        let di = dstRow + x * 4
-                        guard si >= 0, si + 2 < src.count,
-                              di >= 0, di + 3 < dst.count else {
+                let geoUnits = units.indices.filter {
+                    units[$0].geoIndex == geoIndex
+                }
+
+                // Colour offset: mean of the original ring just
+                // outside the selection vs the repaired band just
+                // inside its edge. Skipped when the selection
+                // covers the whole frame (no ring to match to).
+                var offset = smoothedOffsets[geoIndex]
+                    ?? (r: Float(0), g: Float(0), b: Float(0))
+                var outSum = [Double](repeating: 0, count: 3)
+                var outCount = 0
+                let ring = 6
+                for y in max(0, ey0 - ring)..<min(frameH, ey1 + ring) {
+                    for x in Swift.stride(from: max(0, ex0 - ring),
+                                    to: min(frameW, ex1 + ring), by: 4)
+                    where x < ex0 || x >= ex1 || y < ey0 || y >= ey1 {
+                        let i = y * rowBytes + x * 4 // BGRA
+                        guard i >= 0, i + 2 < dst.count else {
                             skipped += 1
                             continue
                         }
-                        let r = min(255, max(0,
-                            Float(src[si]) + offset.r))
-                        let g = min(255, max(0,
-                            Float(src[si + 1]) + offset.g))
-                        let b = min(255, max(0,
-                            Float(src[si + 2]) + offset.b))
-                        if a >= 0.999 {
-                            dst[di] = UInt8(b)
-                            dst[di + 1] = UInt8(g)
-                            dst[di + 2] = UInt8(r)
-                        } else {
-                            let ia = 1 - a
-                            dst[di] = UInt8(min(255, max(0,
-                                b * a + Float(dst[di]) * ia)))
-                            dst[di + 1] = UInt8(min(255, max(0,
-                                g * a + Float(dst[di + 1]) * ia)))
-                            dst[di + 2] = UInt8(min(255, max(0,
-                                r * a + Float(dst[di + 2]) * ia)))
-                        }
-                        dst[di + 3] = 255
+                        outSum[0] += Double(dst[i + 2])
+                        outSum[1] += Double(dst[i + 1])
+                        outSum[2] += Double(dst[i])
+                        outCount += 1
                     }
                 }
-                prevMaxY = max(prevMaxY, y0 + ph)
-                offsetBytes += pw * ph * 4
+                var inSum = [Double](repeating: 0, count: 3)
+                var inCount = 0
+                for unitIndex in geoUnits {
+                    let rect = units[unitIndex].patchRect
+                    let bandOffset = unitOffsets[unitIndex]
+                    guard let pw = safeInt(rect.width),
+                          let ph = safeInt(rect.height),
+                          let x0 = safeInt(rect.minX),
+                          let y0 = safeInt(rect.minY),
+                          pw > 0, ph > 0,
+                          bandOffset + pw * ph * 4 <= src.count else {
+                        skipped += 1
+                        continue
+                    }
+                    for row in Swift.stride(from: 0, to: ph, by: 4) {
+                        let gy = y0 + row
+                        for x in Swift.stride(from: 0, to: pw, by: 4) {
+                            let gx = x0 + x
+                            let edgeDist = min(gx - ex0, ex1 - 1 - gx,
+                                               gy - ey0, ey1 - 1 - gy)
+                            if edgeDist < ring {
+                                let i = bandOffset + (row * pw + x) * 4
+                                guard i >= 0, i + 2 < src.count else {
+                                    skipped += 1
+                                    continue
+                                }
+                                inSum[0] += Double(src[i])
+                                inSum[1] += Double(src[i + 1])
+                                inSum[2] += Double(src[i + 2])
+                                inCount += 1
+                            }
+                        }
+                    }
+                }
+                if outCount >= 50, inCount >= 50 {
+                    func clampOffset(_ v: Double) -> Float {
+                        Float(min(24, max(-24, v)))
+                    }
+                    let rawOffset = (
+                        r: clampOffset(outSum[0] / Double(outCount)
+                            - inSum[0] / Double(inCount)),
+                        g: clampOffset(outSum[1] / Double(outCount)
+                            - inSum[1] / Double(inCount)),
+                        b: clampOffset(outSum[2] / Double(outCount)
+                            - inSum[2] / Double(inCount)))
+                    if let prev = smoothedOffsets[geoIndex] {
+                        offset = (r: prev.r * 0.7 + rawOffset.r * 0.3,
+                                  g: prev.g * 0.7 + rawOffset.g * 0.3,
+                                  b: prev.b * 0.7 + rawOffset.b * 0.3)
+                    } else {
+                        offset = rawOffset
+                    }
+                    smoothedOffsets[geoIndex] = offset
+                }
+                if !offset.r.isFinite || !offset.g.isFinite
+                    || !offset.b.isFinite {
+                    offset = (r: 0, g: 0, b: 0)
+                    smoothedOffsets[geoIndex] = nil
+                }
+
+                func alphaX(at gx: Int) -> Float {
+                    var d = Float.greatestFiniteMagnitude
+                    if ex0 > 0 { d = min(d, Float(gx - ex0)) }
+                    if ex1 < frameW { d = min(d, Float(ex1 - 1 - gx)) }
+                    if d < feather {
+                        return min(1, (d + 0.5) / feather)
+                    }
+                    return 1
+                }
+
+                // 0, not Int.min: overlapRows subtracts y0 from
+                // this, and Int.min - y0 underflows when y0 > 0.
+                var prevMaxY = 0
+                for unitIndex in geoUnits {
+                    let rect = units[unitIndex].patchRect
+                    let offsetBytes = unitOffsets[unitIndex]
+                    guard let pw = safeInt(rect.width),
+                          let ph = safeInt(rect.height),
+                          let x0 = safeInt(rect.minX),
+                          let y0 = safeInt(rect.minY),
+                          pw > 0, ph > 0, x0 >= 0, y0 >= 0,
+                          x0 + pw <= frameW, y0 + ph <= frameH,
+                          offsetBytes + pw * ph * 4 <= src.count else {
+                        LASttnLog.breadcrumb(
+                            "合成跳过条带：rect\(rect) "
+                            + "帧\(frameW)x\(frameH) "
+                            + "patch偏移\(offsetBytes)/\(src.count)")
+                        continue
+                    }
+                    let overlapRows = max(0, prevMaxY - y0)
+                    for row in 0..<ph {
+                        let gy = y0 + row
+                        var rowAlpha: Float = 1
+                        if row < overlapRows {
+                            rowAlpha = (Float(row) + 0.5)
+                                / Float(overlapRows)
+                        }
+                        if ey0 > 0 {
+                            rowAlpha = min(rowAlpha, min(
+                                1, (Float(gy - ey0) + 0.5) / feather))
+                        }
+                        if ey1 < frameH {
+                            rowAlpha = min(rowAlpha, min(
+                                1, (Float(ey1 - 1 - gy) + 0.5) / feather))
+                        }
+                        let dstRow = gy * rowBytes + x0 * 4
+                        let srcRow = offsetBytes + row * pw * 4
+                        for x in 0..<pw {
+                            let gx = x0 + x
+                            let a = rowAlpha
+                                * ((gx >= ex0 && gx < ex1)
+                                    ? alphaX(at: gx) : 1)
+                            let si = srcRow + x * 4
+                            let di = dstRow + x * 4
+                            guard si >= 0, si + 2 < src.count,
+                                  di >= 0, di + 3 < dst.count else {
+                                skipped += 1
+                                continue
+                            }
+                            let r = min(255, max(0,
+                                Float(src[si]) + offset.r))
+                            let g = min(255, max(0,
+                                Float(src[si + 1]) + offset.g))
+                            let b = min(255, max(0,
+                                Float(src[si + 2]) + offset.b))
+                            if a >= 0.999 {
+                                dst[di] = UInt8(b)
+                                dst[di + 1] = UInt8(g)
+                                dst[di + 2] = UInt8(r)
+                            } else {
+                                let ia = 1 - a
+                                dst[di] = UInt8(min(255, max(0,
+                                    b * a + Float(dst[di]) * ia)))
+                                dst[di + 1] = UInt8(min(255, max(0,
+                                    g * a + Float(dst[di + 1]) * ia)))
+                                dst[di + 2] = UInt8(min(255, max(0,
+                                    r * a + Float(dst[di + 2]) * ia)))
+                            }
+                            dst[di + 3] = 255
+                        }
+                    }
+                    prevMaxY = max(prevMaxY, y0 + ph)
+                }
             }
             if skipped > 0 {
                 LASttnLog.breadcrumb(
@@ -1435,5 +1504,4 @@ final class LASttnProcessor {
             // Patch read failure leaves the original frame.
         }
     }
-
 }

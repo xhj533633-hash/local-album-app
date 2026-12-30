@@ -78,6 +78,7 @@ FRAMEWORKS=(
   -framework CoreLocation
   -framework SwiftUI
   -framework VisionKit
+  -framework Vision
   -framework CoreML
   -framework CryptoKit
 )
@@ -119,7 +120,8 @@ done
 # compile as one concatenated module file, unlike the
 # standalone shims above.
 cat LASttnModels.swift LASttnGlass.swift LASttnManifest.swift \
-  LASttnModelStore.swift LASttnProcessor.swift LASttnCrop.swift \
+  LASttnModelStore.swift LASttnProcessor.swift LASttnTextDetector.swift \
+  LASttnCrop.swift \
   LASttnProcessing.swift LASttnFactory.swift \
   > build-obj/LASttnAll.swift
 "$SWIFTC" -target arm64-apple-ios15.0 -sdk "$SDK" -O \

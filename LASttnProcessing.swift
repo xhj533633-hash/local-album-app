@@ -1,4 +1,4 @@
-// Ported from QuZimu v1.10 (~/workspace/quzimu-cloud),
+// Ported from QuZimu v1.15 (~/workspace/quzimu-cloud),
 // renamed LASttn* for LocalAlbum. Parity port: keep in
 // sync with the standalone app when fixing the engine.
 import UIKit
@@ -11,7 +11,7 @@ import UIKit
 /// the preview image is the flexible element.
 @available(iOS 17.0, *)
 final class LASttnProcessingViewController: UIViewController {
-    private let requests: [LASttnRequest]
+    private var requests: [LASttnRequest]
     private let importFailures: [String]
     private let saveCopy: Bool
     private let onItemDone: (Int, URL, Bool, @escaping (Bool, String?) -> Void) -> Void
@@ -64,8 +64,8 @@ final class LASttnProcessingViewController: UIViewController {
     private func batchSubtitle() -> String {
         isBatch
             ? "第 \(currentIndex + 1)/\(requests.count) 条 · "
-                + "\(request.info.displayName) · \(request.quality.title)"
-            : "\(request.info.displayName) · \(request.quality.title)"
+                + request.info.displayName
+            : request.info.displayName
     }
 
     override func viewDidLoad() {
@@ -136,6 +136,7 @@ final class LASttnProcessingViewController: UIViewController {
         let (glass, button) = LASttnGlass.pillButton(title: "取消")
         cancelGlass = glass
         cancelButton = button
+        button.setTitleColor(.systemRed, for: .normal)
         button.addTarget(self, action: #selector(cancelTapped),
                          for: .touchUpInside)
         glass.heightAnchor.constraint(equalToConstant: 54).isActive = true
@@ -346,6 +347,43 @@ final class LASttnProcessingViewController: UIViewController {
         progressView.progress = 0
         remainingLabel.text = "估算中…"
         statusLabel.text = "正在准备…"
+
+        // Batch per-item mode: detect this video's regions
+        // first; failure is recorded and the batch moves on.
+        if request.autoDetect, request.selectionsPx.isEmpty {
+            statusLabel.text = (isBatch
+                ? "第 \(currentIndex + 1)/\(requests.count) 条 · " : "")
+                + "正在自动检测字幕区域…"
+            let info = request.info
+            let detectToken = token
+            task = Task.detached(priority: .userInitiated) { [weak self] in
+                do {
+                    let rects = try await LASttnTextDetector.detect(info: info)
+                    try detectToken.check()
+                    guard !rects.isEmpty else {
+                        throw LASttnError.message(
+                            "自动检测没找到字幕区域，这条跳过。")
+                    }
+                    await MainActor.run {
+                        guard let self else { return }
+                        self.requests[self.currentIndex].selectionsPx =
+                            rects.map { n in
+                                CGRect(
+                                    x: n.minX * info.displaySize.width,
+                                    y: n.minY * info.displaySize.height,
+                                    width: n.width
+                                        * info.displaySize.width,
+                                    height: n.height
+                                        * info.displaySize.height)
+                            }
+                        self.startCurrent()
+                    }
+                } catch {
+                    await MainActor.run { self?.handleFailure(error) }
+                }
+            }
+            return
+        }
 
         let processor = LASttnProcessor(
             request: request, token: token) { [weak self] progress in

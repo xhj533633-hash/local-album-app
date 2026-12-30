@@ -1,12 +1,16 @@
-// Ported from QuZimu v1.10 (~/workspace/quzimu-cloud),
+// Ported from QuZimu v1.15 (~/workspace/quzimu-cloud),
 // renamed LASttn* for LocalAlbum. Parity port: keep in
 // sync with the standalone app when fixing the engine.
 import AVFoundation
 import UIKit
 
-/// Crop screen (preview 02): video frame, draggable/resizable
-/// selection, playhead slider, glass control panel with tier
-/// segmented control, estimate and bold start button.
+/// Crop screen (v1.15): video fills everything between the
+/// nav bar and a fixed, always-visible control bar (timeline,
+/// box buttons, batch options when batching, start). No
+/// annotation/estimate text, no tier selector (quality tier
+/// only), no collapsible panel. Boxes stored normalized.
+/// Scrubbing the timeline shows frames live (zero tolerance,
+/// latest-request-wins coalescing).
 @available(iOS 17.0, *)
 final class LASttnCropViewController: UIViewController {
     private let info: LASttnVideoInfo
@@ -17,6 +21,8 @@ final class LASttnCropViewController: UIViewController {
     private let importFailures: [String]
     private let onItemDone: (Int, URL, Bool, @escaping (Bool, String?) -> Void) -> Void
     private let onFinish: (Int, [String], Bool) -> Void
+    private var saveCopy = false
+    private var pushedProcessing = false
     private var isBatch: Bool { batchInfos.count > 1 }
     private let scrollView = UIScrollView()
     private let contentView = UIView()
@@ -26,12 +32,20 @@ final class LASttnCropViewController: UIViewController {
     private let slider = UISlider()
     private let currentTimeLabel = UILabel()
     private let totalTimeLabel = UILabel()
-    private let estimateLabel = UILabel()
-    private let segmented = UISegmentedControl(
-        items: [LASttnQuality.quality.title, LASttnQuality.fast.title])
-    private var generator: AVAssetImageGenerator?
-    private var frameTask: Task<Void, Never>?
-    private var quality: LASttnQuality = .quality
+    private var scrubGenerator: AVAssetImageGenerator?
+    private var scrubTask: Task<Void, Never>?
+    private var pendingScrubTime: Double?
+    private let quality: LASttnQuality = .quality
+    private var frameAlertShown = false
+    private var detectButton: UIButton!
+    private var addBoxButton: UIButton!
+    private var clearBoxButton: UIButton!
+    private var detecting = false
+    /// Batch only: false = apply first video's boxes to all,
+    /// true = auto-detect each video before processing it.
+    private var batchPerItemDetect = false
+    private var batchOptionIcons: [UIImageView] = []
+    private let detectOverlay = UIView()
 
     init(info: LASttnVideoInfo, batchInfos: [LASttnVideoInfo] = [],
          importFailures: [String] = [],
@@ -51,25 +65,24 @@ final class LASttnCropViewController: UIViewController {
     override func viewDidLoad() {
         super.viewDidLoad()
         title = batchInfos.count > 1
-            ? "框选水印（共 \(batchInfos.count) 条）" : "框选水印"
+            ? "框选区域（共 \(batchInfos.count) 条）" : "框选区域"
         navigationItem.largeTitleDisplayMode = .never
-        view.backgroundColor = .systemBackground
         navigationItem.rightBarButtonItem = UIBarButtonItem(
-            title: "取消", style: .plain, target: self,
-            action: #selector(reselect))
+            title: "取消", style: .plain,
+            target: self, action: #selector(reselect))
+        view.backgroundColor = .systemBackground
 
-        // Video frame area: takes all leftover height so the frame
-        // is as large as possible (portrait video = tall preview).
-        // Pinch / two-finger pan zooms for precise selection; the
-        // selection is stored normalized, so zoom never changes
-        // the coordinates that reach the processor.
+        // Preview in the upper area (rounded card). Pinch /
+        // two-finger pan zooms for precise selection; the
+        // selection is stored normalized, so zoom and panel
+        // height never change the coordinates that reach the
+        // processor.
         let frameContainer = UIView()
         frameContainer.backgroundColor = .secondarySystemBackground
-        frameContainer.layer.cornerRadius = 20
+        frameContainer.layer.cornerRadius = 24
         frameContainer.layer.cornerCurve = .continuous
         frameContainer.clipsToBounds = true
-        frameContainer.setContentCompressionResistancePriority(
-            .defaultLow, for: .vertical)
+        frameContainer.translatesAutoresizingMaskIntoConstraints = false
         scrollView.minimumZoomScale = 1
         scrollView.maximumZoomScale = 4
         scrollView.showsVerticalScrollIndicator = false
@@ -98,7 +111,6 @@ final class LASttnCropViewController: UIViewController {
             target: self, action: #selector(previewDoubleTapped(_:)))
         doubleTap.numberOfTapsRequired = 2
         scrollView.addGestureRecognizer(doubleTap)
-        overlay.onChange = { [weak self] in self?.updateEstimate() }
 
         // Playhead row (fixed height, never squeezed out).
         currentTimeLabel.font = .monospacedDigitSystemFont(
@@ -113,6 +125,8 @@ final class LASttnCropViewController: UIViewController {
         slider.value = Float(min(1, info.duration / 2))
         slider.addTarget(self, action: #selector(sliderChanged),
                          for: .valueChanged)
+        slider.addTarget(self, action: #selector(sliderEnded),
+                         for: [.touchUpInside, .touchUpOutside])
         let timeRow = UIStackView(arrangedSubviews: [
             currentTimeLabel, slider, totalTimeLabel,
         ])
@@ -121,83 +135,219 @@ final class LASttnCropViewController: UIViewController {
         timeRow.spacing = 12
         timeRow.heightAnchor.constraint(equalToConstant: 40).isActive = true
 
-        let hint = UILabel()
-        hint.text = batchInfos.count > 1
-            ? "在第一条上框住水印，同一位置会套用到全部 \(batchInfos.count) 条，逐条处理。点开始覆盖原视频，长按开始另存副本。"
-            : "拖动选框框住水印，拖四角调整大小；双指缩放平移可精细框选。点开始覆盖原视频，长按开始另存副本。"
-        hint.font = .preferredFont(forTextStyle: .subheadline)
-        hint.textColor = .secondaryLabel
-        hint.numberOfLines = 0
-        hint.setContentCompressionResistancePriority(.required, for: .vertical)
-
-        // LASttnGlass control panel (fixed heights throughout).
-        let panel = LASttnGlass.makeView(cornerRadius: 28)
-        panel.setContentCompressionResistancePriority(.required, for: .vertical)
-        segmented.selectedSegmentIndex = 0
-        segmented.addTarget(self, action: #selector(tierChanged),
-                            for: .valueChanged)
-        segmented.heightAnchor.constraint(equalToConstant: 44).isActive = true
-        estimateLabel.font = .preferredFont(forTextStyle: .subheadline)
-        estimateLabel.textColor = .secondaryLabel
-        estimateLabel.adjustsFontSizeToFitWidth = true
-        estimateLabel.minimumScaleFactor = 0.8
-        estimateLabel.heightAnchor.constraint(
-            equalToConstant: 22).isActive = true
-        estimateLabel.setContentCompressionResistancePriority(
+        // Auto-detect / add / clear row.
+        func smallPill(_ title: String, _ action: Selector)
+            -> (UIVisualEffectView, UIButton) {
+            let (glass, button) = LASttnGlass.pillButton(title: title)
+            button.titleLabel?.font = .systemFont(
+                ofSize: 15, weight: .semibold)
+            button.addTarget(self, action: action,
+                             for: .touchUpInside)
+            glass.heightAnchor.constraint(
+                equalToConstant: 44).isActive = true
+            return (glass, button)
+        }
+        let (detectGlass, detectBtn) = smallPill(
+            "自动检测", #selector(detectTapped))
+        let (addGlass, addBtn) = smallPill(
+            "＋新增框", #selector(addBoxTapped))
+        let (clearGlass, clearBtn) = smallPill(
+            "清空框", #selector(clearBoxTapped))
+        detectButton = detectBtn
+        addBoxButton = addBtn
+        clearBoxButton = clearBtn
+        let boxRow = UIStackView(arrangedSubviews: [
+            detectGlass, addGlass, clearGlass,
+        ])
+        boxRow.axis = .horizontal
+        boxRow.spacing = 10
+        boxRow.distribution = .fillEqually
+        boxRow.setContentCompressionResistancePriority(
             .required, for: .vertical)
-        let (startGlass, startButton) = LASttnGlass.pillButton(
-            title: batchInfos.count > 1
-                ? "开始处理 \(batchInfos.count) 条" : "开始处理")
-        startButton.addTarget(self, action: #selector(startTapped),
-                              for: .touchUpInside)
-        let longPress = UILongPressGestureRecognizer(
-            target: self, action: #selector(startLongPressed(_:)))
-        longPress.minimumPressDuration = 0.45
-        startButton.addGestureRecognizer(longPress)
-        startGlass.heightAnchor.constraint(equalToConstant: 52).isActive = true
 
+        // Batch mode card with two radio options (batch only),
+        // as in v1.11.
+        let batchCard = makeBatchCard()
+        batchCard.isHidden = !isBatch
+
+        // Dual landing buttons (preview): overwrite (blue) /
+        // save as new video, chosen before processing.
+        let (overwriteGlass, overwriteButton) = LASttnGlass.pillButton(
+            title: batchInfos.count > 1
+                ? "覆盖 \(batchInfos.count) 条" : "覆盖原视频",
+            tint: .systemBlue)
+        overwriteButton.setTitleColor(.systemBlue, for: .normal)
+        overwriteButton.addTarget(
+            self, action: #selector(overwriteTapped),
+            for: .touchUpInside)
+        overwriteGlass.heightAnchor.constraint(
+            equalToConstant: 52).isActive = true
+        let (saveGlass, saveButton) = LASttnGlass.pillButton(
+            title: "另存为新视频")
+        saveButton.addTarget(self, action: #selector(saveCopyTapped),
+                             for: .touchUpInside)
+        saveGlass.heightAnchor.constraint(
+            equalToConstant: 52).isActive = true
+        let startGlass = UIStackView(arrangedSubviews: [
+            overwriteGlass, saveGlass,
+        ])
+        startGlass.axis = .horizontal
+        startGlass.spacing = 12
+        startGlass.distribution = .fillEqually
+
+        // Fixed control bar, always visible: timeline, box
+        // buttons, batch options (batch only), start. The
+        // preview takes every point above it.
         let panelStack = UIStackView(arrangedSubviews: [
-            segmented, estimateLabel, startGlass,
+            timeRow, boxRow, batchCard, startGlass,
         ])
         panelStack.axis = .vertical
         panelStack.spacing = 10
         panelStack.translatesAutoresizingMaskIntoConstraints = false
-        panel.contentView.addSubview(panelStack)
+
+        view.addSubview(frameContainer)
+        view.addSubview(panelStack)
         NSLayoutConstraint.activate([
-            panelStack.topAnchor.constraint(
-                equalTo: panel.contentView.topAnchor, constant: 14),
-            panelStack.bottomAnchor.constraint(
-                equalTo: panel.contentView.bottomAnchor, constant: -14),
+            frameContainer.topAnchor.constraint(
+                equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 12),
+            frameContainer.leadingAnchor.constraint(
+                equalTo: view.leadingAnchor, constant: 16),
+            frameContainer.trailingAnchor.constraint(
+                equalTo: view.trailingAnchor, constant: -16),
+            frameContainer.bottomAnchor.constraint(
+                equalTo: panelStack.topAnchor, constant: -8),
             panelStack.leadingAnchor.constraint(
-                equalTo: panel.contentView.leadingAnchor, constant: 14),
+                equalTo: view.leadingAnchor, constant: 16),
             panelStack.trailingAnchor.constraint(
-                equalTo: panel.contentView.trailingAnchor, constant: -14),
+                equalTo: view.trailingAnchor, constant: -16),
+            panelStack.bottomAnchor.constraint(
+                equalTo: view.safeAreaLayoutGuide.bottomAnchor,
+                constant: -10),
         ])
 
-        let stack = UIStackView(arrangedSubviews: [
-            frameContainer, timeRow, hint, panel,
+        // Detecting overlay: glass card centred on the preview
+        // while Vision samples frames.
+        detectOverlay.isHidden = true
+        detectOverlay.translatesAutoresizingMaskIntoConstraints = false
+        let detectCard = LASttnGlass.makeView(cornerRadius: 20)
+        detectCard.translatesAutoresizingMaskIntoConstraints = false
+        let detectTitle = UILabel()
+        detectTitle.text = "正在自动检测字幕…"
+        detectTitle.font = .systemFont(ofSize: 16, weight: .semibold)
+        detectTitle.textColor = .label
+        detectTitle.textAlignment = .center
+        let detectSub = UILabel()
+        detectSub.text = "抽样 12 帧识别文字位置"
+        detectSub.font = .preferredFont(forTextStyle: .subheadline)
+        detectSub.textColor = .secondaryLabel
+        detectSub.textAlignment = .center
+        let detectStack = UIStackView(arrangedSubviews: [
+            detectTitle, detectSub,
         ])
-        stack.axis = .vertical
-        stack.spacing = 10
-        stack.translatesAutoresizingMaskIntoConstraints = false
-        view.addSubview(stack)
+        detectStack.axis = .vertical
+        detectStack.spacing = 4
+        detectStack.translatesAutoresizingMaskIntoConstraints = false
+        detectCard.contentView.addSubview(detectStack)
+        detectOverlay.addSubview(detectCard)
+        view.addSubview(detectOverlay)
         NSLayoutConstraint.activate([
-            stack.topAnchor.constraint(
-                equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 8),
-            stack.bottomAnchor.constraint(
-                equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -12),
-            stack.leadingAnchor.constraint(
-                equalTo: view.leadingAnchor, constant: 20),
-            stack.trailingAnchor.constraint(
-                equalTo: view.trailingAnchor, constant: -20),
-            frameContainer.heightAnchor.constraint(
-                greaterThanOrEqualToConstant: 200),
+            detectOverlay.topAnchor.constraint(
+                equalTo: frameContainer.topAnchor),
+            detectOverlay.bottomAnchor.constraint(
+                equalTo: frameContainer.bottomAnchor),
+            detectOverlay.leadingAnchor.constraint(
+                equalTo: frameContainer.leadingAnchor),
+            detectOverlay.trailingAnchor.constraint(
+                equalTo: frameContainer.trailingAnchor),
+            detectCard.centerXAnchor.constraint(
+                equalTo: detectOverlay.centerXAnchor),
+            detectCard.centerYAnchor.constraint(
+                equalTo: detectOverlay.centerYAnchor),
+            detectStack.topAnchor.constraint(
+                equalTo: detectCard.contentView.topAnchor,
+                constant: 16),
+            detectStack.bottomAnchor.constraint(
+                equalTo: detectCard.contentView.bottomAnchor,
+                constant: -16),
+            detectStack.leadingAnchor.constraint(
+                equalTo: detectCard.contentView.leadingAnchor,
+                constant: 22),
+            detectStack.trailingAnchor.constraint(
+                equalTo: detectCard.contentView.trailingAnchor,
+                constant: -22),
         ])
 
         overlay.videoAspect = info.displaySize.width
             / max(1, info.displaySize.height)
-        updateEstimate()
-        loadFrame(at: Double(slider.value))
+        updateBatchOptions()
+        requestFrame(at: Double(slider.value), initial: true)
+    }
+
+    /// Batch options card (v1.11): two radio rows.
+    private func makeBatchCard() -> UIView {
+        let card = UIView()
+        card.backgroundColor = .secondarySystemBackground
+        card.layer.cornerRadius = 20
+        card.layer.cornerCurve = .continuous
+        func optionRow(title: String, index: Int) -> UIView {
+            let icon = UIImageView()
+            icon.tintColor = .systemBlue
+            icon.contentMode = .scaleAspectFit
+            icon.widthAnchor.constraint(
+                equalToConstant: 26).isActive = true
+            icon.heightAnchor.constraint(
+                equalToConstant: 26).isActive = true
+            batchOptionIcons.append(icon)
+            let titleLabel = UILabel()
+            titleLabel.text = title
+            titleLabel.font = .systemFont(ofSize: 17, weight: .semibold)
+            titleLabel.textColor = .label
+            let row = UIStackView(arrangedSubviews: [icon, titleLabel])
+            row.axis = .horizontal
+            row.alignment = .center
+            row.spacing = 12
+            row.isUserInteractionEnabled = true
+            let tap = UITapGestureRecognizer(
+                target: self, action: #selector(batchOptionTapped(_:)))
+            row.addGestureRecognizer(tap)
+            row.tag = index
+            return row
+        }
+        let stack = UIStackView(arrangedSubviews: [
+            optionRow(title: "套用首条的框", index: 0),
+            optionRow(title: "每条各自自动检测", index: 1),
+        ])
+        stack.axis = .vertical
+        stack.spacing = 10
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        card.addSubview(stack)
+        NSLayoutConstraint.activate([
+            stack.topAnchor.constraint(
+                equalTo: card.topAnchor, constant: 12),
+            stack.bottomAnchor.constraint(
+                equalTo: card.bottomAnchor, constant: -12),
+            stack.leadingAnchor.constraint(
+                equalTo: card.leadingAnchor, constant: 16),
+            stack.trailingAnchor.constraint(
+                equalTo: card.trailingAnchor, constant: -16),
+        ])
+        return card
+    }
+
+    @objc private func batchOptionTapped(
+        _ gesture: UITapGestureRecognizer) {
+        batchPerItemDetect = gesture.view?.tag == 1
+        updateBatchOptions()
+    }
+
+    /// Refresh the batch radio icons.
+    private func updateBatchOptions() {
+        for (index, icon) in batchOptionIcons.enumerated() {
+            let selected = (index == 1) == batchPerItemDetect
+            icon.image = UIImage(systemName: selected
+                ? "largecircle.fill.circle" : "circle")
+            icon.tintColor = selected ? .systemBlue : .tertiaryLabel
+        }
     }
 
     override func viewDidLayoutSubviews() {
@@ -251,95 +401,175 @@ final class LASttnCropViewController: UIViewController {
         onFinish(0, [], true)
     }
 
-    @objc private func tierChanged() {
-        quality = segmented.selectedSegmentIndex == 0 ? .quality : .fast
-        updateEstimate()
-    }
-
-    private func selectionPx() -> CGRect {
-        selectionPx(for: info)
-    }
-
-    private func selectionPx(for video: LASttnVideoInfo) -> CGRect {
-        let n = overlay.normalizedRect
-        return CGRect(
-            x: n.minX * video.displaySize.width,
-            y: n.minY * video.displaySize.height,
-            width: n.width * video.displaySize.width,
-            height: n.height * video.displaySize.height)
-    }
-
-    private func updateEstimate() {
-        let videos = isBatch ? batchInfos : [info]
-        var seconds = 0.0
-        var maxStrips = 1
-        for video in videos {
-            let geo = LASttnProcessor.geometry(
-                displaySize: video.displaySize,
-                selectionPx: selectionPx(for: video))
-            let strips = max(1, geo.stripTops.count)
-            maxStrips = max(maxStrips, strips)
-            seconds += video.duration * quality.secondsPerVideoSecond
-                * Double(strips) * 1.15 + 2
+    private func selectionsPx(for video: LASttnVideoInfo) -> [CGRect] {
+        overlay.normalizedRects.map { n in
+            CGRect(
+                x: n.minX * video.displaySize.width,
+                y: n.minY * video.displaySize.height,
+                width: n.width * video.displaySize.width,
+                height: n.height * video.displaySize.height)
         }
-        var text = "预计\(LASttnFormat.estimate(seconds)) · 音频原样保留"
-        if isBatch { text = "共 \(videos.count) 条 · " + text }
-        if maxStrips > 1 { text += " · 选框高，分 \(maxStrips) 条处理" }
-        estimateLabel.text = text
     }
 
-    @objc private func sliderChanged() {
-        currentTimeLabel.text = LASttnFormat.clock(Double(slider.value))
-        loadFrame(at: Double(slider.value))
-    }
+    // MARK: Auto-detect / box editing
 
-    private func loadFrame(at seconds: Double) {
-        currentTimeLabel.text = LASttnFormat.clock(seconds)
-        frameTask?.cancel()
-        let asset = AVURLAsset(url: info.url)
-        let gen = AVAssetImageGenerator(asset: asset)
-        gen.appliesPreferredTrackTransform = true
-        gen.maximumSize = CGSize(width: 1280, height: 1280)
-        gen.requestedTimeToleranceBefore = CMTime(seconds: 0.5,
-                                                  preferredTimescale: 600)
-        gen.requestedTimeToleranceAfter = CMTime(seconds: 0.5,
-                                                 preferredTimescale: 600)
-        generator = gen
-        let time = CMTime(seconds: seconds, preferredTimescale: 600)
-        frameTask = Task { [weak self] in
+    @objc private func detectTapped() {
+        guard !detecting else { return }
+        detecting = true
+        detectButton.setTitle("检测中…", for: .normal)
+        detectButton.isEnabled = false
+        addBoxButton.isEnabled = false
+        clearBoxButton.isEnabled = false
+        detectOverlay.isHidden = false
+        let videoInfo = info
+        Task.detached(priority: .userInitiated) { [weak self] in
             do {
-                let result = try await gen.image(at: time)
-                if Task.isCancelled { return }
+                let rects = try await LASttnTextDetector.detect(info: videoInfo)
                 await MainActor.run {
-                    self?.imageView.image = UIImage(cgImage: result.image)
+                    self?.finishDetect(rects: rects)
                 }
             } catch {
-                if Task.isCancelled { return }
                 await MainActor.run {
+                    self?.finishDetect(rects: nil)
                     self?.showAlert(
-                        title: "预览帧读取失败",
-                        message: error.localizedDescription)
+                        title: "自动检测失败",
+                        message: "\((error as? LASttnError)?.description ?? error.localizedDescription)\n可以手动框选或新增框。")
                 }
             }
         }
     }
 
-    private var saveCopy = false
-    private var pushedProcessing = false
+    private func finishDetect(rects: [CGRect]?) {
+        detecting = false
+        detectButton.setTitle("自动检测", for: .normal)
+        detectButton.isEnabled = true
+        addBoxButton.isEnabled = true
+        clearBoxButton.isEnabled = true
+        detectOverlay.isHidden = true
+        guard let rects else { return }
+        if rects.isEmpty {
+            showAlert(
+                title: "没检测到字幕区域",
+                message: "画面里没识别到成片文字。可以手动拖动选框，或点「＋新增框」添加多个框。")
+            return
+        }
+        overlay.normalizedRects = rects
+        overlay.selectedIndex = rects.count - 1
+        overlay.setNeedsDisplay()
+    }
 
-    @objc private func startLongPressed(
-        _ gesture: UILongPressGestureRecognizer) {
-        guard gesture.state == .began else { return }
-        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+    @objc private func addBoxTapped() {
+        overlay.addBox()
+    }
+
+    @objc private func clearBoxTapped() {
+        overlay.normalizedRects = []
+        overlay.selectedIndex = -1
+        overlay.setNeedsDisplay()
+    }
+
+    @objc private func sliderChanged() {
+        currentTimeLabel.text = LASttnFormat.clock(Double(slider.value))
+        requestFrame(at: Double(slider.value))
+    }
+
+    @objc private func sliderEnded() {
+        // Settle exactly on the released frame.
+        requestFrame(at: Double(slider.value))
+    }
+
+    /// Live scrub preview: one persistent generator with zero
+    /// time tolerance so the frame shown is the frame at the
+    /// playhead. Requests coalesce latest-wins: while a frame
+    /// is generating, newer slider positions just replace the
+    /// pending time, and the loop picks it up next — never
+    /// cancelling in-flight work (cancelling on every slider
+    /// tick was why dragging showed no frame movement).
+    /// The initial load retries (direct-read iCloud files can
+    /// fail intermittently right after download / on re-open)
+    /// and alerts once with the real reason; scrub failures
+    /// keep the last good frame silently.
+    private func requestFrame(at seconds: Double,
+                              initial: Bool = false) {
+        currentTimeLabel.text = LASttnFormat.clock(seconds)
+        pendingScrubTime = seconds
+        guard scrubTask == nil else { return }
+        scrubTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { self.scrubTask = nil }
+            if self.scrubGenerator == nil {
+                let asset = self.info.retainedAsset
+                    ?? AVURLAsset(url: self.info.url)
+                let gen = AVAssetImageGenerator(asset: asset)
+                gen.appliesPreferredTrackTransform = true
+                gen.maximumSize = CGSize(width: 1280, height: 1280)
+                gen.requestedTimeToleranceBefore = .zero
+                gen.requestedTimeToleranceAfter = .zero
+                self.scrubGenerator = gen
+            }
+            guard let gen = self.scrubGenerator else { return }
+            var isInitial = initial
+            while let target = self.pendingScrubTime {
+                self.pendingScrubTime = nil
+                let time = CMTime(seconds: target,
+                                  preferredTimescale: 600)
+                var lastError: Error?
+                let attempts = (isInitial
+                    && self.imageView.image == nil) ? 3 : 1
+                for attempt in 0..<attempts {
+                    do {
+                        let result = try await gen.image(at: time)
+                        self.imageView.image =
+                            UIImage(cgImage: result.image)
+                        lastError = nil
+                        break
+                    } catch {
+                        lastError = error
+                        if attempt < attempts - 1 {
+                            try? await Task.sleep(
+                                nanoseconds: UInt64(attempt + 1)
+                                    * 400_000_000)
+                        }
+                    }
+                }
+                if isInitial, self.imageView.image == nil,
+                   !self.frameAlertShown {
+                    self.frameAlertShown = true
+                    self.showAlert(
+                        title: "预览帧读取失败",
+                        message: "「\(self.info.displayName)」重试 3 次仍读不出画面：\(lastError?.localizedDescription ?? "未知错误")。可能是 iCloud 原片还没下载完，返回等下载完成再重选。")
+                }
+                isInitial = false
+            }
+        }
+    }
+
+    @objc private func overwriteTapped() {
+        saveCopy = false
+        startTapped()
+    }
+
+    @objc private func saveCopyTapped() {
         saveCopy = true
         startTapped()
     }
 
     @objc private func startTapped() {
+        guard !detecting else { return }
         let videos = isBatch ? batchInfos : [info]
-        let requests = videos.map {
-            LASttnRequest(info: $0, selectionPx: selectionPx(for: $0),
-                           quality: quality)
+        let perItem = isBatch && batchPerItemDetect
+        if !perItem, overlay.normalizedRects.isEmpty {
+            showAlert(
+                title: "还没有选框",
+                message: "先点「自动检测」识别字幕区域，或点「＋新增框」手动框选。")
+            return
+        }
+        let requests = videos.map { video in
+            LASttnRequest(
+                info: video,
+                selectionsPx: perItem ? [] : selectionsPx(for: video),
+                quality: quality,
+                autoDetect: perItem)
         }
         if videos.contains(where: { $0.isHDR }) {
             let alert = UIAlertController(
@@ -358,8 +588,6 @@ final class LASttnCropViewController: UIViewController {
     }
 
     private func pushProcessing(_ requests: [LASttnRequest]) {
-        // Long-press fires start, then touch-up would fire it
-        // again; only the first push counts.
         guard !pushedProcessing else { return }
         pushedProcessing = true
         let vc = LASttnProcessingViewController(
@@ -377,12 +605,18 @@ extension LASttnCropViewController: UIScrollViewDelegate {
     }
 }
 
-/// Selection overlay: dim outside, white border, blue-ring corner
-/// handles. Selection stored normalized to the displayed video rect.
+/// Multi-box selection overlay: dim outside all boxes, white
+/// border + label for unselected, blue border + corner handles +
+/// red delete button for the selected box. Boxes stored
+/// normalized to the displayed video rect, so pinch zoom never
+/// changes the coordinates that reach the processor.
 @available(iOS 17.0, *)
 final class LASttnSelectionOverlayView: UIView {
     var videoAspect: CGFloat = 16.0 / 9.0 // width / height
-    var normalizedRect = CGRect(x: 0.10, y: 0.76, width: 0.80, height: 0.14)
+    var normalizedRects: [CGRect] = [
+        CGRect(x: 0.10, y: 0.76, width: 0.80, height: 0.14),
+    ]
+    var selectedIndex: Int = 0
     var onChange: (() -> Void)?
 
     private enum DragMode { case move, corner(Int) }
@@ -397,10 +631,24 @@ final class LASttnSelectionOverlayView: UIView {
         contentMode = .redraw
         addGestureRecognizer(UIPanGestureRecognizer(
             target: self, action: #selector(handlePan(_:))))
+        addGestureRecognizer(UITapGestureRecognizer(
+            target: self, action: #selector(handleTap(_:))))
     }
 
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError("init(coder:) unused") }
+
+    func addBox() {
+        // New box centred, slightly offset per existing count so
+        // repeated adds do not stack invisibly.
+        let offset = CGFloat(normalizedRects.count % 5) * 0.03
+        normalizedRects.append(CGRect(
+            x: 0.20 + offset, y: 0.42 + offset,
+            width: 0.60, height: 0.12))
+        selectedIndex = normalizedRects.count - 1
+        setNeedsDisplay()
+        onChange?()
+    }
 
     /// Displayed video rect inside this view (aspect-fit).
     var videoRect: CGRect {
@@ -415,44 +663,119 @@ final class LASttnSelectionOverlayView: UIView {
                       width: bounds.width, height: h)
     }
 
-    private var selectionRect: CGRect {
+    private func displayRect(_ normalized: CGRect) -> CGRect {
         let v = videoRect
         return CGRect(
-            x: v.minX + normalizedRect.minX * v.width,
-            y: v.minY + normalizedRect.minY * v.height,
-            width: normalizedRect.width * v.width,
-            height: normalizedRect.height * v.height)
+            x: v.minX + normalized.minX * v.width,
+            y: v.minY + normalized.minY * v.height,
+            width: normalized.width * v.width,
+            height: normalized.height * v.height)
     }
 
-    private var corners: [CGPoint] {
-        let r = selectionRect
-        return [CGPoint(x: r.minX, y: r.minY), CGPoint(x: r.maxX, y: r.minY),
-                CGPoint(x: r.minX, y: r.maxY), CGPoint(x: r.maxX, y: r.maxY)]
+    private func corners(of rect: CGRect) -> [CGPoint] {
+        [CGPoint(x: rect.minX, y: rect.minY),
+         CGPoint(x: rect.maxX, y: rect.minY),
+         CGPoint(x: rect.minX, y: rect.maxY),
+         CGPoint(x: rect.maxX, y: rect.maxY)]
+    }
+
+    private func deleteCenter(of rect: CGRect) -> CGPoint {
+        CGPoint(x: rect.maxX, y: rect.minY)
     }
 
     override func draw(_ rect: CGRect) {
         guard let ctx = UIGraphicsGetCurrentContext() else { return }
-        let sel = selectionRect
-        // Dim outside the selection (within the video rect).
+        let displayRects = normalizedRects.map(displayRect)
+        // Dim outside every box (even-odd fill).
         let dimPath = UIBezierPath(rect: videoRect)
-        dimPath.append(UIBezierPath(rect: sel).reversing())
+        for sel in displayRects {
+            dimPath.append(UIBezierPath(rect: sel))
+        }
+        dimPath.usesEvenOddFillRule = true
         UIColor.black.withAlphaComponent(0.28).setFill()
         dimPath.fill()
-        // Border.
-        UIColor.white.setStroke()
-        let border = UIBezierPath(rect: sel)
-        border.lineWidth = 2
-        border.stroke()
-        // Handles.
-        for corner in corners {
-            let handle = CGRect(x: corner.x - 9, y: corner.y - 9,
-                                width: 18, height: 18)
-            UIColor.white.setFill()
-            ctx.fillEllipse(in: handle)
-            UIColor.systemBlue.setStroke()
-            let ring = UIBezierPath(ovalIn: handle)
-            ring.lineWidth = 3
-            ring.stroke()
+
+        for (index, sel) in displayRects.enumerated() {
+            let selected = index == selectedIndex
+            (selected ? UIColor.systemBlue : UIColor.white).setStroke()
+            let border = UIBezierPath(rect: sel)
+            border.lineWidth = selected ? 2.5 : 2
+            border.stroke()
+            // Label tag at top-left.
+            let label = "区域 \(index + 1)" as NSString
+            let attrs: [NSAttributedString.Key: Any] = [
+                .font: UIFont.systemFont(ofSize: 11, weight: .semibold),
+                .foregroundColor: UIColor.white,
+            ]
+            let textSize = label.size(withAttributes: attrs)
+            let tag = CGRect(
+                x: sel.minX, y: max(videoRect.minY, sel.minY - 20),
+                width: textSize.width + 12, height: 20)
+            (selected ? UIColor.systemBlue
+                : UIColor.black.withAlphaComponent(0.55)).setFill()
+            UIBezierPath(roundedRect: tag, cornerRadius: 6).fill()
+            label.draw(
+                at: CGPoint(x: tag.minX + 6,
+                            y: tag.minY + (20 - textSize.height) / 2),
+                withAttributes: attrs)
+            guard selected else { continue }
+            // Corner handles.
+            for corner in corners(of: sel) {
+                let handle = CGRect(x: corner.x - 9, y: corner.y - 9,
+                                    width: 18, height: 18)
+                UIColor.white.setFill()
+                ctx.fillEllipse(in: handle)
+                UIColor.systemBlue.setStroke()
+                let ring = UIBezierPath(ovalIn: handle)
+                ring.lineWidth = 3
+                ring.stroke()
+            }
+            // Red delete button at top-right corner.
+            let center = deleteCenter(of: sel)
+            let button = CGRect(x: center.x - 13, y: center.y - 13,
+                                width: 26, height: 26)
+            UIColor.systemRed.setFill()
+            ctx.fillEllipse(in: button)
+            UIColor.white.setStroke()
+            let cross = UIBezierPath()
+            cross.move(to: CGPoint(x: center.x - 5, y: center.y - 5))
+            cross.addLine(to: CGPoint(x: center.x + 5, y: center.y + 5))
+            cross.move(to: CGPoint(x: center.x + 5, y: center.y - 5))
+            cross.addLine(to: CGPoint(x: center.x - 5, y: center.y + 5))
+            cross.lineWidth = 2.5
+            cross.lineCapStyle = .round
+            cross.stroke()
+        }
+    }
+
+    private func deleteSelected() {
+        guard normalizedRects.indices.contains(selectedIndex) else {
+            return
+        }
+        normalizedRects.remove(at: selectedIndex)
+        selectedIndex = min(selectedIndex, normalizedRects.count - 1)
+        setNeedsDisplay()
+        onChange?()
+    }
+
+    @objc private func handleTap(_ gesture: UITapGestureRecognizer) {
+        let point = gesture.location(in: self)
+        if normalizedRects.indices.contains(selectedIndex) {
+            let sel = displayRect(normalizedRects[selectedIndex])
+            let center = deleteCenter(of: sel)
+            if hypot(point.x - center.x, point.y - center.y) <= 22 {
+                deleteSelected()
+                return
+            }
+        }
+        // Select topmost box under the tap.
+        for index in normalizedRects.indices.reversed() {
+            if displayRect(normalizedRects[index])
+                .insetBy(dx: -8, dy: -8).contains(point) {
+                selectedIndex = index
+                setNeedsDisplay()
+                return
+            }
         }
     }
 
@@ -462,25 +785,40 @@ final class LASttnSelectionOverlayView: UIView {
         switch gesture.state {
         case .began:
             dragStart = point
-            rectAtDragStart = normalizedRect
             dragMode = nil
-            for (index, corner) in corners.enumerated()
-            where hypot(point.x - corner.x, point.y - corner.y) <= 30 {
-                dragMode = .corner(index)
-                break
+            // Corners of the selected box first.
+            if normalizedRects.indices.contains(selectedIndex) {
+                let sel = displayRect(normalizedRects[selectedIndex])
+                for (index, corner) in corners(of: sel).enumerated()
+                where hypot(point.x - corner.x,
+                            point.y - corner.y) <= 30 {
+                    dragMode = .corner(index)
+                    break
+                }
             }
-            if dragMode == nil, selectionRect.insetBy(dx: -12, dy: -12)
-                .contains(point) {
-                dragMode = .move
+            if dragMode == nil {
+                // Inside any box: select it and move it.
+                for index in normalizedRects.indices.reversed() {
+                    if displayRect(normalizedRects[index])
+                        .insetBy(dx: -12, dy: -12).contains(point) {
+                        selectedIndex = index
+                        dragMode = .move
+                        setNeedsDisplay()
+                        break
+                    }
+                }
+            }
+            if normalizedRects.indices.contains(selectedIndex) {
+                rectAtDragStart = normalizedRects[selectedIndex]
             }
         case .changed:
-            guard let mode = dragMode, v.width > 0, v.height > 0 else {
-                return
-            }
+            guard let mode = dragMode, v.width > 0, v.height > 0,
+                  normalizedRects.indices.contains(selectedIndex)
+            else { return }
             let dx = (point.x - dragStart.x) / v.width
             let dy = (point.y - dragStart.y) / v.height
             var r = rectAtDragStart
-            let minW: CGFloat = 0.08, minH: CGFloat = 0.03
+            let minW: CGFloat = 0.05, minH: CGFloat = 0.02
             switch mode {
             case .move:
                 r.origin.x = min(max(0, r.origin.x + dx), 1 - r.width)
@@ -502,7 +840,7 @@ final class LASttnSelectionOverlayView: UIView {
                     r.size.height = min(max(minH, r.height + dy), 1 - r.minY)
                 }
             }
-            normalizedRect = r
+            normalizedRects[selectedIndex] = r
             setNeedsDisplay()
             onChange?()
         default:

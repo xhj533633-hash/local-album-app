@@ -1,4 +1,4 @@
-// Ported from QuZimu v1.10 (~/workspace/quzimu-cloud),
+// Ported from QuZimu v1.15 (~/workspace/quzimu-cloud),
 // renamed LASttn* for LocalAlbum. Parity port: keep in
 // sync with the standalone app when fixing the engine.
 import AVFoundation
@@ -29,11 +29,16 @@ struct LASttnVideoInfo {
     var displaySize: CGSize
     var fps: Double
     var isHDR: Bool
+    /// Strong reference to a Photos-handed AVAsset when present
+    /// (standalone v1.14 second-open frame-read fix); host URLs
+    /// leave this nil and rely on the crop retry path.
+    var retainedAsset: AVAsset?
 
     /// Load and validate an imported video. Throws with a
     /// user-readable reason on any failure (never silent).
-    static func load(url: URL, displayName: String) async throws -> LASttnVideoInfo {
-        let asset = AVURLAsset(url: url)
+    static func load(url: URL, displayName: String,
+                     retainedAsset: AVAsset? = nil) async throws -> LASttnVideoInfo {
+        let asset = retainedAsset ?? AVURLAsset(url: url)
         let tracks: [AVAssetTrack]
         let duration: CMTime
         do {
@@ -72,7 +77,8 @@ struct LASttnVideoInfo {
             duration: seconds,
             displaySize: size,
             fps: fps > 0 ? Double(fps) : 30,
-            isHDR: Self.detectHDR(formats: formats))
+            isHDR: Self.detectHDR(formats: formats),
+            retainedAsset: retainedAsset)
     }
 
     /// HDR / Dolby Vision detection from the format description:
