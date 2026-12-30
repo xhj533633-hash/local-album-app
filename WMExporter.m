@@ -112,6 +112,16 @@ static void WMPrepareWatermark(CIImage *watermark, WMTemplate *template,
     if (preparedWatermarkOut) *preparedWatermarkOut = nil;
     if (blendFilterOut) *blendFilterOut = nil;
     if (!watermark) return;
+    // 兜底：水印文件若带 EXIF 方向（旧存法/外部带入），先转正再量 extent，
+    // 否则横躺像素原样合成、水印转 90° 且宽高比互为倒数。与主图路径同写法。
+    NSNumber *wmExif =
+        watermark.properties[(NSString *)kCGImagePropertyOrientation];
+    NSInteger wmOrientation = wmExif ? wmExif.integerValue : 1;
+    if (wmOrientation >= 2 && wmOrientation <= 8)
+        watermark = [watermark imageByApplyingOrientation:(int)wmOrientation];
+    watermark = [watermark imageByApplyingTransform:
+        CGAffineTransformMakeTranslation(-watermark.extent.origin.x,
+                                         -watermark.extent.origin.y)];
     CGFloat renderW = renderRect.size.width;
     CGFloat renderH = renderRect.size.height;
     CGFloat wmW = renderW * template.widthRatio;

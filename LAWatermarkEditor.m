@@ -960,7 +960,20 @@
         completionHandler:^(id<NSItemProviderReading> obj, NSError *err) {
         if (![obj isKindOfClass:[UIImage class]]) return;
         UIImage *img = (UIImage *)obj;
-        NSData *png = UIImagePNGRepresentation(img);
+        // PNG 不带方向标记、UIImagePNGRepresentation 也不烘焙 orientation：
+        // 竖拍水印图存下的是横躺像素，预览靠方向标记看着正、导出合成转 90°。
+        // 先按显示尺寸重绘（drawInRect 应用 orientation）把方向烘焙进像素再存。
+        UIGraphicsImageRendererFormat *fmt =
+            [UIGraphicsImageRendererFormat defaultFormat];
+        fmt.scale = img.scale;
+        fmt.opaque = NO;
+        UIGraphicsImageRenderer *renderer =
+            [[UIGraphicsImageRenderer alloc] initWithSize:img.size format:fmt];
+        UIImage *baked = [renderer imageWithActions:
+            ^(UIGraphicsImageRendererContext *ctx) {
+            [img drawInRect:CGRectMake(0, 0, img.size.width, img.size.height)];
+        }];
+        NSData *png = UIImagePNGRepresentation(baked ?: img);
         [png writeToFile:[WMTemplate watermarkImagePath] atomically:YES];
         dispatch_async(dispatch_get_main_queue(), ^{
             ws.watermarkView.image = img;
