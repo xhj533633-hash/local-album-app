@@ -23,6 +23,10 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, strong, readonly) NSMutableArray *rects;
 - (BOOL)hasMask;
 - (void)clearMask;
+// v5.20: undo last brush stroke; zoomScale keeps the brush
+// a constant on-screen width when pinch-zoomed (batch page).
+- (void)undoStroke;
+@property (nonatomic, assign) CGFloat zoomScale;
 // v5.13: add a centred box (drag to move, corner to resize);
 // any number of boxes accumulate into the one mask.
 - (void)addBox;

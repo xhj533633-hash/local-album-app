@@ -92,6 +92,8 @@ final class LASttnCropViewController: UIViewController {
         scrollView.showsHorizontalScrollIndicator = false
         scrollView.delegate = self
         scrollView.panGestureRecognizer.minimumNumberOfTouches = 2
+        // v5.20: no touch-down delay -- brush must track finger.
+        scrollView.delaysContentTouches = false
         scrollView.translatesAutoresizingMaskIntoConstraints = false
         contentView.translatesAutoresizingMaskIntoConstraints = true
         imageView.contentMode = .scaleAspectFill
@@ -158,12 +160,14 @@ final class LASttnCropViewController: UIViewController {
             "清空", #selector(clearBoxTapped))
         let (brushGlass, brushBtn) = smallPill(
             "涂抹", #selector(brushTapped))
+        let (undoGlass, _) = smallPill(
+            "撤销", #selector(undoStrokeTapped))
         detectButton = detectBtn
         addBoxButton = addBtn
         clearBoxButton = clearBtn
         brushButton = brushBtn
         let boxRow = UIStackView(arrangedSubviews: [
-            detectGlass, addGlass, brushGlass, clearGlass,
+            detectGlass, addGlass, brushGlass, undoGlass, clearGlass,
         ])
         boxRow.axis = .horizontal
         boxRow.spacing = 10
@@ -516,9 +520,13 @@ final class LASttnCropViewController: UIViewController {
             overlay.brushMode ? .systemRed : .label, for: .normal)
     }
 
+    @objc private func undoStrokeTapped() {
+        overlay.undoLastStroke()
+    }
+
     @objc private func clearBoxTapped() {
         overlay.normalizedRects = []
-        overlay.brushStrokes = []
+        overlay.clearBrush()
         overlay.selectedIndex = -1
         overlay.setNeedsDisplay()
     }
@@ -685,6 +693,15 @@ final class LASttnSelectionOverlayView: UIView {
     var brushStrokes: [LASttnBrushStroke] = []
     var zoomScale: CGFloat = 1
     private var currentStroke: [CGPoint] = []
+    // v5.20 incremental brush rendering: one CAShapeLayer per
+    // touch batch (never a full redraw of every stroke), a
+    // predicted-touch tip layer so the stroke keeps up with
+    // the finger, undo removes the last stroke's layers.
+    private var strokeLayerGroups: [[CAShapeLayer]] = []
+    private var currentLayers: [CAShapeLayer] = []
+    private var predictedLayer: CAShapeLayer?
+    private var lastDisplayPoint: CGPoint?
+    private var lastBoundsSize: CGSize = .zero
 
     private enum DragMode { case move, corner(Int) }
     private var dragMode: DragMode?
@@ -761,35 +778,6 @@ final class LASttnSelectionOverlayView: UIView {
         dimPath.usesEvenOddFillRule = true
         UIColor.black.withAlphaComponent(0.28).setFill()
         dimPath.fill()
-        // Brush strokes: red translucent, width in video
-        // coordinates so zoom magnifies them with the frame.
-        let v = videoRect
-        UIColor.systemRed.withAlphaComponent(0.45).setStroke()
-        ctx.setLineCap(.round)
-        ctx.setLineJoin(.round)
-        var strokes = brushStrokes
-        if !currentStroke.isEmpty {
-            strokes.append(LASttnBrushStroke(
-                points: currentStroke,
-                widthNorm: currentBrushWidth()))
-        }
-        for stroke in strokes where !stroke.points.isEmpty {
-            ctx.setLineWidth(max(1, stroke.widthNorm * v.width))
-            let path = UIBezierPath()
-            for (i, p) in stroke.points.enumerated() {
-                let q = CGPoint(x: v.minX + p.x * v.width,
-                                y: v.minY + p.y * v.height)
-                if i == 0 {
-                    path.move(to: q)
-                    if stroke.points.count == 1 {
-                        path.addLine(to: CGPoint(x: q.x + 0.1,
-                                                 y: q.y))
-                    }
-                } else { path.addLine(to: q) }
-            }
-            path.stroke()
-        }
-
         for (index, sel) in displayRects.enumerated() {
             let selected = index == selectedIndex
             (selected ? UIColor.systemBlue : UIColor.white).setStroke()
@@ -843,6 +831,178 @@ final class LASttnSelectionOverlayView: UIView {
         }
     }
 
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        if bounds.size != lastBoundsSize {
+            lastBoundsSize = bounds.size
+            rebuildStrokeLayers()
+        }
+    }
+
+    private func makeStrokeLayer(widthNorm: CGFloat) -> CAShapeLayer {
+        let layer = CAShapeLayer()
+        layer.frame = bounds
+        layer.strokeColor = UIColor.systemRed
+            .withAlphaComponent(0.45).cgColor
+        layer.fillColor = nil
+        layer.lineCap = .round
+        layer.lineJoin = .round
+        layer.lineWidth = max(0.5, widthNorm * videoRect.width)
+        layer.contentsScale = UIScreen.main.scale
+            * min(4, max(1, zoomScale))
+        self.layer.addSublayer(layer)
+        return layer
+    }
+
+    private func displayPoint(_ n: CGPoint) -> CGPoint {
+        let v = videoRect
+        return CGPoint(x: v.minX + n.x * v.width,
+                       y: v.minY + n.y * v.height)
+    }
+
+    private func rebuildStrokeLayers() {
+        for group in strokeLayerGroups {
+            group.forEach { $0.removeFromSuperlayer() }
+        }
+        strokeLayerGroups = brushStrokes.map { stroke in
+            let layer = makeStrokeLayer(widthNorm: stroke.widthNorm)
+            let path = CGMutablePath()
+            for (i, pt) in stroke.points.enumerated() {
+                let q = displayPoint(pt)
+                if i == 0 { path.move(to: q) }
+                else { path.addLine(to: q) }
+            }
+            if stroke.points.count == 1, let pt = stroke.points.first {
+                let q = displayPoint(pt)
+                path.addLine(to: CGPoint(x: q.x + 0.1, y: q.y))
+            }
+            layer.path = path
+            return [layer]
+        }
+    }
+
+    func clearBrush() {
+        brushStrokes = []
+        currentStroke = []
+        for group in strokeLayerGroups {
+            group.forEach { $0.removeFromSuperlayer() }
+        }
+        strokeLayerGroups = []
+        currentLayers.forEach { $0.removeFromSuperlayer() }
+        currentLayers = []
+        predictedLayer?.removeFromSuperlayer()
+        predictedLayer = nil
+    }
+
+    func undoLastStroke() {
+        guard !brushStrokes.isEmpty else { return }
+        brushStrokes.removeLast()
+        if !strokeLayerGroups.isEmpty {
+            strokeLayerGroups.removeLast()
+                .forEach { $0.removeFromSuperlayer() }
+        }
+        onChange?()
+    }
+
+    private func normalizedPoint(_ point: CGPoint) -> CGPoint {
+        let v = videoRect
+        return CGPoint(
+            x: min(1, max(0, (point.x - v.minX) / max(1, v.width))),
+            y: min(1, max(0, (point.y - v.minY) / max(1, v.height))))
+    }
+
+    // Direct touches (not the pan recognizer, whose movement
+    // threshold + the scroll view's touch delay made painting
+    // lag): coalesced samples for accuracy, predicted samples
+    // for a tip that tracks the finger. Sampling threshold is
+    // in screen points, so zooming in keeps points dense.
+    override func touchesBegan(_ touches: Set<UITouch>,
+                               with event: UIEvent?) {
+        guard brushMode, let touch = touches.first else {
+            super.touchesBegan(touches, with: event); return
+        }
+        let point = touch.location(in: self)
+        currentStroke = [normalizedPoint(point)]
+        lastDisplayPoint = point
+        let layer = makeStrokeLayer(widthNorm: currentBrushWidth())
+        let path = CGMutablePath()
+        path.move(to: point)
+        path.addLine(to: CGPoint(x: point.x + 0.1, y: point.y))
+        layer.path = path
+        currentLayers = [layer]
+    }
+
+    override func touchesMoved(_ touches: Set<UITouch>,
+                               with event: UIEvent?) {
+        guard brushMode, let touch = touches.first,
+              !currentStroke.isEmpty else {
+            super.touchesMoved(touches, with: event); return
+        }
+        let samples = event?.coalescedTouches(for: touch) ?? [touch]
+        let path = CGMutablePath()
+        var started = false
+        for sample in samples {
+            let point = sample.location(in: self)
+            if let last = lastDisplayPoint,
+               hypot(point.x - last.x, point.y - last.y)
+                   * max(1, zoomScale) < 1.5 { continue }
+            if !started, let last = lastDisplayPoint {
+                path.move(to: last); started = true
+            }
+            path.addLine(to: point)
+            currentStroke.append(normalizedPoint(point))
+            lastDisplayPoint = point
+        }
+        if started {
+            let layer = makeStrokeLayer(widthNorm: currentBrushWidth())
+            layer.path = path
+            currentLayers.append(layer)
+        }
+        // Predicted tip: display only, never committed.
+        if let predicted = event?.predictedTouches(for: touch),
+           !predicted.isEmpty, let last = lastDisplayPoint {
+            if predictedLayer == nil {
+                predictedLayer = makeStrokeLayer(
+                    widthNorm: currentBrushWidth())
+            }
+            let tip = CGMutablePath()
+            tip.move(to: last)
+            for sample in predicted {
+                tip.addLine(to: sample.location(in: self))
+            }
+            predictedLayer?.path = tip
+        } else {
+            predictedLayer?.path = nil
+        }
+    }
+
+    override func touchesEnded(_ touches: Set<UITouch>,
+                               with event: UIEvent?) {
+        guard brushMode, !currentStroke.isEmpty else {
+            super.touchesEnded(touches, with: event); return
+        }
+        predictedLayer?.removeFromSuperlayer()
+        predictedLayer = nil
+        brushStrokes.append(LASttnBrushStroke(
+            points: currentStroke, widthNorm: currentBrushWidth()))
+        strokeLayerGroups.append(currentLayers)
+        currentLayers = []
+        currentStroke = []
+        lastDisplayPoint = nil
+        onChange?()
+    }
+
+    override func touchesCancelled(_ touches: Set<UITouch>,
+                                   with event: UIEvent?) {
+        currentLayers.forEach { $0.removeFromSuperlayer() }
+        currentLayers = []
+        predictedLayer?.removeFromSuperlayer()
+        predictedLayer = nil
+        currentStroke = []
+        lastDisplayPoint = nil
+        super.touchesCancelled(touches, with: event)
+    }
+
     private func deleteSelected() {
         guard normalizedRects.indices.contains(selectedIndex) else {
             return
@@ -884,11 +1044,8 @@ final class LASttnSelectionOverlayView: UIView {
     @objc private func handlePan(_ gesture: UIPanGestureRecognizer) {
         let point = gesture.location(in: self)
         let v = videoRect
-        if brushMode {
-            let n = CGPoint(
-                x: min(1, max(0, (point.x - v.minX) / max(1, v.width))),
-                y: min(1, max(0, (point.y - v.minY) / max(1, v.height))))
-            switch gesture.state {
+        if brushMode { return } // touches paint directly
+        switch gesture.state {
             case .began:
                 currentStroke = [n]
             case .changed:

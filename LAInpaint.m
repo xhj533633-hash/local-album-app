@@ -19,6 +19,14 @@
 @property (nonatomic, assign) NSInteger dragCorner; // 0-3 or -1 move
 @property (nonatomic, assign) CGPoint dragStart;
 @property (nonatomic, assign) CGRect dragOrig;
+// v5.20 incremental brush layers (one per touch batch) +
+// predicted-touch tip; undo removes the last group.
+@property (nonatomic, strong) NSMutableArray *strokeGroups;
+@property (nonatomic, strong) NSMutableArray *currentLayers;
+@property (nonatomic, strong) CAShapeLayer *predictedLayer;
+@property (nonatomic, assign) CGPoint lastPoint;
+@property (nonatomic, assign) CGSize lastBoundsSize;
+@property (nonatomic, assign) CGFloat currentWidth;
 @end
 
 @implementation LAInpaintOverlay
@@ -26,6 +34,8 @@
     if ((self = [super init])) {
         _strokes = [NSMutableArray array];
         _rects = [NSMutableArray array];
+        _strokeGroups = [NSMutableArray array];
+        _zoomScale = 1;
         _currentBox = CGRectMake(0, 0, -1, -1);
         _selBox = -1; _dragBox = -1; _dragCorner = -1;
         self.backgroundColor = [UIColor clearColor];
@@ -40,7 +50,72 @@
     self.currentPts = nil;
     self.currentBox = CGRectMake(0, 0, -1, -1);
     self.selBox = -1; self.dragBox = -1;
+    for (NSArray *g in self.strokeGroups)
+        for (CALayer *l in g) [l removeFromSuperlayer];
+    [self.strokeGroups removeAllObjects];
+    for (CALayer *l in self.currentLayers) [l removeFromSuperlayer];
+    self.currentLayers = nil;
+    [self.predictedLayer removeFromSuperlayer];
+    self.predictedLayer = nil;
     [self setNeedsDisplay];
+}
+- (void)undoStroke {
+    if (!self.strokes.count) return;
+    [self.strokes removeLastObject];
+    if (self.strokeGroups.count) {
+        for (CALayer *l in self.strokeGroups.lastObject)
+            [l removeFromSuperlayer];
+        [self.strokeGroups removeLastObject];
+    }
+}
+- (CGFloat)brushWidthNorm {
+    // Constant on-screen width at any zoom (0.07 at 1x).
+    return MAX(0.001, 0.07 / MAX(1, self.zoomScale));
+}
+- (CAShapeLayer *)makeStrokeLayer:(CGFloat)widthNorm {
+    CAShapeLayer *l = [CAShapeLayer layer];
+    l.frame = self.bounds;
+    l.strokeColor = [[UIColor systemRedColor]
+        colorWithAlphaComponent:0.45].CGColor;
+    l.fillColor = nil;
+    l.lineCap = kCALineCapRound;
+    l.lineJoin = kCALineJoinRound;
+    l.lineWidth = MAX(0.5, widthNorm * self.bounds.size.width);
+    l.contentsScale = [UIScreen mainScreen].scale *
+        MIN(4, MAX(1, self.zoomScale));
+    [self.layer addSublayer:l];
+    return l;
+}
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    if (CGSizeEqualToSize(self.bounds.size, self.lastBoundsSize))
+        return;
+    self.lastBoundsSize = self.bounds.size;
+    // Bounds changed: rebuild stroke layers at new size.
+    for (NSArray *g in self.strokeGroups)
+        for (CALayer *l in g) [l removeFromSuperlayer];
+    [self.strokeGroups removeAllObjects];
+    CGSize s = self.bounds.size;
+    for (NSDictionary *st in self.strokes) {
+        CAShapeLayer *l = [self makeStrokeLayer:
+            [st[@"w"] doubleValue]];
+        CGMutablePathRef path = CGPathCreateMutable();
+        NSArray *pts = st[@"pts"];
+        for (NSInteger i = 0; i < (NSInteger)pts.count; i++) {
+            CGPoint q = [pts[i] CGPointValue];
+            q = CGPointMake(q.x * s.width, q.y * s.height);
+            if (i == 0) CGPathMoveToPoint(path, NULL, q.x, q.y);
+            else CGPathAddLineToPoint(path, NULL, q.x, q.y);
+        }
+        if (pts.count == 1) {
+            CGPoint q = [pts[0] CGPointValue];
+            CGPathAddLineToPoint(path, NULL,
+                q.x * s.width + 0.1, q.y * s.height);
+        }
+        l.path = path;
+        CGPathRelease(path);
+        [self.strokeGroups addObject:@[l]];
+    }
 }
 - (void)addBox {
     // Offset successive boxes so they do not stack invisibly.
@@ -94,6 +169,17 @@
     } else {
         self.currentPts = [NSMutableArray arrayWithObject:
             [NSValue valueWithCGPoint:p]];
+        self.currentWidth = [self brushWidthNorm];
+        CGPoint q = [touches.anyObject locationInView:self];
+        self.lastPoint = q;
+        CAShapeLayer *l = [self makeStrokeLayer:self.currentWidth];
+        CGMutablePathRef path = CGPathCreateMutable();
+        CGPathMoveToPoint(path, NULL, q.x, q.y);
+        CGPathAddLineToPoint(path, NULL, q.x + 0.1, q.y);
+        l.path = path;
+        CGPathRelease(path);
+        self.currentLayers = [NSMutableArray arrayWithObject:l];
+        return; // no full redraw while painting
     }
     [self setNeedsDisplay];
 }
@@ -124,7 +210,55 @@
             MIN(self.boxStart.x, p.x), MIN(self.boxStart.y, p.y),
             fabs(p.x - self.boxStart.x), fabs(p.y - self.boxStart.y));
     } else if (self.currentPts) {
-        [self.currentPts addObject:[NSValue valueWithCGPoint:p]];
+        // v5.20: coalesced samples (accuracy) + predicted tip
+        // (keeps up with finger); threshold in screen points
+        // so zoomed painting stays dense; incremental layer
+        // per batch instead of redrawing every stroke.
+        UITouch *touch = touches.anyObject;
+        NSArray *samples = [e coalescedTouchesForTouch:touch];
+        if (!samples.count) samples = @[touch];
+        CGMutablePathRef path = CGPathCreateMutable();
+        BOOL started = NO;
+        for (UITouch *sample in samples) {
+            CGPoint q = [sample locationInView:self];
+            CGFloat d = hypot(q.x - self.lastPoint.x,
+                              q.y - self.lastPoint.y) *
+                        MAX(1, self.zoomScale);
+            if (d < 1.5) continue;
+            if (!started) {
+                CGPathMoveToPoint(path, NULL,
+                    self.lastPoint.x, self.lastPoint.y);
+                started = YES;
+            }
+            CGPathAddLineToPoint(path, NULL, q.x, q.y);
+            [self.currentPts addObject:
+                [NSValue valueWithCGPoint:[self norm:q]]];
+            self.lastPoint = q;
+        }
+        if (started) {
+            CAShapeLayer *l = [self makeStrokeLayer:self.currentWidth];
+            l.path = path;
+            [self.currentLayers addObject:l];
+        }
+        CGPathRelease(path);
+        NSArray *predicted = [e predictedTouchesForTouch:touch];
+        if (predicted.count) {
+            if (!self.predictedLayer)
+                self.predictedLayer =
+                    [self makeStrokeLayer:self.currentWidth];
+            CGMutablePathRef tip = CGPathCreateMutable();
+            CGPathMoveToPoint(tip, NULL,
+                self.lastPoint.x, self.lastPoint.y);
+            for (UITouch *sample in predicted) {
+                CGPoint q = [sample locationInView:self];
+                CGPathAddLineToPoint(tip, NULL, q.x, q.y);
+            }
+            self.predictedLayer.path = tip;
+            CGPathRelease(tip);
+        } else {
+            self.predictedLayer.path = nil;
+        }
+        return;
     }
     [self setNeedsDisplay];
 }
@@ -141,11 +275,15 @@
         }
         self.currentBox = CGRectMake(0, 0, -1, -1);
     } else if (self.currentPts.count) {
-        // Brush width ~7% of overlay width: covers typical
-        // watermark text in one pass without eating context.
+        [self.predictedLayer removeFromSuperlayer];
+        self.predictedLayer = nil;
         [self.strokes addObject:@{@"pts": [self.currentPts copy],
-                                  @"w": @0.07}];
+                                  @"w": @(self.currentWidth)}];
+        [self.strokeGroups addObject:
+            self.currentLayers ?: [NSMutableArray array]];
+        self.currentLayers = nil;
         self.currentPts = nil;
+        return;
     }
     [self setNeedsDisplay];
 }
@@ -153,6 +291,10 @@
     self.currentPts = nil;
     self.dragBox = -1; self.dragCorner = -1;
     self.currentBox = CGRectMake(0, 0, -1, -1);
+    for (CALayer *l in self.currentLayers) [l removeFromSuperlayer];
+    self.currentLayers = nil;
+    [self.predictedLayer removeFromSuperlayer];
+    self.predictedLayer = nil;
     [self setNeedsDisplay];
 }
 - (void)drawRect:(CGRect)rect {
@@ -162,22 +304,6 @@
     [fill setFill]; [fill setStroke];
     CGContextSetLineCap(ctx, kCGLineCapRound);
     CGContextSetLineJoin(ctx, kCGLineJoinRound);
-    NSMutableArray *all = [self.strokes mutableCopy];
-    if (self.currentPts.count)
-        [all addObject:@{@"pts": self.currentPts, @"w": @0.07}];
-    for (NSDictionary *st in all) {
-        NSArray *pts = st[@"pts"];
-        CGContextSetLineWidth(ctx, [st[@"w"] doubleValue] * s.width);
-        for (NSInteger i = 0; i < (NSInteger)pts.count; i++) {
-            CGPoint p = [pts[i] CGPointValue];
-            CGPoint q = CGPointMake(p.x * s.width, p.y * s.height);
-            if (i == 0) {
-                CGContextMoveToPoint(ctx, q.x, q.y);
-                if (pts.count == 1) CGContextAddLineToPoint(ctx, q.x + 0.1, q.y);
-            } else CGContextAddLineToPoint(ctx, q.x, q.y);
-        }
-        CGContextStrokePath(ctx);
-    }
     for (NSInteger i = 0; i < (NSInteger)self.rects.count; i++) {
         CGRect r = [self.rects[i] CGRectValue];
         CGRect dr = CGRectMake(r.origin.x * s.width,

@@ -1520,6 +1520,9 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 - (UIView *)viewForZoomingInScrollView:(UIScrollView *)sv {
     return self.zoomContent;
 }
+- (void)scrollViewDidZoom:(UIScrollView *)sv {
+    self.overlay.zoomScale = sv.zoomScale;
+}
 - (void)zoomDoubleTapped:(UITapGestureRecognizer *)g {
     if (self.zoomScroll.zoomScale > 1.01) {
         [self.zoomScroll setZoomScale:1 animated:YES];
@@ -1549,6 +1552,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     self.zoomScroll.showsHorizontalScrollIndicator = NO;
     self.zoomScroll.delegate = self;
     self.zoomScroll.panGestureRecognizer.minimumNumberOfTouches = 2;
+    self.zoomScroll.delaysContentTouches = NO; // brush tracks finger
     [self.view addSubview:self.zoomScroll];
     self.zoomContent = [[UIView alloc] init];
     [self.zoomScroll addSubview:self.zoomContent];
@@ -1563,8 +1567,8 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     [self.zoomScroll addGestureRecognizer:dt];
     self.toolBar = LAGlassView(20, NO);
     [self.view addSubview:self.toolBar];
-    NSArray *names = @[@"涂抹", @"框选", @"新增选框", @"清除"];
-    for (NSInteger i = 0; i < 4; i++) {
+    NSArray *names = @[@"涂抹", @"框选", @"新增选框", @"撤销", @"清除"];
+    for (NSInteger i = 0; i < 5; i++) {
         UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
         b.tag = 700 + i;
         [b setTitle:names[i] forState:UIControlStateNormal];
@@ -1613,7 +1617,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     [self refreshTools];
 }
 - (void)refreshTools {
-    for (NSInteger i = 0; i < 4; i++) {
+    for (NSInteger i = 0; i < 5; i++) {
         UIButton *b = [self.toolBar.contentView viewWithTag:700 + i];
         BOOL sel = (i == 0 && !self.overlay.boxMode) ||
                    (i == 1 && self.overlay.boxMode);
@@ -1630,7 +1634,8 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     else if (i == 2) {
         self.overlay.boxMode = YES;
         [self.overlay addBox];
-    } else [self.overlay clearMask];
+    } else if (i == 3) [self.overlay undoStroke];
+    else [self.overlay clearMask];
     [self refreshTools];
 }
 - (void)finishCopy:(BOOL)copy {
@@ -1676,8 +1681,8 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     CGFloat barY = CGRectGetMaxY(safe) - panelH;
     self.toolBar.frame = CGRectMake(safe.origin.x + 12, barY,
                                     safe.size.width - 24, 52);
-    CGFloat bw = (safe.size.width - 24) / 4;
-    for (NSInteger i = 0; i < 4; i++) {
+    CGFloat bw = (safe.size.width - 24) / 5;
+    for (NSInteger i = 0; i < 5; i++) {
         UIButton *b = [self.toolBar.contentView viewWithTag:700 + i];
         b.frame = CGRectMake(i * bw + 4, 6, bw - 8, 40);
     }
