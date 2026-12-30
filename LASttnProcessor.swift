@@ -86,6 +86,11 @@ final class LASttnProcessor {
     /// video is still delivered, UI alerts with this reason.
     var audioMuxWarning: String?
     var totalFrames = 0
+    /// v5.17 Vision text line bands (frame px) constraining
+    /// per-frame glyph segmentation; empty = segment the
+    /// whole selection, still confidence-gated with
+    /// whole-rectangle fallback on weak signal.
+    var glyphBands: [CGRect] = []
 
     init(request: LASttnRequest, token: LASttnCancellationToken,
          onProgress: @escaping (LASttnProgress) -> Void) {
@@ -100,6 +105,8 @@ final class LASttnProcessor {
         var width: Int
         var height: Int
         var expanded: CGRect
+        /// Original user selection (v5.17 glyph mask area).
+        var selection: CGRect = .zero
         var stripHeightPx: Int
         /// Strip top offsets (px) covering the expanded selection.
         var stripTops: [Int]
@@ -156,6 +163,8 @@ final class LASttnProcessor {
             }
         }
         return Geometry(width: w, height: h, expanded: expanded,
+                        selection: selectionPx
+                            .intersection(bounds).integral,
                         stripHeightPx: stripH, stripTops: tops)
     }
 
@@ -190,6 +199,9 @@ final class LASttnProcessor {
     static var lamaModelCache: MLModel?
 
     func run() async throws -> URL {
+        glyphBands = await LASttnTextDetector.glyphBands(
+            info: request.info,
+            selectionsPx: request.selectionsPx)
         if request.engine == .lama {
             return try await runLama()
         }
@@ -1349,6 +1361,58 @@ final class LASttnProcessor {
                     units[$0].geoIndex == geoIndex
                 }
 
+                // v5.17 text-pixel mask: segment glyph
+                // strokes in the ORIGINAL frame inside the
+                // Vision band (or the selection) and composite
+                // only those pixels; the rest of the expanded
+                // rectangle stays original, so no rectangle
+                // edge can show. Weak signal (semi-transparent
+                // watermark) returns nil -> whole-rectangle
+                // composite as before. Computed before this
+                // region is touched; regions never overlap.
+                var glyphAlpha: [UInt8]?
+                do {
+                    let ew = ex1 - ex0, eh = ey1 - ey0
+                    var allowedLocal: [CGRect] = glyphBands
+                        .filter { $0.intersects(geo.expanded) }
+                        .map { $0.offsetBy(dx: -CGFloat(ex0),
+                                           dy: -CGFloat(ey0)) }
+                    if allowedLocal.isEmpty {
+                        allowedLocal = [geo.selection.offsetBy(
+                            dx: -CGFloat(ex0), dy: -CGFloat(ey0))]
+                    }
+                    var alpha = [UInt8](repeating: 0, count: ew * eh)
+                    var coverage: Float = 0
+                    let dilate = Int32(min(6, max(2, frameW / 360)))
+                    let ok = dst.withUnsafeBufferPointer { srcPtr in
+                        allowedLocal.withUnsafeBufferPointer { aPtr in
+                            alpha.withUnsafeMutableBufferPointer { oPtr in
+                                LAGlyphMaskCompute(
+                                    srcPtr.baseAddress,
+                                    Int32(rowBytes),
+                                    Int32(ex0), Int32(ey0),
+                                    Int32(ew), Int32(eh), true,
+                                    aPtr.baseAddress,
+                                    Int32(allowedLocal.count),
+                                    dilate, oPtr.baseAddress,
+                                    &coverage)
+                            }
+                        }
+                    }
+                    if ok {
+                        glyphAlpha = alpha
+                        if frameIndex == 0 {
+                            LASttnLog.breadcrumb(
+                                "文字像素掩膜 STTN区域\(geoIndex) "
+                                + "覆盖\(coverage)")
+                        }
+                    } else if frameIndex == 0 {
+                        LASttnLog.breadcrumb(
+                            "文字像素掩膜弱信号 STTN区域\(geoIndex) "
+                            + "覆盖\(coverage) 整框兜底")
+                    }
+                }
+
                 // Per-edge colour offsets [top, bottom, left,
                 // right]: mean of the original strip just outside
                 // each edge vs the repaired band just inside it.
@@ -1536,9 +1600,16 @@ final class LASttnProcessor {
                         let srcRow = offsetBytes + row * pw * 4
                         for x in 0..<pw {
                             let gx = x0 + x
-                            let a = rowAlpha
+                            var a = rowAlpha
                                 * ((gx >= ex0 && gx < ex1)
                                     ? alphaX(at: gx) : 1)
+                            if let glyphAlpha {
+                                let gi = (gy - ey0) * (ex1 - ex0)
+                                    + (gx - ex0)
+                                if gi >= 0 && gi < glyphAlpha.count {
+                                    a *= Float(glyphAlpha[gi]) / 255
+                                }
+                            }
                             let si = srcRow + x * 4
                             let di = dstRow + x * 4
                             guard si >= 0, si + 2 < src.count,

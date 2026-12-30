@@ -136,3 +136,80 @@ enum LASttnTextDetector {
         return rects
     }
 }
+
+/// v5.17 text-pixel mask support: sample a few frames, run
+/// Vision text recognition, and return the text line band
+/// inside each selection (frame pixels, full selection
+/// width so longer lines in other frames still segment,
+/// padded height). Per-frame glyph segmentation
+/// (LAGlyphMaskCompute) is then constrained to these bands.
+/// Empty when Vision finds nothing: callers fall back to
+/// segmenting the whole selection, still confidence-gated.
+@available(iOS 17.0, *)
+extension LASttnTextDetector {
+    static func glyphBands(info: LASttnVideoInfo,
+                           selectionsPx: [CGRect]) async -> [CGRect] {
+        let asset = info.retainedAsset ?? AVURLAsset(url: info.url)
+        let gen = AVAssetImageGenerator(asset: asset)
+        gen.appliesPreferredTrackTransform = true
+        gen.maximumSize = CGSize(width: 1280, height: 1280)
+        gen.requestedTimeToleranceBefore = CMTime(
+            seconds: 0.5, preferredTimescale: 600)
+        gen.requestedTimeToleranceAfter = CMTime(
+            seconds: 0.5, preferredTimescale: 600)
+        let frameW = info.displaySize.width
+        let frameH = info.displaySize.height
+        var boxesPx: [CGRect] = []
+        for fraction in [0.15, 0.35, 0.5, 0.65, 0.85] {
+            let time = CMTime(seconds: info.duration * fraction,
+                              preferredTimescale: 600)
+            guard let image = try? await gen.image(at: time).image
+            else { continue }
+            let request = VNRecognizeTextRequest()
+            request.recognitionLevel = .accurate
+            request.recognitionLanguages = ["zh-Hans", "zh-Hant", "en"]
+            request.usesLanguageCorrection = false
+            let handler = VNImageRequestHandler(
+                cgImage: image, orientation: .up)
+            guard (try? handler.perform([request])) != nil
+            else { continue }
+            for observation in request.results ?? [] {
+                let b = observation.boundingBox
+                let rect = CGRect(
+                    x: b.minX * frameW,
+                    y: (1 - b.maxY) * frameH,
+                    width: b.width * frameW,
+                    height: b.height * frameH)
+                if selectionsPx.contains(where: {
+                    $0.insetBy(dx: -$0.width * 0.1,
+                               dy: -$0.height * 0.25)
+                        .intersects(rect)
+                }) {
+                    boxesPx.append(rect)
+                }
+            }
+        }
+        var bands: [CGRect] = []
+        for selection in selectionsPx {
+            var hit = CGRect.null
+            for box in boxesPx
+            where selection.insetBy(dx: -selection.width * 0.1,
+                                    dy: -selection.height * 0.25)
+                .intersects(box) {
+                hit = hit.union(box)
+            }
+            guard !hit.isNull else { continue }
+            let padY = hit.height * 0.35
+            let y0 = max(selection.minY - selection.height * 0.15,
+                         hit.minY - padY)
+            let y1 = min(selection.maxY + selection.height * 0.15,
+                         hit.maxY + padY)
+            bands.append(CGRect(x: selection.minX, y: y0,
+                                width: selection.width,
+                                height: max(4, y1 - y0)))
+        }
+        LASttnLog.breadcrumb(
+            "文字像素掩膜 Vision带\(bands.count)个 \(bands)")
+        return bands
+    }
+}

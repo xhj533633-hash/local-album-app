@@ -47,6 +47,30 @@ NS_ASSUME_NONNULL_BEGIN
                      completion:(void (^)(NSString *_Nullable error))completion;
 @end
 
+// v5.17 text-pixel mask: segment glyph strokes inside the
+// user's selection so only text pixels are repaired /
+// composited and the rest of the frame stays original --
+// compositing the whole rectangle redraws non-text pixels
+// too, and the sharpness/colour step at the rectangle edge
+// reads as a visible frame (user report v5.14-v5.16).
+// Deviation from a heavily blurred copy (local background
+// estimate) + Otsu adaptive threshold inside `allowed`
+// (Vision text bands when available, else the selection
+// rects), hole-fill for outlined glyphs, dilation for the
+// antialias halo, feathered alpha out (w*h bytes).
+// Returns NO when the signal is weak (semi-transparent
+// watermark, no text, texture everywhere): caller falls
+// back to the whole-rectangle repair. Shared by image
+// inpaint (this file) and the video engines (Swift, via
+// the bridging header).
+BOOL LAGlyphMaskCompute(const uint8_t *_Nullable src,
+                        int srcRowBytes, int srcX, int srcY,
+                        int w, int h, BOOL bgra,
+                        const CGRect *_Nullable allowed,
+                        int allowedCount, int dilate,
+                        uint8_t *_Nullable outAlpha,
+                        float *_Nullable outCoverage);
+
 NS_ASSUME_NONNULL_END
 
 // retrigger build

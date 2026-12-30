@@ -136,7 +136,7 @@ extension LASttnProcessor {
             rects: maskRects, bbox: patchBBox, feather: feather)
 
         let geo = Geometry(width: width, height: height,
-                           expanded: maskBBox,
+                           expanded: maskBBox, selection: maskBBox,
                            stripHeightPx: min(height, 120),
                            stripTops: [0])
         let bundle = try awaitReader(geo: geo, includeAudio: false)
@@ -215,6 +215,7 @@ extension LASttnProcessor {
         }
 
         // Temporal-smoothing state (reused buffers).
+        var maskIsGlyph = false // v5.17 model mask mode
         var smoothedPatch: [UInt8]? // patchW*patchH*4 RGBA
         var colorOffset: [Float]? // v5.16 plane coeffs, EMA
         var regionBytes = [UInt8](
@@ -265,6 +266,90 @@ extension LASttnProcessor {
                     pixelBuffer, adaptor: adaptor) ?? pixelBuffer
 
                 try autoreleasepool {
+                    // v5.17 text-pixel mask: segment glyph
+                    // strokes in this frame inside the Vision
+                    // band (or the selection rects). Confident
+                    // -> model mask and composite both shrink
+                    // to glyph pixels, everything else stays
+                    // original and no rectangle edge shows.
+                    // Weak signal (semi-transparent) -> whole
+                    // rect as before.
+                    var effectiveAlpha = alphaMap
+                    do {
+                        var allowedLocal: [CGRect] = glyphBands
+                            .filter { $0.intersects(patchBBox) }
+                            .map { $0.offsetBy(
+                                dx: -CGFloat(patchX),
+                                dy: -CGFloat(patchY)) }
+                        if allowedLocal.isEmpty {
+                            allowedLocal = maskRects.map {
+                                $0.offsetBy(dx: -CGFloat(patchX),
+                                            dy: -CGFloat(patchY))
+                            }
+                        }
+                        var glyph = [UInt8](
+                            repeating: 0, count: patchW * patchH)
+                        var coverage: Float = 0
+                        let dilate = Int32(min(6, max(2, width / 360)))
+                        CVPixelBufferLockBaseAddress(
+                            outBuffer, .readOnly)
+                        let ok: Bool
+                        if let base = CVPixelBufferGetBaseAddress(
+                            outBuffer) {
+                            let rowBytes = CVPixelBufferGetBytesPerRow(
+                                outBuffer)
+                            ok = allowedLocal
+                                .withUnsafeBufferPointer { aPtr in
+                                glyph.withUnsafeMutableBufferPointer {
+                                    oPtr in
+                                    LAGlyphMaskCompute(
+                                        base.assumingMemoryBound(
+                                            to: UInt8.self),
+                                        Int32(rowBytes),
+                                        Int32(patchX), Int32(patchY),
+                                        Int32(patchW), Int32(patchH),
+                                        true, aPtr.baseAddress,
+                                        Int32(allowedLocal.count),
+                                        dilate, oPtr.baseAddress,
+                                        &coverage)
+                                }
+                            }
+                        } else {
+                            ok = false
+                        }
+                        CVPixelBufferUnlockBaseAddress(
+                            outBuffer, .readOnly)
+                        if ok {
+                            Self.fillGlyphMask(
+                                maskBuffer, glyph: glyph,
+                                patchX: patchX, patchY: patchY,
+                                patchW: patchW, patchH: patchH,
+                                region: region)
+                            maskIsGlyph = true
+                            effectiveAlpha = alphaMap.enumerated()
+                                .map { i, a in
+                                    UInt8(Int(a) * Int(glyph[i])
+                                          / 255)
+                                }
+                            if frameIndex == 0 {
+                                LASttnLog.breadcrumb(
+                                    "文字像素掩膜 逐帧LaMa "
+                                    + "覆盖\(coverage)")
+                            }
+                        } else {
+                            if maskIsGlyph {
+                                Self.fillMask(maskBuffer,
+                                              rects: maskRects,
+                                              region: region)
+                                maskIsGlyph = false
+                            }
+                            if frameIndex == 0 {
+                                LASttnLog.breadcrumb(
+                                    "文字像素掩膜弱信号 逐帧LaMa "
+                                    + "覆盖\(coverage) 整框兜底")
+                            }
+                        }
+                    }
                     // Crop fixed region -> 800x800 model input.
                     let frameImage = CIImage(cvPixelBuffer: pixelBuffer)
                     let cropRect = CGRect(
@@ -405,7 +490,7 @@ extension LASttnProcessor {
 
                     // Feathered composite, mask pixels only.
                     Self.compositePatch(
-                        patch, alphaMap: alphaMap,
+                        patch, alphaMap: effectiveAlpha,
                         into: outBuffer,
                         patchX: patchX, patchY: patchY,
                         patchW: patchW, patchH: patchH)
@@ -575,6 +660,47 @@ extension LASttnProcessor {
             for y in y0..<y1 {
                 memset(base.advanced(by: y * rowBytes + x0),
                        255, x1 - x0)
+            }
+        }
+    }
+
+
+    /// v5.17: model mask from per-frame glyph alpha (patch
+    /// coordinates) splatted into the 800x800 region mask.
+    /// Alpha > 40 counts (already dilated + feathered), so
+    /// the model repairs glyph + halo only.
+    private static func fillGlyphMask(
+        _ buffer: CVPixelBuffer, glyph: [UInt8],
+        patchX: Int, patchY: Int, patchW: Int, patchH: Int,
+        region: CGRect) {
+        CVPixelBufferLockBaseAddress(buffer, [])
+        defer { CVPixelBufferUnlockBaseAddress(buffer, []) }
+        guard let base = CVPixelBufferGetBaseAddress(buffer) else {
+            return
+        }
+        let rowBytes = CVPixelBufferGetBytesPerRow(buffer)
+        memset(base, 0, rowBytes * 800)
+        let sx = 800 / region.width
+        let sy = 800 / region.height
+        for row in 0..<patchH {
+            let fy = CGFloat(patchY + row)
+            let y0 = max(0, Int(((fy - region.minY) * sy)
+                                .rounded(.down)))
+            let y1 = min(800, Int(((fy + 1 - region.minY) * sy)
+                                  .rounded(.up)))
+            guard y1 > y0 else { continue }
+            for col in 0..<patchW
+            where glyph[row * patchW + col] > 40 {
+                let fx = CGFloat(patchX + col)
+                let x0 = max(0, Int(((fx - region.minX) * sx)
+                                    .rounded(.down)))
+                let x1 = min(800, Int(((fx + 1 - region.minX) * sx)
+                                      .rounded(.up)))
+                guard x1 > x0 else { continue }
+                for y in y0..<y1 {
+                    memset(base.advanced(by: y * rowBytes + x0),
+                           255, x1 - x0)
+                }
             }
         }
     }
