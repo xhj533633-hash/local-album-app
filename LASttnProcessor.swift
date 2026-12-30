@@ -31,7 +31,7 @@ struct LASttnProgress {
 
 /// STTN repair pipeline, following VSR 1.1.0 manual mode
 /// (validation report ~/workspace/goals/vsr-sttn-iphone):
-/// selection expanded 20 px per side, full-width strip(s) of height
+/// selection expanded 24-48 px per side (scaled), full-width strip(s) of height
 /// int(W*3/16) resized to 640x120, mask never enters the model,
 /// RGB normalized to [-1,1] FP16, 30-frame segments, stride-6
 /// sliding windows, overlap results averaged (0.5/0.5 for two),
@@ -61,7 +61,12 @@ final class LASttnProcessor {
     static let stripHeight = 120
     static let segmentFrames = 30
     static let stride = 6
-    static let expandPx: CGFloat = 20
+    /// Selection expansion per side, scaled with frame width so
+    /// the feather band (below) stays inside the expansion even
+    /// on 4K: 24 px up to ~1080 wide, up to 48 px at 2160+.
+    static func expandPx(frameWidth: Int) -> CGFloat {
+        min(48, max(24, CGFloat(frameWidth) * 0.022))
+    }
 
     private let request: LASttnRequest
     private let token: LASttnCancellationToken
@@ -69,9 +74,13 @@ final class LASttnProcessor {
     private let ciContext = CIContext(options: [.cacheIntermediates: false])
     private let srgb = CGColorSpaceCreateDeviceRGB()
 
-    /// EMA-smoothed colour offset (RGB) per region.
+    /// EMA-smoothed colour offsets (RGB) per region, one per
+    /// edge [top, bottom, left, right]: a single whole-perimeter
+    /// average leaves a residual colour step on whichever edge's
+    /// background differs from the average (sky above, ground
+    /// below), which reads as a boundary line.
     private var smoothedOffsets:
-        [Int: (r: Float, g: Float, b: Float)] = [:]
+        [Int: [(r: Float, g: Float, b: Float)]] = [:]
     private(set) var repairedFrames = 0
     /// Set when the post-encode audio mux failed: the silent
     /// video is still delivered, UI alerts with this reason.
@@ -101,8 +110,9 @@ final class LASttnProcessor {
         let w = max(2, Int(displaySize.width.rounded()) & ~1)
         let h = max(2, Int(displaySize.height.rounded()) & ~1)
         let bounds = CGRect(x: 0, y: 0, width: w, height: h)
+        let expand = expandPx(frameWidth: w)
         let expanded = selectionPx
-            .insetBy(dx: -expandPx, dy: -expandPx)
+            .insetBy(dx: -expand, dy: -expand)
             .intersection(bounds)
             .integral
         let baseStripH = max(8, min(Int(Double(w) * 3.0 / 16.0), h))
@@ -156,11 +166,13 @@ final class LASttnProcessor {
     /// twice in the same pass.
     static func geometries(displaySize: CGSize,
                            selectionsPx: [CGRect]) -> [Geometry] {
+        let expand = expandPx(
+            frameWidth: Int(displaySize.width.rounded()))
         var merged: [CGRect] = []
         for rect in selectionsPx where rect.width >= 4 && rect.height >= 4 {
-            let expanded = rect.insetBy(dx: -expandPx, dy: -expandPx)
+            let expanded = rect.insetBy(dx: -expand, dy: -expand)
             if let i = merged.firstIndex(where: {
-                $0.insetBy(dx: -expandPx, dy: -expandPx)
+                $0.insetBy(dx: -expand, dy: -expand)
                     .intersects(expanded)
             }) {
                 merged[i] = merged[i].union(rect)
@@ -1290,7 +1302,15 @@ final class LASttnProcessor {
             var dst = [UInt8](UnsafeBufferPointer(
                 start: base.assumingMemoryBound(to: UInt8.self),
                 count: total.partialValue))
-            let feather: Float = 8
+            // Feather band inside the expanded edge, scaled with
+            // resolution (8 px was invisible on 720p and a hard
+            // line on 4K) and smoothstepped so neither end of
+            // the ramp has a derivative kink.
+            let feather = min(28, max(12, Float(frameW) / 72))
+            func smooth(_ t: Float) -> Float {
+                let c = min(1, max(0, t))
+                return c * c * (3 - 2 * c)
+            }
             var skipped = 0
 
             // Byte offset of each unit's patch inside src.
@@ -1322,32 +1342,43 @@ final class LASttnProcessor {
                     units[$0].geoIndex == geoIndex
                 }
 
-                // Colour offset: mean of the original ring just
-                // outside the selection vs the repaired band just
-                // inside its edge. Skipped when the selection
-                // covers the whole frame (no ring to match to).
-                var offset = smoothedOffsets[geoIndex]
-                    ?? (r: Float(0), g: Float(0), b: Float(0))
-                var outSum = [Double](repeating: 0, count: 3)
-                var outCount = 0
+                // Per-edge colour offsets [top, bottom, left,
+                // right]: mean of the original strip just outside
+                // each edge vs the repaired band just inside it.
+                // Edges on the frame boundary have no outside
+                // strip and inherit the average of the others.
                 let ring = 6
-                for y in max(0, ey0 - ring)..<min(frameH, ey1 + ring) {
-                    for x in Swift.stride(from: max(0, ex0 - ring),
-                                    to: min(frameW, ex1 + ring), by: 4)
-                    where x < ex0 || x >= ex1 || y < ey0 || y >= ey1 {
-                        let i = y * rowBytes + x * 4 // BGRA
-                        guard i >= 0, i + 2 < dst.count else {
-                            skipped += 1
-                            continue
+                var outSum = [[Double]](repeating: [0, 0, 0], count: 4)
+                var outCount = [Int](repeating: 0, count: 4)
+                func sampleOut(_ edge: Int, _ x: Int, _ y: Int) {
+                    let i = y * rowBytes + x * 4 // BGRA
+                    guard i >= 0, i + 2 < dst.count else {
+                        skipped += 1
+                        return
+                    }
+                    outSum[edge][0] += Double(dst[i + 2])
+                    outSum[edge][1] += Double(dst[i + 1])
+                    outSum[edge][2] += Double(dst[i])
+                    outCount[edge] += 1
+                }
+                for x in Swift.stride(from: ex0, to: ex1, by: 2) {
+                    for d in 1...ring {
+                        if ey0 - d >= 0 { sampleOut(0, x, ey0 - d) }
+                        if ey1 + d - 1 < frameH {
+                            sampleOut(1, x, ey1 + d - 1)
                         }
-                        outSum[0] += Double(dst[i + 2])
-                        outSum[1] += Double(dst[i + 1])
-                        outSum[2] += Double(dst[i])
-                        outCount += 1
                     }
                 }
-                var inSum = [Double](repeating: 0, count: 3)
-                var inCount = 0
+                for y in Swift.stride(from: ey0, to: ey1, by: 2) {
+                    for d in 1...ring {
+                        if ex0 - d >= 0 { sampleOut(2, ex0 - d, y) }
+                        if ex1 + d - 1 < frameW {
+                            sampleOut(3, ex1 + d - 1, y)
+                        }
+                    }
+                }
+                var inSum = [[Double]](repeating: [0, 0, 0], count: 4)
+                var inCount = [Int](repeating: 0, count: 4)
                 for unitIndex in geoUnits {
                     let rect = units[unitIndex].patchRect
                     let bandOffset = unitOffsets[unitIndex]
@@ -1360,50 +1391,96 @@ final class LASttnProcessor {
                         skipped += 1
                         continue
                     }
-                    for row in Swift.stride(from: 0, to: ph, by: 4) {
+                    for row in Swift.stride(from: 0, to: ph, by: 2) {
                         let gy = y0 + row
-                        for x in Swift.stride(from: 0, to: pw, by: 4) {
+                        for x in Swift.stride(from: 0, to: pw, by: 2) {
                             let gx = x0 + x
-                            let edgeDist = min(gx - ex0, ex1 - 1 - gx,
-                                               gy - ey0, ey1 - 1 - gy)
-                            if edgeDist < ring {
-                                let i = bandOffset + (row * pw + x) * 4
-                                guard i >= 0, i + 2 < src.count else {
-                                    skipped += 1
-                                    continue
-                                }
-                                inSum[0] += Double(src[i])
-                                inSum[1] += Double(src[i + 1])
-                                inSum[2] += Double(src[i + 2])
-                                inCount += 1
+                            let dists = [gy - ey0, ey1 - 1 - gy,
+                                         gx - ex0, ex1 - 1 - gx]
+                            guard let edge = dists.indices.min(by: {
+                                dists[$0] < dists[$1]
+                            }), dists[edge] < ring,
+                            dists[edge] >= 0 else { continue }
+                            let i = bandOffset + (row * pw + x) * 4
+                            guard i >= 0, i + 2 < src.count else {
+                                skipped += 1
+                                continue
                             }
+                            inSum[edge][0] += Double(src[i])
+                            inSum[edge][1] += Double(src[i + 1])
+                            inSum[edge][2] += Double(src[i + 2])
+                            inCount[edge] += 1
                         }
                     }
                 }
-                if outCount >= 50, inCount >= 50 {
-                    func clampOffset(_ v: Double) -> Float {
-                        Float(min(24, max(-24, v)))
-                    }
-                    let rawOffset = (
-                        r: clampOffset(outSum[0] / Double(outCount)
-                            - inSum[0] / Double(inCount)),
-                        g: clampOffset(outSum[1] / Double(outCount)
-                            - inSum[1] / Double(inCount)),
-                        b: clampOffset(outSum[2] / Double(outCount)
-                            - inSum[2] / Double(inCount)))
-                    if let prev = smoothedOffsets[geoIndex] {
-                        offset = (r: prev.r * 0.7 + rawOffset.r * 0.3,
-                                  g: prev.g * 0.7 + rawOffset.g * 0.3,
-                                  b: prev.b * 0.7 + rawOffset.b * 0.3)
-                    } else {
-                        offset = rawOffset
-                    }
-                    smoothedOffsets[geoIndex] = offset
+                func clampOffset(_ v: Double) -> Float {
+                    Float(min(28, max(-28, v)))
                 }
-                if !offset.r.isFinite || !offset.g.isFinite
-                    || !offset.b.isFinite {
-                    offset = (r: 0, g: 0, b: 0)
+                var edgeOffsets: [(r: Float, g: Float, b: Float)?] =
+                    [nil, nil, nil, nil]
+                for edge in 0..<4
+                where outCount[edge] >= 30 && inCount[edge] >= 30 {
+                    edgeOffsets[edge] = (
+                        r: clampOffset(outSum[edge][0]
+                            / Double(outCount[edge])
+                            - inSum[edge][0] / Double(inCount[edge])),
+                        g: clampOffset(outSum[edge][1]
+                            / Double(outCount[edge])
+                            - inSum[edge][1] / Double(inCount[edge])),
+                        b: clampOffset(outSum[edge][2]
+                            / Double(outCount[edge])
+                            - inSum[edge][2] / Double(inCount[edge])))
+                }
+                let known = edgeOffsets.compactMap { $0 }
+                let fallback: (r: Float, g: Float, b: Float) =
+                    known.isEmpty ? (0, 0, 0) : (
+                        r: known.reduce(0) { $0 + $1.r }
+                            / Float(known.count),
+                        g: known.reduce(0) { $0 + $1.g }
+                            / Float(known.count),
+                        b: known.reduce(0) { $0 + $1.b }
+                            / Float(known.count))
+                var offsets = edgeOffsets.map { $0 ?? fallback }
+                if let prev = smoothedOffsets[geoIndex],
+                   prev.count == 4 {
+                    offsets = zip(prev, offsets).map { old, new in
+                        (r: old.r * 0.7 + new.r * 0.3,
+                         g: old.g * 0.7 + new.g * 0.3,
+                         b: old.b * 0.7 + new.b * 0.3)
+                    }
+                }
+                if offsets.allSatisfy({
+                    $0.r.isFinite && $0.g.isFinite && $0.b.isFinite
+                }) {
+                    smoothedOffsets[geoIndex] = offsets
+                } else {
+                    offsets = [(0, 0, 0), (0, 0, 0),
+                               (0, 0, 0), (0, 0, 0)]
                     smoothedOffsets[geoIndex] = nil
+                }
+                // Offset at a pixel: inverse-distance blend of
+                // the four edge offsets, so each edge is matched
+                // to its own background and the interior fades
+                // between them instead of stepping.
+                func offsetAt(gx: Int, gy: Int)
+                    -> (r: Float, g: Float, b: Float) {
+                    let dists: [Float] = [
+                        Float(max(0, gy - ey0)),
+                        Float(max(0, ey1 - 1 - gy)),
+                        Float(max(0, gx - ex0)),
+                        Float(max(0, ex1 - 1 - gx)),
+                    ]
+                    var wSum: Float = 0
+                    var r: Float = 0, g: Float = 0, b: Float = 0
+                    for edge in 0..<4 {
+                        let w = 1 / (dists[edge] + feather)
+                        wSum += w
+                        r += offsets[edge].r * w
+                        g += offsets[edge].g * w
+                        b += offsets[edge].b * w
+                    }
+                    guard wSum > 0 else { return (0, 0, 0) }
+                    return (r / wSum, g / wSum, b / wSum)
                 }
 
                 func alphaX(at gx: Int) -> Float {
@@ -1411,7 +1488,7 @@ final class LASttnProcessor {
                     if ex0 > 0 { d = min(d, Float(gx - ex0)) }
                     if ex1 < frameW { d = min(d, Float(ex1 - 1 - gx)) }
                     if d < feather {
-                        return min(1, (d + 0.5) / feather)
+                        return smooth((d + 0.5) / feather)
                     }
                     return 1
                 }
@@ -1440,16 +1517,16 @@ final class LASttnProcessor {
                         let gy = y0 + row
                         var rowAlpha: Float = 1
                         if row < overlapRows {
-                            rowAlpha = (Float(row) + 0.5)
-                                / Float(overlapRows)
+                            rowAlpha = smooth((Float(row) + 0.5)
+                                / Float(overlapRows))
                         }
                         if ey0 > 0 {
-                            rowAlpha = min(rowAlpha, min(
-                                1, (Float(gy - ey0) + 0.5) / feather))
+                            rowAlpha = min(rowAlpha, smooth(
+                                (Float(gy - ey0) + 0.5) / feather))
                         }
                         if ey1 < frameH {
-                            rowAlpha = min(rowAlpha, min(
-                                1, (Float(ey1 - 1 - gy) + 0.5) / feather))
+                            rowAlpha = min(rowAlpha, smooth(
+                                (Float(ey1 - 1 - gy) + 0.5) / feather))
                         }
                         let dstRow = gy * rowBytes + x0 * 4
                         let srcRow = offsetBytes + row * pw * 4
@@ -1465,12 +1542,13 @@ final class LASttnProcessor {
                                 skipped += 1
                                 continue
                             }
+                            let off = offsetAt(gx: gx, gy: gy)
                             let r = min(255, max(0,
-                                Float(src[si]) + offset.r))
+                                Float(src[si]) + off.r))
                             let g = min(255, max(0,
-                                Float(src[si + 1]) + offset.g))
+                                Float(src[si + 1]) + off.g))
                             let b = min(255, max(0,
-                                Float(src[si + 2]) + offset.b))
+                                Float(src[si + 2]) + off.b))
                             if a >= 0.999 {
                                 dst[di] = UInt8(b)
                                 dst[di + 1] = UInt8(g)
