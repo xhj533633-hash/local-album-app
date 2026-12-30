@@ -143,8 +143,10 @@ extension LASttnProcessor {
         let brushPatch = brushAlpha(in: patchBBox)
         let alphaMap = Self.makeAlphaMap(
             rects: maskRects, bbox: patchBBox, feather: feather)
-            .enumerated().map { i, a in
-                i < brushPatch.count ? max(a, brushPatch[i]) : a
+            .enumerated().map { pair in
+                pair.offset < brushPatch.count
+                    ? max(pair.element, brushPatch[pair.offset])
+                    : pair.element
             }
 
         let geo = Geometry(width: width, height: height,
@@ -344,11 +346,14 @@ extension LASttnProcessor {
                                 brushRect: region, region: region)
                             maskIsGlyph = true
                             effectiveAlpha = alphaMap.enumerated()
-                                .map { i, a in
-                                    max(UInt8(Int(a) * Int(glyph[i])
-                                              / 255),
-                                        i < brushPatch.count
-                                            ? brushPatch[i] : 0)
+                                .map { pair in
+                                    max(UInt8(
+                                            Int(pair.element)
+                                            * Int(glyph[pair.offset])
+                                            / 255),
+                                        pair.offset < brushPatch.count
+                                            ? brushPatch[pair.offset]
+                                            : 0)
                                 }
                             if frameIndex == 0 {
                                 LASttnLog.breadcrumb(
