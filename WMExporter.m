@@ -570,13 +570,54 @@ static CIImage *WMApplyToneFilters(CIImage *image, NSArray<CIFilter *> *filters)
                                      readerErr.localizedDescription ?: @"未知原因"]);
         return NO;
     }
-    AVAssetReaderTrackOutput *videoOutput = [[AVAssetReaderTrackOutput alloc]
-        initWithTrack:videoTrack
-       outputSettings:@{(NSString *)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_32BGRA),
-                        AVVideoAllowWideColorKey: @YES}];
+    // v5.06 方向修复：preferredTransform 是 AVFoundation 显示坐标
+    // （y 向下），直接套 CIImage（y 向上）旋转方向反了，竖屏视频
+    // 导出后画面与水印一起转错。改走 video composition：renderSize
+    // = oriented 尺寸，layer instruction 设 preferredTransform，
+    // 系统先把帧转正，再在 CI 里合成水印（与 LAPreviewCache /
+    // LAEditor 已验证路径一致）。origin 归一化防 Live 配对视频
+    // preferredTransform 带平移时画面偏移留黑边；逐轴缩放精确
+    // 映射到偶数 renderSize，边缘不缺像素。
+    NSDictionary *colorProps = nil;
+    CGColorSpaceRef workingSpace = NULL;
+    WMVideoColorInfo(videoTrack, &colorProps, &workingSpace);
+    AVMutableVideoComposition *videoComposition =
+        [AVMutableVideoComposition videoComposition];
+    videoComposition.renderSize = CGSizeMake(renderW, renderH);
+    NSInteger compFps = fps > 0 ? (NSInteger)llround(fps) : 30;
+    if (compFps < 1) compFps = 30;
+    if (compFps > 240) compFps = 240;
+    videoComposition.frameDuration = CMTimeMake(1, (int32_t)compFps);
+    videoComposition.colorPrimaries = colorProps[AVVideoColorPrimariesKey];
+    videoComposition.colorTransferFunction =
+        colorProps[AVVideoTransferFunctionKey];
+    videoComposition.colorYCbCrMatrix = colorProps[AVVideoYCbCrMatrixKey];
+    AVMutableVideoCompositionInstruction *instruction =
+        [AVMutableVideoCompositionInstruction videoCompositionInstruction];
+    instruction.timeRange = CMTimeRangeMake(kCMTimeZero, asset.duration);
+    AVMutableVideoCompositionLayerInstruction *layer =
+        [AVMutableVideoCompositionLayerInstruction
+            videoCompositionLayerInstructionWithAssetTrack:videoTrack];
+    CGAffineTransform norm = CGAffineTransformConcat(transform,
+        CGAffineTransformMakeTranslation(-orientedRect.origin.x,
+                                         -orientedRect.origin.y));
+    [layer setTransform:CGAffineTransformConcat(norm,
+        CGAffineTransformMakeScale(
+            (CGFloat)renderW / MAX(1, fabs(orientedRect.size.width)),
+            (CGFloat)renderH / MAX(1, fabs(orientedRect.size.height))))
+              atTime:kCMTimeZero];
+    instruction.layerInstructions = @[layer];
+    videoComposition.instructions = @[instruction];
+    AVAssetReaderVideoCompositionOutput *videoOutput =
+        [[AVAssetReaderVideoCompositionOutput alloc]
+            initWithVideoTracks:@[videoTrack]
+                videoSettings:@{(NSString *)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_32BGRA),
+                                AVVideoAllowWideColorKey: @YES}];
+    videoOutput.videoComposition = videoComposition;
     videoOutput.alwaysCopiesSampleData = NO;
     if (![reader canAddOutput:videoOutput]) {
         if (error) *error = WMError(@"视频解码不支持");
+        CGColorSpaceRelease(workingSpace);
         return NO;
     }
     [reader addOutput:videoOutput];
@@ -611,6 +652,7 @@ static CIImage *WMApplyToneFilters(CIImage *image, NSArray<CIFilter *> *filters)
     if (!writer) {
         if (error) *error = WMError([NSString stringWithFormat:@"创建成品失败：%@",
                                      writerErr.localizedDescription ?: @"未知原因"]);
+        CGColorSpaceRelease(workingSpace);
         return NO;
     }
     writer.shouldOptimizeForNetworkUse = YES;
@@ -621,10 +663,8 @@ static CIImage *WMApplyToneFilters(CIImage *image, NSArray<CIFilter *> *filters)
     } mutableCopy];
     if (template.codec == WMCodecH264)
         compression[AVVideoProfileLevelKey] = AVVideoProfileLevelH264HighAutoLevel;
-    // 色彩透传：源标记原样写进成品（HDR 转 709 SDR，见 WMVideoColorInfo）
-    NSDictionary *colorProps = nil;
-    CGColorSpaceRef workingSpace = NULL;
-    WMVideoColorInfo(videoTrack, &colorProps, &workingSpace);
+    // 色彩透传：源标记原样写进成品（HDR 转 709 SDR，见 WMVideoColorInfo；
+    // colorProps/workingSpace 已在 reader 段取好，composition 与 writer 共用）
     NSDictionary *videoSettings = @{
         AVVideoCodecKey: template.codec == WMCodecHEVC ? AVVideoCodecTypeHEVC : AVVideoCodecTypeH264,
         AVVideoWidthKey: @(renderW),
@@ -714,8 +754,9 @@ static CIImage *WMApplyToneFilters(CIImage *image, NSArray<CIFilter *> *filters)
                     CMTime pts = CMSampleBufferGetPresentationTimeStamp(sample);
                     CVPixelBufferRef src = CMSampleBufferGetImageBuffer(sample);
                     if (src) {
+                        // 帧已由 video composition 转正到 renderSize，
+                        // CI 里不再套 preferredTransform（v5.06）
                         CIImage *frame = [CIImage imageWithCVPixelBuffer:src];
-                        frame = [frame imageByApplyingTransform:transform];
                         frame = [frame imageByApplyingTransform:
                             CGAffineTransformMakeTranslation(-frame.extent.origin.x,
                                                              -frame.extent.origin.y)];
