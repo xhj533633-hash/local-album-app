@@ -354,7 +354,7 @@ final class LASttnProcessingViewController: UIViewController {
         progress: @escaping (Double, String) -> Void) async throws {
         try await withCheckedThrowingContinuation {
             (continuation: CheckedContinuation<Void, Error>) in
-            LAInpaint.ensureModel(withProgress: { fraction, detail in
+            LAInpaint.ensureModel(progress: { fraction, detail in
                 if token.isCancelled { LAInpaint.cancelCurrent() }
                 progress(fraction, detail)
             }, completion: { error in
