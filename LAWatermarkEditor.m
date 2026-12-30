@@ -5,6 +5,7 @@
 #import <AVFoundation/AVFoundation.h>
 #import <QuartzCore/QuartzCore.h>
 #import <PhotosUI/PhotosUI.h>
+#import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 
 // 可拖双端点时间条：高亮区间 + 两端圆点，拖动改开始/结束比例
 @interface WMRangeBarView : UIView
@@ -83,7 +84,7 @@
 
 @end
 
-@interface LAWatermarkEditor () <UITextFieldDelegate, PHPickerViewControllerDelegate>
+@interface LAWatermarkEditor () <UITextFieldDelegate, PHPickerViewControllerDelegate, UIDocumentPickerDelegate>
 @property (nonatomic) BOOL doneLongFired;
 @property (nonatomic, strong) WMTemplate *work; // 编辑副本，完成才保存
 @property (nonatomic, strong) NSURL *videoURL;
@@ -328,9 +329,17 @@
     pickBtn.titleLabel.font = [UIFont systemFontOfSize:15 weight:UIFontWeightSemibold];
     [pickBtn setTitleColor:[UIColor systemBlueColor] forState:UIControlStateNormal];
     pickBtn.translatesAutoresizingMaskIntoConstraints = NO;
-    [pickBtn addAction:[UIAction actionWithHandler:^(__kindof UIAction *a) {
-        [weakSelf pickWatermark];
-    }] forControlEvents:UIControlEventTouchUpInside];
+    pickBtn.menu = [UIMenu menuWithChildren:@[
+        [UIAction actionWithTitle:@"从相册选"
+            image:[UIImage systemImageNamed:@"photo.on.rectangle"]
+            identifier:nil
+            handler:^(__kindof UIAction *a) { [weakSelf pickWatermark]; }],
+        [UIAction actionWithTitle:@"从文件选"
+            image:[UIImage systemImageNamed:@"folder"]
+            identifier:nil
+            handler:^(__kindof UIAction *a) { [weakSelf pickWatermarkFromFiles]; }],
+    ]];
+    pickBtn.showsMenuAsPrimaryAction = YES;
     [content addSubview:pickBtn];
 
     // 混合模式
@@ -950,6 +959,22 @@
     picker.delegate = self;
     [self presentViewController:picker animated:YES completion:nil];
 }
+- (void)pickWatermarkFromFiles {
+    UIDocumentPickerViewController *picker =
+        [[UIDocumentPickerViewController alloc]
+            initForOpeningContentTypes:@[UTTypeImage] asCopy:YES];
+    picker.delegate = self;
+    picker.allowsMultipleSelection = NO;
+    [self presentViewController:picker animated:YES completion:nil];
+}
+- (void)documentPicker:(UIDocumentPickerViewController *)controller
+    didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
+    NSURL *url = urls.firstObject;
+    if (!url) return;
+    NSData *data = [NSData dataWithContentsOfURL:url];
+    UIImage *img = data ? [UIImage imageWithData:data] : nil;
+    if (img) [self saveWatermarkImage:img];
+}
 - (void)picker:(PHPickerViewController *)picker
     didFinishPicking:(NSArray<PHPickerResult *> *)results {
     [picker dismissViewControllerAnimated:YES completion:nil];
@@ -959,7 +984,12 @@
     [provider loadObjectOfClass:[UIImage class]
         completionHandler:^(id<NSItemProviderReading> obj, NSError *err) {
         if (![obj isKindOfClass:[UIImage class]]) return;
-        UIImage *img = (UIImage *)obj;
+        [ws saveWatermarkImage:(UIImage *)obj];
+    }];
+}
+- (void)saveWatermarkImage:(UIImage *)img {
+    __weak typeof(self) ws = self;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         // PNG 不带方向标记、UIImagePNGRepresentation 也不烘焙 orientation：
         // 竖拍水印图存下的是横躺像素，预览靠方向标记看着正、导出合成转 90°。
         // 先按显示尺寸重绘（drawInRect 应用 orientation）把方向烘焙进像素再存。
@@ -980,7 +1010,7 @@
             ws.work.watermarkName = @"watermark.png";
             [ws layoutWatermark];
         });
-    }];
+    });
 }
 
 @end
