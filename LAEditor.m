@@ -1511,9 +1511,9 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
     self.inpaintBar.hidden = YES;
     [self.view addSubview:self.inpaintBar];
     {
-        NSArray *names = @[@"涂抹", @"框选", @"新增选框", @"开始去水印"];
+        NSArray *names = @[@"涂抹", @"框选", @"新增选框", @"清除", @"开始去水印"];
         __weak typeof(self) ws = self;
-        for (NSInteger i = 0; i < 4; i++) {
+        for (NSInteger i = 0; i < 5; i++) {
             UIButton *ib = [UIButton buttonWithType:UIButtonTypeSystem];
             ib.tag = 600 + i;
             [ib setTitle:names[i] forState:UIControlStateNormal];
@@ -1725,9 +1725,9 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
     self.inpaintOverlay.hidden = !inpaintSel;
     self.inpaintBar.frame = CGRectMake(12, pillTop - 10 - 52,
                                        b.size.width - 24, 52);
-    for (NSInteger i = 0; i < 4; i++) {
+    for (NSInteger i = 0; i < 5; i++) {
         UIButton *ib = [self.inpaintBar.contentView viewWithTag:600 + i];
-        CGFloat bw = (b.size.width - 24 - 20) / 4.0;
+        CGFloat bw = (b.size.width - 24 - 20) / 5.0;
         ib.frame = CGRectMake(10 + i * bw, 8, bw - 4, 36);
     }
     CGFloat rulerY = b.size.height - bottom - 60 - 66 - (ratioH ? ratioH + 10 : 0);
@@ -3853,7 +3853,7 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
     });
 }
 - (void)refreshInpaintBar {
-    for (NSInteger i = 0; i < 4; i++) {
+    for (NSInteger i = 0; i < 5; i++) {
         UIButton *ib = [self.inpaintBar.contentView viewWithTag:600 + i];
         BOOL sel = (i == 0 && !self.inpaintOverlay.boxMode) ||
                    (i == 1 && self.inpaintOverlay.boxMode);
@@ -3870,6 +3870,7 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
         self.inpaintOverlay.boxMode = YES;
         [self.inpaintOverlay addBox];
     }
+    else if (i == 3) [self.inpaintOverlay clearMask];
     else [self startInpaint];
     [self refreshInpaintBar];
 }
