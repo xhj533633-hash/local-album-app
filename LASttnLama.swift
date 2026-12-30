@@ -76,7 +76,7 @@ extension LASttnProcessor {
 
         // Mask rects: selections dilated a little so glyph
         // edges/halo are inside the repair, clipped to frame.
-        let dilate = max(4, CGFloat(width) * 0.004)
+        let dilate = max(6, CGFloat(width) * 0.006)
         let maskRects: [CGRect] = request.selectionsPx
             .filter { $0.width >= 4 && $0.height >= 4 }
             .map {
@@ -94,7 +94,7 @@ extension LASttnProcessor {
         // so the patch is the mask bbox expanded by the
         // feather width, and the context region grows to
         // contain it (filled pixels must exist in the band).
-        let feather = min(28, max(12, Float(width) / 72))
+        let feather = min(48, max(20, Float(width) / 45))
         let margin = CGFloat(feather.rounded(.up))
         let patchBBox = maskBBox
             .insetBy(dx: -margin, dy: -margin)
@@ -216,7 +216,7 @@ extension LASttnProcessor {
 
         // Temporal-smoothing state (reused buffers).
         var smoothedPatch: [UInt8]? // patchW*patchH*4 RGBA
-        var colorOffset: [Float]? // v5.15 RGB, EMA-smoothed
+        var colorOffset: [Float]? // v5.16 plane coeffs, EMA
         var regionBytes = [UInt8](
             repeating: 0, count: regionW * regionH * 4)
         var flowPrev = Self.makeBuffer(
@@ -615,16 +615,20 @@ extension LASttnProcessor {
         return map
     }
 
-    /// v5.15 colour alignment. The filled patch went through
-    /// an 800x800 resize and an sRGB render, so it carries a
-    /// small systematic colour/sharpness step against the
-    /// untouched frame -- visible as the selection rectangle
-    /// even on plain backgrounds. In the outside feather
-    /// band (0 < alpha < 255) the model output should equal
-    /// the original, so the mean original-minus-patch there
-    /// is the offset; clamp it, EMA-smooth it across frames
-    /// (same 0.7/0.3 as the STTN composite) and apply it to
-    /// the whole patch.
+    /// v5.16 colour/gradient alignment. A single mean
+    /// offset (v5.15) still left a visible rectangle when
+    /// the background differed top vs bottom or left vs
+    /// right: the step was corrected on average, not per
+    /// side. Now the offset is a plane per channel
+    /// (a*x + b*y + c, x/y in -1...1 across the patch)
+    /// least-squares fitted to original-minus-patch samples
+    /// in the outside feather band, where the model output
+    /// should equal the original. The plane follows the
+    /// background gradient across the patch, so all four
+    /// edges meet the original at once. Coefficients are
+    /// EMA-smoothed across frames (0.7/0.3) and the applied
+    /// offset is clamped per pixel. Falls back to the mean
+    /// when the band is too small / degenerate.
     private static func colorCorrectedPatch(
         _ patch: [UInt8], alphaMap: [UInt8],
         frame: CVPixelBuffer,
@@ -636,34 +640,56 @@ extension LASttnProcessor {
               alphaMap.count >= patchW * patchH else {
             return (patch, previousOffset)
         }
-        var offset = previousOffset
+        var coeffs = previousOffset
         CVPixelBufferLockBaseAddress(frame, .readOnly)
         if let base = CVPixelBufferGetBaseAddress(frame) {
             let rowBytes = CVPixelBufferGetBytesPerRow(frame)
             let frameW = CVPixelBufferGetWidth(frame)
             let frameH = CVPixelBufferGetHeight(frame)
             let src = base.assumingMemoryBound(to: UInt8.self)
-            var sum = [Double](repeating: 0, count: 3)
+            // Normal-equation accumulators for [x, y, 1].
+            var m = [Double](repeating: 0, count: 9)
+            var rhs = [Double](repeating: 0, count: 9)
             var sampled = 0
             var row = 0
             while row < patchH {
                 let gy = patchY + row
                 if gy >= 0 && gy < frameH {
+                    let ny = patchH > 1
+                        ? Double(row) / Double(patchH - 1) * 2 - 1
+                        : 0
                     var col = 0
                     while col < patchW {
                         let a = alphaMap[row * patchW + col]
                         let gx = patchX + col
                         if a > 0 && a < 255,
                            gx >= 0 && gx < frameW {
+                            let nx = patchW > 1
+                                ? Double(col)
+                                    / Double(patchW - 1) * 2 - 1
+                                : 0
+                            let v = [nx, ny, 1.0]
+                            for i in 0..<3 {
+                                for j in 0..<3 {
+                                    m[i * 3 + j] += v[i] * v[j]
+                                }
+                            }
                             let si = (row * patchW + col) * 4
                             let di = gy * rowBytes + gx * 4
                             // Patch RGBA vs frame BGRA.
-                            sum[0] += Double(src[di + 2])
-                                - Double(patch[si])
-                            sum[1] += Double(src[di + 1])
-                                - Double(patch[si + 1])
-                            sum[2] += Double(src[di])
-                                - Double(patch[si + 2])
+                            let d = [
+                                Double(src[di + 2])
+                                    - Double(patch[si]),
+                                Double(src[di + 1])
+                                    - Double(patch[si + 1]),
+                                Double(src[di])
+                                    - Double(patch[si + 2]),
+                            ]
+                            for c in 0..<3 {
+                                for i in 0..<3 {
+                                    rhs[c * 3 + i] += v[i] * d[c]
+                                }
+                            }
                             sampled += 1
                         }
                         col += 2
@@ -672,35 +698,86 @@ extension LASttnProcessor {
                 row += 2
             }
             if sampled >= 30 {
-                var fresh = (0..<3).map { c in
-                    Float(min(28, max(-28,
-                        sum[c] / Double(sampled))))
-                }
-                if let prev = previousOffset, prev.count == 3 {
+                // Ridge keeps a one-sided band (selection at
+                // the frame edge) from blowing up the plane.
+                let ridge = Double(sampled) * 0.02
+                m[0] += ridge; m[4] += ridge
+                if let inv = Self.inverse3x3(m) {
+                    var fresh = [Float](repeating: 0, count: 9)
+                    var ok = true
                     for c in 0..<3 {
-                        fresh[c] = prev[c] * 0.7 + fresh[c] * 0.3
+                        for i in 0..<3 {
+                            var acc = 0.0
+                            for j in 0..<3 {
+                                acc += inv[i * 3 + j]
+                                    * rhs[c * 3 + j]
+                            }
+                            // Slope clamp: at most ~28
+                            // levels of tilt across the patch.
+                            let limit = i < 2 ? 14.0 : 28.0
+                            acc = min(limit, max(-limit, acc))
+                            if !acc.isFinite { ok = false }
+                            fresh[c * 3 + i] = Float(acc)
+                        }
                     }
-                }
-                if fresh.allSatisfy({ $0.isFinite }) {
-                    offset = fresh
+                    if ok {
+                        if let prev = previousOffset,
+                           prev.count == 9 {
+                            for i in 0..<9 {
+                                fresh[i] = prev[i] * 0.7
+                                    + fresh[i] * 0.3
+                            }
+                        }
+                        coeffs = fresh
+                    }
                 }
             }
         }
         CVPixelBufferUnlockBaseAddress(frame, .readOnly)
-        guard let applied = offset, applied.count == 3,
+        guard let applied = coeffs, applied.count == 9,
               applied.contains(where: { abs($0) > 0.01 }) else {
-            return (patch, offset)
+            return (patch, coeffs)
         }
         var out = patch
-        var i = 0
-        while i + 2 < out.count {
-            for c in 0..<3 {
-                out[i + c] = UInt8(min(255, max(0,
-                    Float(out[i + c]) + applied[c])))
+        for row in 0..<patchH {
+            let ny: Float = patchH > 1
+                ? Float(row) / Float(patchH - 1) * 2 - 1 : 0
+            var i = row * patchW * 4
+            for col in 0..<patchW {
+                let nx: Float = patchW > 1
+                    ? Float(col) / Float(patchW - 1) * 2 - 1 : 0
+                for c in 0..<3 {
+                    let off = applied[c * 3] * nx
+                        + applied[c * 3 + 1] * ny
+                        + applied[c * 3 + 2]
+                    let clamped = min(32, max(-32, off))
+                    out[i + c] = UInt8(min(255, max(0,
+                        Float(out[i + c]) + clamped)))
+                }
+                i += 4
             }
-            i += 4
         }
-        return (out, offset)
+        return (out, coeffs)
+    }
+
+    private static func inverse3x3(_ m: [Double]) -> [Double]? {
+        guard m.count == 9 else { return nil }
+        let a = m[0], b = m[1], c = m[2]
+        let d = m[3], e = m[4], f = m[5]
+        let g = m[6], h = m[7], i = m[8]
+        let det = a * (e * i - f * h)
+            - b * (d * i - f * g)
+            + c * (d * h - e * g)
+        guard det.isFinite, abs(det) > 1e-9 else { return nil }
+        let s = 1.0 / det
+        return [
+            (e * i - f * h) * s, (c * h - b * i) * s,
+            (b * f - c * e) * s,
+            (f * g - d * i) * s, (a * i - c * g) * s,
+            (c * d - a * f) * s,
+            (d * h - e * g) * s, (b * g - a * h) * s,
+            (a * e - b * d) * s,
+        ]
     }
 
     /// Blend the RGBA patch into a BGRA frame by alphaMap.

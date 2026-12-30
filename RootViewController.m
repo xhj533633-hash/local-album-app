@@ -7865,8 +7865,11 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
             if (!src) { failed++; step(idx + 1); return; }
             dispatch_async(dispatch_get_global_queue(
                 QOS_CLASS_USER_INITIATED, 0), ^{
-                UIImage *img =
-                    [UIImage imageWithContentsOfFile:src.path];
+                UIImage *img = nil;
+                @autoreleasepool {
+                    img = [UIImage
+                        imageWithContentsOfFile:src.path];
+                }
                 dispatch_async(dispatch_get_main_queue(), ^{
                     if (cancelled) { step(idx); return; }
                     if (!img) { failed++; step(idx + 1); return; }
@@ -7893,6 +7896,11 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
                             if (!result) {
                                 failed++; step(idx + 1); return;
                             }
+                            // v5.16: JPEG-encode off the main
+                            // thread inside a pool so the
+                            // full-res result + JPEG data are
+                            // released before the next item;
+                            // peak memory stays flat per item.
                             NSURL *edited = [NSURL
                                 fileURLWithPath:
                                 [NSTemporaryDirectory()
@@ -7900,63 +7908,45 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
                                     [NSString stringWithFormat:
                                         @"la-binpaint-%@.jpg",
                                         NSUUID.UUID.UUIDString]]];
-                            NSData *jpg = UIImageJPEGRepresentation(
-                                result, 0.92);
-                            if (!jpg ||
-                                ![jpg writeToURL:edited
-                                      atomically:YES]) {
-                                failed++; step(idx + 1); return;
-                            }
-                            if (system && saveCopy) {
-                                [[PHPhotoLibrary
-                                    sharedPhotoLibrary]
-                                    performChanges:^{
-                                    [PHAssetChangeRequest
-                                        creationRequestForAssetFromImageAtFileURL:
-                                            edited];
-                                } completionHandler:
-                                    ^(BOOL ok2, NSError *e) {
-                                    dispatch_async(
-                                        dispatch_get_main_queue(), ^{
-                                        if (ok2) done++;
-                                        else failed++;
-                                        step(idx + 1);
-                                    });
-                                }];
-                            } else if (system) {
-                                [weakSelf
-                                    batchCropOverwriteSystemItem:item
-                                    editedURL:edited isVideo:NO
-                                    completion:^(BOOL ok2,
-                                                 NSString *cid) {
-                                        if (ok2) done++;
-                                        else failed++;
-                                        step(idx + 1);
-                                    }];
-                            } else if (external || saveCopy) {
-                                NSString *orig =
-                                    item[@"originalName"]
-                                        ?: edited.lastPathComponent;
-                                NSString *copyName =
-                                    [NSString stringWithFormat:
-                                        @"%@-去水印.jpg",
-                                        [orig
-                                            stringByDeletingPathExtension]];
-                                NSString *nid =
-                                    [[LAStore sharedStore]
-                                        importFileAtURL:edited
-                                        albumID:external ? @""
-                                            : (item[@"albumId"] ?: @"")
-                                        originalName:copyName];
-                                if (nid) done++; else failed++;
-                                step(idx + 1);
-                            } else {
-                                BOOL ok2 = [[LAStore sharedStore]
-                                    replaceItemID:item[@"id"]
-                                    withFileAtURL:edited];
-                                if (ok2) done++; else failed++;
-                                step(idx + 1);
-                            }
+                            dispatch_async(
+                                dispatch_get_global_queue(
+                                    QOS_CLASS_USER_INITIATED, 0), ^{
+                                BOOL wrote = NO;
+                                @autoreleasepool {
+                                    NSData *jpg =
+                                        UIImageJPEGRepresentation(
+                                            result, 0.92);
+                                    wrote = jpg &&
+                                        [jpg writeToURL:edited
+                                             atomically:YES];
+                                }
+                                dispatch_async(
+                                    dispatch_get_main_queue(), ^{
+                                    if (cancelled) {
+                                        step(idx); return;
+                                    }
+                                    if (!wrote) {
+                                        failed++;
+                                        step(idx + 1); return;
+                                    }
+                                    [weakSelf
+                                        batchInpaintLandItem:item
+                                        editedURL:edited
+                                        system:system
+                                        external:external
+                                        saveCopy:saveCopy
+                                        completion:^(BOOL ok2) {
+                                            if (ok2) done++;
+                                            else failed++;
+                                            [[NSFileManager
+                                                defaultManager]
+                                                removeItemAtURL:edited
+                                                error:nil];
+                                            step(idx + 1);
+                                        }];
+                                });
+                            });
+                            return;
                         }];
                 });
             });
@@ -7975,6 +7965,46 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         }
     };
     step(0);
+}
+// v5.16: one landing path for batch image inpaint; always
+// calls completion exactly once so a failure never stalls
+// or kills the rest of the batch.
+- (void)batchInpaintLandItem:(NSDictionary *)item
+                   editedURL:(NSURL *)edited
+                      system:(BOOL)system
+                    external:(BOOL)external
+                    saveCopy:(BOOL)saveCopy
+                  completion:(void (^)(BOOL))completion {
+    if (system && saveCopy) {
+        [[PHPhotoLibrary sharedPhotoLibrary] performChanges:^{
+            [PHAssetChangeRequest
+                creationRequestForAssetFromImageAtFileURL:edited];
+        } completionHandler:^(BOOL ok2, NSError *e) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                completion(ok2);
+            });
+        }];
+    } else if (system) {
+        [self batchCropOverwriteSystemItem:item
+            editedURL:edited isVideo:NO
+            completion:^(BOOL ok2, NSString *cid) {
+                completion(ok2);
+            }];
+    } else if (external || saveCopy) {
+        NSString *orig = item[@"originalName"]
+            ?: edited.lastPathComponent;
+        NSString *copyName = [NSString stringWithFormat:
+            @"%@-去水印.jpg",
+            [orig stringByDeletingPathExtension]];
+        NSString *nid = [[LAStore sharedStore]
+            importFileAtURL:edited
+            albumID:external ? @"" : (item[@"albumId"] ?: @"")
+            originalName:copyName];
+        completion(nid != nil);
+    } else {
+        completion([[LAStore sharedStore]
+            replaceItemID:item[@"id"] withFileAtURL:edited]);
+    }
 }
 - (void)batchRenameSelected {
     NSArray<NSDictionary *> *items = [self selectedItems];

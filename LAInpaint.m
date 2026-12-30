@@ -228,6 +228,7 @@ static NSString *const kLamaWeightSHA =
 @property (nonatomic, strong) NSArray *pendingRects;
 @property (nonatomic, assign) BOOL cancelled;
 @property (nonatomic, assign) BOOL ensureOnly;
+@property (nonatomic, assign) BOOL running;
 @property (nonatomic, copy) void (^ensureCompletion)(NSString *);
 @end
 
@@ -266,6 +267,13 @@ static NSString *const kLamaWeightSHA =
             return;
         }
         LAInpaint *s = [self shared];
+        if (s.running) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (completion) completion(@"正在处理中，请稍候");
+            });
+            return;
+        }
+        s.running = YES;
         s.cancelled = NO;
         s.ensureOnly = YES;
         s.progress = progress;
@@ -286,7 +294,15 @@ static NSString *const kLamaWeightSHA =
             progress:(void (^)(double, NSString *))progress
           completion:(void (^)(UIImage *, NSString *))completion {
     LAInpaint *s = [self shared];
+    if (s.running) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (completion) completion(nil, @"正在处理中，请稍候");
+        });
+        return;
+    }
+    s.running = YES;
     s.cancelled = NO;
+    s.ensureOnly = NO;
     s.progress = progress;
     s.completion = completion;
     s.pendingImage = image;
@@ -296,6 +312,7 @@ static NSString *const kLamaWeightSHA =
         if ([self modelReady]) [s runInference];
         else [s downloadModel];
     } else {
+        s.running = NO;
         completion(nil, @"去水印需要 iOS 17 或更高");
     }
 }
@@ -305,6 +322,14 @@ static NSString *const kLamaWeightSHA =
     if (p) dispatch_async(dispatch_get_main_queue(), ^{ p(f, d); });
 }
 - (void)finish:(UIImage *)img error:(NSString *)err {
+    // v5.16: drop every per-item reference here so a batch
+    // never accumulates images/masks/sessions across items.
+    self.running = NO;
+    self.pendingStrokes = nil;
+    self.pendingRects = nil;
+    [self.session invalidateAndCancel];
+    self.session = nil;
+    self.task = nil;
     if (self.ensureOnly) {
         self.ensureOnly = NO;
         void (^ec)(NSString *) = self.ensureCompletion;
@@ -485,10 +510,17 @@ didCompleteWithError:(NSError *)error {
                rects:(NSArray *)rects error:(NSString **)error {
     // Normalize orientation first: mask coords are in
     // displayed-image space.
-    UIGraphicsBeginImageContextWithOptions(image.size, YES, image.scale);
-    [image drawInRect:CGRectMake(0, 0, image.size.width, image.size.height)];
-    UIImage *flat = UIGraphicsGetImageFromCurrentImageContext();
-    UIGraphicsEndImageContext();
+    // v5.16: an already-upright image needs no full-size
+    // flatten copy (one less full-resolution buffer alive).
+    UIImage *flat = image;
+    if (image.imageOrientation != UIImageOrientationUp) {
+        UIGraphicsBeginImageContextWithOptions(image.size, YES,
+                                               image.scale);
+        [image drawInRect:CGRectMake(0, 0, image.size.width,
+                                     image.size.height)];
+        flat = UIGraphicsGetImageFromCurrentImageContext();
+        UIGraphicsEndImageContext();
+    }
     if (!flat) { *error = @"图片读取失败"; return nil; }
     CGFloat W = flat.size.width * flat.scale;
     CGFloat H = flat.size.height * flat.scale;
@@ -520,20 +552,23 @@ didCompleteWithError:(NSError *)error {
     UIImage *crop = [UIImage imageWithCGImage:cropCG];
     CGImageRelease(cropCG);
 
-    // Mask for the region (white = remove), rendered at
-    // region resolution then resized with the crop to 800.
-    UIImage *mask = [self renderMask:strokes rects:rects
-                              region:region imageW:W imageH:H
-                               scale:1.0];
-    UIImage *in800 = [self resize:crop to:CGSizeMake(800, 800)];
-    UIImage *mask800 = [self resize:mask to:CGSizeMake(800, 800)];
-
-    MLModelConfiguration *cfg = [[MLModelConfiguration alloc] init];
-    cfg.computeUnits = MLComputeUnitsAll;
+    // v5.16: mask rendered straight at 800x800 (was region
+    // resolution, up to ~4000x4000, then resized) and the
+    // model is loaded ONCE and cached -- reloading the
+    // 206MB model for every image in a batch made peak
+    // memory grow until the system killed the app mid-batch.
+    UIImage *mask800 = nil;
+    UIImage *in800 = nil;
+    @autoreleasepool {
+        mask800 = [self renderMask:strokes rects:rects
+                            region:region imageW:W imageH:H
+                             scale:1.0
+                        outputSize:CGSizeMake(800, 800)];
+        in800 = [self resize:crop to:CGSizeMake(800, 800)];
+    }
+    crop = nil;
     NSError *err = nil;
-    MLModel *model = [MLModel modelWithContentsOfURL:
-        [NSURL fileURLWithPath:[LAInpaint compiledPath]]
-        configuration:cfg error:&err];
+    MLModel *model = [LAInpaint cachedModel:&err];
     if (!model) { *error = @"模型加载失败"; return nil; }
     CVPixelBufferRef imgBuf = [self pixelBuffer:in800 grayscale:NO];
     CVPixelBufferRef maskBuf = [self pixelBuffer:mask800 grayscale:YES];
@@ -558,18 +593,27 @@ didCompleteWithError:(NSError *)error {
             @"lama predict failed %@", err]];
         *error = @"去水印失败"; return nil;
     }
+    in800 = nil;
+    mask800 = nil;
     CIImage *ci = [CIImage imageWithCVPixelBuffer:outBuf];
-    CIContext *cictx = [CIContext contextWithOptions:nil];
+    CIContext *cictx = [LAInpaint sharedCIContext];
     CGImageRef outCG = [cictx createCGImage:ci fromRect:ci.extent];
     if (!outCG) { *error = @"去水印失败"; return nil; }
     UIImage *filled = [UIImage imageWithCGImage:outCG];
     CGImageRelease(outCG);
 
     // Composite: original full-res, filled region clipped
-    // to a slightly dilated feathered mask.
+    // to a slightly dilated feathered mask. v5.16: clip
+    // mask capped at 1600px (ClipToMask scales it to the
+    // region; the slight softness is the feather).
+    CGFloat clipScale = MIN(1.0, 1600.0 /
+        MAX(region.size.width, region.size.height));
     UIImage *clipMask = [self renderMask:strokes rects:rects
                                   region:region imageW:W imageH:H
-                                   scale:1.35];
+                                   scale:1.35
+                              outputSize:CGSizeMake(
+                                  MAX(2, region.size.width * clipScale),
+                                  MAX(2, region.size.height * clipScale))];
     UIGraphicsBeginImageContextWithOptions(flat.size, YES, flat.scale);
     [flat drawInRect:CGRectMake(0, 0, flat.size.width, flat.size.height)];
     CGContextRef ctx = UIGraphicsGetCurrentContext();
@@ -596,10 +640,35 @@ didCompleteWithError:(NSError *)error {
     return result;
 }
 
++ (MLModel *)cachedModel:(NSError **)error {
+    static MLModel *model;
+    @synchronized ([LAInpaint class]) {
+        if (!model) {
+            MLModelConfiguration *cfg =
+                [[MLModelConfiguration alloc] init];
+            cfg.computeUnits = MLComputeUnitsAll;
+            model = [MLModel modelWithContentsOfURL:
+                [NSURL fileURLWithPath:[LAInpaint compiledPath]]
+                configuration:cfg error:error];
+        }
+    }
+    return model;
+}
++ (CIContext *)sharedCIContext {
+    static CIContext *ctx;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        ctx = [CIContext contextWithOptions:nil];
+    });
+    return ctx;
+}
+
 - (UIImage *)renderMask:(NSArray *)strokes rects:(NSArray *)rects
                  region:(CGRect)region imageW:(CGFloat)W imageH:(CGFloat)H
-                  scale:(CGFloat)widthScale {
-    CGSize size = region.size;
+                  scale:(CGFloat)widthScale
+             outputSize:(CGSize)size {
+    CGFloat sx = size.width / MAX(1, region.size.width);
+    CGFloat sy = size.height / MAX(1, region.size.height);
     UIGraphicsBeginImageContextWithOptions(size, YES, 1);
     [[UIColor blackColor] setFill];
     UIRectFill(CGRectMake(0, 0, size.width, size.height));
@@ -611,11 +680,11 @@ didCompleteWithError:(NSError *)error {
     for (NSDictionary *st in strokes) {
         NSArray *pts = st[@"pts"];
         CGContextSetLineWidth(ctx,
-            [st[@"w"] doubleValue] * W * widthScale);
+            [st[@"w"] doubleValue] * W * widthScale * sx);
         for (NSInteger i = 0; i < (NSInteger)pts.count; i++) {
             CGPoint p = [pts[i] CGPointValue];
-            CGPoint q = CGPointMake(p.x * W - region.origin.x,
-                                    p.y * H - region.origin.y);
+            CGPoint q = CGPointMake((p.x * W - region.origin.x) * sx,
+                                    (p.y * H - region.origin.y) * sy);
             if (i == 0) {
                 CGContextMoveToPoint(ctx, q.x, q.y);
                 if (pts.count == 1)
@@ -627,10 +696,11 @@ didCompleteWithError:(NSError *)error {
     for (NSValue *v in rects) {
         CGRect r = [v CGRectValue];
         CGFloat grow = (widthScale - 1) * 0.01;
-        CGRect px = CGRectMake((r.origin.x - grow) * W - region.origin.x,
-                               (r.origin.y - grow) * H - region.origin.y,
-                               (r.size.width + 2 * grow) * W,
-                               (r.size.height + 2 * grow) * H);
+        CGRect px = CGRectMake(
+            ((r.origin.x - grow) * W - region.origin.x) * sx,
+            ((r.origin.y - grow) * H - region.origin.y) * sy,
+            (r.size.width + 2 * grow) * W * sx,
+            (r.size.height + 2 * grow) * H * sy);
         UIRectFill(px);
     }
     UIImage *mask = UIGraphicsGetImageFromCurrentImageContext();
