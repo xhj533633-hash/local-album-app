@@ -178,3 +178,4 @@ zip -r LocalAlbum-unsigned.ipa Payload >/dev/null
 echo "=== Done ==="
 ls -l LocalAlbum-unsigned.ipa
 unzip -l LocalAlbum-unsigned.ipa
+# retrigger v5.18
