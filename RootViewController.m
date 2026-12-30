@@ -7272,6 +7272,9 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 // v5.05 批量加水印: same template whole batch. Opens the
 // watermark editor on the first selected item to set the
 // template, 完成 runs the batch with progress + cancel.
+// v5.08: tap 完成 = overwrite whole batch, long-press 完成 =
+// save whole batch as copies (local same album, system new
+// assets, external local 未分类), same as single edit.
 - (void)batchWatermarkSelected {
     NSArray<NSDictionary *> *items = [self selectedItems];
     if (!items.count) return;
@@ -7282,7 +7285,8 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         WMTemplate *tpl = [WMTemplate loadTemplate];
         void (^done)(WMTemplate *, BOOL) = ^(WMTemplate *saved, BOOL copy) {
             [weakSelf dismissViewControllerAnimated:YES completion:^{
-                [weakSelf batchWatermarkRunItems:items template:saved];
+                [weakSelf batchWatermarkRunItems:items template:saved
+                                            copy:copy];
             }];
         };
         LAWatermarkEditor *wm;
@@ -7312,7 +7316,8 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     }
 }
 - (void)batchWatermarkRunItems:(NSArray<NSDictionary *> *)items
-                      template:(WMTemplate *)tpl {
+                      template:(WMTemplate *)tpl
+                          copy:(BOOL)saveCopy {
     BOOL system = [self scopeSystem];
     BOOL external = [self scopeExternal];
     __weak typeof(self) weakSelf = self;
@@ -7328,7 +7333,8 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         if (cancelled || idx >= (NSInteger)items.count) {
             [hud dismiss];
             NSMutableString *msg = [NSMutableString stringWithFormat:
-                @"已加水印 %ld 项", (long)done];
+                saveCopy ? @"已另存水印副本 %ld 项"
+                         : @"已加水印 %ld 项", (long)done];
             if (skipped) [msg appendFormat:@"，跳过 %ld 项", (long)skipped];
             if (failed) [msg appendFormat:@"，失败 %ld 项", (long)failed];
             if (external && done) [msg appendString:@"，副本在本地未分类"];
@@ -7375,14 +7381,33 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
                         step(idx + 1); return;
                     }
                     NSURL *edited = job.outputURL;
-                    if (system) {
+                    if (system && saveCopy) {
+                        // v5.08 另存为: new system asset, original
+                        // untouched (same as single-edit copy).
+                        [[PHPhotoLibrary sharedPhotoLibrary]
+                            performChanges:^{
+                            if (isVideo)
+                                [PHAssetChangeRequest
+                                    creationRequestForAssetFromVideoAtFileURL:edited];
+                            else
+                                [PHAssetChangeRequest
+                                    creationRequestForAssetFromImageAtFileURL:edited];
+                        } completionHandler:^(BOOL ok2, NSError *e) {
+                            dispatch_async(dispatch_get_main_queue(), ^{
+                                if (ok2) done++; else failed++;
+                                step(idx + 1);
+                            });
+                        }];
+                    } else if (system) {
                         [weakSelf batchCropOverwriteSystemItem:item
                             editedURL:edited isVideo:isVideo
                             completion:^(BOOL ok2, NSString *cid) {
                             if (ok2) done++; else failed++;
                             step(idx + 1);
                         }];
-                    } else if (external) {
+                    } else if (external || saveCopy) {
+                        // External always lands in local 未分类;
+                        // local 另存为 lands back in the same album.
                         NSString *orig = item[@"originalName"]
                             ?: edited.lastPathComponent;
                         NSString *copyName = [NSString stringWithFormat:
@@ -7391,7 +7416,8 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
                             edited.pathExtension.length
                                 ? edited.pathExtension : @"jpg"];
                         NSString *nid = [[LAStore sharedStore]
-                            importFileAtURL:edited albumID:@""
+                            importFileAtURL:edited
+                            albumID:external ? @"" : (item[@"albumId"] ?: @"")
                             originalName:copyName];
                         if (nid) done++; else failed++;
                         step(idx + 1);
