@@ -52,6 +52,12 @@ mkdir -p "$APPEX"
 for f in Resources/*.png.b64; do
   base64 -D -i "$f" -o "$APP/$(basename "${f%.b64}")"
 done
+# v5.09 STTN model graphs (no weights; weights download on
+# first use and are assembled on device, see
+# LASttnModelStore.swift). Stored base64 like the icons.
+for f in Resources/*.mlmodel.b64; do
+  base64 -D -i "$f" -o "$APP/$(basename "${f%.b64}")"
+done
 cp "$APP/AppIcon60x60@2x.png" "$APP/AppIcon60x60@3x.png" "$APPEX/"
 
 cp Resources/Info.plist "$APP/Info.plist"
@@ -73,6 +79,7 @@ FRAMEWORKS=(
   -framework SwiftUI
   -framework VisionKit
   -framework CoreML
+  -framework CryptoKit
 )
 CFLAGS=(
   -target arm64-apple-ios15.0
@@ -103,7 +110,10 @@ for src in "${MAIN_SOURCES[@]}"; do
   MAIN_OBJECTS+=("$obj")
 done
 # v3.32: LALiveText.swift (VisionKit Live Text shim) joins too.
-for swift_src in LAFolderPicker.swift LALiveText.swift; do
+for swift_src in LAFolderPicker.swift LALiveText.swift \
+    LASttnModels.swift LASttnGlass.swift LASttnManifest.swift \
+    LASttnModelStore.swift LASttnProcessor.swift LASttnCrop.swift \
+    LASttnProcessing.swift LASttnFactory.swift; do
   "$SWIFTC" -target arm64-apple-ios15.0 -sdk "$SDK" -O \
     -swift-version 5 -parse-as-library -c "$swift_src" \
     -o "build-obj/$(basename "${swift_src%.swift}").o"
@@ -116,6 +126,10 @@ done
   -Xlinker 15.0 -Xlinker "$SDK_VER" \
   "${FRAMEWORKS[@]}" -framework ReplayKit "${LDFLAGS[@]}" \
   "${MAIN_OBJECTS[@]}" build-obj/LAFolderPicker.o build-obj/LALiveText.o \
+  build-obj/LASttnModels.o build-obj/LASttnGlass.o \
+  build-obj/LASttnManifest.o build-obj/LASttnModelStore.o \
+  build-obj/LASttnProcessor.o build-obj/LASttnCrop.o \
+  build-obj/LASttnProcessing.o build-obj/LASttnFactory.o \
   -o "$APP/LocalAlbum"
 
 echo "=== Building share extension ==="

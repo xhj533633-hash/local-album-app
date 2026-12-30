@@ -9,6 +9,7 @@
 #import "LAPreviewCache.h"
 #import "LAFolderPicker.h"
 #import "LAWatermarkEditor.h"
+#import "LASttn.h"
 #import "WMExporter.h"
 #import <CoreImage/CoreImage.h>
 #import <PhotosUI/PhotosUI.h>
@@ -6641,6 +6642,8 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     [children addObject:[self batchCropMenu]];
     [children addObject:LAMenuAction(@"批量加水印", @"drop.fill",
         nil, NO, NO, ^{ [weakSelf batchWatermarkSelected]; })];
+    [children addObject:LAMenuAction(@"批量去水印", @"wand.and.stars",
+        nil, NO, NO, ^{ [weakSelf batchSttnSelected]; })];
     [children addObjectsFromArray:@[addTo,
             LAMenuAction(allHidden ? @"取消隐藏" : @"隐藏",
                          @"eye.slash", nil, NO, NO,
@@ -7445,6 +7448,137 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         }
     };
     step(0);
+}
+
+// v5.09 批量去水印: STTN module ported from QuZimu v1.10.
+// First video frames the selection, same normalized rect
+// applies to every selected video, processed one by one
+// with a failure summary. 点开始覆盖（本地可复原 / 系统
+// PhotoKit 覆盖 / 外部副本存本地未分类），长按开始另存副本。
+- (void)batchSttnSelected {
+    NSArray<NSDictionary *> *items = [self selectedItems];
+    NSMutableArray<NSDictionary *> *videos = [NSMutableArray array];
+    NSInteger skipped = 0;
+    for (NSDictionary *item in items) {
+        if ([item[@"kind"] isEqualToString:@"video"] &&
+            ![LAStore isGIFItem:item])
+            [videos addObject:item];
+        else skipped++;
+    }
+    if (!videos.count) {
+        LAShowToast(self.view, @"选中的没有视频，批量去水印只处理视频");
+        return;
+    }
+    BOOL system = [self scopeSystem];
+    BOOL external = [self scopeExternal];
+    __weak typeof(self) weakSelf = self;
+    NSMutableArray<NSURL *> *urls = [NSMutableArray array];
+    NSMutableArray<NSString *> *names = [NSMutableArray array];
+    __block void (^resolve)(NSInteger) = nil;
+    resolve = ^(NSInteger idx) {
+        if (idx >= (NSInteger)videos.count) {
+            resolve = nil;
+            [weakSelf batchSttnPresentItems:videos urls:urls
+                names:names skipped:skipped system:system
+                external:external];
+            return;
+        }
+        NSDictionary *item = videos[idx];
+        NSString *name = item[@"originalName"]
+            ?: [NSString stringWithFormat:@"视频 %ld", (long)idx + 1];
+        void (^add)(NSURL *) = ^(NSURL *url) {
+            // Keep index alignment: unreadable items get a
+            // placeholder path, load failure joins the summary.
+            [urls addObject:url ?: [NSURL fileURLWithPath:@"/dev/null"]];
+            [names addObject:name];
+            resolve(idx + 1);
+        };
+        if (system) {
+            [LALibraries exportSystemAssetID:item[@"id"]
+                completion:^(NSURL *url, NSString *msg) {
+                dispatch_async(dispatch_get_main_queue(),
+                               ^{ add(url); });
+            }];
+        } else if (external) {
+            add([item[@"externalPath"] length]
+                ? [NSURL fileURLWithPath:item[@"externalPath"]] : nil);
+        } else {
+            add([[LAStore sharedStore] fileURLForItem:item]);
+        }
+    };
+    resolve(0);
+}
+- (void)batchSttnPresentItems:(NSArray<NSDictionary *> *)videos
+                         urls:(NSArray<NSURL *> *)urls
+                        names:(NSArray<NSString *> *)names
+                      skipped:(NSInteger)skipped
+                       system:(BOOL)system
+                     external:(BOOL)external {
+    __weak typeof(self) weakSelf = self;
+    UIViewController *vc = [LASttnFactory
+        makeViewControllerWithURLs:urls names:names
+        onItemDone:^(NSInteger index, NSURL *outputURL, BOOL copy,
+                     void (^completion)(BOOL, NSString *)) {
+            if (index < 0 || index >= (NSInteger)videos.count) {
+                completion(NO, @"条目对不上");
+                return;
+            }
+            NSDictionary *item = videos[index];
+            if (system && copy) {
+                [[PHPhotoLibrary sharedPhotoLibrary] performChanges:^{
+                    [PHAssetChangeRequest
+                        creationRequestForAssetFromVideoAtFileURL:outputURL];
+                } completionHandler:^(BOOL ok, NSError *e) {
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        completion(ok, ok ? nil
+                            : e.localizedDescription);
+                    });
+                }];
+            } else if (system) {
+                [weakSelf batchCropOverwriteSystemItem:item
+                    editedURL:outputURL isVideo:YES
+                    completion:^(BOOL ok, NSString *cid) {
+                    completion(ok, ok ? nil : @"系统相册覆盖失败");
+                }];
+            } else if (external || copy) {
+                NSString *orig = item[@"originalName"]
+                    ?: outputURL.lastPathComponent;
+                NSString *copyName = [NSString stringWithFormat:
+                    @"%@-去水印.mp4",
+                    [orig stringByDeletingPathExtension]];
+                NSString *nid = [[LAStore sharedStore]
+                    importFileAtURL:outputURL
+                    albumID:external ? @"" : (item[@"albumId"] ?: @"")
+                    originalName:copyName];
+                completion(nid != nil, nid ? nil : @"副本保存失败");
+            } else {
+                BOOL ok = [[LAStore sharedStore]
+                    replaceItemID:item[@"id"] withFileAtURL:outputURL];
+                completion(ok, ok ? nil : @"覆盖原视频失败");
+            }
+        }
+        onFinish:^(NSInteger success, NSArray<NSString *> *failures,
+                   BOOL cancelled) {
+            [weakSelf dismissViewControllerAnimated:YES
+                completion:^{
+                NSMutableString *msg = [NSMutableString
+                    stringWithFormat:@"已去水印 %ld 条", (long)success];
+                if (skipped)
+                    [msg appendFormat:@"，跳过 %ld 项（非视频）",
+                        (long)skipped];
+                if (failures.count)
+                    [msg appendFormat:@"，失败 %ld 条",
+                        (long)failures.count];
+                if (external && success)
+                    [msg appendString:@"，副本在本地未分类"];
+                if (cancelled) [msg appendString:@"（已取消）"];
+                [weakSelf finishSelectionAction:msg];
+            }];
+        }];
+    UINavigationController *nav = [[UINavigationController alloc]
+        initWithRootViewController:vc];
+    nav.modalPresentationStyle = UIModalPresentationFullScreen;
+    [self presentViewController:nav animated:YES completion:nil];
 }
 - (void)batchRenameSelected {
     NSArray<NSDictionary *> *items = [self selectedItems];

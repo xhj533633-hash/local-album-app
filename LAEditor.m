@@ -1,6 +1,7 @@
 #import "LAEditor.h"
 #import "LAInpaint.h"
 #import "LAWatermarkEditor.h"
+#import "LASttn.h"
 #import "WMExporter.h"
 #import "LAUI.h"
 #import "LAAppSettings.h"
@@ -1426,6 +1427,7 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
     // sits in the middle of the pill, same sheet as image.
     NSArray *tools = self.isVideo
         ? @[@[@"时长", @"timeline.selection"], @[@"裁切", @"crop"],
+            @[@"去水印", @"wand.and.stars"],
             @[@"加水印", @"drop.fill"],
             @[@"翻转", @"arrow.left.and.right.righttriangle.left.righttriangle.right"],
             @[@"旋转", @"rotate.left"]]
@@ -1684,7 +1686,8 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
     // v4.46: video pill carries five tools; widen it so the
     // measured 36.5pt inset / 48.3pt spacing stay unchanged
     // (73 + 4*48.3 = 266.2). Image pill stays 218.
-    CGFloat pillW = MIN(266, b.size.width - 120); // v5.05 five tools both
+    CGFloat pillW = MIN(self.isVideo ? 314 : 266,
+                        b.size.width - 24); // v5.09 video six tools
     UIVisualEffectView *pill = [self.view viewWithTag:120];
     // bounds+center: pill carries entrance transform, frame is
     // undefined under a non-identity transform.
@@ -3084,9 +3087,10 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
                 options:0 animations:^{ [self.view layoutIfNeeded]; }
                 completion:nil];
         }
-        if (i == 2) [self openWatermarkEditor];
-        if (i == 3) [self flip];
-        if (i == 4) [self rotate];
+        if (i == 2) [self openSttnEditor];
+        if (i == 3) [self openWatermarkEditor];
+        if (i == 4) [self flip];
+        if (i == 5) [self rotate];
     } else {
         // v5.04 order: crop/inpaint/flip/rotate.
         if (i == 0 || i == 1) {
@@ -3725,6 +3729,37 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
     }
     UINavigationController *nav =
         [[UINavigationController alloc] initWithRootViewController:wm];
+    nav.modalPresentationStyle = UIModalPresentationFullScreen;
+    [self presentViewController:nav animated:YES completion:nil];
+}
+// v5.09 视频去水印: STTN module ported from QuZimu v1.10.
+// 点开始覆盖原视频（可复原），长按开始另存副本；外部只读时
+// 覆盖自动落拷贝路径（onSave）。
+- (void)openSttnEditor {
+    [self.player pause];
+    __weak typeof(self) ws = self;
+    UIViewController *vc = [LASttnFactory
+        makeViewControllerWithURLs:@[self.sourceURL]
+        names:@[self.sourceURL.lastPathComponent ?: @"视频"]
+        onItemDone:^(NSInteger index, NSURL *outputURL, BOOL copy,
+                     void (^completion)(BOOL, NSString *)) {
+            (void)index;
+            if (!copy && ws.overwriteEnabled && ws.onSaveOverwrite)
+                ws.onSaveOverwrite(outputURL);
+            else if (ws.onSave) ws.onSave(outputURL);
+            completion(YES, nil);
+        }
+        onFinish:^(NSInteger success, NSArray<NSString *> *failures,
+                   BOOL cancelled) {
+            (void)failures; (void)cancelled;
+            [ws dismissViewControllerAnimated:YES completion:^{
+                if (success > 0)
+                    [ws dismissViewControllerAnimated:YES
+                                           completion:nil];
+            }];
+        }];
+    UINavigationController *nav =
+        [[UINavigationController alloc] initWithRootViewController:vc];
     nav.modalPresentationStyle = UIModalPresentationFullScreen;
     [self presentViewController:nav animated:YES completion:nil];
 }
