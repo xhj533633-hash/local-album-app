@@ -1400,20 +1400,6 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 - (void)cancelTapped {
     [self dismissViewControllerAnimated:YES completion:nil];
 }
-- (UIView *)viewForZoomingInScrollView:(UIScrollView *)sv {
-    return self.zoomContent;
-}
-- (void)zoomDoubleTapped:(UITapGestureRecognizer *)g {
-    if (self.zoomScroll.zoomScale > 1.01) {
-        [self.zoomScroll setZoomScale:1 animated:YES];
-    } else {
-        CGPoint p = [g locationInView:self.zoomContent];
-        CGFloat w = self.zoomScroll.bounds.size.width / 2.5;
-        CGFloat h = self.zoomScroll.bounds.size.height / 2.5;
-        [self.zoomScroll zoomToRect:CGRectMake(
-            p.x - w / 2, p.y - h / 2, w, h) animated:YES];
-    }
-}
 - (NSInteger)collectionView:(UICollectionView *)cv
     numberOfItemsInSection:(NSInteger)section {
     return (NSInteger)self.items.count;
@@ -1530,6 +1516,20 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 @implementation LABatchInpaintViewController
 - (void)cancelTapped {
     [self dismissViewControllerAnimated:YES completion:nil];
+}
+- (UIView *)viewForZoomingInScrollView:(UIScrollView *)sv {
+    return self.zoomContent;
+}
+- (void)zoomDoubleTapped:(UITapGestureRecognizer *)g {
+    if (self.zoomScroll.zoomScale > 1.01) {
+        [self.zoomScroll setZoomScale:1 animated:YES];
+    } else {
+        CGPoint p = [g locationInView:self.zoomContent];
+        CGFloat w = self.zoomScroll.bounds.size.width / 2.5;
+        CGFloat h = self.zoomScroll.bounds.size.height / 2.5;
+        [self.zoomScroll zoomToRect:CGRectMake(
+            p.x - w / 2, p.y - h / 2, w, h) animated:YES];
+    }
 }
 - (void)viewDidLoad {
     [super viewDidLoad];
