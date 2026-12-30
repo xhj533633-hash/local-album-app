@@ -29,7 +29,14 @@ enum LASttnQuality: String, Codable, CaseIterable {
 enum LASttnEngine: String, CaseIterable {
     case sttn
     case lama
-    var title: String { self == .sttn ? "STTN" : "逐帧LaMa" }
+    case alpha
+    var title: String {
+        switch self {
+        case .sttn: return "STTN"
+        case .lama: return "逐帧LaMa"
+        case .alpha: return "半透明抠除"
+        }
+    }
     static let defaultsKey = "la_video_watermark_engine"
     static var remembered: LASttnEngine {
         get {

@@ -199,6 +199,9 @@ final class LASttnProcessor {
     static var lamaModelCache: MLModel?
 
     func run() async throws -> URL {
+        if request.engine == .alpha {
+            return try await runAlpha()
+        }
         glyphBands = await LASttnTextDetector.glyphBands(
             info: request.info,
             selectionsPx: request.selectionsPx)

@@ -598,7 +598,7 @@ extension LASttnProcessor {
 
     // MARK: Model / buffers
 
-    private func lamaModel() throws -> MLModel {
+    func lamaModel() throws -> MLModel {
         if let cached = Self.lamaModelCache { return cached }
         let path = LAInpaint.compiledModelPath()
         guard FileManager.default.fileExists(atPath: path) else {
@@ -618,7 +618,7 @@ extension LASttnProcessor {
         }
     }
 
-    private static func makeBuffer(width: Int, height: Int,
+    static func makeBuffer(width: Int, height: Int,
                                    format: OSType) -> CVPixelBuffer? {
         var buffer: CVPixelBuffer?
         let attrs: [String: Any] = [
@@ -636,7 +636,7 @@ extension LASttnProcessor {
 
     /// Fixed white-on-black mask at 800x800 (white = repair),
     /// all selection boxes in one mask.
-    private static func fillMask(_ buffer: CVPixelBuffer,
+    static func fillMask(_ buffer: CVPixelBuffer,
                                  rects: [CGRect], region: CGRect) {
         CVPixelBufferLockBaseAddress(buffer, [])
         defer { CVPixelBufferUnlockBaseAddress(buffer, []) }

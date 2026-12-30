@@ -279,15 +279,16 @@ final class LASttnProcessingViewController: UIViewController {
         // forever. Failure pops an alert, never silent.
         UIApplication.shared.isIdleTimerDisabled = true
         let engine = request.engine
-        statusLabel.text = engine == .lama
-            ? "首次使用下载模型约 206MB…" : "首次使用下载模型约 66MB…"
+        statusLabel.text = engine == .sttn
+            ? "首次使用下载模型约 66MB…"
+            : "首次使用下载模型约 206MB…"
         let token = LASttnCancellationToken()
         self.token = token
         cancelButton.isEnabled = true
         cancelGlass.isHidden = false
         Task.detached(priority: .userInitiated) { [weak self] in
             do {
-                if engine == .lama {
+                if engine != .sttn {
                     try await Self.ensureLamaModel(token: token) {
                         fraction, detail in
                         DispatchQueue.main.async {

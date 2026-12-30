@@ -121,6 +121,7 @@ done
 # standalone shims above.
 cat LASttnModels.swift LASttnGlass.swift LASttnManifest.swift \
   LASttnModelStore.swift LASttnProcessor.swift LASttnLama.swift \
+  LASttnAlpha.swift \
   LASttnTextDetector.swift \
   LASttnCrop.swift \
   LASttnProcessing.swift LASttnFactory.swift \
