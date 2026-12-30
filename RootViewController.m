@@ -8,6 +8,9 @@
 #import "LALibraries.h"
 #import "LAPreviewCache.h"
 #import "LAFolderPicker.h"
+#import "LAWatermarkEditor.h"
+#import "WMExporter.h"
+#import <CoreImage/CoreImage.h>
 #import <PhotosUI/PhotosUI.h>
 #import <Photos/Photos.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
@@ -6636,6 +6639,8 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
             @"textformat.abc", nil, NO, NO,
             ^{ [weakSelf batchRenameSelected]; })];
     [children addObject:[self batchCropMenu]];
+    [children addObject:LAMenuAction(@"批量加水印", @"drop.fill",
+        nil, NO, NO, ^{ [weakSelf batchWatermarkSelected]; })];
     [children addObjectsFromArray:@[addTo,
             LAMenuAction(allHidden ? @"取消隐藏" : @"隐藏",
                          @"eye.slash", nil, NO, NO,
@@ -7244,6 +7249,158 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
                             dispatch_async(dispatch_get_main_queue(),
                                            ^{ save(edited); });
                         });
+                    }
+                });
+            });
+        };
+        if (system) {
+            [LALibraries exportSystemAssetID:item[@"id"]
+                completion:^(NSURL *url, NSString *msg) {
+                dispatch_async(dispatch_get_main_queue(),
+                               ^{ process(url); });
+            }];
+        } else if (external) {
+            process([item[@"externalPath"] length]
+                ? [NSURL fileURLWithPath:item[@"externalPath"]] : nil);
+        } else {
+            process([[LAStore sharedStore] fileURLForItem:item]);
+        }
+    };
+    step(0);
+}
+
+// v5.05 批量加水印: same template whole batch. Opens the
+// watermark editor on the first selected item to set the
+// template, 完成 runs the batch with progress + cancel.
+- (void)batchWatermarkSelected {
+    NSArray<NSDictionary *> *items = [self selectedItems];
+    if (!items.count) return;
+    NSDictionary *first = items.firstObject;
+    BOOL firstVideo = [first[@"kind"] isEqualToString:@"video"];
+    __weak typeof(self) weakSelf = self;
+    void (^present)(NSURL *) = ^(NSURL *src) {
+        WMTemplate *tpl = [WMTemplate loadTemplate];
+        void (^done)(WMTemplate *, BOOL) = ^(WMTemplate *saved, BOOL copy) {
+            [weakSelf dismissViewControllerAnimated:YES completion:^{
+                [weakSelf batchWatermarkRunItems:items template:saved];
+            }];
+        };
+        LAWatermarkEditor *wm;
+        if (firstVideo && src) {
+            wm = [[LAWatermarkEditor alloc] initWithTemplate:tpl
+                videoURL:src onDone:done];
+        } else {
+            UIImage *img = src ? [UIImage imageWithContentsOfFile:src.path] : nil;
+            wm = [[LAWatermarkEditor alloc] initWithTemplate:tpl
+                previewImage:img onDone:done];
+        }
+        UINavigationController *nav = [[UINavigationController alloc]
+            initWithRootViewController:wm];
+        nav.modalPresentationStyle = UIModalPresentationFullScreen;
+        [weakSelf presentViewController:nav animated:YES completion:nil];
+    };
+    if ([self scopeSystem]) {
+        [LALibraries exportSystemAssetID:first[@"id"]
+            completion:^(NSURL *url, NSString *msg) {
+            dispatch_async(dispatch_get_main_queue(), ^{ present(url); });
+        }];
+    } else if ([self scopeExternal]) {
+        present([first[@"externalPath"] length]
+            ? [NSURL fileURLWithPath:first[@"externalPath"]] : nil);
+    } else {
+        present([[LAStore sharedStore] fileURLForItem:first]);
+    }
+}
+- (void)batchWatermarkRunItems:(NSArray<NSDictionary *> *)items
+                      template:(WMTemplate *)tpl {
+    BOOL system = [self scopeSystem];
+    BOOL external = [self scopeExternal];
+    __weak typeof(self) weakSelf = self;
+    __block BOOL cancelled = NO;
+    __block NSInteger done = 0, skipped = 0, failed = 0;
+    __block WMExportJob *currentJob = nil;
+    LAProgressHUD *hud = [LAProgressHUD showOn:self.view
+        title:@"批量加水印" cancel:^{
+            cancelled = YES; currentJob.cancelled = YES;
+        }];
+    __block void (^step)(NSInteger) = nil;
+    step = ^(NSInteger idx) {
+        if (cancelled || idx >= (NSInteger)items.count) {
+            [hud dismiss];
+            NSMutableString *msg = [NSMutableString stringWithFormat:
+                @"已加水印 %ld 项", (long)done];
+            if (skipped) [msg appendFormat:@"，跳过 %ld 项", (long)skipped];
+            if (failed) [msg appendFormat:@"，失败 %ld 项", (long)failed];
+            if (external && done) [msg appendString:@"，副本在本地未分类"];
+            if (cancelled) [msg appendString:@"（已取消）"];
+            [weakSelf finishSelectionAction:msg];
+            step = nil;
+            return;
+        }
+        NSDictionary *item = items[idx];
+        BOOL isVideo = [item[@"kind"] isEqualToString:@"video"];
+        if ([LAStore isGIFItem:item]) { skipped++; step(idx + 1); return; }
+        void (^process)(NSURL *) = ^(NSURL *src) {
+            if (!src) { failed++; step(idx + 1); return; }
+            WMExportJob *job = [[WMExportJob alloc] init];
+            currentJob = job;
+            job.inputURL = src;
+            job.outputURL = [NSURL fileURLWithPath:
+                [NSTemporaryDirectory() stringByAppendingPathComponent:
+                [NSString stringWithFormat:@"la-bwm-%@.%@",
+                    NSUUID.UUID.UUIDString, isVideo ? @"mp4" : @"jpg"]]];
+            dispatch_async(dispatch_get_global_queue(
+                QOS_CLASS_USER_INITIATED, 0), ^{
+                CIImage *wmImg = [CIImage imageWithContentsOfURL:
+                    [NSURL fileURLWithPath:[WMTemplate watermarkImagePath]]];
+                NSError *err = nil;
+                void (^prog)(double) = ^(double fr) {
+                    double f = items.count
+                        ? (idx + MAX(0, MIN(1, fr))) / items.count : 0;
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        [hud update:f detail:[NSString stringWithFormat:
+                            @"%ld / %lu · %d%%", (long)idx,
+                            (unsigned long)items.count,
+                            (int)llround(f * 100)]];
+                    });
+                };
+                BOOL ok = isVideo
+                    ? [WMExporter exportJob:job template:tpl
+                        watermarkImage:wmImg progress:prog error:&err]
+                    : [WMExporter exportImageJob:job template:tpl
+                        watermarkImage:wmImg progress:prog error:&err];
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    if (!ok || cancelled) {
+                        if (!cancelled) failed++;
+                        step(idx + 1); return;
+                    }
+                    NSURL *edited = job.outputURL;
+                    if (system) {
+                        [weakSelf batchCropOverwriteSystemItem:item
+                            editedURL:edited isVideo:isVideo
+                            completion:^(BOOL ok2, NSString *cid) {
+                            if (ok2) done++; else failed++;
+                            step(idx + 1);
+                        }];
+                    } else if (external) {
+                        NSString *orig = item[@"originalName"]
+                            ?: edited.lastPathComponent;
+                        NSString *copyName = [NSString stringWithFormat:
+                            @"%@-水印.%@",
+                            [orig stringByDeletingPathExtension],
+                            edited.pathExtension.length
+                                ? edited.pathExtension : @"jpg"];
+                        NSString *nid = [[LAStore sharedStore]
+                            importFileAtURL:edited albumID:@""
+                            originalName:copyName];
+                        if (nid) done++; else failed++;
+                        step(idx + 1);
+                    } else {
+                        BOOL ok2 = [[LAStore sharedStore]
+                            replaceItemID:item[@"id"]
+                            withFileAtURL:edited];
+                        if (ok2) done++; else failed++;
+                        step(idx + 1);
                     }
                 });
             });
