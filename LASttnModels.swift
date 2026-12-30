@@ -171,5 +171,5 @@ enum LASttnLog {
 /// Host callbacks: save one finished item (overwrite or copy,
 /// decided by the host library), then report the whole job.
 typealias LASttnItemDone = (Int, URL, Bool,
-    @escaping (Bool, String?) -> Void) -> Void
+    (Bool, String?) -> Void) -> Void
 typealias LASttnFinish = (Int, [String], Bool) -> Void

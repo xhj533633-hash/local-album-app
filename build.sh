@@ -116,27 +116,15 @@ for swift_src in LAFolderPicker.swift LALiveText.swift; do
     -o "build-obj/$(basename "${swift_src%.swift}").o"
 done
 # v5.09: LASttn*.swift files reference each other, so they
-# compile as one module with an output file map (one object
-# per source), unlike the standalone shims above.
-STTN_SOURCES=(LASttnModels.swift LASttnGlass.swift \
-  LASttnManifest.swift LASttnModelStore.swift \
-  LASttnProcessor.swift LASttnCrop.swift \
-  LASttnProcessing.swift LASttnFactory.swift)
-{
-  printf '{'
-  first=1
-  for swift_src in "${STTN_SOURCES[@]}"; do
-    if [ $first -eq 0 ]; then printf ','; fi
-    first=0
-    printf '"%s":{"object":"build-obj/%s.o"}' \
-      "$swift_src" "${swift_src%.swift}"
-  done
-  printf '}'
-} > build-obj/sttn-output-map.json
+# compile as one concatenated module file, unlike the
+# standalone shims above.
+cat LASttnModels.swift LASttnGlass.swift LASttnManifest.swift \
+  LASttnModelStore.swift LASttnProcessor.swift LASttnCrop.swift \
+  LASttnProcessing.swift LASttnFactory.swift \
+  > build-obj/LASttnAll.swift
 "$SWIFTC" -target arm64-apple-ios15.0 -sdk "$SDK" -O \
   -swift-version 5 -parse-as-library -module-name LASttn \
-  -c "${STTN_SOURCES[@]}" \
-  -output-file-map build-obj/sttn-output-map.json
+  -c build-obj/LASttnAll.swift -o build-obj/LASttnAll.o
 # swiftc records the deployment target as the SDK version in
 # LC_BUILD_VERSION; force the real SDK version or Liquid Glass
 # falls back to opaque material (SDK < 26 marker).
@@ -145,10 +133,7 @@ STTN_SOURCES=(LASttnModels.swift LASttnGlass.swift \
   -Xlinker 15.0 -Xlinker "$SDK_VER" \
   "${FRAMEWORKS[@]}" -framework ReplayKit "${LDFLAGS[@]}" \
   "${MAIN_OBJECTS[@]}" build-obj/LAFolderPicker.o build-obj/LALiveText.o \
-  build-obj/LASttnModels.o build-obj/LASttnGlass.o \
-  build-obj/LASttnManifest.o build-obj/LASttnModelStore.o \
-  build-obj/LASttnProcessor.o build-obj/LASttnCrop.o \
-  build-obj/LASttnProcessing.o build-obj/LASttnFactory.o \
+  build-obj/LASttnAll.o \
   -o "$APP/LocalAlbum"
 
 echo "=== Building share extension ==="
