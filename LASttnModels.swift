@@ -50,6 +50,15 @@ enum LASttnEngine: String, CaseIterable {
     }
 }
 
+/// v5.19 manual brush stroke: normalized points, width
+/// relative to frame width. Coexists with box selections;
+/// processors union both into the repair mask.
+@available(iOS 17.0, *)
+struct LASttnBrushStroke {
+    var points: [CGPoint]
+    var widthNorm: CGFloat
+}
+
 @available(iOS 17.0, *)
 struct LASttnVideoInfo {
     var url: URL

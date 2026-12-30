@@ -1400,6 +1400,20 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 - (void)cancelTapped {
     [self dismissViewControllerAnimated:YES completion:nil];
 }
+- (UIView *)viewForZoomingInScrollView:(UIScrollView *)sv {
+    return self.zoomContent;
+}
+- (void)zoomDoubleTapped:(UITapGestureRecognizer *)g {
+    if (self.zoomScroll.zoomScale > 1.01) {
+        [self.zoomScroll setZoomScale:1 animated:YES];
+    } else {
+        CGPoint p = [g locationInView:self.zoomContent];
+        CGFloat w = self.zoomScroll.bounds.size.width / 2.5;
+        CGFloat h = self.zoomScroll.bounds.size.height / 2.5;
+        [self.zoomScroll zoomToRect:CGRectMake(
+            p.x - w / 2, p.y - h / 2, w, h) animated:YES];
+    }
+}
 - (NSInteger)collectionView:(UICollectionView *)cv
     numberOfItemsInSection:(NSInteger)section {
     return (NSInteger)self.items.count;
@@ -1499,7 +1513,11 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 // whole batch), dual landing buttons like the video page:
 // 覆盖 N 张 / 另存为新图片.
 @interface LABatchInpaintViewController : UIViewController
+    <UIScrollViewDelegate>
 @property (nonatomic, strong) UIImage *image;
+@property (nonatomic, strong) UIScrollView *zoomScroll;
+@property (nonatomic, strong) UIView *zoomContent;
+@property (nonatomic, assign) CGSize lastZoomSize;
 @property (nonatomic, assign) NSInteger count;
 @property (nonatomic, copy) void (^onDone)(LAInpaintOverlay *overlay,
                                            BOOL copy);
@@ -1522,11 +1540,27 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         [[UIBarButtonItem alloc]
             initWithBarButtonSystemItem:UIBarButtonSystemItemCancel
             target:self action:@selector(cancelTapped)];
+    // v5.19: pinch zoom to 50x for precise brush/box work;
+    // one finger paints/drags, two fingers pan.
+    self.zoomScroll = [[UIScrollView alloc] init];
+    self.zoomScroll.minimumZoomScale = 1;
+    self.zoomScroll.maximumZoomScale = 50;
+    self.zoomScroll.showsVerticalScrollIndicator = NO;
+    self.zoomScroll.showsHorizontalScrollIndicator = NO;
+    self.zoomScroll.delegate = self;
+    self.zoomScroll.panGestureRecognizer.minimumNumberOfTouches = 2;
+    [self.view addSubview:self.zoomScroll];
+    self.zoomContent = [[UIView alloc] init];
+    [self.zoomScroll addSubview:self.zoomContent];
     self.imageView = [[UIImageView alloc] initWithImage:self.image];
     self.imageView.contentMode = UIViewContentModeScaleAspectFit;
-    [self.view addSubview:self.imageView];
+    [self.zoomContent addSubview:self.imageView];
     self.overlay = [[LAInpaintOverlay alloc] init];
-    [self.view addSubview:self.overlay];
+    [self.zoomContent addSubview:self.overlay];
+    UITapGestureRecognizer *dt = [[UITapGestureRecognizer alloc]
+        initWithTarget:self action:@selector(zoomDoubleTapped:)];
+    dt.numberOfTapsRequired = 2;
+    [self.zoomScroll addGestureRecognizer:dt];
     self.toolBar = LAGlassView(20, NO);
     [self.view addSubview:self.toolBar];
     NSArray *names = @[@"涂抹", @"框选", @"新增选框", @"清除"];
@@ -1624,8 +1658,21 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
             area.origin.y + (area.size.height - s.height) / 2,
             s.width, s.height);
     }
-    self.imageView.frame = shown;
-    self.overlay.frame = shown;
+    self.zoomScroll.frame = area;
+    if (!CGSizeEqualToSize(area.size, self.lastZoomSize)) {
+        self.lastZoomSize = area.size;
+        self.zoomScroll.zoomScale = 1;
+        self.zoomScroll.contentOffset = CGPointZero;
+        self.zoomScroll.contentSize = area.size;
+        self.zoomContent.frame = CGRectMake(0, 0,
+            area.size.width, area.size.height);
+    }
+    CGRect shownInContent = CGRectMake(
+        shown.origin.x - area.origin.x,
+        shown.origin.y - area.origin.y,
+        shown.size.width, shown.size.height);
+    self.imageView.frame = shownInContent;
+    self.overlay.frame = shownInContent;
     CGFloat barY = CGRectGetMaxY(safe) - panelH;
     self.toolBar.frame = CGRectMake(safe.origin.x + 12, barY,
                                     safe.size.width - 24, 52);

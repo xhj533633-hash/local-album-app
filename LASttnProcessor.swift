@@ -18,6 +18,9 @@ struct LASttnRequest {
     /// Batch per-item mode: selections are filled by automatic
     /// detection right before this item is processed.
     var autoDetect: Bool = false
+    /// v5.19 manual brush strokes (normalized), unioned
+    /// with the box selections in every engine.
+    var brushStrokes: [LASttnBrushStroke] = []
 }
 
 @available(iOS 17.0, *)
@@ -198,19 +201,108 @@ final class LASttnProcessor {
     /// once per app session, buffers reused per item).
     static var lamaModelCache: MLModel?
 
+    /// Box selections plus one bbox per brush stroke, in
+    /// frame pixels: the geometry every engine repairs.
+    var effectiveSelectionsPx: [CGRect] {
+        var rects = request.selectionsPx
+        let size = request.info.displaySize
+        for stroke in request.brushStrokes
+        where !stroke.points.isEmpty {
+            var box = CGRect.null
+            for p in stroke.points {
+                box = box.union(CGRect(
+                    x: p.x * size.width, y: p.y * size.height,
+                    width: 0.1, height: 0.1))
+            }
+            let r = stroke.widthNorm * size.width / 2
+            rects.append(box.insetBy(dx: -r, dy: -r))
+        }
+        return rects
+    }
+
+    /// Brush alpha (0-255, feathered edge) over a frame-px
+    /// rect, row-major. Static for the whole video.
+    private var brushAlphaCache: [String: [UInt8]] = [:]
+    func brushAlpha(in rect: CGRect) -> [UInt8] {
+        let key = "\(rect.minX),\(rect.minY),\(rect.width),\(rect.height)"
+        if let cached = brushAlphaCache[key] { return cached }
+        let result = computeBrushAlpha(in: rect)
+        brushAlphaCache[key] = result
+        return result
+    }
+    private func computeBrushAlpha(in rect: CGRect) -> [UInt8] {
+        let w = max(0, Int(rect.width.rounded()))
+        let h = max(0, Int(rect.height.rounded()))
+        var alpha = [UInt8](repeating: 0, count: w * h)
+        guard w > 0, h > 0, !request.brushStrokes.isEmpty
+        else { return alpha }
+        let size = request.info.displaySize
+        for stroke in request.brushStrokes
+        where !stroke.points.isEmpty {
+            let radius = stroke.widthNorm * size.width / 2
+            let feather = max(2, radius * 0.35)
+            let pts = stroke.points.map {
+                CGPoint(x: $0.x * size.width,
+                        y: $0.y * size.height)
+            }
+            let segments: [(CGPoint, CGPoint)] = pts.count == 1
+                ? [(pts[0], pts[0])]
+                : zip(pts, pts.dropFirst()).map { ($0, $1) }
+            for (a, b) in segments {
+                let reach = radius + feather
+                let x0 = max(0, Int((min(a.x, b.x) - reach
+                    - rect.minX).rounded(.down)))
+                let x1 = min(w, Int((max(a.x, b.x) + reach
+                    - rect.minX).rounded(.up)))
+                let y0 = max(0, Int((min(a.y, b.y) - reach
+                    - rect.minY).rounded(.down)))
+                let y1 = min(h, Int((max(a.y, b.y) + reach
+                    - rect.minY).rounded(.up)))
+                guard x1 > x0, y1 > y0 else { continue }
+                let dx = b.x - a.x, dy = b.y - a.y
+                let len2 = max(0.0001, dx * dx + dy * dy)
+                for row in y0..<y1 {
+                    let py = rect.minY + CGFloat(row) + 0.5
+                    for col in x0..<x1 {
+                        let px = rect.minX + CGFloat(col) + 0.5
+                        var t = ((px - a.x) * dx
+                            + (py - a.y) * dy) / len2
+                        t = min(1, max(0, t))
+                        let dist = hypot(
+                            px - (a.x + t * dx),
+                            py - (a.y + t * dy))
+                        let v: CGFloat
+                        if dist <= radius { v = 1 }
+                        else if dist >= radius + feather { continue }
+                        else {
+                            let u = 1 - (dist - radius) / feather
+                            v = u * u * (3 - 2 * u)
+                        }
+                        let i = row * w + col
+                        alpha[i] = max(alpha[i],
+                                       UInt8((v * 255).rounded()))
+                    }
+                }
+            }
+        }
+        return alpha
+    }
+
     func run() async throws -> URL {
         if request.engine == .alpha {
             return try await runAlpha()
         }
-        glyphBands = await LASttnTextDetector.glyphBands(
-            info: request.info,
-            selectionsPx: request.selectionsPx)
+        glyphBands = request.selectionsPx.isEmpty ? []
+            : await LASttnTextDetector.glyphBands(
+                info: request.info,
+                selectionsPx: request.selectionsPx)
         if request.engine == .lama {
             return try await runLama()
         }
         let info = request.info
-        let geos = Self.geometries(displaySize: info.displaySize,
-                                   selectionsPx: request.selectionsPx)
+        let geos = Self.geometries(
+            displaySize: info.displaySize,
+            selectionsPx: effectiveSelectionsPx)
         guard !geos.isEmpty,
               geos.allSatisfy({
                   $0.expanded.width >= 4 && $0.expanded.height >= 4
@@ -1374,6 +1466,11 @@ final class LASttnProcessor {
                 // composite as before. Computed before this
                 // region is touched; regions never overlap.
                 var glyphAlpha: [UInt8]?
+                let brushA = brushAlpha(in: geo.expanded)
+                let hasBox = request.selectionsPx.contains {
+                    $0.intersects(geo.expanded)
+                }
+                if hasBox {
                 do {
                     let ew = ex1 - ex0, eh = ey1 - ey0
                     var allowedLocal: [CGRect] = glyphBands
@@ -1414,6 +1511,7 @@ final class LASttnProcessor {
                             "文字像素掩膜弱信号 STTN区域\(geoIndex) "
                             + "覆盖\(coverage) 整框兜底")
                     }
+                }
                 }
 
                 // Per-edge colour offsets [top, bottom, left,
@@ -1606,12 +1704,19 @@ final class LASttnProcessor {
                             var a = rowAlpha
                                 * ((gx >= ex0 && gx < ex1)
                                     ? alphaX(at: gx) : 1)
-                            if let glyphAlpha {
+                            do {
                                 let gi = (gy - ey0) * (ex1 - ex0)
                                     + (gx - ex0)
-                                if gi >= 0 && gi < glyphAlpha.count {
-                                    a *= Float(glyphAlpha[gi]) / 255
+                                var maskA: Float = hasBox ? 1 : 0
+                                if let glyphAlpha,
+                                   gi >= 0, gi < glyphAlpha.count {
+                                    maskA = Float(glyphAlpha[gi]) / 255
                                 }
+                                if gi >= 0, gi < brushA.count {
+                                    maskA = max(maskA,
+                                        Float(brushA[gi]) / 255)
+                                }
+                                a *= maskA
                             }
                             let si = srcRow + x * 4
                             let di = dstRow + x * 4

@@ -53,7 +53,7 @@ extension LASttnProcessor {
         let height = max(2, Int(info.displaySize.height.rounded()) & ~1)
         let frameBounds = CGRect(x: 0, y: 0, width: width, height: height)
         var bbox = CGRect.null
-        for rect in request.selectionsPx
+        for rect in effectiveSelectionsPx
         where rect.width >= 4 && rect.height >= 4 {
             bbox = bbox.union(rect)
         }
@@ -84,11 +84,17 @@ extension LASttnProcessor {
                     .intersection(frameBounds).integral
             }
             .filter { $0.width >= 2 && $0.height >= 2 }
-        guard !maskRects.isEmpty else {
+        guard !maskRects.isEmpty
+                || !request.brushStrokes.isEmpty else {
             throw LASttnError.message("选框太小，框大一点再试。")
         }
         var maskBBox = CGRect.null
         for rect in maskRects { maskBBox = maskBBox.union(rect) }
+        for rect in effectiveSelectionsPx
+        where rect.width >= 2 && rect.height >= 2 {
+            maskBBox = maskBBox.union(
+                rect.intersection(frameBounds).integral)
+        }
         maskBBox = maskBBox.intersection(frameBounds).integral
         // v5.15: feather falls outside the mask (see header),
         // so the patch is the mask bbox expanded by the
@@ -131,9 +137,15 @@ extension LASttnProcessor {
                 format: kCVPixelFormatType_OneComponent8) else {
             throw LASttnError.message("创建模型输入失败。")
         }
-        Self.fillMask(maskBuffer, rects: maskRects, region: region)
+        Self.fillMask(maskBuffer, rects: maskRects, region: region,
+                      brush: brushAlpha(in: region),
+                      brushRect: region)
+        let brushPatch = brushAlpha(in: patchBBox)
         let alphaMap = Self.makeAlphaMap(
             rects: maskRects, bbox: patchBBox, feather: feather)
+            .enumerated().map { i, a in
+                i < brushPatch.count ? max(a, brushPatch[i]) : a
+            }
 
         let geo = Geometry(width: width, height: height,
                            expanded: maskBBox, selection: maskBBox,
@@ -275,6 +287,7 @@ extension LASttnProcessor {
                     // Weak signal (semi-transparent) -> whole
                     // rect as before.
                     var effectiveAlpha = alphaMap
+                    if !maskRects.isEmpty {
                     do {
                         var allowedLocal: [CGRect] = glyphBands
                             .filter { $0.intersects(patchBBox) }
@@ -325,11 +338,17 @@ extension LASttnProcessor {
                                 patchX: patchX, patchY: patchY,
                                 patchW: patchW, patchH: patchH,
                                 region: region)
+                            Self.splatBrush(
+                                maskBuffer,
+                                brush: brushAlpha(in: region),
+                                brushRect: region, region: region)
                             maskIsGlyph = true
                             effectiveAlpha = alphaMap.enumerated()
                                 .map { i, a in
-                                    UInt8(Int(a) * Int(glyph[i])
-                                          / 255)
+                                    max(UInt8(Int(a) * Int(glyph[i])
+                                              / 255),
+                                        i < brushPatch.count
+                                            ? brushPatch[i] : 0)
                                 }
                             if frameIndex == 0 {
                                 LASttnLog.breadcrumb(
@@ -338,9 +357,11 @@ extension LASttnProcessor {
                             }
                         } else {
                             if maskIsGlyph {
-                                Self.fillMask(maskBuffer,
-                                              rects: maskRects,
-                                              region: region)
+                                Self.fillMask(
+                                    maskBuffer, rects: maskRects,
+                                    region: region,
+                                    brush: brushAlpha(in: region),
+                                    brushRect: region)
                                 maskIsGlyph = false
                             }
                             if frameIndex == 0 {
@@ -349,6 +370,7 @@ extension LASttnProcessor {
                                     + "覆盖\(coverage) 整框兜底")
                             }
                         }
+                    }
                     }
                     // Crop fixed region -> 800x800 model input.
                     let frameImage = CIImage(cvPixelBuffer: pixelBuffer)
@@ -637,7 +659,9 @@ extension LASttnProcessor {
     /// Fixed white-on-black mask at 800x800 (white = repair),
     /// all selection boxes in one mask.
     static func fillMask(_ buffer: CVPixelBuffer,
-                                 rects: [CGRect], region: CGRect) {
+                                 rects: [CGRect], region: CGRect,
+                                 brush: [UInt8] = [],
+                                 brushRect: CGRect = .zero) {
         CVPixelBufferLockBaseAddress(buffer, [])
         defer { CVPixelBufferUnlockBaseAddress(buffer, []) }
         guard let base = CVPixelBufferGetBaseAddress(buffer) else {
@@ -660,6 +684,69 @@ extension LASttnProcessor {
             for y in y0..<y1 {
                 memset(base.advanced(by: y * rowBytes + x0),
                        255, x1 - x0)
+            }
+        }
+        // v5.19 brush strokes union into the model mask.
+        let bw = Int(brushRect.width.rounded())
+        let bh = Int(brushRect.height.rounded())
+        if bw > 0, bh > 0, brush.count >= bw * bh {
+            for row in 0..<bh {
+                let fy = brushRect.minY + CGFloat(row)
+                let y0 = max(0, Int(((fy - region.minY) * sy)
+                                    .rounded(.down)))
+                let y1 = min(800, Int(((fy + 1 - region.minY) * sy)
+                                      .rounded(.up)))
+                guard y1 > y0 else { continue }
+                for col in 0..<bw
+                where brush[row * bw + col] > 40 {
+                    let fx = brushRect.minX + CGFloat(col)
+                    let x0 = max(0, Int(((fx - region.minX) * sx)
+                                        .rounded(.down)))
+                    let x1 = min(800, Int(((fx + 1 - region.minX) * sx)
+                                          .rounded(.up)))
+                    guard x1 > x0 else { continue }
+                    for y in y0..<y1 {
+                        memset(base.advanced(by: y * rowBytes + x0),
+                               255, x1 - x0)
+                    }
+                }
+            }
+        }
+    }
+
+    /// Splat brush alpha into an existing 800x800 mask
+    /// without clearing it (glyph-mask mode).
+    static func splatBrush(_ buffer: CVPixelBuffer,
+                           brush: [UInt8], brushRect: CGRect,
+                           region: CGRect) {
+        let bw = Int(brushRect.width.rounded())
+        let bh = Int(brushRect.height.rounded())
+        guard bw > 0, bh > 0, brush.count >= bw * bh else { return }
+        CVPixelBufferLockBaseAddress(buffer, [])
+        defer { CVPixelBufferUnlockBaseAddress(buffer, []) }
+        guard let base = CVPixelBufferGetBaseAddress(buffer)
+        else { return }
+        let rowBytes = CVPixelBufferGetBytesPerRow(buffer)
+        let sx = 800 / region.width
+        let sy = 800 / region.height
+        for row in 0..<bh {
+            let fy = brushRect.minY + CGFloat(row)
+            let y0 = max(0, Int(((fy - region.minY) * sy)
+                                .rounded(.down)))
+            let y1 = min(800, Int(((fy + 1 - region.minY) * sy)
+                                  .rounded(.up)))
+            guard y1 > y0 else { continue }
+            for col in 0..<bw where brush[row * bw + col] > 40 {
+                let fx = brushRect.minX + CGFloat(col)
+                let x0 = max(0, Int(((fx - region.minX) * sx)
+                                    .rounded(.down)))
+                let x1 = min(800, Int(((fx + 1 - region.minX) * sx)
+                                      .rounded(.up)))
+                guard x1 > x0 else { continue }
+                for y in y0..<y1 {
+                    memset(base.advanced(by: y * rowBytes + x0),
+                           255, x1 - x0)
+                }
             }
         }
     }

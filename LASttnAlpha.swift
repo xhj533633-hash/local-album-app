@@ -50,7 +50,7 @@ extension LASttnProcessor {
         let height = max(2, Int(info.displaySize.height.rounded()) & ~1)
         let frameBounds = CGRect(x: 0, y: 0, width: width, height: height)
         var bbox = CGRect.null
-        for rect in request.selectionsPx
+        for rect in effectiveSelectionsPx
         where rect.width >= 4 && rect.height >= 4 {
             bbox = bbox.union(rect)
         }
@@ -66,7 +66,8 @@ extension LASttnProcessor {
                     .intersection(frameBounds).integral
             }
             .filter { $0.width >= 2 && $0.height >= 2 }
-        guard !maskRects.isEmpty else {
+        guard !maskRects.isEmpty
+                || !request.brushStrokes.isEmpty else {
             throw LASttnError.message("选框太小，框大一点再试。")
         }
 
@@ -348,7 +349,10 @@ extension LASttnProcessor {
                 format: kCVPixelFormatType_OneComponent8) else {
             throw LASttnError.message("创建模型输入失败。")
         }
-        Self.fillMask(maskBuffer, rects: maskRects, region: region)
+        Self.fillMask(maskBuffer, rects: maskRects, region: region,
+                      brush: brushAlpha(in: region),
+                      brushRect: region)
+        let brushBBox = brushAlpha(in: bbox)
 
         // Sample frames spread across the video.
         let asset = info.retainedAsset ?? AVURLAsset(url: info.url)
@@ -469,10 +473,15 @@ extension LASttnProcessor {
         func insideSelection(mapCol: Int, mapRow: Int) -> Bool {
             let fx = CGFloat(bboxX + mapCol * stride)
             let fy = CGFloat(bboxY + mapRow * stride)
-            return maskRects.contains {
+            if maskRects.contains(where: {
                 fx >= $0.minX && fx < $0.maxX
                     && fy >= $0.minY && fy < $0.maxY
-            }
+            }) { return true }
+            let bw = Int(bbox.width.rounded())
+            let bx = Int(fx - bbox.minX), by = Int(fy - bbox.minY)
+            return bx >= 0 && by >= 0 && bx < bw
+                && by * bw + bx < brushBBox.count
+                && brushBBox[by * bw + bx] > 40
         }
         var candD: [[Double]] = []  // O - B'
         var candB: [[Double]] = []  // B'

@@ -40,6 +40,7 @@ final class LASttnCropViewController: UIViewController {
     private var detectButton: UIButton!
     private var addBoxButton: UIButton!
     private var clearBoxButton: UIButton!
+    private var brushButton: UIButton!
     private var detecting = false
     /// Batch only: false = apply first video's boxes to all,
     /// true = auto-detect each video before processing it.
@@ -86,7 +87,7 @@ final class LASttnCropViewController: UIViewController {
         frameContainer.clipsToBounds = true
         frameContainer.translatesAutoresizingMaskIntoConstraints = false
         scrollView.minimumZoomScale = 1
-        scrollView.maximumZoomScale = 4
+        scrollView.maximumZoomScale = 50
         scrollView.showsVerticalScrollIndicator = false
         scrollView.showsHorizontalScrollIndicator = false
         scrollView.delegate = self
@@ -154,12 +155,15 @@ final class LASttnCropViewController: UIViewController {
         let (addGlass, addBtn) = smallPill(
             "＋新增框", #selector(addBoxTapped))
         let (clearGlass, clearBtn) = smallPill(
-            "清空框", #selector(clearBoxTapped))
+            "清空", #selector(clearBoxTapped))
+        let (brushGlass, brushBtn) = smallPill(
+            "涂抹", #selector(brushTapped))
         detectButton = detectBtn
         addBoxButton = addBtn
         clearBoxButton = clearBtn
+        brushButton = brushBtn
         let boxRow = UIStackView(arrangedSubviews: [
-            detectGlass, addGlass, clearGlass,
+            detectGlass, addGlass, brushGlass, clearGlass,
         ])
         boxRow.axis = .horizontal
         boxRow.spacing = 10
@@ -494,11 +498,27 @@ final class LASttnCropViewController: UIViewController {
     }
 
     @objc private func addBoxTapped() {
+        overlay.brushMode = false
+        refreshBrushButton()
         overlay.addBox()
+    }
+
+    @objc private func brushTapped() {
+        overlay.brushMode.toggle()
+        refreshBrushButton()
+        overlay.setNeedsDisplay()
+    }
+
+    private func refreshBrushButton() {
+        brushButton.setTitle(
+            overlay.brushMode ? "涂抹中" : "涂抹", for: .normal)
+        brushButton.setTitleColor(
+            overlay.brushMode ? .systemRed : .label, for: .normal)
     }
 
     @objc private func clearBoxTapped() {
         overlay.normalizedRects = []
+        overlay.brushStrokes = []
         overlay.selectedIndex = -1
         overlay.setNeedsDisplay()
     }
@@ -593,10 +613,11 @@ final class LASttnCropViewController: UIViewController {
         guard !detecting else { return }
         let videos = isBatch ? batchInfos : [info]
         let perItem = isBatch && batchPerItemDetect
-        if !perItem, overlay.normalizedRects.isEmpty {
+        if !perItem, overlay.normalizedRects.isEmpty,
+           overlay.brushStrokes.isEmpty {
             showAlert(
-                title: "还没有选框",
-                message: "先点「自动检测」识别字幕区域，或点「＋新增框」手动框选。")
+                title: "还没有选区",
+                message: "先点「自动检测」识别字幕区域，或点「＋新增框」框选、「涂抹」手动涂抹。")
             return
         }
         let requests = videos.map { video in
@@ -605,7 +626,8 @@ final class LASttnCropViewController: UIViewController {
                 selectionsPx: perItem ? [] : selectionsPx(for: video),
                 quality: quality,
                 engine: engine,
-                autoDetect: perItem)
+                autoDetect: perItem,
+                brushStrokes: overlay.brushStrokes)
         }
         if videos.contains(where: { $0.isHDR }) {
             let alert = UIAlertController(
@@ -639,6 +661,10 @@ extension LASttnCropViewController: UIScrollViewDelegate {
     func viewForZooming(in scrollView: UIScrollView) -> UIView? {
         contentView
     }
+    func scrollViewDidZoom(_ scrollView: UIScrollView) {
+        overlay.zoomScale = scrollView.zoomScale
+        overlay.setNeedsDisplay()
+    }
 }
 
 /// Multi-box selection overlay: dim outside all boxes, white
@@ -654,6 +680,11 @@ final class LASttnSelectionOverlayView: UIView {
     ]
     var selectedIndex: Int = 0
     var onChange: (() -> Void)?
+    /// v5.19 manual brush: strokes coexist with boxes.
+    var brushMode = false
+    var brushStrokes: [LASttnBrushStroke] = []
+    var zoomScale: CGFloat = 1
+    private var currentStroke: [CGPoint] = []
 
     private enum DragMode { case move, corner(Int) }
     private var dragMode: DragMode?
@@ -730,6 +761,34 @@ final class LASttnSelectionOverlayView: UIView {
         dimPath.usesEvenOddFillRule = true
         UIColor.black.withAlphaComponent(0.28).setFill()
         dimPath.fill()
+        // Brush strokes: red translucent, width in video
+        // coordinates so zoom magnifies them with the frame.
+        let v = videoRect
+        UIColor.systemRed.withAlphaComponent(0.45).setStroke()
+        ctx.setLineCap(.round)
+        ctx.setLineJoin(.round)
+        var strokes = brushStrokes
+        if !currentStroke.isEmpty {
+            strokes.append(LASttnBrushStroke(
+                points: currentStroke,
+                widthNorm: currentBrushWidth()))
+        }
+        for stroke in strokes where !stroke.points.isEmpty {
+            ctx.setLineWidth(max(1, stroke.widthNorm * v.width))
+            let path = UIBezierPath()
+            for (i, p) in stroke.points.enumerated() {
+                let q = CGPoint(x: v.minX + p.x * v.width,
+                                y: v.minY + p.y * v.height)
+                if i == 0 {
+                    path.move(to: q)
+                    if stroke.points.count == 1 {
+                        path.addLine(to: CGPoint(x: q.x + 0.1,
+                                                 y: q.y))
+                    }
+                } else { path.addLine(to: q) }
+            }
+            path.stroke()
+        }
 
         for (index, sel) in displayRects.enumerated() {
             let selected = index == selectedIndex
@@ -795,6 +854,7 @@ final class LASttnSelectionOverlayView: UIView {
     }
 
     @objc private func handleTap(_ gesture: UITapGestureRecognizer) {
+        guard !brushMode else { return }
         let point = gesture.location(in: self)
         if normalizedRects.indices.contains(selectedIndex) {
             let sel = displayRect(normalizedRects[selectedIndex])
@@ -815,9 +875,41 @@ final class LASttnSelectionOverlayView: UIView {
         }
     }
 
+    private func currentBrushWidth() -> CGFloat {
+        // Constant on-screen brush (~14pt) at any zoom:
+        // zooming in paints finer in video coordinates.
+        max(0.002, 0.035 / max(1, zoomScale))
+    }
+
     @objc private func handlePan(_ gesture: UIPanGestureRecognizer) {
         let point = gesture.location(in: self)
         let v = videoRect
+        if brushMode {
+            let n = CGPoint(
+                x: min(1, max(0, (point.x - v.minX) / max(1, v.width))),
+                y: min(1, max(0, (point.y - v.minY) / max(1, v.height))))
+            switch gesture.state {
+            case .began:
+                currentStroke = [n]
+            case .changed:
+                if let last = currentStroke.last,
+                   hypot(n.x - last.x, n.y - last.y) > 0.001 {
+                    currentStroke.append(n)
+                }
+            case .ended:
+                if !currentStroke.isEmpty {
+                    brushStrokes.append(LASttnBrushStroke(
+                        points: currentStroke,
+                        widthNorm: currentBrushWidth()))
+                    currentStroke = []
+                    onChange?()
+                }
+            default:
+                currentStroke = []
+            }
+            setNeedsDisplay()
+            return
+        }
         switch gesture.state {
         case .began:
             dragStart = point
