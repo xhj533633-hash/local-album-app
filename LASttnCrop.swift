@@ -370,6 +370,7 @@ final class LASttnCropViewController: UIViewController {
     }
 }
 
+@available(iOS 17.0, *)
 extension LASttnCropViewController: UIScrollViewDelegate {
     func viewForZooming(in scrollView: UIScrollView) -> UIView? {
         contentView
