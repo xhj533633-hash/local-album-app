@@ -1,4 +1,5 @@
-// Per-frame LaMa video watermark removal (v5.14), the
+// Per-frame LaMa video watermark removal (v5.14, edge
+// composite reworked v5.15), the
 // second engine beside STTN. Reuses the image-inpaint LaMa
 // model download/compile/cache (LAInpaint) and the STTN
 // pipeline's reader/writer/audio-mux, so landing rules,
@@ -10,8 +11,19 @@
 // bbox, at least 35% of the frame), fixed for the whole
 // video; every frame crops that region, resizes to the
 // model's 800x800 with a fixed mask (all boxes in one
-// inference), and only mask pixels are composited back
-// with a feathered edge. Streaming decode -> inference ->
+// inference), and only mask pixels are composited back.
+// v5.15 edge fix: v5.14 feathered INSIDE the selection
+// rect, so a 12-28px band inside the edge was only partly
+// repaired -- a rectangular ghost frame the single-image
+// path never shows (it hard-clips to a slightly dilated
+// mask, transition outside the selection where the model
+// output still matches the original). Now alpha is 255
+// across the whole mask and the smoothstep feather falls
+// OUTSIDE the rect (patch expanded by the feather), and a
+// clamped, EMA-smoothed colour offset matched to the
+// original ring in that outside band removes the colour/
+// sharpness step, like the STTN composite. Streaming
+// decode -> inference ->
 // composite -> encode in one pass; nothing per-frame hits
 // disk. The model loads once (cached across batch items)
 // and the 800x800 input/mask buffers are reused.
@@ -53,16 +65,14 @@ extension LASttnProcessor {
         var side = max(bbox.width, bbox.height) * 1.9
         side = max(side, CGFloat(max(width, height)) * 0.35)
         side = min(side, CGFloat(max(width, height)))
-        let regionW = min(Int(side.rounded()), width)
-        let regionH = min(Int(side.rounded()), height)
-        let regionX = max(0, min(width - regionW,
+        var regionW = min(Int(side.rounded()), width)
+        var regionH = min(Int(side.rounded()), height)
+        var regionX = max(0, min(width - regionW,
                                  Int((bbox.midX - CGFloat(regionW) / 2)
                                      .rounded())))
-        let regionY = max(0, min(height - regionH,
+        var regionY = max(0, min(height - regionH,
                                  Int((bbox.midY - CGFloat(regionH) / 2)
                                      .rounded())))
-        let region = CGRect(x: regionX, y: regionY,
-                            width: regionW, height: regionH)
 
         // Mask rects: selections dilated a little so glyph
         // edges/halo are inside the repair, clipped to frame.
@@ -80,8 +90,31 @@ extension LASttnProcessor {
         var maskBBox = CGRect.null
         for rect in maskRects { maskBBox = maskBBox.union(rect) }
         maskBBox = maskBBox.intersection(frameBounds).integral
-        let patchX = Int(maskBBox.minX), patchY = Int(maskBBox.minY)
-        let patchW = Int(maskBBox.width), patchH = Int(maskBBox.height)
+        // v5.15: feather falls outside the mask (see header),
+        // so the patch is the mask bbox expanded by the
+        // feather width, and the context region grows to
+        // contain it (filled pixels must exist in the band).
+        let feather = min(28, max(12, Float(width) / 72))
+        let margin = CGFloat(feather.rounded(.up))
+        let patchBBox = maskBBox
+            .insetBy(dx: -margin, dy: -margin)
+            .intersection(frameBounds).integral
+        if patchBBox.minX < CGFloat(regionX) {
+            regionW += regionX - Int(patchBBox.minX)
+            regionX = Int(patchBBox.minX)
+        }
+        if patchBBox.minY < CGFloat(regionY) {
+            regionH += regionY - Int(patchBBox.minY)
+            regionY = Int(patchBBox.minY)
+        }
+        regionW = max(regionW,
+                      Int(patchBBox.maxX) - regionX)
+        regionH = max(regionH,
+                      Int(patchBBox.maxY) - regionY)
+        let region = CGRect(x: regionX, y: regionY,
+                            width: regionW, height: regionH)
+        let patchX = Int(patchBBox.minX), patchY = Int(patchBBox.minY)
+        let patchW = Int(patchBBox.width), patchH = Int(patchBBox.height)
 
         totalFrames = max(1, Int((info.duration * info.fps).rounded()))
         LASttnLog.breadcrumb(
@@ -100,7 +133,7 @@ extension LASttnProcessor {
         }
         Self.fillMask(maskBuffer, rects: maskRects, region: region)
         let alphaMap = Self.makeAlphaMap(
-            rects: maskRects, bbox: maskBBox, frameWidth: width)
+            rects: maskRects, bbox: patchBBox, feather: feather)
 
         let geo = Geometry(width: width, height: height,
                            expanded: maskBBox,
@@ -183,6 +216,7 @@ extension LASttnProcessor {
 
         // Temporal-smoothing state (reused buffers).
         var smoothedPatch: [UInt8]? // patchW*patchH*4 RGBA
+        var colorOffset: [Float]? // v5.15 RGB, EMA-smoothed
         var regionBytes = [UInt8](
             repeating: 0, count: regionW * regionH * 4)
         var flowPrev = Self.makeBuffer(
@@ -293,6 +327,19 @@ extension LASttnProcessor {
                         patch[d..<(d + patchW * 4)] =
                             regionBytes[s..<(s + patchW * 4)]
                     }
+
+                    // v5.15 colour alignment: match the patch
+                    // to the original ring in the outside
+                    // feather band before temporal smoothing,
+                    // so the smoothed patch is already aligned.
+                    let corrected = Self.colorCorrectedPatch(
+                        patch, alphaMap: alphaMap,
+                        frame: outBuffer,
+                        patchX: patchX, patchY: patchY,
+                        patchW: patchW, patchH: patchH,
+                        previousOffset: colorOffset)
+                    patch = corrected.patch
+                    colorOffset = corrected.offset
 
                     // Motion estimate for the EMA blend.
                     var alpha: Float = 1
@@ -532,31 +579,128 @@ extension LASttnProcessor {
         }
     }
 
-    /// Feather alpha (0-255) per patch pixel: 0 outside every
-    /// mask rect, smoothstep ramp inside the rect edge, 255
-    /// in the interior. Fixed for the whole video.
+    /// Feather alpha (0-255) per patch pixel (v5.15): 255
+    /// across the whole mask rect -- the repair is fully
+    /// applied right up to the selection edge, like the
+    /// single-image dilated clip -- and a smoothstep ramp
+    /// falling to 0 OUTSIDE the rect over the feather width,
+    /// where the model output still matches the original
+    /// context. bbox is the mask bbox expanded by the
+    /// feather. Fixed for the whole video.
     private static func makeAlphaMap(rects: [CGRect], bbox: CGRect,
-                                     frameWidth: Int) -> [UInt8] {
+                                     feather: Float) -> [UInt8] {
         let w = Int(bbox.width), h = Int(bbox.height)
         var map = [UInt8](repeating: 0, count: max(0, w * h))
-        let feather = min(28, max(12, Float(frameWidth) / 72))
         for row in 0..<h {
-            let gy = bbox.minY + CGFloat(row)
+            let py = Float(bbox.minY) + Float(row) + 0.5
             for col in 0..<w {
-                let gx = bbox.minX + CGFloat(col)
+                let px = Float(bbox.minX) + Float(col) + 0.5
                 var best: Float = 0
-                for rect in rects
-                where gx >= rect.minX && gx < rect.maxX
-                    && gy >= rect.minY && gy < rect.maxY {
-                    let d = min(gx - rect.minX, rect.maxX - 1 - gx,
-                                gy - rect.minY, rect.maxY - 1 - gy)
-                    let t = min(1, max(0, (Float(d) + 0.5) / feather))
+                for rect in rects {
+                    let dx = max(Float(rect.minX) - px,
+                                 px - Float(rect.maxX), 0)
+                    let dy = max(Float(rect.minY) - py,
+                                 py - Float(rect.maxY), 0)
+                    if dx == 0 && dy == 0 {
+                        best = 1
+                        break
+                    }
+                    let dist = (dx * dx + dy * dy).squareRoot()
+                    let t = min(1, max(0, 1 - dist / feather))
                     best = max(best, t * t * (3 - 2 * t))
                 }
                 map[row * w + col] = UInt8((best * 255).rounded())
             }
         }
         return map
+    }
+
+    /// v5.15 colour alignment. The filled patch went through
+    /// an 800x800 resize and an sRGB render, so it carries a
+    /// small systematic colour/sharpness step against the
+    /// untouched frame -- visible as the selection rectangle
+    /// even on plain backgrounds. In the outside feather
+    /// band (0 < alpha < 255) the model output should equal
+    /// the original, so the mean original-minus-patch there
+    /// is the offset; clamp it, EMA-smooth it across frames
+    /// (same 0.7/0.3 as the STTN composite) and apply it to
+    /// the whole patch.
+    private static func colorCorrectedPatch(
+        _ patch: [UInt8], alphaMap: [UInt8],
+        frame: CVPixelBuffer,
+        patchX: Int, patchY: Int, patchW: Int, patchH: Int,
+        previousOffset: [Float]?
+    ) -> (patch: [UInt8], offset: [Float]?) {
+        guard patchW > 0, patchH > 0,
+              patch.count >= patchW * patchH * 4,
+              alphaMap.count >= patchW * patchH else {
+            return (patch, previousOffset)
+        }
+        var offset = previousOffset
+        CVPixelBufferLockBaseAddress(frame, .readOnly)
+        if let base = CVPixelBufferGetBaseAddress(frame) {
+            let rowBytes = CVPixelBufferGetBytesPerRow(frame)
+            let frameW = CVPixelBufferGetWidth(frame)
+            let frameH = CVPixelBufferGetHeight(frame)
+            let src = base.assumingMemoryBound(to: UInt8.self)
+            var sum = [Double](repeating: 0, count: 3)
+            var sampled = 0
+            var row = 0
+            while row < patchH {
+                let gy = patchY + row
+                if gy >= 0 && gy < frameH {
+                    var col = 0
+                    while col < patchW {
+                        let a = alphaMap[row * patchW + col]
+                        let gx = patchX + col
+                        if a > 0 && a < 255,
+                           gx >= 0 && gx < frameW {
+                            let si = (row * patchW + col) * 4
+                            let di = gy * rowBytes + gx * 4
+                            // Patch RGBA vs frame BGRA.
+                            sum[0] += Double(src[di + 2])
+                                - Double(patch[si])
+                            sum[1] += Double(src[di + 1])
+                                - Double(patch[si + 1])
+                            sum[2] += Double(src[di])
+                                - Double(patch[si + 2])
+                            sampled += 1
+                        }
+                        col += 2
+                    }
+                }
+                row += 2
+            }
+            if sampled >= 30 {
+                var fresh = (0..<3).map { c in
+                    Float(min(28, max(-28,
+                        sum[c] / Double(sampled))))
+                }
+                if let prev = previousOffset, prev.count == 3 {
+                    for c in 0..<3 {
+                        fresh[c] = prev[c] * 0.7 + fresh[c] * 0.3
+                    }
+                }
+                if fresh.allSatisfy({ $0.isFinite }) {
+                    offset = fresh
+                }
+            }
+        }
+        CVPixelBufferUnlockBaseAddress(frame, .readOnly)
+        guard let applied = offset, applied.count == 3,
+              applied.contains(where: { abs($0) > 0.01 }) else {
+            return (patch, offset)
+        }
+        var out = patch
+        var i = 0
+        while i + 2 < out.count {
+            for c in 0..<3 {
+                out[i + c] = UInt8(min(255, max(0,
+                    Float(out[i + c]) + applied[c])))
+            }
+            i += 4
+        }
+        return (out, offset)
     }
 
     /// Blend the RGBA patch into a BGRA frame by alphaMap.

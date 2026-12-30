@@ -10,6 +10,7 @@
 #import "LAFolderPicker.h"
 #import "LAWatermarkEditor.h"
 #import "LASttn.h"
+#import "LAInpaint.h"
 #import "WMExporter.h"
 #import <CoreImage/CoreImage.h>
 #import <PhotosUI/PhotosUI.h>
@@ -1489,6 +1490,156 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 - (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
     (void)point; (void)event;
     return nil; // touches pass to the grid; blur only
+}
+@end
+
+// v5.15: batch image watermark removal framing page. First
+// selected image, same mask tools as single-image inpaint
+// (涂抹/框选/新增选框/清除, normalized coords apply to the
+// whole batch), dual landing buttons like the video page:
+// 覆盖 N 张 / 另存为新图片.
+@interface LABatchInpaintViewController : UIViewController
+@property (nonatomic, strong) UIImage *image;
+@property (nonatomic, assign) NSInteger count;
+@property (nonatomic, copy) void (^onDone)(LAInpaintOverlay *overlay,
+                                           BOOL copy);
+@property (nonatomic, strong) UIImageView *imageView;
+@property (nonatomic, strong) LAInpaintOverlay *overlay;
+@property (nonatomic, strong) UIVisualEffectView *toolBar;
+@property (nonatomic, strong) UIButton *overwriteButton;
+@property (nonatomic, strong) UIButton *saveCopyButton;
+@end
+@implementation LABatchInpaintViewController
+- (void)cancelTapped {
+    [self dismissViewControllerAnimated:YES completion:nil];
+}
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.title = @"批量去水印";
+    self.view.backgroundColor = [UIColor systemBackgroundColor];
+    __weak typeof(self) ws = self;
+    self.navigationItem.leftBarButtonItem =
+        [[UIBarButtonItem alloc]
+            initWithBarButtonSystemItem:UIBarButtonSystemItemCancel
+            target:self action:@selector(cancelTapped)];
+    self.imageView = [[UIImageView alloc] initWithImage:self.image];
+    self.imageView.contentMode = UIViewContentModeScaleAspectFit;
+    [self.view addSubview:self.imageView];
+    self.overlay = [[LAInpaintOverlay alloc] init];
+    [self.view addSubview:self.overlay];
+    self.toolBar = LAGlassView(20, NO);
+    [self.view addSubview:self.toolBar];
+    NSArray *names = @[@"涂抹", @"框选", @"新增选框", @"清除"];
+    for (NSInteger i = 0; i < 4; i++) {
+        UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
+        b.tag = 700 + i;
+        [b setTitle:names[i] forState:UIControlStateNormal];
+        b.titleLabel.font = [UIFont systemFontOfSize:14
+            weight:UIFontWeightSemibold];
+        b.layer.cornerRadius = 10;
+        b.layer.cornerCurve = kCACornerCurveContinuous;
+        [b addAction:[UIAction actionWithHandler:
+            ^(__kindof UIAction *a) { [ws toolTapped:i]; }]
+            forControlEvents:UIControlEventTouchUpInside];
+        [self.toolBar.contentView addSubview:b];
+    }
+    self.overwriteButton =
+        [UIButton buttonWithType:UIButtonTypeSystem];
+    [self.overwriteButton setTitle:
+        [NSString stringWithFormat:@"覆盖 %ld 张", (long)self.count]
+        forState:UIControlStateNormal];
+    self.overwriteButton.titleLabel.font =
+        [UIFont systemFontOfSize:16 weight:UIFontWeightBold];
+    self.overwriteButton.layer.cornerRadius = 14;
+    self.overwriteButton.layer.cornerCurve =
+        kCACornerCurveContinuous;
+    self.overwriteButton.backgroundColor =
+        [[UIColor systemBlueColor] colorWithAlphaComponent:0.14];
+    [self.overwriteButton addAction:[UIAction
+        actionWithHandler:^(__kindof UIAction *a) {
+            [ws finishCopy:NO];
+        }] forControlEvents:UIControlEventTouchUpInside];
+    [self.view addSubview:self.overwriteButton];
+    self.saveCopyButton = [UIButton buttonWithType:UIButtonTypeSystem];
+    [self.saveCopyButton setTitle:@"另存为新图片"
+                     forState:UIControlStateNormal];
+    [self.saveCopyButton setTitleColor:[UIColor labelColor]
+                          forState:UIControlStateNormal];
+    self.saveCopyButton.titleLabel.font =
+        [UIFont systemFontOfSize:16 weight:UIFontWeightBold];
+    self.saveCopyButton.layer.cornerRadius = 14;
+    self.saveCopyButton.layer.cornerCurve = kCACornerCurveContinuous;
+    self.saveCopyButton.backgroundColor =
+        [UIColor secondarySystemBackgroundColor];
+    [self.saveCopyButton addAction:[UIAction
+        actionWithHandler:^(__kindof UIAction *a) {
+            [ws finishCopy:YES];
+        }] forControlEvents:UIControlEventTouchUpInside];
+    [self.view addSubview:self.saveCopyButton];
+    [self refreshTools];
+}
+- (void)refreshTools {
+    for (NSInteger i = 0; i < 4; i++) {
+        UIButton *b = [self.toolBar.contentView viewWithTag:700 + i];
+        BOOL sel = (i == 0 && !self.overlay.boxMode) ||
+                   (i == 1 && self.overlay.boxMode);
+        b.backgroundColor = sel ? [UIColor systemBlueColor]
+                                : [UIColor clearColor];
+        [b setTitleColor:sel ? [UIColor whiteColor]
+                             : [UIColor labelColor]
+                forState:UIControlStateNormal];
+    }
+}
+- (void)toolTapped:(NSInteger)i {
+    if (i == 0) self.overlay.boxMode = NO;
+    else if (i == 1) self.overlay.boxMode = YES;
+    else if (i == 2) {
+        self.overlay.boxMode = YES;
+        [self.overlay addBox];
+    } else [self.overlay clearMask];
+    [self refreshTools];
+}
+- (void)finishCopy:(BOOL)copy {
+    if (!self.overlay.hasMask) {
+        LAShowToast(self.view, @"先涂抹或框选水印");
+        return;
+    }
+    if (self.onDone) self.onDone(self.overlay, copy);
+}
+- (void)viewDidLayoutSubviews {
+    [super viewDidLayoutSubviews];
+    CGRect safe = self.view.safeAreaLayoutGuide.layoutFrame;
+    CGFloat panelH = 132;
+    CGRect area = CGRectMake(safe.origin.x + 12, safe.origin.y + 8,
+        safe.size.width - 24,
+        safe.size.height - panelH - 16);
+    CGSize img = self.image.size;
+    CGRect shown = area;
+    if (img.width > 0 && img.height > 0) {
+        CGFloat k = MIN(area.size.width / img.width,
+                        area.size.height / img.height);
+        CGSize s = CGSizeMake(img.width * k, img.height * k);
+        shown = CGRectMake(
+            area.origin.x + (area.size.width - s.width) / 2,
+            area.origin.y + (area.size.height - s.height) / 2,
+            s.width, s.height);
+    }
+    self.imageView.frame = shown;
+    self.overlay.frame = shown;
+    CGFloat barY = CGRectGetMaxY(safe) - panelH;
+    self.toolBar.frame = CGRectMake(safe.origin.x + 12, barY,
+                                    safe.size.width - 24, 52);
+    CGFloat bw = (safe.size.width - 24) / 4;
+    for (NSInteger i = 0; i < 4; i++) {
+        UIButton *b = [self.toolBar.contentView viewWithTag:700 + i];
+        b.frame = CGRectMake(i * bw + 4, 6, bw - 8, 40);
+    }
+    CGFloat btnY = barY + 64;
+    CGFloat half = (safe.size.width - 24 - 12) / 2;
+    self.overwriteButton.frame =
+        CGRectMake(safe.origin.x + 12, btnY, half, 52);
+    self.saveCopyButton.frame =
+        CGRectMake(safe.origin.x + 24 + half, btnY, half, 52);
 }
 @end
 
@@ -7455,20 +7606,69 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 // applies to every selected video, processed one by one
 // with a failure summary. 点开始覆盖（本地可复原 / 系统
 // PhotoKit 覆盖 / 外部副本存本地未分类），长按开始另存副本。
+// v5.15: images batch through LaMa with the same framing/
+// landing rules; a mixed selection picks 图片 or 视频 first
+// (the other kind counts as skipped in the summary). GIFs
+// are skipped either way.
 - (void)batchSttnSelected {
     NSArray<NSDictionary *> *items = [self selectedItems];
     NSMutableArray<NSDictionary *> *videos = [NSMutableArray array];
+    NSMutableArray<NSDictionary *> *images = [NSMutableArray array];
     NSInteger skipped = 0;
     for (NSDictionary *item in items) {
-        if ([item[@"kind"] isEqualToString:@"video"] &&
-            ![LAStore isGIFItem:item])
+        if ([LAStore isGIFItem:item]) skipped++;
+        else if ([item[@"kind"] isEqualToString:@"video"])
             [videos addObject:item];
+        else if ([item[@"kind"] isEqualToString:@"image"])
+            [images addObject:item];
         else skipped++;
     }
-    if (!videos.count) {
-        LAShowToast(self.view, @"选中的没有视频，批量去水印只处理视频");
+    if (!videos.count && !images.count) {
+        LAShowToast(self.view, @"选中的没有图片或视频");
         return;
     }
+    if (videos.count && images.count) {
+        __weak typeof(self) weakSelf = self;
+        UIAlertController *alert = [UIAlertController
+            alertControllerWithTitle:@"批量去水印"
+            message:[NSString stringWithFormat:
+                @"图片 %lu 张 · 视频 %lu 条，处理哪种？",
+                (unsigned long)images.count,
+                (unsigned long)videos.count]
+            preferredStyle:UIAlertControllerStyleActionSheet];
+        [alert addAction:[UIAlertAction
+            actionWithTitle:[NSString stringWithFormat:
+                @"处理图片（%lu 张）", (unsigned long)images.count]
+            style:UIAlertActionStyleDefault
+            handler:^(UIAlertAction *a) {
+                [weakSelf batchInpaintImages:images
+                    skipped:skipped + (NSInteger)videos.count];
+            }]];
+        [alert addAction:[UIAlertAction
+            actionWithTitle:[NSString stringWithFormat:
+                @"处理视频（%lu 条）", (unsigned long)videos.count]
+            style:UIAlertActionStyleDefault
+            handler:^(UIAlertAction *a) {
+                [weakSelf batchSttnVideos:videos
+                    skipped:skipped + (NSInteger)images.count];
+            }]];
+        [alert addAction:[UIAlertAction actionWithTitle:@"取消"
+            style:UIAlertActionStyleCancel handler:nil]];
+        alert.popoverPresentationController.sourceView = self.view;
+        alert.popoverPresentationController.sourceRect =
+            CGRectMake(CGRectGetMidX(self.view.bounds),
+                       CGRectGetMaxY(self.view.bounds) - 80, 1, 1);
+        [self presentViewController:alert animated:YES
+                         completion:nil];
+        return;
+    }
+    if (videos.count)
+        [self batchSttnVideos:videos skipped:skipped];
+    else
+        [self batchInpaintImages:images skipped:skipped];
+}
+- (void)batchSttnVideos:(NSArray<NSDictionary *> *)videos
+                skipped:(NSInteger)skipped {
     BOOL system = [self scopeSystem];
     BOOL external = [self scopeExternal];
     __weak typeof(self) weakSelf = self;
@@ -7579,6 +7779,202 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         initWithRootViewController:vc];
     nav.modalPresentationStyle = UIModalPresentationFullScreen;
     [self presentViewController:nav animated:YES completion:nil];
+}
+// v5.15 批量图片去水印: first image frames the mask, same
+// normalized mask applies to every selected image (LaMa,
+// model download shared with single-image/逐帧), landing
+// rules identical to 批量加水印/视频批量去水印.
+- (void)batchInpaintImages:(NSArray<NSDictionary *> *)images
+                   skipped:(NSInteger)skipped {
+    if (!images.count) return;
+    NSDictionary *first = images.firstObject;
+    __weak typeof(self) weakSelf = self;
+    void (^present)(NSURL *) = ^(NSURL *src) {
+        UIImage *img = src
+            ? [UIImage imageWithContentsOfFile:src.path] : nil;
+        if (!img) {
+            LAShowToast(weakSelf.view, @"第一张图片读取失败");
+            return;
+        }
+        LABatchInpaintViewController *vc =
+            [[LABatchInpaintViewController alloc] init];
+        vc.image = img;
+        vc.count = (NSInteger)images.count;
+        vc.onDone = ^(LAInpaintOverlay *overlay, BOOL copy) {
+            [weakSelf dismissViewControllerAnimated:YES
+                completion:^{
+                    [weakSelf batchInpaintRunItems:images
+                        overlay:overlay copy:copy
+                        skipped:skipped];
+                }];
+        };
+        UINavigationController *nav = [[UINavigationController alloc]
+            initWithRootViewController:vc];
+        nav.modalPresentationStyle = UIModalPresentationFullScreen;
+        [weakSelf presentViewController:nav animated:YES
+                             completion:nil];
+    };
+    if ([self scopeSystem]) {
+        [LALibraries exportSystemAssetID:first[@"id"]
+            completion:^(NSURL *url, NSString *msg) {
+            dispatch_async(dispatch_get_main_queue(),
+                           ^{ present(url); });
+        }];
+    } else if ([self scopeExternal]) {
+        present([first[@"externalPath"] length]
+            ? [NSURL fileURLWithPath:first[@"externalPath"]] : nil);
+    } else {
+        present([[LAStore sharedStore] fileURLForItem:first]);
+    }
+}
+- (void)batchInpaintRunItems:(NSArray<NSDictionary *> *)items
+                     overlay:(LAInpaintOverlay *)overlay
+                        copy:(BOOL)saveCopy
+                     skipped:(NSInteger)skipped {
+    BOOL system = [self scopeSystem];
+    BOOL external = [self scopeExternal];
+    __weak typeof(self) weakSelf = self;
+    __block BOOL cancelled = NO;
+    __block NSInteger done = 0, failed = 0;
+    LAProgressHUD *hud = [LAProgressHUD showOn:self.view
+        title:@"批量去水印" cancel:^{
+            cancelled = YES;
+            [LAInpaint cancelCurrent];
+        }];
+    __block void (^step)(NSInteger) = nil;
+    step = ^(NSInteger idx) {
+        if (cancelled || idx >= (NSInteger)items.count) {
+            [hud dismiss];
+            NSMutableString *msg = [NSMutableString stringWithFormat:
+                saveCopy ? @"已另存去水印副本 %ld 张"
+                         : @"已去水印 %ld 张", (long)done];
+            if (skipped)
+                [msg appendFormat:@"，跳过 %ld 项（非图片）",
+                    (long)skipped];
+            if (failed)
+                [msg appendFormat:@"，失败 %ld 张", (long)failed];
+            if (external && done)
+                [msg appendString:@"，副本在本地未分类"];
+            if (cancelled) [msg appendString:@"（已取消）"];
+            [weakSelf finishSelectionAction:msg];
+            step = nil;
+            return;
+        }
+        NSDictionary *item = items[idx];
+        void (^process)(NSURL *) = ^(NSURL *src) {
+            if (!src) { failed++; step(idx + 1); return; }
+            dispatch_async(dispatch_get_global_queue(
+                QOS_CLASS_USER_INITIATED, 0), ^{
+                UIImage *img =
+                    [UIImage imageWithContentsOfFile:src.path];
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    if (cancelled) { step(idx); return; }
+                    if (!img) { failed++; step(idx + 1); return; }
+                    [LAInpaint inpaintImage:img overlay:overlay
+                        progress:^(double f, NSString *detail) {
+                            double fr = items.count
+                                ? (idx + MAX(0, MIN(1, f)))
+                                    / items.count : 0;
+                            [hud update:fr detail:
+                                [NSString stringWithFormat:
+                                    @"%ld / %lu · %d%%%@",
+                                    (long)idx,
+                                    (unsigned long)items.count,
+                                    (int)llround(fr * 100),
+                                    detail.length
+                                        ? [@" · "
+                                            stringByAppendingString:
+                                                detail]
+                                        : @""]];
+                        }
+                        completion:^(UIImage *result,
+                                     NSString *error) {
+                            if (cancelled) { step(idx); return; }
+                            if (!result) {
+                                failed++; step(idx + 1); return;
+                            }
+                            NSURL *edited = [NSURL
+                                fileURLWithPath:
+                                [NSTemporaryDirectory()
+                                    stringByAppendingPathComponent:
+                                    [NSString stringWithFormat:
+                                        @"la-binpaint-%@.jpg",
+                                        NSUUID.UUID.UUIDString]]];
+                            NSData *jpg = UIImageJPEGRepresentation(
+                                result, 0.92);
+                            if (!jpg ||
+                                ![jpg writeToURL:edited
+                                      atomically:YES]) {
+                                failed++; step(idx + 1); return;
+                            }
+                            if (system && saveCopy) {
+                                [[PHPhotoLibrary
+                                    sharedPhotoLibrary]
+                                    performChanges:^{
+                                    [PHAssetChangeRequest
+                                        creationRequestForAssetFromImageAtFileURL:
+                                            edited];
+                                } completionHandler:
+                                    ^(BOOL ok2, NSError *e) {
+                                    dispatch_async(
+                                        dispatch_get_main_queue(), ^{
+                                        if (ok2) done++;
+                                        else failed++;
+                                        step(idx + 1);
+                                    });
+                                }];
+                            } else if (system) {
+                                [weakSelf
+                                    batchCropOverwriteSystemItem:item
+                                    editedURL:edited isVideo:NO
+                                    completion:^(BOOL ok2,
+                                                 NSString *cid) {
+                                        if (ok2) done++;
+                                        else failed++;
+                                        step(idx + 1);
+                                    }];
+                            } else if (external || saveCopy) {
+                                NSString *orig =
+                                    item[@"originalName"]
+                                        ?: edited.lastPathComponent;
+                                NSString *copyName =
+                                    [NSString stringWithFormat:
+                                        @"%@-去水印.jpg",
+                                        [orig
+                                            stringByDeletingPathExtension]];
+                                NSString *nid =
+                                    [[LAStore sharedStore]
+                                        importFileAtURL:edited
+                                        albumID:external ? @""
+                                            : (item[@"albumId"] ?: @"")
+                                        originalName:copyName];
+                                if (nid) done++; else failed++;
+                                step(idx + 1);
+                            } else {
+                                BOOL ok2 = [[LAStore sharedStore]
+                                    replaceItemID:item[@"id"]
+                                    withFileAtURL:edited];
+                                if (ok2) done++; else failed++;
+                                step(idx + 1);
+                            }
+                        }];
+                });
+            });
+        };
+        if (system) {
+            [LALibraries exportSystemAssetID:item[@"id"]
+                completion:^(NSURL *url, NSString *msg) {
+                dispatch_async(dispatch_get_main_queue(),
+                               ^{ process(url); });
+            }];
+        } else if (external) {
+            process([item[@"externalPath"] length]
+                ? [NSURL fileURLWithPath:item[@"externalPath"]] : nil);
+        } else {
+            process([[LAStore sharedStore] fileURLForItem:item]);
+        }
+    };
+    step(0);
 }
 - (void)batchRenameSelected {
     NSArray<NSDictionary *> *items = [self selectedItems];
