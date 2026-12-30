@@ -295,3 +295,4 @@ retrigger v5.08 build
 retrigger v5.09 build
 retrigger2 v5.09 build
 retrigger3 v5.09 build
+retrigger4 v5.09 build
