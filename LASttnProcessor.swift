@@ -79,8 +79,7 @@ final class LASttnProcessor {
     /// average leaves a residual colour step on whichever edge's
     /// background differs from the average (sky above, ground
     /// below), which reads as a boundary line.
-    private var smoothedOffsets:
-        [Int: [(r: Float, g: Float, b: Float)]] = [:]
+    private var smoothedOffsets: [Int: [[Float]]] = [:]
     private(set) var repairedFrames = 0
     /// Set when the post-encode audio mux failed: the silent
     /// video is still delivered, UI alerts with this reason.
@@ -1416,54 +1415,51 @@ final class LASttnProcessor {
                 func clampOffset(_ v: Double) -> Float {
                     Float(min(28, max(-28, v)))
                 }
-                var edgeOffsets: [(r: Float, g: Float, b: Float)?] =
-                    [nil, nil, nil, nil]
+                var edgeOffsets: [[Float]?] = [nil, nil, nil, nil]
                 for edge in 0..<4
                 where outCount[edge] >= 30 && inCount[edge] >= 30 {
-                    edgeOffsets[edge] = (
-                        r: clampOffset(outSum[edge][0]
+                    edgeOffsets[edge] = (0..<3).map { c in
+                        clampOffset(outSum[edge][c]
                             / Double(outCount[edge])
-                            - inSum[edge][0] / Double(inCount[edge])),
-                        g: clampOffset(outSum[edge][1]
-                            / Double(outCount[edge])
-                            - inSum[edge][1] / Double(inCount[edge])),
-                        b: clampOffset(outSum[edge][2]
-                            / Double(outCount[edge])
-                            - inSum[edge][2] / Double(inCount[edge])))
-                }
-                let known = edgeOffsets.compactMap { $0 }
-                let fallback: (r: Float, g: Float, b: Float) =
-                    known.isEmpty ? (0, 0, 0) : (
-                        r: known.reduce(0) { $0 + $1.r }
-                            / Float(known.count),
-                        g: known.reduce(0) { $0 + $1.g }
-                            / Float(known.count),
-                        b: known.reduce(0) { $0 + $1.b }
-                            / Float(known.count))
-                var offsets = edgeOffsets.map { $0 ?? fallback }
-                if let prev = smoothedOffsets[geoIndex],
-                   prev.count == 4 {
-                    offsets = zip(prev, offsets).map { old, new in
-                        (r: old.r * 0.7 + new.r * 0.3,
-                         g: old.g * 0.7 + new.g * 0.3,
-                         b: old.b * 0.7 + new.b * 0.3)
+                            - inSum[edge][c] / Double(inCount[edge]))
                     }
                 }
-                if offsets.allSatisfy({
-                    $0.r.isFinite && $0.g.isFinite && $0.b.isFinite
-                }) {
+                let known: [[Float]] = edgeOffsets.compactMap { $0 }
+                var fallback: [Float] = [0, 0, 0]
+                if !known.isEmpty {
+                    for c in 0..<3 {
+                        var sum: Float = 0
+                        for k in known { sum += k[c] }
+                        fallback[c] = sum / Float(known.count)
+                    }
+                }
+                var offsets: [[Float]] = edgeOffsets.map {
+                    $0 ?? fallback
+                }
+                if let prev = smoothedOffsets[geoIndex],
+                   prev.count == 4 {
+                    for e in 0..<4 {
+                        for c in 0..<3 {
+                            offsets[e][c] = prev[e][c] * 0.7
+                                + offsets[e][c] * 0.3
+                        }
+                    }
+                }
+                let finite = offsets.allSatisfy { o in
+                    o.allSatisfy { $0.isFinite }
+                }
+                if finite {
                     smoothedOffsets[geoIndex] = offsets
                 } else {
-                    offsets = [(0, 0, 0), (0, 0, 0),
-                               (0, 0, 0), (0, 0, 0)]
+                    offsets = [[0, 0, 0], [0, 0, 0],
+                               [0, 0, 0], [0, 0, 0]]
                     smoothedOffsets[geoIndex] = nil
                 }
                 // Offset at a pixel: inverse-distance blend of
                 // the four edge offsets, so each edge is matched
                 // to its own background and the interior fades
                 // between them instead of stepping.
-                func offsetAt(gx: Int, gy: Int)
-                    -> (r: Float, g: Float, b: Float) {
+                func offsetAt(gx: Int, gy: Int) -> [Float] {
                     let dists: [Float] = [
                         Float(max(0, gy - ey0)),
                         Float(max(0, ey1 - 1 - gy)),
@@ -1471,16 +1467,16 @@ final class LASttnProcessor {
                         Float(max(0, ex1 - 1 - gx)),
                     ]
                     var wSum: Float = 0
-                    var r: Float = 0, g: Float = 0, b: Float = 0
+                    var acc: [Float] = [0, 0, 0]
                     for edge in 0..<4 {
                         let w = 1 / (dists[edge] + feather)
                         wSum += w
-                        r += offsets[edge].r * w
-                        g += offsets[edge].g * w
-                        b += offsets[edge].b * w
+                        for c in 0..<3 {
+                            acc[c] += offsets[edge][c] * w
+                        }
                     }
-                    guard wSum > 0 else { return (0, 0, 0) }
-                    return (r / wSum, g / wSum, b / wSum)
+                    guard wSum > 0 else { return [0, 0, 0] }
+                    return acc.map { $0 / wSum }
                 }
 
                 func alphaX(at gx: Int) -> Float {
@@ -1544,11 +1540,11 @@ final class LASttnProcessor {
                             }
                             let off = offsetAt(gx: gx, gy: gy)
                             let r = min(255, max(0,
-                                Float(src[si]) + off.r))
+                                Float(src[si]) + off[0]))
                             let g = min(255, max(0,
-                                Float(src[si + 1]) + off.g))
+                                Float(src[si + 1]) + off[1]))
                             let b = min(255, max(0,
-                                Float(src[si + 2]) + off.b))
+                                Float(src[si + 2]) + off[2]))
                             if a >= 0.999 {
                                 dst[di] = UInt8(b)
                                 dst[di + 1] = UInt8(g)
