@@ -245,9 +245,14 @@ final class LASttnProcessor {
                 CGPoint(x: $0.x * size.width,
                         y: $0.y * size.height)
             }
-            let segments: [(CGPoint, CGPoint)] = pts.count == 1
-                ? [(pts[0], pts[0])]
-                : zip(pts, pts.dropFirst()).map { ($0, $1) }
+            var segments: [(CGPoint, CGPoint)] = []
+            if pts.count == 1 {
+                segments = [(pts[0], pts[0])]
+            } else {
+                for i in 0..<(pts.count - 1) {
+                    segments.append((pts[i], pts[i + 1]))
+                }
+            }
             for (a, b) in segments {
                 let reach = radius + feather
                 let x0 = max(0, Int((min(a.x, b.x) - reach
