@@ -21,6 +21,28 @@ enum LASttnQuality: String, Codable, CaseIterable {
     var secondsPerVideoSecond: Double { self == .quality ? 2.3 : 0.75 }
 }
 
+/// Video watermark-removal engine (v5.14): STTN (temporal,
+/// default) or per-frame LaMa (reuses the image inpaint model
+/// cache; sharper on fixed watermarks, may flicker, smoothed
+/// temporally in the processor). Last choice persists.
+@available(iOS 17.0, *)
+enum LASttnEngine: String, CaseIterable {
+    case sttn
+    case lama
+    var title: String { self == .sttn ? "STTN" : "逐帧LaMa" }
+    static let defaultsKey = "la_video_watermark_engine"
+    static var remembered: LASttnEngine {
+        get {
+            LASttnEngine(rawValue: UserDefaults.standard
+                .string(forKey: defaultsKey) ?? "") ?? .sttn
+        }
+        set {
+            UserDefaults.standard.set(newValue.rawValue,
+                                      forKey: defaultsKey)
+        }
+    }
+}
+
 @available(iOS 17.0, *)
 struct LASttnVideoInfo {
     var url: URL

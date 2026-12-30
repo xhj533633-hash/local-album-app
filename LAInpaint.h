@@ -40,6 +40,11 @@ NS_ASSUME_NONNULL_BEGIN
                                NSString *_Nullable error))completion;
 + (void)cancelCurrent;
 + (BOOL)modelReady;
+// v5.14: shared model cache for the per-frame LaMa video
+// engine -- same download/compile/cache as image inpaint.
++ (NSString *)compiledModelPath;
++ (void)ensureModelWithProgress:(void (^)(double fraction, NSString *detail))progress
+                     completion:(void (^)(NSString *_Nullable error))completion;
 @end
 
 NS_ASSUME_NONNULL_END

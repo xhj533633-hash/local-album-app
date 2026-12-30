@@ -273,26 +273,43 @@ final class LASttnProcessingViewController: UIViewController {
             startCurrent()
             return
         }
-        // First use: download + assemble both STTN models
-        // (~66 MB upstream weights, sha256 verified), then
-        // offline forever. Failure pops an alert, never silent.
+        // First use: download the chosen engine's model
+        // (STTN ~66 MB / LaMa ~206 MB reusing the image
+        // inpaint cache, sha256 verified), then offline
+        // forever. Failure pops an alert, never silent.
         UIApplication.shared.isIdleTimerDisabled = true
-        statusLabel.text = "首次使用下载模型约 66MB…"
+        let engine = request.engine
+        statusLabel.text = engine == .lama
+            ? "首次使用下载模型约 206MB…" : "首次使用下载模型约 66MB…"
         let token = LASttnCancellationToken()
         self.token = token
         cancelButton.isEnabled = true
         cancelGlass.isHidden = false
         Task.detached(priority: .userInitiated) { [weak self] in
             do {
-                try await LASttnModelStore.ensureModels(
-                    token: token) { fraction, detail in
-                    DispatchQueue.main.async {
-                        guard let self, !self.finished else { return }
-                        self.percentLabel.text =
-                            "\(Int((fraction * 100).rounded()))%"
-                        self.progressView.setProgress(
-                            Float(fraction), animated: true)
-                        self.statusLabel.text = detail
+                if engine == .lama {
+                    try await Self.ensureLamaModel(token: token) {
+                        fraction, detail in
+                        DispatchQueue.main.async {
+                            guard let self, !self.finished else { return }
+                            self.percentLabel.text =
+                                "\(Int((fraction * 100).rounded()))%"
+                            self.progressView.setProgress(
+                                Float(fraction), animated: true)
+                            self.statusLabel.text = detail
+                        }
+                    }
+                } else {
+                    try await LASttnModelStore.ensureModels(
+                        token: token) { fraction, detail in
+                        DispatchQueue.main.async {
+                            guard let self, !self.finished else { return }
+                            self.percentLabel.text =
+                                "\(Int((fraction * 100).rounded()))%"
+                            self.progressView.setProgress(
+                                Float(fraction), animated: true)
+                            self.statusLabel.text = detail
+                        }
                     }
                 }
                 await MainActor.run {
@@ -327,6 +344,28 @@ final class LASttnProcessingViewController: UIViewController {
                     self.present(alert, animated: true)
                 }
             }
+        }
+    }
+
+    /// Bridge LAInpaint's ObjC download/compile/cache (the
+    /// same cache image inpaint uses) into async/throws.
+    private static func ensureLamaModel(
+        token: LASttnCancellationToken,
+        progress: @escaping (Double, String) -> Void) async throws {
+        try await withCheckedThrowingContinuation {
+            (continuation: CheckedContinuation<Void, Error>) in
+            LAInpaint.ensureModel(withProgress: { fraction, detail in
+                if token.isCancelled { LAInpaint.cancelCurrent() }
+                progress(fraction, detail)
+            }, completion: { error in
+                if let error {
+                    continuation.resume(throwing:
+                        token.isCancelled ? LASttnError.cancelled
+                            : LASttnError.message(error))
+                } else {
+                    continuation.resume()
+                }
+            })
         }
     }
 

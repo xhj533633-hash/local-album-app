@@ -44,6 +44,8 @@ final class LASttnCropViewController: UIViewController {
     /// Batch only: false = apply first video's boxes to all,
     /// true = auto-detect each video before processing it.
     private var batchPerItemDetect = false
+    private var engine: LASttnEngine = .remembered
+    private var engineControl: UISegmentedControl!
     private var batchOptionIcons: [UIImageView] = []
     private let detectOverlay = UIView()
 
@@ -165,6 +167,32 @@ final class LASttnCropViewController: UIViewController {
         boxRow.setContentCompressionResistancePriority(
             .required, for: .vertical)
 
+        // Engine choice (v5.14): glass segmented STTN /
+        // per-frame LaMa, last choice remembered.
+        let engineGlass = LASttnGlass.makeView(
+            cornerRadius: 22, interactive: true)
+        engineGlass.heightAnchor.constraint(
+            equalToConstant: 44).isActive = true
+        let segmented = UISegmentedControl(items:
+            LASttnEngine.allCases.map(\.title))
+        segmented.selectedSegmentIndex =
+            LASttnEngine.allCases.firstIndex(of: engine) ?? 0
+        segmented.addTarget(self, action: #selector(engineChanged),
+                            for: .valueChanged)
+        segmented.translatesAutoresizingMaskIntoConstraints = false
+        engineGlass.contentView.addSubview(segmented)
+        NSLayoutConstraint.activate([
+            segmented.topAnchor.constraint(
+                equalTo: engineGlass.contentView.topAnchor, constant: 4),
+            segmented.bottomAnchor.constraint(
+                equalTo: engineGlass.contentView.bottomAnchor, constant: -4),
+            segmented.leadingAnchor.constraint(
+                equalTo: engineGlass.contentView.leadingAnchor, constant: 4),
+            segmented.trailingAnchor.constraint(
+                equalTo: engineGlass.contentView.trailingAnchor, constant: -4),
+        ])
+        engineControl = segmented
+
         // Batch mode card with two radio options (batch only),
         // as in v1.11.
         let batchCard = makeBatchCard()
@@ -199,7 +227,7 @@ final class LASttnCropViewController: UIViewController {
         // buttons, batch options (batch only), start. The
         // preview takes every point above it.
         let panelStack = UIStackView(arrangedSubviews: [
-            timeRow, boxRow, batchCard, startGlass,
+            timeRow, boxRow, engineGlass, batchCard, startGlass,
         ])
         panelStack.axis = .vertical
         panelStack.spacing = 10
@@ -332,6 +360,13 @@ final class LASttnCropViewController: UIViewController {
                 equalTo: card.trailingAnchor, constant: -16),
         ])
         return card
+    }
+
+    @objc private func engineChanged() {
+        let index = engineControl.selectedSegmentIndex
+        guard LASttnEngine.allCases.indices.contains(index) else { return }
+        engine = LASttnEngine.allCases[index]
+        LASttnEngine.remembered = engine
     }
 
     @objc private func batchOptionTapped(
@@ -569,6 +604,7 @@ final class LASttnCropViewController: UIViewController {
                 info: video,
                 selectionsPx: perItem ? [] : selectionsPx(for: video),
                 quality: quality,
+                engine: engine,
                 autoDetect: perItem)
         }
         if videos.contains(where: { $0.isHDR }) {

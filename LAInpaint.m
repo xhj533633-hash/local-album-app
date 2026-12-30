@@ -227,6 +227,8 @@ static NSString *const kLamaWeightSHA =
 @property (nonatomic, strong) NSArray *pendingStrokes;
 @property (nonatomic, strong) NSArray *pendingRects;
 @property (nonatomic, assign) BOOL cancelled;
+@property (nonatomic, assign) BOOL ensureOnly;
+@property (nonatomic, copy) void (^ensureCompletion)(NSString *);
 @end
 
 @implementation LAInpaint
@@ -252,6 +254,26 @@ static NSString *const kLamaWeightSHA =
 + (BOOL)modelReady {
     return [[NSFileManager defaultManager]
         fileExistsAtPath:[self compiledPath]];
+}
++ (NSString *)compiledModelPath { return [self compiledPath]; }
++ (void)ensureModelWithProgress:(void (^)(double, NSString *))progress
+                     completion:(void (^)(NSString *))completion {
+    if (@available(iOS 17.0, *)) {
+        if ([self modelReady]) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (completion) completion(nil);
+            });
+            return;
+        }
+        LAInpaint *s = [self shared];
+        s.cancelled = NO;
+        s.ensureOnly = YES;
+        s.progress = progress;
+        s.ensureCompletion = completion;
+        [s downloadModel];
+    } else if (completion) {
+        completion(@"去水印需要 iOS 17 或更高");
+    }
 }
 + (void)cancelCurrent {
     LAInpaint *s = [self shared];
@@ -283,6 +305,13 @@ static NSString *const kLamaWeightSHA =
     if (p) dispatch_async(dispatch_get_main_queue(), ^{ p(f, d); });
 }
 - (void)finish:(UIImage *)img error:(NSString *)err {
+    if (self.ensureOnly) {
+        self.ensureOnly = NO;
+        void (^ec)(NSString *) = self.ensureCompletion;
+        self.ensureCompletion = nil; self.progress = nil;
+        if (ec) dispatch_async(dispatch_get_main_queue(), ^{ ec(err); });
+        return;
+    }
     void (^c)(UIImage *, NSString *) = self.completion;
     self.completion = nil; self.progress = nil;
     self.pendingImage = nil;
@@ -418,7 +447,8 @@ didCompleteWithError:(NSError *)error {
     // Compiled model is self-contained; drop the package so
     // the 215MB is not stored twice.
     [fm removeItemAtPath:pkg error:nil];
-    [self runInference];
+    if (self.ensureOnly) [self finish:nil error:nil];
+    else [self runInference];
 }
 
 // ----------------------------------------------------------------

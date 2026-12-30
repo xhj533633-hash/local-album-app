@@ -120,12 +120,16 @@ done
 # compile as one concatenated module file, unlike the
 # standalone shims above.
 cat LASttnModels.swift LASttnGlass.swift LASttnManifest.swift \
-  LASttnModelStore.swift LASttnProcessor.swift LASttnTextDetector.swift \
+  LASttnModelStore.swift LASttnProcessor.swift LASttnLama.swift \
+  LASttnTextDetector.swift \
   LASttnCrop.swift \
   LASttnProcessing.swift LASttnFactory.swift \
   > build-obj/LASttnAll.swift
+# -import-objc-header exposes LAInpaint (image LaMa model
+# download/cache) to the per-frame LaMa video engine.
 "$SWIFTC" -target arm64-apple-ios15.0 -sdk "$SDK" -O \
   -swift-version 5 -parse-as-library -module-name LASttn \
+  -import-objc-header LAInpaint.h \
   -c build-obj/LASttnAll.swift -o build-obj/LASttnAll.o
 # swiftc records the deployment target as the SDK version in
 # LC_BUILD_VERSION; force the real SDK version or Liquid Glass

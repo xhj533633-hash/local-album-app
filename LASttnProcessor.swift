@@ -14,6 +14,7 @@ struct LASttnRequest {
     /// expanded). One or more regions, repaired in a single pass.
     var selectionsPx: [CGRect]
     var quality: LASttnQuality
+    var engine: LASttnEngine = .sttn
     /// Batch per-item mode: selections are filled by automatic
     /// detection right before this item is processed.
     var autoDetect: Bool = false
@@ -68,11 +69,11 @@ final class LASttnProcessor {
         min(48, max(24, CGFloat(frameWidth) * 0.022))
     }
 
-    private let request: LASttnRequest
-    private let token: LASttnCancellationToken
+    let request: LASttnRequest
+    let token: LASttnCancellationToken
     private let onProgress: (LASttnProgress) -> Void
-    private let ciContext = CIContext(options: [.cacheIntermediates: false])
-    private let srgb = CGColorSpaceCreateDeviceRGB()
+    let ciContext = CIContext(options: [.cacheIntermediates: false])
+    let srgb = CGColorSpaceCreateDeviceRGB()
 
     /// EMA-smoothed colour offsets (RGB) per region, one per
     /// edge [top, bottom, left, right]: a single whole-perimeter
@@ -80,11 +81,11 @@ final class LASttnProcessor {
     /// background differs from the average (sky above, ground
     /// below), which reads as a boundary line.
     private var smoothedOffsets: [Int: [[Float]]] = [:]
-    private(set) var repairedFrames = 0
+    var repairedFrames = 0
     /// Set when the post-encode audio mux failed: the silent
     /// video is still delivered, UI alerts with this reason.
-    private(set) var audioMuxWarning: String?
-    private(set) var totalFrames = 0
+    var audioMuxWarning: String?
+    var totalFrames = 0
 
     init(request: LASttnRequest, token: LASttnCancellationToken,
          onProgress: @escaping (LASttnProgress) -> Void) {
@@ -184,7 +185,14 @@ final class LASttnProcessor {
         }
     }
 
+    /// Cached LaMa model shared across batch items (loaded
+    /// once per app session, buffers reused per item).
+    static var lamaModelCache: MLModel?
+
     func run() async throws -> URL {
+        if request.engine == .lama {
+            return try await runLama()
+        }
         let info = request.info
         let geos = Self.geometries(displaySize: info.displaySize,
                                    selectionsPx: request.selectionsPx)
@@ -237,7 +245,7 @@ final class LASttnProcessor {
         }
     }
 
-    private func report(fraction: Double, done: Int, preview: UIImage?,
+    func report(fraction: Double, done: Int, preview: UIImage?,
                         encoding: Bool = false) {
         onProgress(LASttnProgress(
             fraction: min(1, max(0, fraction)), doneFrames: done,
@@ -247,7 +255,7 @@ final class LASttnProcessor {
 
     // MARK: Reader construction
 
-    private struct ReaderBundle {
+    struct ReaderBundle {
         var reader: AVAssetReader
         var videoOutput: AVAssetReaderVideoCompositionOutput
         var audioOutput: AVAssetReaderTrackOutput?
@@ -496,7 +504,7 @@ final class LASttnProcessor {
 
     /// makeReader is async (asset loading); bridge it for the
     /// synchronous pass running on a background task.
-    private func awaitReader(geo: Geometry,
+    func awaitReader(geo: Geometry,
                              includeAudio: Bool) throws -> ReaderBundle {
         let semaphore = DispatchSemaphore(value: 0)
         var result: Result<ReaderBundle, Error>!
@@ -1113,7 +1121,7 @@ final class LASttnProcessor {
     /// sessionOffset = first video PTS in the source timeline.
     /// Audio before that point is trimmed; audio starting later
     /// is inserted at its offset, so relative timing is kept.
-    private func muxAudio(videoOnlyURL: URL, finalURL: URL,
+    func muxAudio(videoOnlyURL: URL, finalURL: URL,
                           sessionOffset: CMTime) async throws -> Bool {
         let source = request.info.retainedAsset ?? AVURLAsset(url: request.info.url)
         let audioTracks = try await source.loadTracks(
@@ -1198,7 +1206,7 @@ final class LASttnProcessor {
     /// Copy a decoded BGRA frame into a buffer from the writer
     /// adaptor's pool. Returns nil (caller falls back to the
     /// reader buffer) if the pool is unavailable or sizes differ.
-    private func copyToWriterPool(
+    func copyToWriterPool(
         _ source: CVPixelBuffer,
         adaptor: AVAssetWriterInputPixelBufferAdaptor) -> CVPixelBuffer? {
         guard let pool = adaptor.pixelBufferPool else { return nil }
