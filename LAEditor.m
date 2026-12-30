@@ -1,5 +1,7 @@
 #import "LAEditor.h"
 #import "LAInpaint.h"
+#import "LAWatermarkEditor.h"
+#import "WMExporter.h"
 #import "LAUI.h"
 #import "LAAppSettings.h"
 #import "LADiagnostics.h"
@@ -1424,9 +1426,11 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
     // sits in the middle of the pill, same sheet as image.
     NSArray *tools = self.isVideo
         ? @[@[@"时长", @"timeline.selection"], @[@"裁切", @"crop"],
+            @[@"加水印", @"drop.fill"],
             @[@"翻转", @"arrow.left.and.right.righttriangle.left.righttriangle.right"],
             @[@"旋转", @"rotate.left"]]
         : @[@[@"裁切", @"crop"], @[@"去水印", @"wand.and.stars"],
+            @[@"加水印", @"drop.fill"],
             @[@"翻转", @"arrow.left.and.right.righttriangle.left.righttriangle.right"],
             @[@"旋转", @"rotate.left"]];
     for (NSInteger i = 0; i < (NSInteger)tools.count; i++) {
@@ -1680,7 +1684,7 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
     // v4.46: video pill carries five tools; widen it so the
     // measured 36.5pt inset / 48.3pt spacing stay unchanged
     // (73 + 4*48.3 = 266.2). Image pill stays 218.
-    CGFloat pillW = MIN(218, b.size.width - 120); // v5.04 image pill 4 tools
+    CGFloat pillW = MIN(266, b.size.width - 120); // v5.05 five tools both
     UIVisualEffectView *pill = [self.view viewWithTag:120];
     // bounds+center: pill carries entrance transform, frame is
     // undefined under a non-identity transform.
@@ -3080,8 +3084,9 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
                 options:0 animations:^{ [self.view layoutIfNeeded]; }
                 completion:nil];
         }
-        if (i == 2) [self flip];
-        if (i == 3) [self rotate];
+        if (i == 2) [self openWatermarkEditor];
+        if (i == 3) [self flip];
+        if (i == 4) [self rotate];
     } else {
         // v5.04 order: crop/inpaint/flip/rotate.
         if (i == 0 || i == 1) {
@@ -3093,8 +3098,9 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
                 options:0 animations:^{ [self.view layoutIfNeeded]; }
                 completion:nil];
         }
-        if (i == 2) [self flip];
-        if (i == 3) [self rotate];
+        if (i == 2) [self openWatermarkEditor];
+        if (i == 3) [self flip];
+        if (i == 4) [self rotate];
     }
     [self.view setNeedsLayout];
     [self refreshToolSelection];
@@ -3697,6 +3703,81 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
             self.onSaveOverwrite(url);
         else if (self.onSave) self.onSave(url);
         [self dismissViewControllerAnimated:YES completion:nil];
+    });
+}
+
+// v5.05 加水印: ported batch-watermark editor, full screen.
+// 完成 tap = overwrite (revertable), long-press = copy.
+- (void)openWatermarkEditor {
+    WMTemplate *tpl = [WMTemplate loadTemplate];
+    __weak typeof(self) ws = self;
+    void (^done)(WMTemplate *, BOOL) = ^(WMTemplate *saved, BOOL copy) {
+        [ws exportWatermark:saved copy:copy];
+    };
+    LAWatermarkEditor *wm;
+    if (self.isVideo) {
+        wm = [[LAWatermarkEditor alloc] initWithTemplate:tpl
+            videoURL:self.sourceURL onDone:done];
+    } else {
+        UIImage *img = [UIImage imageWithContentsOfFile:self.sourceURL.path];
+        wm = [[LAWatermarkEditor alloc] initWithTemplate:tpl
+            previewImage:img onDone:done];
+    }
+    UINavigationController *nav =
+        [[UINavigationController alloc] initWithRootViewController:wm];
+    nav.modalPresentationStyle = UIModalPresentationFullScreen;
+    [self presentViewController:nav animated:YES completion:nil];
+}
+- (void)exportWatermark:(WMTemplate *)tpl copy:(BOOL)copy {
+    UIViewController *host = self.presentedViewController ?: self;
+    WMExportJob *job = [[WMExportJob alloc] init];
+    job.inputURL = self.sourceURL;
+    NSString *ext = self.isVideo ? @"mp4" : @"jpg";
+    NSString *out = [NSTemporaryDirectory() stringByAppendingPathComponent:
+        [NSString stringWithFormat:@"la-wm-%@.%@",
+            [[NSUUID UUID] UUIDString], ext]];
+    job.outputURL = [NSURL fileURLWithPath:out];
+    __block LAProgressHUD *hud = [LAProgressHUD showOn:host.view
+        title:@"正在加水印" cancel:^{ job.cancelled = YES; }];
+    BOOL isVideo = self.isVideo;
+    __weak typeof(self) ws = self;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        CIImage *wmImg = [CIImage imageWithContentsOfURL:
+            [NSURL fileURLWithPath:[WMTemplate watermarkImagePath]]];
+        NSError *err = nil;
+        BOOL ok = isVideo
+            ? [WMExporter exportJob:job template:tpl watermarkImage:wmImg
+                progress:^(double fr) {
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        [hud update:fr detail:nil]; });
+                } error:&err]
+            : [WMExporter exportImageJob:job template:tpl watermarkImage:wmImg
+                progress:^(double fr) {
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        [hud update:fr detail:nil]; });
+                } error:&err];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [hud dismiss];
+            if (!ok || job.cancelled) {
+                if (!job.cancelled) {
+                    UIAlertController *a = [UIAlertController
+                        alertControllerWithTitle:@"加水印失败"
+                        message:err.localizedDescription ?: @"导出失败"
+                        preferredStyle:UIAlertControllerStyleAlert];
+                    [a addAction:[UIAlertAction actionWithTitle:@"好"
+                        style:UIAlertActionStyleDefault handler:nil]];
+                    [host presentViewController:a animated:YES completion:nil];
+                }
+                return;
+            }
+            NSURL *url = job.outputURL;
+            [ws dismissViewControllerAnimated:YES completion:^{
+                if (!copy && ws.overwriteEnabled && ws.onSaveOverwrite)
+                    ws.onSaveOverwrite(url);
+                else if (ws.onSave) ws.onSave(url);
+                [ws dismissViewControllerAnimated:YES completion:nil];
+            }];
+        });
     });
 }
 - (void)refreshInpaintBar {
