@@ -3733,29 +3733,66 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
     [self presentViewController:nav animated:YES completion:nil];
 }
 // v5.09 视频去水印: STTN module ported from QuZimu v1.10.
-// 点开始覆盖原视频（可复原），长按开始另存副本；外部只读时
+// 底部双按钮覆盖原视频（可复原）/另存为新视频；外部只读时
 // 覆盖自动落拷贝路径（onSave）。
+// v5.12: onSave/onSaveOverwrite are asynchronous for the
+// system library (requestContentEditingInput, then copy the
+// edited file; PHAsset creation reads the file later), but
+// this callback reported completion immediately and the
+// processing screen deleted the temp output right after --
+// so overwrite silently kept the original and 另存 created
+// nothing. Copy the finished file to our own temp first;
+// that copy outlives the processing screen's cleanup.
 - (void)openSttnEditor {
     [self.player pause];
     __weak typeof(self) ws = self;
+    __block BOOL savedCopy = NO;
+    UIViewController *presenter = self.presentingViewController;
     UIViewController *vc = [LASttnFactory
         makeViewControllerWithURLs:@[self.sourceURL]
         names:@[self.sourceURL.lastPathComponent ?: @"视频"]
         onItemDone:^(NSInteger index, NSURL *outputURL, BOOL copy,
                      void (^completion)(BOOL, NSString *)) {
             (void)index;
+            NSString *ext = outputURL.pathExtension.length
+                ? outputURL.pathExtension : @"mp4";
+            NSURL *keep = [NSURL fileURLWithPath:
+                [NSTemporaryDirectory() stringByAppendingPathComponent:
+                    [NSString stringWithFormat:@"la-sttn-save-%@.%@",
+                        NSUUID.UUID.UUIDString, ext]]];
+            NSError *err = nil;
+            if (![[NSFileManager defaultManager]
+                    copyItemAtURL:outputURL toURL:keep error:&err]) {
+                completion(NO, err.localizedDescription
+                    ?: @"成品文件读取失败");
+                return;
+            }
+            savedCopy = copy || !ws.overwriteEnabled;
             if (!copy && ws.overwriteEnabled && ws.onSaveOverwrite)
-                ws.onSaveOverwrite(outputURL);
-            else if (ws.onSave) ws.onSave(outputURL);
+                ws.onSaveOverwrite(keep);
+            else if (ws.onSave) ws.onSave(keep);
+            else {
+                completion(NO, @"没有保存入口");
+                return;
+            }
             completion(YES, nil);
         }
         onFinish:^(NSInteger success, NSArray<NSString *> *failures,
                    BOOL cancelled) {
             (void)failures; (void)cancelled;
             [ws dismissViewControllerAnimated:YES completion:^{
-                if (success > 0)
+                if (success > 0) {
                     [ws dismissViewControllerAnimated:YES
-                                           completion:nil];
+                        completion:^{
+                        // v5.12: the viewer's own save toast fired
+                        // under the presented editor and expired
+                        // unseen; say where it landed now.
+                        if (presenter.view)
+                            LAShowToast(presenter.view, savedCopy
+                                ? @"已另存为新视频"
+                                : @"已覆盖原视频");
+                    }];
+                }
             }];
         }];
     UINavigationController *nav =
