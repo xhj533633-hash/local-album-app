@@ -301,3 +301,4 @@ retrigger7 v5.09 build
 retrigger8 v5.09 build
 retrigger9 v5.09 build
 retrigger10 v5.09 build
+retrigger11 v5.09 build
