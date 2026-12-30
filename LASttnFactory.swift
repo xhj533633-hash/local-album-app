@@ -7,7 +7,13 @@ import UIKit
 
 @objc(LASttnFactory)
 public final class LASttnFactory: NSObject {
-    @objc public static func makeViewController(
+    // Explicit selector: Swift would otherwise export
+    // makeViewControllerWithUrls:... (lowercase "rls") while
+    // the ObjC header/call sites use WithURLs -- the mismatch
+    // threw unrecognized-selector, swallowed by the editor's
+    // tool-tap @catch, so 去水印 appeared dead (v5.09).
+    @objc(makeViewControllerWithURLs:names:onItemDone:onFinish:)
+    public static func makeViewController(
         urls: [URL], names: [String],
         onItemDone: @escaping (Int, URL, Bool,
             @escaping (Bool, String?) -> Void) -> Void,
