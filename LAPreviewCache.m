@@ -24,16 +24,22 @@
 static const double kLAPreviewClipSeconds = 20;
 
 @interface LAPreviewCache ()
+// v5.40: ONE serial queue for every preview transcode.
+// Normal generation used to run 2-wide plus a separate
+// priority lane (3 transcodes at once) on top of dozens of
+// thumbnail players -- generation + playback together heated
+// the phone. Now total transcode concurrency is 1; priority
+// (customised) ops carry VeryHigh queue priority so they run
+// ahead of every queued normal op (the executing one is not
+// preempted).
 @property (nonatomic, strong) NSOperationQueue *queue;
-// v5.30: dedicated lane for customised (per-item override)
-// previews so they jump the normal 2-slot backlog instead of
-// being demoted to Low by every later visible request.
-@property (nonatomic, strong) NSOperationQueue *priorityQueue;
 @property (nonatomic, strong) NSMutableSet<NSString *> *priorityKeys;
-// Priority requests made while suspended (viewer open) are
-// kept here (key -> item) and re-issued on resume; the plain
-// path drops them and relies on the grid re-asking, which a
-// one-off custom save never does.
+// Priority requests made or queued while suspended (viewer /
+// sheet / fullscreen page open) are kept here
+// (key -> {item, spec, epoch, generation}) with their
+// callbacks still in `pending`, and re-issued on resume; the
+// plain path drops them and relies on the grid re-asking,
+// which a one-off custom save never does.
 @property (nonatomic, strong) NSMutableDictionary<NSString *, NSDictionary *> *deferredPriority;
 @property (nonatomic, strong) NSMutableDictionary<NSString *, NSMutableArray *> *pending;
 @property (nonatomic, strong) NSMutableDictionary<NSString *, NSDate *> *failedAt;
@@ -49,7 +55,22 @@ static const double kLAPreviewClipSeconds = 20;
 // in-flight PhotoKit requests, cancelled on suspension.
 @property (nonatomic, assign) BOOL suspended;
 @property (nonatomic, strong) NSMutableDictionary<NSString *, NSOperation *> *operations;
+// key -> item / {spec, epoch, generation} captured at enqueue,
+// so a queued priority op cancelled by suspension can be
+// re-issued verbatim on resume.
+@property (nonatomic, strong) NSMutableDictionary<NSString *, NSDictionary *> *operationItems;
+@property (nonatomic, strong) NSMutableDictionary<NSString *, NSDictionary *> *operationContexts;
+// Keys whose executing transcode was interrupted by a
+// suspension. Their finish must never record a today-failure,
+// even when the abort tail only lands after resume (v5.39's
+// no-retry-today would otherwise leave those thumbnails as
+// posters all day after a quick viewer open-close).
+@property (nonatomic, strong) NSMutableSet<NSString *> *suspendedAbortKeys;
 @property (nonatomic, strong) NSMutableSet<NSNumber *> *activeRequestIDs;
+// In-flight PHAssetResourceManager paired-video copies
+// (system Live), cancelled on suspension like PhotoKit
+// video requests instead of waiting out the 30s semaphore.
+@property (nonatomic, strong) NSMutableSet<NSNumber *> *activeResourceRequestIDs;
 @end
 
 @implementation LAPreviewCache
@@ -95,11 +116,8 @@ static const double kLAPreviewClipSeconds = 20;
             [defaults setBool:YES forKey:@"la_preview_spec_1280_purged"];
         }
         _queue = [[NSOperationQueue alloc] init];
-        _queue.maxConcurrentOperationCount = 2;
+        _queue.maxConcurrentOperationCount = 1; // v5.40 serial, see above
         _queue.qualityOfService = NSQualityOfServiceUserInitiated; // v3.71 visible previews first
-        _priorityQueue = [[NSOperationQueue alloc] init];
-        _priorityQueue.maxConcurrentOperationCount = 1;
-        _priorityQueue.qualityOfService = NSQualityOfServiceUserInitiated;
         _priorityKeys = [NSMutableSet set];
         _deferredPriority = [NSMutableDictionary dictionary];
         _pending = [NSMutableDictionary dictionary];
@@ -120,7 +138,11 @@ static const double kLAPreviewClipSeconds = 20;
         }
         _keyGenerations = [NSMutableDictionary dictionary];
         _operations = [NSMutableDictionary dictionary];
+        _operationItems = [NSMutableDictionary dictionary];
+        _operationContexts = [NSMutableDictionary dictionary];
+        _suspendedAbortKeys = [NSMutableSet set];
         _activeRequestIDs = [NSMutableSet set];
+        _activeResourceRequestIDs = [NSMutableSet set];
     }
     return self;
 }
@@ -304,45 +326,145 @@ static const double kLAPreviewClipSeconds = 20;
 - (void)setSuspended:(BOOL)suspended {
     NSMutableArray<NSString *> *cancelledKeys = [NSMutableArray array];
     NSArray<NSNumber *> *requestIDs = nil;
+    NSArray<NSNumber *> *resourceIDs = nil;
+    NSDictionary<NSString *, NSDictionary *> *deferred = nil;
     @synchronized (self) {
         if (_suspended == suspended) return;
         _suspended = suspended;
         if (suspended) {
-            for (NSString *key in self.operations.allKeys) {
+            for (NSString *key in self.operations.allKeys.copy) {
                 NSOperation *op = self.operations[key];
-                if (!op.isExecuting) {
-                    [op cancel];
-                    [cancelledKeys addObject:key];
-                    [self.operations removeObjectForKey:key];
+                if (op.isExecuting) {
+                    // v5.40: mark the abort so its finish never
+                    // records a today-failure, whenever the
+                    // tail lands (before or after resume).
+                    [self.suspendedAbortKeys addObject:key];
+                    continue;
                 }
+                [op cancel];
+                [self.operations removeObjectForKey:key];
+                if ([self.priorityKeys containsObject:key]) {
+                    // v5.40: a queued priority (custom) task is
+                    // not dropped by suspension -- park it with
+                    // its callbacks still in `pending` and
+                    // re-issue it verbatim on resume.
+                    NSDictionary *ctx = self.operationContexts[key];
+                    self.deferredPriority[key] = @{
+                        @"item": self.operationItems[key] ?: @{},
+                        @"spec": ctx[@"spec"] ?: @{},
+                        @"epoch": ctx[@"epoch"] ?: @(self.epoch),
+                        @"generation": ctx[@"generation"] ?: @0,
+                    };
+                } else {
+                    [cancelledKeys addObject:key];
+                }
+                [self.operationItems removeObjectForKey:key];
+                [self.operationContexts removeObjectForKey:key];
             }
             requestIDs = self.activeRequestIDs.allObjects;
             [self.activeRequestIDs removeAllObjects];
+            resourceIDs = self.activeResourceRequestIDs.allObjects;
+            [self.activeResourceRequestIDs removeAllObjects];
+        } else {
+            deferred = self.deferredPriority.copy;
+            [self.deferredPriority removeAllObjects];
         }
     }
     self.queue.suspended = suspended;
-    self.priorityQueue.suspended = suspended;
-    if (!suspended) {
-        NSArray<NSDictionary *> *deferred;
-        @synchronized (self) {
-            deferred = self.deferredPriority.allValues;
-            [self.deferredPriority removeAllObjects];
-        }
-        for (NSDictionary *item in deferred)
-            [self ensurePriorityPreviewForItem:item completion:nil];
-    }
     for (NSNumber *rid in requestIDs)
         [[PHImageManager defaultManager]
             cancelImageRequest:(PHImageRequestID)rid.intValue];
-    // Cancelled-queued callbacks finish with nil and no 120s
-    // retry penalty: the grid re-asks after the viewer closes.
+    for (NSNumber *rid in resourceIDs)
+        [[PHAssetResourceManager defaultManager]
+            cancelDataRequest:(PHAssetResourceDataRequestID)rid.intValue];
+    // Cancelled-queued normal callbacks finish with nil and no
+    // failure record: the grid re-asks after the viewer closes.
+    for (NSString *key in cancelledKeys)
+        [self finishKey:key url:nil
+             generation:[self generationForKey:key]
+          recordFailure:NO];
+    // v5.40: re-issue parked priority tasks; their original
+    // callbacks are still in `pending` and fire on real finish.
+    for (NSString *key in deferred) {
+        NSDictionary *d = deferred[key];
+        [self enqueueKey:key item:d[@"item"] spec:d[@"spec"]
+                   epoch:[d[@"epoch"] unsignedIntegerValue]
+              generation:[d[@"generation"] unsignedIntegerValue]
+                priority:YES];
+    }
+}
+- (BOOL)isSuspended {
+    @synchronized (self) { return self.suspended; }
+}
+// v5.40: cancel queued (not executing) normal transcodes
+// whose item is no longer in the visible candidate set --
+// scrolled past / album switched. They used to only drop to
+// Low priority and pile up behind a long scroll. Priority
+// (custom) tasks are never scroll-expired. Callbacks finish
+// with nil and no failure record; the grid re-asks if the
+// item becomes visible again.
+- (void)cancelQueuedPreviewsExceptItems:(NSArray<NSDictionary *> *)items {
+    NSMutableArray<NSString *> *cancelledKeys = [NSMutableArray array];
+    @synchronized (self) {
+        BOOL anyQueuedNormal = NO;
+        for (NSString *key in self.operations) {
+            NSOperation *op = self.operations[key];
+            if (!op.isExecuting &&
+                ![self.priorityKeys containsObject:key]) {
+                anyQueuedNormal = YES;
+                break;
+            }
+        }
+        if (!anyQueuedNormal) return;
+        NSMutableSet<NSString *> *keep = [NSMutableSet set];
+        for (NSDictionary *item in items)
+            if ([item[@"id"] isKindOfClass:[NSString class]] &&
+                [item[@"id"] length])
+                [keep addObject:[self keyForItem:item]];
+        for (NSString *key in self.operations.allKeys.copy) {
+            NSOperation *op = self.operations[key];
+            if (op.isExecuting ||
+                [self.priorityKeys containsObject:key] ||
+                [keep containsObject:key])
+                continue;
+            [op cancel];
+            [self.operations removeObjectForKey:key];
+            [self.operationItems removeObjectForKey:key];
+            [self.operationContexts removeObjectForKey:key];
+            [cancelledKeys addObject:key];
+        }
+    }
     for (NSString *key in cancelledKeys)
         [self finishKey:key url:nil
              generation:[self generationForKey:key]
           recordFailure:NO];
 }
-- (BOOL)isSuspended {
-    @synchronized (self) { return self.suspended; }
+- (void)enqueueKey:(NSString *)key
+              item:(NSDictionary *)item
+              spec:(NSDictionary *)spec
+             epoch:(NSUInteger)epoch
+        generation:(NSUInteger)generation
+          priority:(BOOL)priority {
+    __weak typeof(self) weakSelf = self;
+    NSBlockOperation *op = [NSBlockOperation blockOperationWithBlock:^{
+        [weakSelf generatePreviewForItem:item key:key epoch:epoch
+                             generation:generation spec:spec];
+    }];
+    // v5.40: one serial queue; priority jumps every queued
+    // normal op, normal ops run newest-visible first (older
+    // queued ones are demoted by the next normal request).
+    op.queuePriority = priority ? NSOperationQueuePriorityVeryHigh
+                                : NSOperationQueuePriorityHigh;
+    @synchronized (self) {
+        self.operations[key] = op;
+        self.operationItems[key] = item ?: @{};
+        self.operationContexts[key] = @{
+            @"spec": spec ?: @{},
+            @"epoch": @(epoch),
+            @"generation": @(generation),
+        };
+    }
+    [self.queue addOperation:op];
 }
 - (void)ensurePreviewForItem:(NSDictionary *)item
                   completion:(void (^)(NSURL * _Nullable))completion {
@@ -373,17 +495,43 @@ static const double kLAPreviewClipSeconds = 20;
         return;
     }
     NSString *key = [self keyForItem:item];
+    // Capture the spec the key was computed from: a settings
+    // change while queued must not transcode new-spec content
+    // into the old-spec cache file.
+    NSDictionary *spec = [self specForItem:item];
     NSOperation *upgradeFrom = nil;
     @synchronized (self) {
         if (self.suspended) {
-            // v5.30: a custom save must not evaporate because
-            // the viewer happened to be open; remember it and
-            // generate on resume. Plain requests still drop
-            // (the grid re-asks after the viewer closes).
-            if (priority) self.deferredPriority[key] = item ?: @{};
-            if (completion)
+            if (priority) {
+                // v5.40: park it with its callback retained --
+                // the old code completed with nil here, which
+                // the custom-save path counted as a generation
+                // failure toast while the task later ran with
+                // nobody listening.
+                if ([self.failedAt objectForKey:key]) {
+                    [self.failedAt removeObjectForKey:key];
+                    [self persistFailedAtLocked];
+                }
+                NSMutableArray *callbacks = self.pending[key];
+                if (!callbacks) {
+                    callbacks = [NSMutableArray array];
+                    self.pending[key] = callbacks;
+                }
+                if (completion) [callbacks addObject:[completion copy]];
+                if (!self.deferredPriority[key])
+                    self.deferredPriority[key] = @{
+                        @"item": item ?: @{},
+                        @"spec": spec ?: @{},
+                        @"epoch": @(self.epoch),
+                        @"generation": @([self generationForKey:key]),
+                    };
+                [self.priorityKeys addObject:key];
+            } else if (completion) {
+                // Plain requests drop while suspended; the grid
+                // re-asks after the viewer closes.
                 dispatch_async(dispatch_get_main_queue(),
                                ^{ completion(nil); });
+            }
             return;
         }
         NSDate *failed = self.failedAt[key];
@@ -409,8 +557,8 @@ static const double kLAPreviewClipSeconds = 20;
         if (callbacks) {
             if (completion) [callbacks addObject:[completion copy]];
             // Already queued normally: upgrade it into the
-            // priority lane instead of leaving the custom item
-            // behind the backlog it was meant to jump.
+            // priority position instead of leaving the custom
+            // item behind the backlog it was meant to jump.
             NSOperation *existing = self.operations[key];
             if (priority && existing && !existing.isExecuting &&
                 ![self.priorityKeys containsObject:key]) {
@@ -427,28 +575,22 @@ static const double kLAPreviewClipSeconds = 20;
         if (priority) [self.priorityKeys addObject:key];
     }
     [upgradeFrom cancel];
-    NSUInteger epoch = self.epoch;
-    NSUInteger generation = [self generationForKey:key];
-    // Capture the spec the key was computed from: a settings
-    // change while queued must not transcode new-spec content
-    // into the old-spec cache file.
-    NSDictionary *spec = [self specForItem:item];
-    __weak typeof(self) weakSelf = self;
     if (!priority) {
-        // v3.71: newest visible request jumps the queue; older
-        // queued (likely scrolled past) work drops to low.
-        // v5.30: never demote a priority op (it lives on its
-        // own queue, so this only guards the shared map).
-        for (NSOperation *op in self.queue.operations)
-            if (!op.isExecuting) op.queuePriority = NSOperationQueuePriorityLow;
+        // Newest visible request first; older queued (likely
+        // scrolled past) normal work drops to Low -- and is
+        // cancelled outright on the next settle pass if its
+        // item left the visible set. Priority ops never demote.
+        @synchronized (self) {
+            for (NSString *k in self.operations) {
+                NSOperation *op = self.operations[k];
+                if (!op.isExecuting &&
+                    ![self.priorityKeys containsObject:k])
+                    op.queuePriority = NSOperationQueuePriorityLow;
+            }
+        }
     }
-    NSBlockOperation *op = [NSBlockOperation blockOperationWithBlock:^{
-        [weakSelf generatePreviewForItem:item key:key epoch:epoch
-                             generation:generation spec:spec];
-    }];
-    op.queuePriority = NSOperationQueuePriorityVeryHigh;
-    @synchronized (self) { self.operations[key] = op; }
-    [(priority ? self.priorityQueue : self.queue) addOperation:op];
+    [self enqueueKey:key item:item spec:spec epoch:self.epoch
+          generation:[self generationForKey:key] priority:priority];
 }
 
 - (void)finishKey:(NSString *)key url:(NSURL *)url {
@@ -468,16 +610,23 @@ static const double kLAPreviewClipSeconds = 20;
         callbacks = self.pending[key];
         [self.pending removeObjectForKey:key];
         [self.operations removeObjectForKey:key];
+        [self.operationItems removeObjectForKey:key];
+        [self.operationContexts removeObjectForKey:key];
         [self.priorityKeys removeObject:key];
+        [self.deferredPriority removeObjectForKey:key];
+        // v5.40: a suspension abort is not a failure, even if
+        // it only finishes after resume.
+        BOOL suspensionAbort =
+            [self.suspendedAbortKeys containsObject:key];
+        [self.suspendedAbortKeys removeObject:key];
         if (url && [self.failedAt objectForKey:key]) {
             [self.failedAt removeObjectForKey:key];
             [self persistFailedAtLocked];
         }
         // v4.48: a removal-invalidated generation is not a
-        // failure -- no 120s retry penalty, the next ensure
+        // failure -- no retry penalty, the next ensure
         // (overwrite / re-added folder) regenerates at once.
-        // v5.26: suspension aborts likewise carry no penalty.
-        else if (recordFailure &&
+        else if (recordFailure && !suspensionAbort &&
                  generation == [self generationForKey:key]) {
             self.failedAt[key] = [NSDate date];
             [self persistFailedAtLocked];
@@ -543,15 +692,58 @@ static const double kLAPreviewClipSeconds = 20;
                 ro.networkAccessAllowed = NO;
                 dispatch_semaphore_t sem = dispatch_semaphore_create(0);
                 __block BOOL ok = NO;
-                [[PHAssetResourceManager defaultManager]
-                    writeDataForAssetResource:paired toFile:tempURL
-                                      options:ro
-                            completionHandler:^(NSError *error) {
-                                ok = !error;
-                                dispatch_semaphore_signal(sem);
-                            }];
-                dispatch_semaphore_wait(sem,
-                    dispatch_time(DISPATCH_TIME_NOW, 30 * NSEC_PER_SEC));
+                // v5.40: stream through requestData (the
+                // writeData variant returns no request id and
+                // cannot be cancelled) so suspension can cancel
+                // the copy instead of this thread waiting out
+                // the full 30s semaphore under the viewer
+                // (serial queue: everything behind it waited
+                // too). Handlers run on an arbitrary serial
+                // queue, so the file handle needs no lock.
+                [[NSFileManager defaultManager]
+                    createFileAtPath:tempURL.path contents:nil
+                          attributes:nil];
+                NSFileHandle *handle = [NSFileHandle
+                    fileHandleForWritingAtPath:tempURL.path];
+                __block BOOL writeFailed = handle == nil;
+                PHAssetResourceDataRequestID rrid =
+                    [[PHAssetResourceManager defaultManager]
+                        requestDataForAssetResource:paired
+                                            options:ro
+                                dataReceivedHandler:^(NSData *data) {
+                                    @try {
+                                        [handle writeData:data];
+                                    } @catch (NSException *e) {
+                                        writeFailed = YES;
+                                    }
+                                }
+                                  completionHandler:^(NSError *error) {
+                                      @try { [handle closeFile]; }
+                                      @catch (NSException *e) {}
+                                      ok = !error && !writeFailed;
+                                      dispatch_semaphore_signal(sem);
+                                  }];
+                @synchronized (self) {
+                    [self.activeResourceRequestIDs addObject:@(rrid)];
+                }
+                NSDate *copyDeadline =
+                    [NSDate dateWithTimeIntervalSinceNow:30];
+                while (dispatch_semaphore_wait(sem,
+                           dispatch_time(DISPATCH_TIME_NOW,
+                                         50 * NSEC_PER_MSEC)) != 0) {
+                    if ([self isSuspended]) {
+                        [[PHAssetResourceManager defaultManager]
+                            cancelDataRequest:rrid];
+                        ok = NO;
+                        break;
+                    }
+                    if ([copyDeadline timeIntervalSinceNow] < 0)
+                        break;
+                }
+                @synchronized (self) {
+                    [self.activeResourceRequestIDs removeObject:@(rrid)];
+                }
+                if ([self isSuspended]) ok = NO;
                 if (ok)
                     asset = [AVURLAsset URLAssetWithURL:tempURL
                                                 options:nil];
@@ -574,8 +766,21 @@ static const double kLAPreviewClipSeconds = 20;
             }
             if ([self isSuspended])
                 [[PHImageManager defaultManager] cancelImageRequest:rid];
-            dispatch_semaphore_wait(sem,
-                dispatch_time(DISPATCH_TIME_NOW, 30 * NSEC_PER_SEC));
+            // v5.40: poll instead of one 30s wait -- if the
+            // cancelled PhotoKit request never calls back, the
+            // serial queue must not sit idle under the viewer.
+            NSDate *reqDeadline =
+                [NSDate dateWithTimeIntervalSinceNow:30];
+            while (dispatch_semaphore_wait(sem,
+                       dispatch_time(DISPATCH_TIME_NOW,
+                                     50 * NSEC_PER_MSEC)) != 0) {
+                if ([self isSuspended]) {
+                    [[PHImageManager defaultManager]
+                        cancelImageRequest:rid];
+                    break;
+                }
+                if ([reqDeadline timeIntervalSinceNow] < 0) break;
+            }
             @synchronized (self) {
                 [self.activeRequestIDs removeObject:@(rid)];
             }
@@ -609,7 +814,12 @@ static const double kLAPreviewClipSeconds = 20;
     NSURL *out = asset ? [self transcodeAsset:asset key:key epoch:epoch
                                    generation:generation spec:spec]
                        : nil;
-    if (!out && ![self isSuspended] &&
+    BOOL suspensionAbort;
+    @synchronized (self) {
+        suspensionAbort =
+            [self.suspendedAbortKeys containsObject:key];
+    }
+    if (!out && !suspensionAbort && ![self isSuspended] &&
         [self isCurrentKey:key generation:generation epoch:epoch])
         [LADiagnostics log:[NSString stringWithFormat:
             @"thumb preview failed stage=%@ spec=%@",
@@ -617,8 +827,11 @@ static const double kLAPreviewClipSeconds = 20;
     if (tempURL)
         [[NSFileManager defaultManager] removeItemAtURL:tempURL
                                                   error:nil];
+    // v5.40: finishKey itself suppresses the failure record
+    // for suspension aborts (the isSuspended check here raced
+    // with resume and recorded aborts as today-failures).
     [self finishKey:key url:out generation:generation
-      recordFailure:![self isSuspended]];
+      recordFailure:YES];
 }
 
 // v5.35 原画直通: align each range start back to the
@@ -1219,11 +1432,26 @@ static const double kLAPreviewClipSeconds = 20;
     return [self cacheBytesForLive:NO] + [self cacheBytesForLive:YES];
 }
 - (void)clearCacheForLive:(BOOL)live {
+    NSMutableArray<NSString *> *droppedDeferred = [NSMutableArray array];
     @synchronized (self) {
         self.epoch++;
         [self.failedAt removeAllObjects];
         [self persistFailedAtLocked];
+        // v5.40: parked priority tasks for the cleared kind
+        // must not resurrect a cleared preview on resume;
+        // finish their callbacks with nil, no failure record
+        // (manual clear retries at once via the grid).
+        NSString *tag = live ? @"l-" : @"v-";
+        for (NSString *key in self.deferredPriority.allKeys.copy)
+            if ([key hasPrefix:tag]) {
+                [self.deferredPriority removeObjectForKey:key];
+                [droppedDeferred addObject:key];
+            }
     }
+    for (NSString *key in droppedDeferred)
+        [self finishKey:key url:nil
+             generation:[self generationForKey:key]
+          recordFailure:NO];
     NSFileManager *fm = [NSFileManager defaultManager];
     NSURL *dir = [self cacheDirectory];
     for (NSURL *url in [fm contentsOfDirectoryAtURL:dir
@@ -1252,6 +1480,19 @@ static const double kLAPreviewClipSeconds = 20;
             if ([key hasPrefix:tagV] || [key hasPrefix:tagL])
                 [self.deferredPriority removeObjectForKey:key];
     }
+    // v5.40: finish dropped deferred callbacks (see above).
+    NSMutableArray<NSString *> *droppedDeferred = [NSMutableArray array];
+    @synchronized (self) {
+        for (NSString *key in self.pending.allKeys.copy)
+            if (([key hasPrefix:tagV] || [key hasPrefix:tagL]) &&
+                !self.operations[key] &&
+                ![self.deferredPriority objectForKey:key])
+                [droppedDeferred addObject:key];
+    }
+    for (NSString *key in droppedDeferred)
+        [self finishKey:key url:nil
+             generation:[self generationForKey:key]
+          recordFailure:NO];
     NSFileManager *fm = [NSFileManager defaultManager];
     NSURL *dir = [self cacheDirectory];
     NSUInteger removed = 0;

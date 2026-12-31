@@ -72,11 +72,28 @@ static void LASidebarSetText(UILabel *label, NSString *text) {
 @property (nonatomic, assign) CGFloat fitDurW;
 - (void)startThumbPlayback:(AVPlayerItem *)playerItem itemID:(NSString *)itemID key:(NSString *)key;
 - (void)stopThumbPlayback;
+// v5.40: every cell with a live thumbnail player, visible or
+// not. Opening the viewer / a sheet / a fullscreen page must
+// stop them ALL -- stopping only visibleCells left off-screen
+// players (started by a late generation callback) decoding
+// underneath.
++ (NSArray<LAGridCell *> *)liveThumbCells;
 - (void)configureWithItem:(NSDictionary *)item selecting:(BOOL)selecting selected:(BOOL)selected;
 - (CGRect)imageRect;
 @end
 
 @implementation LAGridCell
++ (NSHashTable<LAGridCell *> *)liveThumbRegistry {
+    static NSHashTable<LAGridCell *> *registry;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        registry = [NSHashTable weakObjectsHashTable];
+    });
+    return registry;
+}
++ (NSArray<LAGridCell *> *)liveThumbCells {
+    return [self liveThumbRegistry].allObjects;
+}
 - (UILabel *)badgeLabel {
     UILabel *l = [[UILabel alloc] init];
     l.font = [UIFont monospacedDigitSystemFontOfSize:11 weight:UIFontWeightSemibold];
@@ -482,6 +499,7 @@ static void LASidebarSetText(UILabel *label, NSString *text) {
     // pass can retry / regenerate.
     [playerItem addObserver:self forKeyPath:@"status"
                     options:NSKeyValueObservingOptionNew context:NULL];
+    [[LAGridCell liveThumbRegistry] addObject:self]; // v5.40
     [player playImmediatelyAtRate:1.0]; // v3.71 no rate ramp wait
 }
 - (void)observeValueForKeyPath:(NSString *)keyPath ofObject:(id)object
@@ -495,6 +513,7 @@ static void LASidebarSetText(UILabel *label, NSString *text) {
     }
 }
 - (void)stopThumbPlayback {
+    [[LAGridCell liveThumbRegistry] removeObject:self]; // v5.40
     if (!self.thumbPlayer) {
         self.thumbPlayingID = nil;
         self.thumbPlayingKey = nil;
@@ -2171,6 +2190,11 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 @property (nonatomic, strong) NSMutableDictionary<NSString *, NSUUID *> *prefetchTokens;
 @property (nonatomic, assign) NSUInteger viewerPreloadToken;
 @property (nonatomic, assign) NSUInteger thumbPlayToken;
+// v5.40: presentations from the grid (viewer / sheet /
+// fullscreen page / alert) suspend thumbnail playback +
+// transcoding; depth-counted, resumed when the last one is
+// gone. See presentViewController: override.
+@property (nonatomic, assign) NSInteger thumbSuspensionDepth;
 @property (nonatomic, assign) NSTimeInterval lastThumbPlayUpdate; // v3.71 throttle
 @property (nonatomic, assign) NSTimeInterval lastThumbPlaySchedule; // v4.31
 // v4.31 scroll: eff* snapshot. Each getter built the scope key
@@ -2303,8 +2327,83 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         [LALibraries refreshSystemSections:nil];
 }
 
+// v5.40: grid is moving (finger drag, inertia, zone
+// auto-scroll, drag-select edge scroll). New thumbnail
+// players do not start while this is true -- v5.38 started
+// every newly appearing cell immediately, so a fast scroll
+// built and tore down dozens of decoders and heated the
+// phone; before v5.38 the settle throttle meant most cells
+// scrolled past without ever starting. Already-playing
+// previews keep playing; the settle pass starts the rest.
+- (BOOL)gridScrolling {
+    return self.collection.isDragging ||
+           self.collection.isDecelerating ||
+           self.zoneScrollLink != nil ||
+           self.autoScrollLink != nil ||
+           self.pinchActive;
+}
+// v5.40: stop EVERY live thumbnail player, not just the
+// visible cells (off-screen residue included).
+- (void)stopAllThumbPlayback {
+    self.thumbPlayToken++;
+    for (LAGridCell *cell in [LAGridCell liveThumbCells])
+        [cell stopThumbPlayback];
+}
+// v5.40: any presentation from the grid -- viewer, sheet,
+// fullscreen page (batch watermark / STTN / editor entry /
+// settings / pickers), alert -- stops thumbnail playback
+// and suspends preview transcoding for its whole lifetime,
+// then resumes and re-starts visible previews at once.
+// Previously only the viewer did this; sheets kept playing
+// underneath and grid-direct fullscreen pages kept both
+// playing and transcoding. Dismissal is detected by polling
+// presentedViewController (presentationController.delegate
+// may belong to the presented page; polling cannot steal
+// it, and a cancelled interactive dismiss simply keeps
+// waiting).
+- (void)beginThumbSuspension {
+    self.thumbSuspensionDepth++;
+    [self stopAllThumbPlayback];
+    [[LAPreviewCache sharedCache] setSuspended:YES];
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                 (int64_t)(0.4 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        [weakSelf pollThumbSuspensionEnd];
+    });
+}
+- (void)pollThumbSuspensionEnd {
+    if (self.presentedViewController) {
+        __weak typeof(self) weakSelf = self;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                     (int64_t)(0.4 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            [weakSelf pollThumbSuspensionEnd];
+        });
+        return;
+    }
+    if (self.thumbSuspensionDepth > 0)
+        self.thumbSuspensionDepth--;
+    if (self.thumbSuspensionDepth == 0 &&
+        self.view.window) {
+        [[LAPreviewCache sharedCache] setSuspended:NO];
+        [self updateThumbPlayback]; // settle: start at once
+    }
+}
+- (void)presentViewController:(UIViewController *)viewControllerToPresent
+                     animated:(BOOL)flag
+                   completion:(void (^)(void))completion {
+    [self beginThumbSuspension];
+    [super presentViewController:viewControllerToPresent
+                        animated:flag completion:completion];
+}
+
 - (void)viewWillAppear:(BOOL)animated {
-    [[LAPreviewCache sharedCache] setSuspended:NO]; // v5.26
+    // v5.40: only resume when nothing is presented -- a
+    // cancelled interactive dismiss also fires viewWillAppear
+    // while the modal is still up.
+    if (!self.presentedViewController)
+        [[LAPreviewCache sharedCache] setSuspended:NO]; // v5.26
     [self refreshEffCache]; // v4.31 settings may have changed
     [super viewWillAppear:animated];
     [[LAStore sharedStore] reload];
@@ -2317,10 +2416,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 - (void)viewWillDisappear:(BOOL)animated {
     [super viewWillDisappear:animated];
     [self stopZoneScroll]; // v4.51
-    self.thumbPlayToken++;
-    for (UICollectionViewCell *c in self.collection.visibleCells)
-        if ([c isKindOfClass:[LAGridCell class]])
-            [(LAGridCell *)c stopThumbPlayback];
+    [self stopAllThumbPlayback]; // v5.40 incl. off-screen
 }
 
 - (void)storeChanged {
@@ -2336,6 +2432,10 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 
 - (void)appDidEnterBackground {
     [self stopZoneScroll]; // v4.51
+    // v5.40: nothing keeps decoding/transcoding behind the
+    // home screen; foreground resumes below.
+    [self stopAllThumbPlayback];
+    [[LAPreviewCache sharedCache] setSuspended:YES];
     self.backgroundedAt = [[NSDate date] timeIntervalSince1970];
     if ([LAAppSettings sharedSettings].autoLockInterval == 0 &&
         self.unlockMode != LAUnlockLocked) {
@@ -2359,6 +2459,13 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     // v3.04: folders shared from Files while backgrounded.
     [LALibraries consumePendingExternalFolders];
     [self reloadAll];
+    // v5.40: resume what backgrounding suspended, unless a
+    // presented page still owns the suspension (its poller
+    // resumes when it goes away).
+    if (!self.presentedViewController) {
+        [[LAPreviewCache sharedCache] setSuspended:NO];
+        [self scheduleThumbPlayback];
+    }
 }
 - (void)settingsChanged {
     if (![LAAppSettings sharedSettings].hideDotsOnScroll &&
@@ -3381,6 +3488,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     self.pinchCurrentLoc = CGPointZero;
     self.pinchVelocity = 0;
     self.pinchActive = NO;
+    [self scheduleThumbPlayback]; // v5.40 pinch settled
     // Non-visual work one runloop turn later, off the
     // animation's final frame entirely.
     NSInteger cols = self.pinchFinalColumns;
@@ -4161,6 +4269,9 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     // stop came from a pinch beginning).
     if (!self.pinchActive)
         self.collection.showsVerticalScrollIndicator = YES;
+    // v5.40: zone scroll settled -- start visible previews
+    // (gated inside if the user grabbed the grid instead).
+    [self scheduleThumbPlayback];
 }
 - (void)zoneScrollTick:(CADisplayLink *)link {
     if (self.zoneScrollDirection == 0 || self.selecting ||
@@ -4259,12 +4370,16 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     [cell setNeedsLayout];
     return cell;
 }
-// v5.38: a newly appearing cell starts its cached preview
-// immediately. Before, new cells waited for the 80ms
-// scroll throttle plus the 0.2s settle debounce, so fresh
-// videos sat on the poster for a beat after scrolling.
-// Uncached previews still go through updateThumbPlayback's
-// generation request; completion starts playback itself.
+// v5.40: a newly appearing cell starts its cached preview
+// immediately ONLY when the grid is settled (entering the
+// album, returning from the viewer). While dragging /
+// coasting, new cells stay on their poster and the settle
+// pass (scroll end / 0.2s debounce) starts them -- v5.38's
+// start-on-appear built a decoder for every cell a fast
+// scroll swept past and heated the phone. Uncached previews
+// go through updateThumbPlayback's generation request at
+// settle; completion starts playback itself if still
+// visible and settled.
 - (void)collectionView:(UICollectionView *)collectionView
        willDisplayCell:(UICollectionViewCell *)cell
     forItemAtIndexPath:(NSIndexPath *)indexPath {
@@ -4272,7 +4387,8 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         ![cell isKindOfClass:[LAGridCell class]] ||
         indexPath.item < 0 ||
         indexPath.item >= (NSInteger)self.items.count ||
-        self.presentedViewController || !self.view.window)
+        self.presentedViewController || !self.view.window ||
+        [self gridScrolling]) // v5.40 settle pass starts it
         return;
     LAGridCell *gridCell = (LAGridCell *)cell;
     NSDictionary *item = self.items[indexPath.item];
@@ -4355,10 +4471,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     // decoding under the viewer, starving its playback.
     // Stop them all and suspend preview transcoding until
     // the viewer dismisses (onDismiss below).
-    self.thumbPlayToken++;
-    for (UICollectionViewCell *c in self.collection.visibleCells)
-        if ([c isKindOfClass:[LAGridCell class]])
-            [(LAGridCell *)c stopThumbPlayback];
+    [self stopAllThumbPlayback]; // v5.40 incl. off-screen
     [[LAPreviewCache sharedCache] setSuspended:YES];
     LAViewerViewController *viewer =
         [[LAViewerViewController alloc] initWithItems:self.items
@@ -4654,6 +4767,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         self.moreHiddenByScroll = NO;
         [self applyMoreVisibilityAnimated:YES];
     }
+    [self updateThumbPlayback]; // v5.40 settled: start now
 }
 - (void)scrollViewDidEndDecelerating:(UIScrollView *)scrollView {
     if (scrollView != self.collection) return;
@@ -4661,6 +4775,11 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         self.moreHiddenByScroll = NO;
         [self applyMoreVisibilityAnimated:YES];
     }
+    [self updateThumbPlayback]; // v5.40 settled: start now
+}
+- (void)scrollViewDidEndScrollingAnimation:(UIScrollView *)scrollView {
+    if (scrollView != self.collection) return;
+    [self updateThumbPlayback]; // v5.40 programmatic jump landed
 }
 // v2.57: official iOS 26 UIScrollEdgeEffect on the grid's
 // top edge (soft style, same as system Photos). No custom
@@ -4815,18 +4934,14 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 }
 - (void)scrollViewDidScroll:(UIScrollView *)scrollView {
     if (scrollView != self.collection) return;
-    // v3.71: start newly visible previews during the scroll
-    // (throttled), not only 0.2s after it settles -- the old
-    // debounce reset on every scroll event, so fresh cells
-    // waited for the whole gesture plus 0.2s.
+    // v5.40: no new thumbnail players (and no new generation
+    // requests) while the grid is moving; already-playing
+    // previews keep playing, off-screen ones stop in
+    // didEndDisplaying. The settle pass below starts the
+    // visible set the moment scrolling stops.
     NSTimeInterval tNow = [NSDate date].timeIntervalSince1970;
-    if (tNow - self.lastThumbPlayUpdate > 0.08) {
-        self.lastThumbPlayUpdate = tNow;
-        [self updateThumbPlayback];
-    }
     // v4.31: dispatch_after on every scroll event (120Hz) churned
-    // timers/blocks; the 80ms in-scroll update above already
-    // starts previews, settle pass only needs ~7Hz scheduling.
+    // timers/blocks; settle pass only needs ~7Hz scheduling.
     if (tNow - self.lastThumbPlaySchedule > 0.15) {
         self.lastThumbPlaySchedule = tNow;
         [self scheduleThumbPlayback];
@@ -4946,6 +5061,20 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         if ([c isKindOfClass:[LAGridCell class]] &&
             ![candidateCells containsObject:(LAGridCell *)c])
             [(LAGridCell *)c stopThumbPlayback];
+    // v5.40: queued normal transcodes for items that left
+    // the visible set are cancelled outright (they used to
+    // only drop to Low and pile up behind a long scroll).
+    // Generation requests are only issued at settle now, so
+    // the queue never grows past one screenful either.
+    {
+        NSMutableArray<NSDictionary *> *candidateItems =
+            [NSMutableArray arrayWithCapacity:candidates.count];
+        for (NSArray *pair in candidates)
+            [candidateItems addObject:pair[1]];
+        [[LAPreviewCache sharedCache]
+            cancelQueuedPreviewsExceptItems:candidateItems];
+    }
+    BOOL scrolling = [self gridScrolling]; // v5.40
     for (NSArray *pair in candidates) {
         LAGridCell *cell = pair[0];
         NSString *itemID = cell.itemID;
@@ -4962,14 +5091,19 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
             [cell.thumbPlayer play];
             continue;
         }
+        // v5.40: while the grid is moving, do not build new
+        // players and do not issue new generation requests;
+        // the settle pass re-runs this and starts/requests
+        // the visible set at once.
+        if (scrolling) continue;
         NSURL *preview = [[LAPreviewCache sharedCache]
             cachedPreviewURLForItem:item];
         if (preview) {
             [cell startThumbPlayback:[AVPlayerItem playerItemWithURL:preview]
                               itemID:itemID key:key];
         } else if (![cell.thumbRequestedKey isEqualToString:key]) {
-            // v4.31: one in-flight request per cell/item; the 80ms
-            // scroll pass re-asked for every uncached preview.
+            // v4.31: one in-flight request per cell/item; repeated
+            // settle passes re-asked for every uncached preview.
             // v5.31: keyed by spec, so a new spec re-asks even
             // while an old-spec request is still in flight.
             if ([cell.thumbPlayingID isEqualToString:itemID])
@@ -4986,10 +5120,24 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
                     }
                     // v5.26: never resurrect thumbnail playback
                     // under the viewer / off-window.
+                    // v5.40: nor on a cell that scrolled off
+                    // screen while generating (it kept decoding
+                    // invisibly), nor mid-scroll, nor when the
+                    // spec changed under it. The settle pass
+                    // starts it from cache if still visible.
                     if (url && weakRoot &&
                         !weakRoot.presentedViewController &&
                         weakRoot.view.window &&
+                        ![weakRoot gridScrolling] &&
+                        [weakRoot.collection.visibleCells
+                            containsObject:weakCell] &&
                         [weakCell.itemID isEqualToString:itemID] &&
+                        [[[LAPreviewCache sharedCache]
+                            previewKeyForItem:item]
+                            isEqualToString:key] &&
+                        [[[LAAppSettings sharedSettings]
+                            thumbVideoSpecForItem:item][@"enabled"]
+                            boolValue] &&
                         !([weakCell.thumbPlayingID isEqualToString:itemID] &&
                           [weakCell.thumbPlayingKey isEqualToString:key]) &&
                         ([LAStore isLiveItem:item] ||
@@ -6273,12 +6421,13 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
                 [[LAPreviewCache sharedCache]
                     clearCacheForLibrary:library];
                 // Playing cells hold the deleted file open;
-                // stop them and drop request state so the grid
-                // pass regenerates instead of continuing.
+                // stop them all (v5.40: incl. off-screen) and
+                // drop request state so the grid pass
+                // regenerates instead of continuing.
+                [weakSelf stopAllThumbPlayback];
                 for (UICollectionViewCell *c in
                      weakSelf.collection.visibleCells)
                     if ([c isKindOfClass:[LAGridCell class]]) {
-                        [(LAGridCell *)c stopThumbPlayback];
                         ((LAGridCell *)c).thumbRequestedID = nil;
                         ((LAGridCell *)c).thumbRequestedKey = nil;
                     }
@@ -7256,7 +7405,8 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
                         : [LAAppSettings sharedSettings].thumbAutoPlay;
                     if (autoplay && weakSelf &&
                         !weakSelf.presentedViewController &&
-                        weakSelf.view.window)
+                        weakSelf.view.window &&
+                        ![weakSelf gridScrolling]) // v5.40 settle starts it
                         for (UICollectionViewCell *c in
                                  weakSelf.collection.visibleCells)
                             if ([c isKindOfClass:[LAGridCell class]] &&

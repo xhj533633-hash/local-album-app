@@ -23,19 +23,22 @@ NS_ASSUME_NONNULL_BEGIN
 // this (not just item id) so a spec change replaces the old
 // preview instead of continuing to play it.
 - (NSString *)previewKeyForItem:(NSDictionary *)item;
-// Generate in the background (deduped, max 2 at once) if needed;
+// Generate in the background (deduped; v5.40: one serial
+// transcode at a time across normal + priority) if needed;
 // completion on the main queue with the preview URL or nil
 // (e.g. iCloud-only system video: network access is never
 // allowed, the poster stays static and a later visit retries).
 - (void)ensurePreviewForItem:(NSDictionary *)item
                   completion:(void (^)(NSURL * _Nullable url))completion;
 // v5.30: priority generation for a per-item customised thumb
-// video. Runs on its own queue ahead of the normal backlog
-// (never demoted by later visible requests), bypasses the
-// 120s failure-retry penalty, and is remembered across viewer
-// suspension instead of being dropped. Items whose effective
-// spec carries an override get this treatment automatically
-// from ensurePreviewForItem: too.
+// video. v5.40: shares the one serial queue but jumps ahead
+// of every queued normal task (never demoted by later
+// visible requests), bypasses the failure-retry penalty,
+// and is remembered across suspension (viewer / sheet /
+// fullscreen page) with its callback retained instead of
+// being dropped. Items whose effective spec carries an
+// override get this treatment automatically from
+// ensurePreviewForItem: too.
 - (void)ensurePriorityPreviewForItem:(NSDictionary *)item
                           completion:(void (^)(NSURL * _Nullable url))completion;
 // v4.48: drop the preview file(s) for one / many items (media
@@ -45,10 +48,16 @@ NS_ASSUME_NONNULL_BEGIN
 // write the file back after removal. Regeneration on a later
 // ensure is unaffected.
 // v5.26: while suspended (viewer open) no new transcodes
-// start, queued ones are cancelled and in-flight ones abort
-// at the next checkpoint, so preview generation never
-// competes with viewer playback for decoder/PhotoKit.
+// start, queued normal ones are cancelled and in-flight
+// ones abort at the next checkpoint, so preview generation
+// never competes with viewer playback for decoder/PhotoKit.
+// v5.40: queued priority tasks park and re-issue on resume;
+// suspension aborts never record a today-failure.
 - (void)setSuspended:(BOOL)suspended;
+// v5.40: cancel queued normal transcodes whose item left
+// the visible candidate set (scrolled past / album switch)
+// instead of only demoting them. Priority tasks are kept.
+- (void)cancelQueuedPreviewsExceptItems:(NSArray<NSDictionary *> *)items;
 - (void)removePreviewForItem:(NSDictionary *)item;
 // v5.28: synchronous variant for the per-item thumb-video
 // settings save -- the old-spec file must be gone before the
