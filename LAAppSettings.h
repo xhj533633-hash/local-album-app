@@ -21,7 +21,7 @@ extern NSString * const LAAppSettingsDidChangeNotification;
 @property (nonatomic, assign) BOOL landscapeSpan2;      // 横屏图占两列, default YES (v3.08)
 @property (nonatomic, assign) BOOL thumbAutoPlay;       // 视频缩略图自动播放, default YES (v3.10, split v3.16)
 @property (nonatomic, assign) BOOL liveThumbAutoPlay;   // Live 图缩略图自动播放, default YES (v3.16)
-@property (nonatomic, assign) NSInteger thumbVideoFormat; // v5.27 缩略视频格式 0=720P(长边1280/30帧, default) 1=540P(长边960/24帧/1.5Mbps) 2=360P(长边640/24帧/0.8Mbps, v5.33)
+@property (nonatomic, assign) NSInteger thumbVideoFormat; // v5.27 缩略视频格式 0=720P(长边1280/30帧, default) 1=540P(长边960/24帧/1.5Mbps) 2=360P(长边640/24帧/0.8Mbps, v5.33) 3=原画直通(不转码, v5.35)
 // v5.28 缩略视频自由设定 (global defaults; per-item override below)
 @property (nonatomic, assign) NSInteger thumbVideoDuration; // 前段时长 2/5/10/15/20秒, default 20
 @property (nonatomic, assign) double thumbVideoBitrateMbps; // 码率 0.5..3.0 Mbps, 0=自动(旧公式封顶); 不超过原视频码率

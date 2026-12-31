@@ -147,11 +147,12 @@ NSString * const LAAppSettingsDidChangeNotification = @"LAAppSettingsDidChange";
 - (void)setLiveThumbAutoPlay:(BOOL)v { [self setBool:v forKey:@"la_live_thumb_autoplay"]; }
 // v5.27 缩略视频格式: 0=720P (default, unchanged for existing
 // users) 1=540P (faster to generate/decode) 2=360P (v5.33,
-// fastest). LAPreviewCache
+// fastest) 3=原画直通 (v5.35, passthrough remux,
+// original resolution/bitrate/fps). LAPreviewCache
 // reads this for its transcode spec + cache key; LASettings
 // clears the preview cache when it flips.
-- (NSInteger)thumbVideoFormat { return MAX(0, MIN(2, [self intForKey:@"la_thumb_video_format" default:0])); }
-- (void)setThumbVideoFormat:(NSInteger)v { [self setInt:MAX(0, MIN(2, v)) forKey:@"la_thumb_video_format"]; }
+- (NSInteger)thumbVideoFormat { return MAX(0, MIN(3, [self intForKey:@"la_thumb_video_format" default:0])); }
+- (void)setThumbVideoFormat:(NSInteger)v { [self setInt:MAX(0, MIN(3, v)) forKey:@"la_thumb_video_format"]; }
 // v5.28: free thumb-video spec. Defaults reproduce v5.27 exactly
 // (20s front clip, auto bitrate), so upgrading keeps every
 // existing preview cache file valid.
@@ -230,7 +231,7 @@ NSString * const LAAppSettingsDidChangeNotification = @"LAAppSettingsDidChange";
 - (NSDictionary *)thumbVideoSpecForItem:(NSDictionary *)item {
     NSDictionary *o = [self thumbVideoOverrideForItem:item];
     NSInteger format = o[@"format"]
-        ? MAX(0, MIN(2, [o[@"format"] integerValue]))
+        ? MAX(0, MIN(3, [o[@"format"] integerValue]))
         : self.thumbVideoFormat;
     NSInteger duration = o[@"duration"] ? [o[@"duration"] integerValue]
                                         : self.thumbVideoDuration;

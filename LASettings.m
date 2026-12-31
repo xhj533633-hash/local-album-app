@@ -481,7 +481,7 @@
     UILabel *hi = [self boundLabel:@"3.0"];
     UILabel *hint = [self label:
         @"单位 Mbps。自动时按分辨率算（720P 约 2.8、540P 最高 1.5、360P 最高 0.8）；"
-        @"手动设定不超过原视频自身的码率，原视频码率低时按原码率生成。"
+        @"手动设定不超过原视频自身的码率，原视频码率低时按原码率生成。分辨率选「原画直通」时不转码，码率设定不生效。"
         @"改动后旧预览缓存会清除并重新生成。"];
     hint.font = LAFont(UIFontTextStyleFootnote);
     hint.textColor = [UIColor secondaryLabelColor];
@@ -596,10 +596,11 @@
         ? @"当前：这个视频单独设定" : @"当前：跟随全局设定"];
     self.statusLabel.font = LAFont(UIFontTextStyleFootnote);
     self.statusLabel.textColor = [UIColor secondaryLabelColor];
-    self.formatControl = [self segmented:@[@"360P", @"540P", @"720P"]];
+    self.formatControl = [self segmented:@[@"360P", @"540P", @"720P", @"原画"]];
     self.formatControl.selectedSegmentIndex =
         [spec[@"format"] integerValue] == 2 ? 0
-        : [spec[@"format"] integerValue] == 1 ? 1 : 2;
+        : [spec[@"format"] integerValue] == 1 ? 1
+        : [spec[@"format"] integerValue] == 3 ? 3 : 2;
     self.durationControl =
         [self segmented:@[@"2 秒", @"5 秒", @"10 秒", @"15 秒",
                           @"20 秒"]];
@@ -648,7 +649,7 @@
     [restore addTarget:self action:@selector(restoreTapped)
       forControlEvents:UIControlEventTouchUpInside];
     UILabel *hint = [self label:
-        @"只对这个视频生效，覆盖设置里的全局值。码率不超过原视频"
+        @"只对这个视频生效，覆盖设置里的全局值。「原画」不转码、原分辨率原码率秒生成（文件较大），码率设定不生效；其余档位码率不超过原视频"
         @"自身的码率。保存后这个视频的缩略预览会重新生成。"];
     hint.font = LAFont(UIFontTextStyleFootnote);
     hint.textColor = [UIColor secondaryLabelColor];
@@ -752,8 +753,11 @@
 - (void)controlsChanged {
     self.segmentsValue.text = [NSString stringWithFormat:@"%ld 段",
         (long)llround(self.segmentsStepper.value)];
-    self.bitrateSlider.enabled = !self.bitrateAutoSwitch.on;
-    self.bitrateValue.text = self.bitrateAutoSwitch.on ? @"自动"
+    BOOL original = self.formatControl.selectedSegmentIndex == 3;
+    self.bitrateAutoSwitch.enabled = !original;
+    self.bitrateSlider.enabled = !original && !self.bitrateAutoSwitch.on;
+    self.bitrateValue.text = original ? @"原画"
+        : self.bitrateAutoSwitch.on ? @"自动"
         : [NSString stringWithFormat:@"%.1f Mbps",
               llround(self.bitrateSlider.value * 10) / 10.0];
     BOOL storyboard = self.modeControl.selectedSegmentIndex == 1;
@@ -782,7 +786,8 @@
     self.statusLabel.text = @"保存后恢复跟随全局设定";
     self.formatControl.selectedSegmentIndex =
         s.thumbVideoFormat == 2 ? 0
-        : s.thumbVideoFormat == 1 ? 1 : 2;
+        : s.thumbVideoFormat == 1 ? 1
+        : s.thumbVideoFormat == 3 ? 3 : 2;
     self.durationControl.selectedSegmentIndex =
         [self indexOfValue:s.thumbVideoDuration
                     inList:@[@2, @5, @10, @15, @20]];
@@ -815,7 +820,9 @@
             @"format": @(self.formatControl.selectedSegmentIndex == 0
                              ? 2
                              : self.formatControl.selectedSegmentIndex == 1
-                             ? 1 : 0),
+                             ? 1
+                             : self.formatControl.selectedSegmentIndex == 3
+                             ? 3 : 0),
             @"duration": durations[MAX(0,
                 self.durationControl.selectedSegmentIndex)],
             @"bitrate": @(self.bitrateAutoSwitch.on ? 0
@@ -1006,7 +1013,8 @@
                      detail:@"可见 Live 图缩略图静音循环播放，关则静态"],
             [self menuRow:@"分辨率" key:@"thumbVideoFormat" options:@[
                 @[@2, @"360P（最快）"], @[@1, @"540P（生成快）"],
-                @[@0, @"720P（更清晰）"]]],
+                @[@0, @"720P（更清晰）"],
+                @[@3, @"原画直通（秒生成）"]]],
             [self menuRow:@"时长" key:@"thumbVideoDuration" options:@[
                 @[@2, @"2 秒"], @[@5, @"5 秒"], @[@10, @"10 秒"],
                 @[@15, @"15 秒"],
@@ -1037,7 +1045,7 @@
                    detail:LAFormatBytes([bd[@"previewLiveBytes"] longLongValue])],
             [self actionRow:@"清除 Live 图预览缓存"
                      detail:@"清后 Live 图缩略图预览会重新生成" action:@"clearPreviewLive"],
-        ], @"footer": @"360P 长边 640、24 帧，生成最快；540P 长边 960、24 帧，生成和播放都更轻；720P 长边 1280、30 帧更清晰。码率自动时按分辨率算（720P 约 2.8 Mbps），手动设定 0.5~3.0 Mbps 且不超过原视频码率。内容选「整段分镜」时按段数从整段视频均匀取段拼接，时长只对「前段」生效。改动后旧预览缓存会清除并重新生成。单个视频可在长按后的菜单里单独设定，覆盖这里的全局值。"},
+        ], @"footer": @"360P 长边 640、24 帧，生成最快；540P 长边 960、24 帧，生成和播放都更轻；720P 长边 1280、30 帧更清晰；原画直通不转码，按关键帧切段拼接，原分辨率原码率秒生成，但缓存文件较大、网格解码更重，码率设定不生效。码率自动时按分辨率算（720P 约 2.8 Mbps），手动设定 0.5~3.0 Mbps 且不超过原视频码率。内容选「整段分镜」时按段数从整段视频均匀取段拼接，时长只对「前段」生效。改动后旧预览缓存会清除并重新生成。单个视频可在长按后的菜单里单独设定，覆盖这里的全局值。"},
         @{@"category": @"缩略图", @"title": @"排序与信息", @"rows": @[
             [self menuRow:@"照片页浏览顺序" key:@"browseOrder" options:@[
                 @[@1, @"最新在顶部"], @[@0, @"最新在底部"]]],

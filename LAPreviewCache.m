@@ -15,7 +15,12 @@
 // source) fps, same bit/px capped 1.5Mbps. 360P (v5.33)
 // goes further: long edge 640, min(24, source) fps, capped
 // 0.8Mbps. Never upscaled any way; low-resolution sources
-// keep their size.
+// keep their size. 原画直通 (v5.35, format 3) skips the
+// transcode entirely: ranges are keyframe-aligned, spliced
+// into a video-only composition and remuxed with the
+// passthrough preset -- original resolution/bitrate/fps,
+// generation is a sample copy (seconds). Codecs that refuse
+// MP4 remux fall back to the 720P transcode.
 static const double kLAPreviewClipSeconds = 20;
 
 @interface LAPreviewCache ()
@@ -122,15 +127,17 @@ static const double kLAPreviewClipSeconds = 20;
     // storyboard mode, segment counts in front mode) are
     // normalised out so they never invalidate needlessly.
     NSDictionary *sp = [self specForItem:item];
-    NSInteger format = MAX(0, MIN(2, [sp[@"format"] integerValue]));
+    NSInteger format = MAX(0, MIN(3, [sp[@"format"] integerValue]));
     NSInteger mode = [sp[@"mode"] integerValue];
     NSInteger duration = mode == 1 ? 0 : [sp[@"duration"] integerValue];
-    double bitrate = [sp[@"bitrate"] doubleValue];
+    double bitrate = format == 3 ? 0 : [sp[@"bitrate"] doubleValue];
     NSInteger segments = mode == 1 ? [sp[@"segments"] integerValue] : 0;
     double segSecs = mode == 1 ? [sp[@"segmentSeconds"] doubleValue] : 0;
     NSString *spec;
     if (mode == 0 && duration == 20 && bitrate <= 0) {
-        spec = format == 2
+        spec = format == 3
+            ? @"v535-original-passthrough-20s-nobar"
+            : format == 2
             ? @"v533-360p-640-24fps-800k-20s-sdr-h264hi-nobar"
             : format == 1
             ? @"v5-540p-960-24fps-1500k-20s-sdr-h264hi-nobar"
@@ -558,6 +565,158 @@ static const double kLAPreviewClipSeconds = 20;
       recordFailure:![self isSuspended]];
 }
 
+// v5.35 原画直通: align each range start back to the
+// previous full-sync (key) sample so every spliced segment
+// starts decodable without re-encoding; the range end is
+// kept, so a segment may gain up to one GOP of head. Ranges
+// that overlap after alignment merge into one continuous
+// range. Without sample cursors (iOS < 16 / unsupported
+// track) ranges pass through unchanged and the passthrough
+// export aligns internally.
+- (NSArray<NSValue *> *)keyframeAlignedRanges:(NSArray<NSValue *> *)ranges
+                                        track:(AVAssetTrack *)track {
+    NSMutableArray<NSValue *> *aligned = [NSMutableArray array];
+    for (NSValue *v in ranges) {
+        CMTimeRange range = v.CMTimeRangeValue;
+        double start = CMTimeGetSeconds(range.start);
+        double end = start + CMTimeGetSeconds(range.duration);
+        if (start > 0.001) {
+            if (@available(iOS 16.0, *)) {
+                if (track.canProvideSampleCursors) {
+                    AVSampleCursor *cursor = [track
+                        makeSampleCursorWithPresentationTimeStamp:range.start];
+                    NSInteger steps = 0;
+                    while (cursor &&
+                           !cursor.currentSampleSyncInfo.sampleIsFullSync &&
+                           steps < 900 &&
+                           CMTimeGetSeconds(cursor.presentationTimeStamp) > 0) {
+                        if ([cursor stepInDecodeOrderByCount:-1] == 0)
+                            break;
+                        steps++;
+                    }
+                    if (cursor &&
+                        cursor.currentSampleSyncInfo.sampleIsFullSync) {
+                        double sync = CMTimeGetSeconds(
+                            cursor.presentationTimeStamp);
+                        if (sync >= 0 && sync < start &&
+                            start - sync <= 15)
+                            start = sync;
+                    }
+                }
+            }
+        }
+        if (aligned.count) {
+            CMTimeRange last = aligned.lastObject.CMTimeRangeValue;
+            double lastStart = CMTimeGetSeconds(last.start);
+            double lastEnd = lastStart +
+                CMTimeGetSeconds(last.duration);
+            if (start <= lastEnd + 0.001) {
+                double mergedEnd = MAX(lastEnd, end);
+                aligned[aligned.count - 1] =
+                    [NSValue valueWithCMTimeRange:CMTimeRangeMake(
+                        CMTimeMakeWithSeconds(lastStart, 600),
+                        CMTimeMakeWithSeconds(mergedEnd - lastStart,
+                                              600))];
+                continue;
+            }
+        }
+        [aligned addObject:[NSValue valueWithCMTimeRange:
+            CMTimeRangeMake(CMTimeMakeWithSeconds(start, 600),
+                CMTimeMakeWithSeconds(MAX(0.1, end - start), 600))]];
+    }
+    return aligned;
+}
+
+// v5.35: remux the (keyframe-aligned) ranges sample-exact:
+// video-only composition + passthrough preset, no decode or
+// encode, original resolution/bitrate/fps/HDR and track
+// orientation preserved, still silent like every preview.
+// Returns nil when the codec/container refuses MP4 remux;
+// the caller then falls back to the 720P transcode.
+- (NSURL *)passthroughAsset:(AVAsset *)asset
+                      track:(AVAssetTrack *)track
+                     ranges:(NSArray<NSValue *> *)ranges
+                        key:(NSString *)key
+                      epoch:(NSUInteger)epoch
+                 generation:(NSUInteger)generation {
+    NSArray<NSValue *> *aligned =
+        [self keyframeAlignedRanges:ranges track:track];
+    AVMutableComposition *comp = [AVMutableComposition composition];
+    AVMutableCompositionTrack *vt = [comp
+        addMutableTrackWithMediaType:AVMediaTypeVideo
+        preferredTrackID:kCMPersistentTrackID_Invalid];
+    if (!vt) return nil;
+    CMTime cursor = kCMTimeZero;
+    for (NSValue *v in aligned) {
+        CMTimeRange range = CMTimeRangeGetIntersection(
+            v.CMTimeRangeValue, track.timeRange);
+        if (CMTimeCompare(range.duration, kCMTimeZero) <= 0)
+            continue;
+        NSError *err = nil;
+        if (![vt insertTimeRange:range ofTrack:track
+                          atTime:cursor error:&err]) {
+            [LADiagnostics log:[NSString stringWithFormat:
+                @"thumb passthrough insert failed %@", err]];
+            return nil;
+        }
+        cursor = CMTimeAdd(cursor, range.duration);
+    }
+    if (CMTimeCompare(cursor, kCMTimeZero) <= 0) return nil;
+    vt.preferredTransform = track.preferredTransform;
+    comp.naturalSize = track.naturalSize;
+    AVAssetExportSession *ex = [[AVAssetExportSession alloc]
+        initWithAsset:comp presetName:AVAssetExportPresetPassthrough];
+    if (!ex ||
+        ![ex.supportedFileTypes containsObject:AVFileTypeMPEG4])
+        return nil;
+    NSURL *finalURL = [self previewURLForKey:key];
+    NSURL *tmpURL = [[self cacheDirectory] URLByAppendingPathComponent:
+        [NSString stringWithFormat:@"%@-%@.tmp.mp4", key,
+         NSUUID.UUID.UUIDString]];
+    ex.outputURL = tmpURL;
+    ex.outputFileType = AVFileTypeMPEG4;
+    // Network optimisation rewrites the whole file again;
+    // pointless for a local cache and doubles the wait.
+    ex.shouldOptimizeForNetworkUse = NO;
+    dispatch_semaphore_t done = dispatch_semaphore_create(0);
+    [ex exportAsynchronouslyWithCompletionHandler:^{
+        dispatch_semaphore_signal(done);
+    }];
+    NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:120];
+    BOOL aborted = NO;
+    while (dispatch_semaphore_wait(done,
+               dispatch_time(DISPATCH_TIME_NOW, 50 * NSEC_PER_MSEC)) != 0) {
+        if ([self isSuspended] ||
+            ![self isCurrentKey:key generation:generation
+                           epoch:epoch] ||
+            [deadline timeIntervalSinceNow] < 0) {
+            aborted = YES;
+            [ex cancelExport];
+            dispatch_semaphore_wait(done,
+                dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC));
+            break;
+        }
+    }
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSDictionary *attrs = [fm attributesOfItemAtPath:tmpURL.path
+                                               error:nil];
+    if (aborted ||
+        ex.status != AVAssetExportSessionStatusCompleted ||
+        [attrs[NSFileSize] longLongValue] <= 0) {
+        if (!aborted && ex.error)
+            [LADiagnostics log:[NSString stringWithFormat:
+                @"thumb passthrough export failed %@", ex.error]];
+        [fm removeItemAtURL:tmpURL error:nil];
+        return nil;
+    }
+    [fm removeItemAtURL:finalURL error:nil];
+    if (![fm moveItemAtURL:tmpURL toURL:finalURL error:nil]) {
+        [fm removeItemAtURL:tmpURL error:nil];
+        return nil;
+    }
+    return finalURL;
+}
+
 // Reader -> writer transcode: first 20s (whole clip if shorter),
 // scaled to the selected format's max dimension (1280/960,
 // even dimensions, never upscaled), frames dropped to
@@ -583,7 +742,7 @@ static const double kLAPreviewClipSeconds = 20;
     if (!track || !(duration > 0) || !isfinite(duration)) return nil;
     CGSize natural = track.naturalSize;
     if (natural.width < 2 || natural.height < 2) return nil;
-    NSInteger format = MAX(0, MIN(2, [spec[@"format"] integerValue]));
+    NSInteger format = MAX(0, MIN(3, [spec[@"format"] integerValue]));
     double maxFPS = format == 0 ? 30 : 24;
     CGFloat maxDimension = format == 2 ? 640
         : format == 1 ? 960 : 1280;
@@ -630,7 +789,7 @@ static const double kLAPreviewClipSeconds = 20;
         }
     } else {
         double want = [spec[@"duration"] doubleValue];
-        if (want != 5 && want != 10 && want != 15 && want != 20)
+        if (want != 2 && want != 5 && want != 10 && want != 15 && want != 20)
             want = kLAPreviewClipSeconds;
         [ranges addObject:[NSValue valueWithCMTimeRange:
             CMTimeRangeMake(kCMTimeZero,
@@ -640,6 +799,29 @@ static const double kLAPreviewClipSeconds = 20;
     for (NSValue *v in ranges)
         clip += CMTimeGetSeconds(v.CMTimeRangeValue.duration);
     if (!(clip > 0)) return nil;
+    if (format == 3) {
+        NSURL *out = [self passthroughAsset:asset track:track
+                                     ranges:ranges key:key
+                                      epoch:epoch
+                                 generation:generation];
+        if (out) return out;
+        if ([self isSuspended] ||
+            ![self isCurrentKey:key generation:generation
+                           epoch:epoch])
+            return nil;
+        // Codec/container refused remux: fall back to the
+        // 720P transcode below instead of failing outright.
+        [LADiagnostics log:@"thumb passthrough unavailable, "
+                           @"falling back to 720P transcode"];
+        format = 0;
+        maxFPS = 30;
+        fps = track.nominalFrameRate;
+        if (!(fps > 0) || !isfinite(fps)) fps = maxFPS;
+        fps = MIN(maxFPS, fps);
+        CGFloat fbScale = MIN(1.0, 1280 / MAX(dispW, dispH));
+        outW = MAX(2, (NSInteger)(dispW * fbScale) & ~1);
+        outH = MAX(2, (NSInteger)(dispH * fbScale) & ~1);
+    }
 
     // v5.32: storyboard ranges are transcoded sequentially,
     // one reader per range into the same writer (see the
