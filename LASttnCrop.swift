@@ -1046,28 +1046,6 @@ final class LASttnSelectionOverlayView: UIView {
         let v = videoRect
         if brushMode { return } // touches paint directly
         switch gesture.state {
-            case .began:
-                currentStroke = [n]
-            case .changed:
-                if let last = currentStroke.last,
-                   hypot(n.x - last.x, n.y - last.y) > 0.001 {
-                    currentStroke.append(n)
-                }
-            case .ended:
-                if !currentStroke.isEmpty {
-                    brushStrokes.append(LASttnBrushStroke(
-                        points: currentStroke,
-                        widthNorm: currentBrushWidth()))
-                    currentStroke = []
-                    onChange?()
-                }
-            default:
-                currentStroke = []
-            }
-            setNeedsDisplay()
-            return
-        }
-        switch gesture.state {
         case .began:
             dragStart = point
             dragMode = nil
