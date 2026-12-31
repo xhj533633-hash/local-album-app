@@ -59,8 +59,7 @@ static void LASidebarSetText(UILabel *label, NSString *text) {
 @property (nonatomic, assign) BOOL effBadgeDuration; // v3.76 per-album
 @property (nonatomic, assign) CGFloat effThumbCorner; // v3.83 per-album
 @property (nonatomic, strong, nullable) AVPlayer *thumbPlayer;
-@property (nonatomic, strong, nullable) AVPlayerLooper *thumbLooper; // v5.38 seamless loop
-@property (nonatomic, strong, nullable) AVPlayerItem *thumbTemplateItem; // v5.38 KVO target
+@property (nonatomic, strong, nullable) AVPlayerItem *thumbTemplateItem; // v5.43 current item (KVO/end target)
 @property (nonatomic, strong, nullable) AVPlayerLayer *thumbPlayerLayer;
 @property (nonatomic, copy, nullable) NSString *thumbPlayingID;
 @property (nonatomic, copy, nullable) NSString *thumbPlayingKey; // v5.31 spec key of playing preview
@@ -485,16 +484,15 @@ static void LASidebarSetText(UILabel *label, NSString *text) {
 // v3.10: muted looping thumbnail playback. Poster shows
 // under the player layer (aspect-fill, clipped by
 // imageView's corner radius), badges untouched.
-// v5.42: building the looper must not block the main
-// thread. AVPlayerLooper needs the template item's
-// duration; creating it (and touching playerItem.tracks,
-// as v5.41 did to disable audio) synchronously loads asset
-// metadata -- dozens of cells starting in one pass stalled
-// the grid, which is exactly the reported "open thumbnail
-// playback and the grid dies" (closed = smooth). The
-// preview file has no audio track, so nothing needs
-// disabling. Duration loads async; the player builds on
-// completion if this cell still wants the same preview.
+// v5.42: building the player must not block the main
+// thread. Touching playerItem.tracks (as v5.41 did to
+// disable audio) synchronously loads asset metadata --
+// dozens of cells starting in one pass stalled the grid,
+// which is exactly the reported "open thumbnail playback
+// and the grid dies" (closed = smooth). The preview file
+// has no audio track, so nothing needs disabling.
+// Duration loads async; the player builds on completion
+// if this cell still wants the same preview.
 - (void)startThumbPlayback:(AVPlayerItem *)playerItem itemID:(NSString *)itemID key:(NSString *)key {
     if (!playerItem || ![self.itemID isEqualToString:itemID]) return;
     // v5.31: same item but new spec key must replace the old
@@ -540,20 +538,28 @@ static void LASidebarSetText(UILabel *label, NSString *text) {
 }
 - (void)buildThumbPlayer:(AVPlayerItem *)playerItem
                   itemID:(NSString *)itemID key:(NSString *)key {
-    // v5.38: AVPlayerLooper pre-queues the next pass, so the
-    // loop point has no end-notification + exact-seek-to-zero
-    // stall (the visible pause between repeats).
-    AVQueuePlayer *player =
-        [AVQueuePlayer queuePlayerWithItems:@[playerItem]];
+    // v5.43: back to the pre-v5.38 single player (user
+    // decision "回退无缝"). One AVPlayer + one item per
+    // cell; at the end, seek to zero and play again (see
+    // thumbItemDidPlayToEnd:). The looper pre-queued
+    // several copies per cell -- dozens of cells meant
+    // 100+ queued items competing for decoder sessions.
+    AVPlayer *player = [AVPlayer playerWithPlayerItem:playerItem];
     player.muted = YES;
-    // v5.38: local preview file; do not wait to accumulate a
+    // Local preview file; do not wait to accumulate a
     // buffer before the first frame.
     player.automaticallyWaitsToMinimizeStalling = NO;
+    // Keep the last frame up at the end instead of pausing
+    // on it; the end handler seeks to zero and resumes, so
+    // the seam is a brief hold, never a black frame.
+    player.actionAtItemEnd = AVPlayerActionAtItemEndNone;
     self.thumbPlayer = player;
     self.thumbTemplateItem = playerItem;
-    self.thumbLooper =
-        [AVPlayerLooper playerLooperWithPlayer:player
-                                 templateItem:playerItem];
+    [[NSNotificationCenter defaultCenter]
+        addObserver:self
+           selector:@selector(thumbItemDidPlayToEnd:)
+               name:AVPlayerItemDidPlayToEndTimeNotification
+             object:playerItem];
     self.thumbPlayingID = itemID;
     self.thumbPlayingKey = key;
     AVPlayerLayer *layer = [AVPlayerLayer playerLayerWithPlayer:player];
@@ -568,6 +574,28 @@ static void LASidebarSetText(UILabel *label, NSString *text) {
                     options:NSKeyValueObservingOptionNew context:NULL];
     [[LAGridCell liveThumbRegistry] addObject:self]; // v5.40
     [player playImmediatelyAtRate:1.0]; // v3.71 no rate ramp wait
+}
+// v5.43 loop seam: exact seek to zero, resume on
+// completion. Guarded by item/player identity so a cell
+// stopped or recycled mid-seek never revives playback.
+- (void)thumbItemDidPlayToEnd:(NSNotification *)note {
+    AVPlayerItem *item = note.object;
+    AVPlayer *player = self.thumbPlayer;
+    if (!player || item != self.thumbTemplateItem) return;
+    __weak typeof(self) weakSelf = self;
+    [item seekToTime:kCMTimeZero
+        toleranceBefore:kCMTimeZero
+         toleranceAfter:kCMTimeZero
+      completionHandler:^(BOOL finished) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            LAGridCell *cell = weakSelf;
+            if (!finished || !cell ||
+                cell.thumbPlayer != player ||
+                cell.thumbTemplateItem != item)
+                return;
+            [player playImmediatelyAtRate:1.0];
+        });
+    }];
 }
 - (void)observeValueForKeyPath:(NSString *)keyPath ofObject:(id)object
                         change:(NSDictionary *)change context:(void *)context {
@@ -597,14 +625,13 @@ static void LASidebarSetText(UILabel *label, NSString *text) {
         [self.thumbTemplateItem removeObserver:self
                                     forKeyPath:@"status"];
     } @catch (NSException *e) {}
-    [self.thumbLooper disableLooping];
-    self.thumbLooper = nil;
+    [[NSNotificationCenter defaultCenter]
+        removeObserver:self
+                  name:AVPlayerItemDidPlayToEndTimeNotification
+                object:self.thumbTemplateItem];
     self.thumbTemplateItem = nil;
     [self.thumbPlayer pause];
-    if ([self.thumbPlayer isKindOfClass:[AVQueuePlayer class]])
-        [(AVQueuePlayer *)self.thumbPlayer removeAllItems];
-    else
-        [self.thumbPlayer replaceCurrentItemWithPlayerItem:nil];
+    [self.thumbPlayer replaceCurrentItemWithPlayerItem:nil];
     [self.thumbPlayerLayer removeFromSuperlayer];
     self.thumbPlayerLayer = nil;
     self.thumbPlayer = nil;
