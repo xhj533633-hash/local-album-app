@@ -112,6 +112,7 @@ static NSInteger LADefaultFillModeForItem(NSDictionary *item) {
 @property (nonatomic, strong) AVPlayerLayer *playerLayer;
 @property (nonatomic, strong) UIButton *playButton;
 @property (nonatomic, strong) UIActivityIndicatorView *loadingSpinner; // v2.85 streaming
+- (void)showSpinnerIfStillLoading; // v5.23 delayed spinner
 @property (nonatomic, copy) void (^onTap)(void);
 @property (nonatomic, copy, nullable) void (^onFillModeChanged)(NSInteger fillMode); // v2.79 video fullscreen chrome
 @property (nonatomic, strong, nullable) NSDictionary *item;
@@ -1157,6 +1158,24 @@ static NSInteger LADefaultFillModeForItem(NSDictionary *item) {
         [self setPlayIcon:@"play.circle.fill"];
     }
 }
+- (void)showSpinnerIfStillLoading {
+    // v5.23: local system videos start within a few hundred
+    // ms; showing the spinner immediately made every video
+    // flash a spinner. Only show it if still not playing
+    // after 0.6s (real iCloud wait).
+    NSUUID *token = self.loadToken;
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        if (![weakSelf.loadToken isEqual:token] || !weakSelf.active) return;
+        double cur = weakSelf.player ?
+            CMTimeGetSeconds(weakSelf.player.currentTime) : 0;
+        if (isfinite(cur) && cur > 0.05) return;
+        if (weakSelf.player.currentItem.playbackLikelyToKeepUp &&
+            weakSelf.player.rate > 0) return;
+        [weakSelf.loadingSpinner startAnimating];
+    });
+}
 - (void)setActive:(BOOL)active {
     _active = active;
     // v3.32: only the current page shows the Live Text button;
@@ -1221,7 +1240,7 @@ static NSInteger LADefaultFillModeForItem(NSDictionary *item) {
             // returning forever (page could never play).
             [self requestSystemVideoPreload]; // v2.87 guard dedupes
             self.playButton.hidden = YES;
-            [self.loadingSpinner startAnimating];
+            [self showSpinnerIfStillLoading];
             return;
         }
         if (!item || item.status == AVPlayerItemStatusFailed) {
@@ -1344,7 +1363,7 @@ static NSInteger LADefaultFillModeForItem(NSDictionary *item) {
             if (it.playbackLikelyToKeepUp)
                 [self.loadingSpinner stopAnimating];
             else if (self.active && [self.item[@"phAssetID"] length])
-                [self.loadingSpinner startAnimating];
+                [self showSpinnerIfStillLoading];
         });
         return;
     }
@@ -1405,7 +1424,7 @@ static NSInteger LADefaultFillModeForItem(NSDictionary *item) {
     BOOL allowNetwork = YES;
     if (self.active) {
         self.playButton.hidden = YES;
-        if (allowNetwork) [self.loadingSpinner startAnimating];
+        if (allowNetwork) [self showSpinnerIfStillLoading];
     }
     NSUUID *token = self.loadToken;
     __weak typeof(self) weakSelf = self;
@@ -1431,7 +1450,7 @@ static NSInteger LADefaultFillModeForItem(NSDictionary *item) {
         dispatch_async(dispatch_get_main_queue(), ^{
             if ([weakSelf.loadToken isEqual:token] && weakSelf.active &&
                 !weakSelf.player)
-                [weakSelf.loadingSpinner startAnimating];
+                [weakSelf showSpinnerIfStillLoading];
         });
     };
     self.videoRequestID = [[PHImageManager defaultManager]
@@ -2171,7 +2190,7 @@ static NSInteger LADefaultFillModeForItem(NSDictionary *item) {
         // v2.85: play (not playImmediately) so AVPlayer buffers
         // the stream first; spinner shows until keep-up.
         if (!self.player.currentItem.playbackLikelyToKeepUp)
-            [self.loadingSpinner startAnimating];
+            [self showSpinnerIfStillLoading];
         [self.player play];
         float rate = [LAAppSettings sharedSettings].playerRate;
         if (rate != 1.0f) self.player.rate = rate;
@@ -2203,6 +2222,9 @@ static NSInteger LADefaultFillModeForItem(NSDictionary *item) {
     if (![self isVideo] || !self.player) return;
     if (self.player.rate > 0) {
         self.playButton.hidden = YES;
+        double cur = CMTimeGetSeconds(self.player.currentTime);
+        if (isfinite(cur) && cur > 0.05)
+            [self.loadingSpinner stopAnimating]; // v5.23
     } else if (!scrubbing && !self.loadingSpinner.isAnimating) {
         if (self.playButton.hidden) {
             [self setPlayIcon:@"play.circle.fill"];
