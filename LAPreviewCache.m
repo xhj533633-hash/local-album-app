@@ -16,6 +16,16 @@ static const double kLAPreviewClipSeconds = 20;
 
 @interface LAPreviewCache ()
 @property (nonatomic, strong) NSOperationQueue *queue;
+// v5.30: dedicated lane for customised (per-item override)
+// previews so they jump the normal 2-slot backlog instead of
+// being demoted to Low by every later visible request.
+@property (nonatomic, strong) NSOperationQueue *priorityQueue;
+@property (nonatomic, strong) NSMutableSet<NSString *> *priorityKeys;
+// Priority requests made while suspended (viewer open) are
+// kept here (key -> item) and re-issued on resume; the plain
+// path drops them and relies on the grid re-asking, which a
+// one-off custom save never does.
+@property (nonatomic, strong) NSMutableDictionary<NSString *, NSDictionary *> *deferredPriority;
 @property (nonatomic, strong) NSMutableDictionary<NSString *, NSMutableArray *> *pending;
 @property (nonatomic, strong) NSMutableDictionary<NSString *, NSDate *> *failedAt;
 @property (nonatomic, assign) NSUInteger epoch;
@@ -62,6 +72,11 @@ static const double kLAPreviewClipSeconds = 20;
         _queue = [[NSOperationQueue alloc] init];
         _queue.maxConcurrentOperationCount = 2;
         _queue.qualityOfService = NSQualityOfServiceUserInitiated; // v3.71 visible previews first
+        _priorityQueue = [[NSOperationQueue alloc] init];
+        _priorityQueue.maxConcurrentOperationCount = 1;
+        _priorityQueue.qualityOfService = NSQualityOfServiceUserInitiated;
+        _priorityKeys = [NSMutableSet set];
+        _deferredPriority = [NSMutableDictionary dictionary];
         _pending = [NSMutableDictionary dictionary];
         _failedAt = [NSMutableDictionary dictionary];
         _keyGenerations = [NSMutableDictionary dictionary];
@@ -244,6 +259,16 @@ static const double kLAPreviewClipSeconds = 20;
         }
     }
     self.queue.suspended = suspended;
+    self.priorityQueue.suspended = suspended;
+    if (!suspended) {
+        NSArray<NSDictionary *> *deferred;
+        @synchronized (self) {
+            deferred = self.deferredPriority.allValues;
+            [self.deferredPriority removeAllObjects];
+        }
+        for (NSDictionary *item in deferred)
+            [self ensurePriorityPreviewForItem:item completion:nil];
+    }
     for (NSNumber *rid in requestIDs)
         [[PHImageManager defaultManager]
             cancelImageRequest:(PHImageRequestID)rid.intValue];
@@ -259,14 +284,33 @@ static const double kLAPreviewClipSeconds = 20;
 }
 - (void)ensurePreviewForItem:(NSDictionary *)item
                   completion:(void (^)(NSURL * _Nullable))completion {
+    // v5.30: a customised item always generates first, however
+    // the request arrives (grid pass or explicit save).
+    BOOL custom = [[self specForItem:item][@"overridden"] boolValue];
+    [self ensurePreviewForItem:item priority:custom
+                    completion:completion];
+}
+- (void)ensurePriorityPreviewForItem:(NSDictionary *)item
+                          completion:(void (^)(NSURL * _Nullable))completion {
+    [self ensurePreviewForItem:item priority:YES completion:completion];
+}
+- (void)ensurePreviewForItem:(NSDictionary *)item
+                    priority:(BOOL)priority
+                  completion:(void (^)(NSURL * _Nullable))completion {
     NSURL *cached = [self cachedPreviewURLForItem:item];
     if (cached) {
         if (completion) completion(cached);
         return;
     }
     NSString *key = [self keyForItem:item];
+    NSOperation *upgradeFrom = nil;
     @synchronized (self) {
         if (self.suspended) {
+            // v5.30: a custom save must not evaporate because
+            // the viewer happened to be open; remember it and
+            // generate on resume. Plain requests still drop
+            // (the grid re-asks after the viewer closes).
+            if (priority) self.deferredPriority[key] = item ?: @{};
             if (completion)
                 dispatch_async(dispatch_get_main_queue(),
                                ^{ completion(nil); });
@@ -275,21 +319,39 @@ static const double kLAPreviewClipSeconds = 20;
         NSDate *failed = self.failedAt[key];
         // A failure (download failed, unreadable) is not retried on
         // every scroll pass, but a later visit after the file
-        // downloads does retry.
-        if (failed && [failed timeIntervalSinceNow] > -120) {
+        // downloads does retry. v5.30: priority (custom save)
+        // retries at once -- waiting out the 120s penalty read
+        // as "never generates" after changing the settings.
+        if (!priority && failed &&
+            [failed timeIntervalSinceNow] > -120) {
             if (completion)
                 dispatch_async(dispatch_get_main_queue(),
                                ^{ completion(nil); });
             return;
         }
+        if (priority) [self.failedAt removeObjectForKey:key];
         NSMutableArray *callbacks = self.pending[key];
         if (callbacks) {
             if (completion) [callbacks addObject:[completion copy]];
-            return;
+            // Already queued normally: upgrade it into the
+            // priority lane instead of leaving the custom item
+            // behind the backlog it was meant to jump.
+            NSOperation *existing = self.operations[key];
+            if (priority && existing && !existing.isExecuting &&
+                ![self.priorityKeys containsObject:key]) {
+                upgradeFrom = existing;
+                [self.operations removeObjectForKey:key];
+            } else {
+                return;
+            }
+        } else {
+            self.pending[key] = [NSMutableArray array];
+            if (completion)
+                [self.pending[key] addObject:[completion copy]];
         }
-        self.pending[key] = [NSMutableArray array];
-        if (completion) [self.pending[key] addObject:[completion copy]];
+        if (priority) [self.priorityKeys addObject:key];
     }
+    [upgradeFrom cancel];
     NSUInteger epoch = self.epoch;
     NSUInteger generation = [self generationForKey:key];
     // Capture the spec the key was computed from: a settings
@@ -297,17 +359,21 @@ static const double kLAPreviewClipSeconds = 20;
     // into the old-spec cache file.
     NSDictionary *spec = [self specForItem:item];
     __weak typeof(self) weakSelf = self;
-    // v3.71: newest visible request jumps the queue; older
-    // queued (likely scrolled past) work drops to low.
-    for (NSOperation *op in self.queue.operations)
-        if (!op.isExecuting) op.queuePriority = NSOperationQueuePriorityLow;
+    if (!priority) {
+        // v3.71: newest visible request jumps the queue; older
+        // queued (likely scrolled past) work drops to low.
+        // v5.30: never demote a priority op (it lives on its
+        // own queue, so this only guards the shared map).
+        for (NSOperation *op in self.queue.operations)
+            if (!op.isExecuting) op.queuePriority = NSOperationQueuePriorityLow;
+    }
     NSBlockOperation *op = [NSBlockOperation blockOperationWithBlock:^{
         [weakSelf generatePreviewForItem:item key:key epoch:epoch
                              generation:generation spec:spec];
     }];
     op.queuePriority = NSOperationQueuePriorityVeryHigh;
     @synchronized (self) { self.operations[key] = op; }
-    [self.queue addOperation:op];
+    [(priority ? self.priorityQueue : self.queue) addOperation:op];
 }
 
 - (void)finishKey:(NSString *)key url:(NSURL *)url {
@@ -327,6 +393,7 @@ static const double kLAPreviewClipSeconds = 20;
         callbacks = self.pending[key];
         [self.pending removeObjectForKey:key];
         [self.operations removeObjectForKey:key];
+        [self.priorityKeys removeObject:key];
         if (url) [self.failedAt removeObjectForKey:key];
         // v4.48: a removal-invalidated generation is not a
         // failure -- no 120s retry penalty, the next ensure

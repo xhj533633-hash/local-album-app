@@ -24,6 +24,15 @@ NS_ASSUME_NONNULL_BEGIN
 // allowed, the poster stays static and a later visit retries).
 - (void)ensurePreviewForItem:(NSDictionary *)item
                   completion:(void (^)(NSURL * _Nullable url))completion;
+// v5.30: priority generation for a per-item customised thumb
+// video. Runs on its own queue ahead of the normal backlog
+// (never demoted by later visible requests), bypasses the
+// 120s failure-retry penalty, and is remembered across viewer
+// suspension instead of being dropped. Items whose effective
+// spec carries an override get this treatment automatically
+// from ensurePreviewForItem: too.
+- (void)ensurePriorityPreviewForItem:(NSDictionary *)item
+                          completion:(void (^)(NSURL * _Nullable url))completion;
 // v4.48: drop the preview file(s) for one / many items (media
 // deleted, external folder removed, overwrite-save). Both kind
 // prefixes and the pre-v3.16 unprefixed file go; an in-flight

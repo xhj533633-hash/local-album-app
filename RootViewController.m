@@ -6850,6 +6850,17 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         [weakSelf reloadGrid];
         [weakSelf scheduleThumbPlayback];
         LAShowToast(weakSelf.view, @"缩略视频设置已保存，正在重新生成");
+        // v5.30: generate the customised preview first, right
+        // now -- not via the grid pass, which never asks when
+        // thumbnail autoplay is off, the cell already has a
+        // request in flight for the old spec, or the item is
+        // off-screen, and otherwise queues it behind every
+        // other visible preview.
+        [[LAPreviewCache sharedCache]
+            ensurePriorityPreviewForItem:item
+            completion:^(NSURL *url) {
+                if (url) [weakSelf scheduleThumbPlayback];
+            }];
     };
     UINavigationController *nav = [[UINavigationController alloc]
         initWithRootViewController:vc];
