@@ -5,6 +5,11 @@ NSString * const LAAppSettingsDidChangeNotification = @"LAAppSettingsDidChange";
 
 @interface LAAppSettings ()
 @property (nonatomic, strong) NSUserDefaults *defaults;
+// v5.38: thumb-video spec dicts cached in memory; the grid
+// asks for a spec per visible cell per scroll pass, and
+// each ask used to re-read both dicts from defaults.
+@property (nonatomic, strong, nullable) NSDictionary *cachedThumbOverrides;
+@property (nonatomic, strong, nullable) NSDictionary *cachedThumbLibrarySpecs;
 @end
 
 @implementation LAAppSettings
@@ -53,6 +58,8 @@ NSString * const LAAppSettingsDidChangeNotification = @"LAAppSettingsDidChange";
 }
 
 - (void)changed {
+    self.cachedThumbOverrides = nil;
+    self.cachedThumbLibrarySpecs = nil;
     [[NSNotificationCenter defaultCenter]
         postNotificationName:LAAppSettingsDidChangeNotification object:self];
 }
@@ -210,8 +217,12 @@ NSString * const LAAppSettingsDidChangeNotification = @"LAAppSettingsDidChange";
     return [@"local|" stringByAppendingString:iid];
 }
 - (NSDictionary *)thumbVideoOverrides {
-    id v = [self.defaults objectForKey:@"la_thumb_video_overrides"];
-    return [v isKindOfClass:[NSDictionary class]] ? v : @{};
+    if (!self.cachedThumbOverrides) {
+        id v = [self.defaults objectForKey:@"la_thumb_video_overrides"];
+        self.cachedThumbOverrides =
+            [v isKindOfClass:[NSDictionary class]] ? v : @{};
+    }
+    return self.cachedThumbOverrides;
 }
 - (NSDictionary *)thumbVideoOverrideForItem:(NSDictionary *)item {
     if (!item) return nil;
@@ -249,8 +260,12 @@ NSString * const LAAppSettingsDidChangeNotification = @"LAAppSettingsDidChange";
     return @"local";
 }
 - (NSDictionary *)thumbVideoLibrarySpecs {
-    id v = [self.defaults objectForKey:@"la_thumb_video_library_specs"];
-    return [v isKindOfClass:[NSDictionary class]] ? v : @{};
+    if (!self.cachedThumbLibrarySpecs) {
+        id v = [self.defaults objectForKey:@"la_thumb_video_library_specs"];
+        self.cachedThumbLibrarySpecs =
+            [v isKindOfClass:[NSDictionary class]] ? v : @{};
+    }
+    return self.cachedThumbLibrarySpecs;
 }
 - (NSDictionary *)thumbVideoSpecForLibrary:(NSString *)library {
     NSDictionary *o = [self thumbVideoLibrarySpecs][library ?: @"local"];

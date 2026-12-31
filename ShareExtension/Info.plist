@@ -29,7 +29,7 @@
 	<key>CFBundleShortVersionString</key>
 	<string>5.38</string>
 	<key>CFBundleVersion</key>
-	<string>350</string>
+	<string>351</string>
 	<key>NSExtension</key>
 	<dict>
 		<key>NSExtensionAttributes</key>

@@ -2309,7 +2309,10 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     [super viewWillAppear:animated];
     [[LAStore sharedStore] reload];
     [self reloadAll];
-    [self scheduleThumbPlayback];
+    // v5.38: entering the album starts previews now, not
+    // after the 0.2s settle debounce.
+    [self.collection layoutIfNeeded];
+    [self updateThumbPlayback];
 }
 - (void)viewWillDisappear:(BOOL)animated {
     [super viewWillDisappear:animated];
@@ -4368,7 +4371,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     viewer.onChange = ^{ [weakSelf reloadAll]; };
     viewer.onDismiss = ^{
         [[LAPreviewCache sharedCache] setSuspended:NO];
-        [weakSelf scheduleThumbPlayback];
+        [weakSelf updateThumbPlayback]; // v5.38 no 0.2s wait
     };
     // Shared-element fly-in/fly-out (4.5.1). On dismiss the grid
     // first scrolls to wherever the viewer ended up.

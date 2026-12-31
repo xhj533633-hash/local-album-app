@@ -96,14 +96,22 @@ static const double kLAPreviewClipSeconds = 20;
 }
 
 - (NSURL *)cacheDirectory {
-    NSURL *caches = [[NSFileManager defaultManager]
-        URLsForDirectory:NSCachesDirectory
-               inDomains:NSUserDomainMask].firstObject;
-    NSURL *dir = [caches URLByAppendingPathComponent:@"ThumbPreviews"
-                                         isDirectory:YES];
-    [[NSFileManager defaultManager] createDirectoryAtURL:dir
-                             withIntermediateDirectories:YES
-                                              attributes:nil error:nil];
+    // v5.38: resolved once. This ran createDirectoryAtURL on
+    // every preview lookup -- with the v5.37 legacy-name
+    // fallback that is up to four directory creations plus
+    // stats per cell per 80ms scroll pass, on the main thread.
+    static NSURL *dir;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSURL *caches = [[NSFileManager defaultManager]
+            URLsForDirectory:NSCachesDirectory
+                   inDomains:NSUserDomainMask].firstObject;
+        dir = [caches URLByAppendingPathComponent:@"ThumbPreviews"
+                                      isDirectory:YES];
+        [[NSFileManager defaultManager] createDirectoryAtURL:dir
+                                 withIntermediateDirectories:YES
+                                                  attributes:nil error:nil];
+    });
     return dir;
 }
 
