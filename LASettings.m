@@ -574,6 +574,8 @@
 @property (nonatomic, strong) UISwitch *bitrateAutoSwitch;
 @property (nonatomic, strong) UILabel *bitrateValue;
 @property (nonatomic, strong) UILabel *statusLabel;
+@property (nonatomic, strong) UIView *segmentsRow;
+@property (nonatomic, strong) UIView *segSecsRow;
 @property (nonatomic, assign) BOOL pendingClear;
 @end
 @implementation LAThumbVideoItemViewController
@@ -671,9 +673,11 @@
             constraintEqualToAnchor:self.segmentsStepper.leadingAnchor
                            constant:-12],
     ]];
+    self.segmentsRow = segRow;
     [stack addArrangedSubview:segRow];
-    [stack addArrangedSubview:[self rowWithTitle:@"每段时长"
-                                         control:self.segSecsControl]];
+    self.segSecsRow = [self rowWithTitle:@"每段时长"
+                                 control:self.segSecsControl];
+    [stack addArrangedSubview:self.segSecsRow];
     UIView *autoRow = [self rowWithTitle:@"码率自动"
                                  control:self.bitrateAutoSwitch];
     [stack addArrangedSubview:autoRow];
@@ -752,6 +756,21 @@
     self.durationControl.enabled = !storyboard;
     self.segmentsStepper.enabled = storyboard;
     self.segSecsControl.enabled = storyboard;
+    // v5.29: 分镜段数/每段时长 only apply to 整段分镜; hide
+    // both rows in 前段 mode, animated pop-in on switching
+    // to 整段分镜 (stack view animates hidden toggles).
+    if (self.segmentsRow && self.segmentsRow.hidden == storyboard) {
+        if (self.view.window) {
+            [UIView animateWithDuration:0.3 animations:^{
+                self.segmentsRow.hidden = !storyboard;
+                self.segSecsRow.hidden = !storyboard;
+                [self.view layoutIfNeeded];
+            }];
+        } else {
+            self.segmentsRow.hidden = !storyboard;
+            self.segSecsRow.hidden = !storyboard;
+        }
+    }
 }
 - (void)restoreTapped {
     LAAppSettings *s = [LAAppSettings sharedSettings];
@@ -1184,6 +1203,23 @@
                    detail:[NSBundle mainBundle].infoDictionary[@"CFBundleShortVersionString"] ?: @""],
         ]},
     ];
+    // v5.29: 分镜段数/每段时长 only apply to 整段分镜; in
+    // 前段 mode both rows are hidden (switching modes in
+    // showMenuForRow inserts/deletes them animated).
+    if ([LAAppSettings sharedSettings].thumbVideoContentMode != 1) {
+        NSMutableArray *stripped = [NSMutableArray array];
+        for (NSDictionary *sec in allSections) {
+            NSMutableArray *rows = [NSMutableArray array];
+            for (NSDictionary *r in sec[@"rows"])
+                if (![r[@"key"] isEqualToString:@"thumbVideoSegments"] &&
+                    ![r[@"key"] isEqualToString:@"thumbVideoSegmentSeconds"])
+                    [rows addObject:r];
+            NSMutableDictionary *copy = [sec mutableCopy];
+            copy[@"rows"] = rows;
+            [stripped addObject:copy];
+        }
+        allSections = stripped;
+    }
     if (self.category) {
         // Subpage: only this category's card(s), lazily built on push.
         NSMutableArray *filtered = [NSMutableArray array];
@@ -1356,6 +1392,63 @@
     }
 }
 
+// v5.29: insert/delete the two storyboard rows right below
+// the 内容 row, animated. Returns NO when the row isn't on
+// this page (caller falls back to reloadData). The settings
+// value must already hold the new mode so the 内容 row's
+// value label reloads correctly inside the same batch.
+- (BOOL)animateStoryboardRows:(BOOL)show {
+    for (NSInteger s = 0; s < (NSInteger)self.sections.count; s++) {
+        NSArray *rows = self.sections[s][@"rows"];
+        for (NSInteger r = 0; r < (NSInteger)rows.count; r++) {
+            if (![rows[r][@"key"]
+                    isEqualToString:@"thumbVideoContentMode"])
+                continue;
+            NSMutableArray *newRows = [rows mutableCopy];
+            NSIndexPath *contentPath =
+                [NSIndexPath indexPathForRow:r inSection:s];
+            NSArray *paths = @[
+                [NSIndexPath indexPathForRow:r + 1 inSection:s],
+                [NSIndexPath indexPathForRow:r + 2 inSection:s],
+            ];
+            if (show) {
+                [newRows insertObject:
+                    [self menuRow:@"每段时长"
+                              key:@"thumbVideoSegmentSeconds" options:@[
+                        @[@1, @"1 秒"], @[@2, @"2 秒"],
+                        @[@3, @"3 秒"], @[@5, @"5 秒"]]]
+                              atIndex:r + 1];
+                [newRows insertObject:
+                    [self menuRow:@"分镜段数"
+                              key:@"thumbVideoSegments" options:@[
+                        @[@2, @"2 段"], @[@3, @"3 段"], @[@4, @"4 段"],
+                        @[@5, @"5 段"], @[@6, @"6 段"]]]
+                              atIndex:r + 1];
+            } else {
+                if (r + 2 >= (NSInteger)newRows.count) return NO;
+                [newRows removeObjectsInRange:NSMakeRange(r + 1, 2)];
+            }
+            NSMutableArray *sections = [self.sections mutableCopy];
+            NSMutableDictionary *sec = [sections[s] mutableCopy];
+            sec[@"rows"] = newRows;
+            sections[s] = sec;
+            self.sections = sections;
+            [self.table beginUpdates];
+            if (show)
+                [self.table insertRowsAtIndexPaths:paths
+                    withRowAnimation:UITableViewRowAnimationAutomatic];
+            else
+                [self.table deleteRowsAtIndexPaths:paths
+                    withRowAnimation:UITableViewRowAnimationAutomatic];
+            [self.table reloadRowsAtIndexPaths:@[contentPath]
+                withRowAnimation:UITableViewRowAnimationNone];
+            [self.table endUpdates];
+            return YES;
+        }
+    }
+    return NO;
+}
+
 - (void)showMenuForRow:(NSDictionary *)row {
     UIAlertController *sheet = [UIAlertController
         alertControllerWithTitle:row[@"title"] message:nil
@@ -1386,6 +1479,13 @@
             if ([row[@"key"] isEqualToString:@"appearance"])
                 [[LAAppSettings sharedSettings]
                     applyAppearanceToWindow:weakSelf.view.window];
+            // v5.29: 内容 前段<->整段分镜 pops the 分镜段数/
+            // 每段时长 rows in/out with a table animation
+            // instead of a plain reload.
+            if ([row[@"key"] isEqualToString:@"thumbVideoContentMode"] &&
+                ![opt[0] isEqual:current] &&
+                [weakSelf animateStoryboardRows:[opt[0] integerValue] == 1])
+                return;
             [weakSelf.table reloadData];
         }]];
     }
