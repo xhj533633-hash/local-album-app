@@ -14,6 +14,30 @@
 #import <CoreLocation/CoreLocation.h>
 #import <objc/runtime.h>
 
+// v5.24: cache delivered LOCAL system-video assets by
+// phAssetID. Closing and reopening used to re-request
+// PhotoKit from scratch every time (spinner again on a
+// video that just played). Only file-URL assets are cached:
+// a fresh AVPlayerItem can be built from them safely,
+// unlike PhotoKit streaming assets (v2.86 session loss).
+static NSCache<NSString *, AVAsset *> *LASystemVideoAssetCache(void) {
+    static NSCache<NSString *, AVAsset *> *cache;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        cache = [[NSCache alloc] init];
+        cache.countLimit = 8;
+    });
+    return cache;
+}
+static BOOL LAAssetIsLocalFile(AVAsset *a) {
+    return [a isKindOfClass:[AVURLAsset class]] &&
+        [(AVURLAsset *)a URL].isFileURL;
+}
+static void LACacheSystemVideoAsset(NSString *pid, AVAsset *a) {
+    if (pid.length && LAAssetIsLocalFile(a))
+        [LASystemVideoAssetCache() setObject:a forKey:pid];
+}
+
 // v4.62 dark appearance: global style from la_appearance
 // (0 follow system / 1 light / 2 dark, window override).
 // The viewer may pin its own trait to its backdrop (explicit
@@ -165,6 +189,8 @@ static NSInteger LADefaultFillModeForItem(NSDictionary *item) {
 @property (nonatomic, assign) BOOL systemVideoLocal; // v5.22 delivered on-device, no network
 @property (nonatomic, assign) BOOL systemVideoLocalTried; // v5.22 local-first attempt done
 @property (nonatomic, strong, nullable) AVPlayerItem *observedItem; // v2.84 KVO
+@property (nonatomic, assign) NSTimeInterval videoStageStamp; // v5.24 timing log
+@property (nonatomic, assign) BOOL videoFirstFrameLogged; // v5.24
 @property (nonatomic, assign) CGRect chromeAvailRect;
 @property (nonatomic, assign) CGRect mediaRect;
 @property (nonatomic, assign) CGFloat mediaBottomY;
@@ -1219,6 +1245,18 @@ static NSInteger LADefaultFillModeForItem(NSDictionary *item) {
         // a fresh delivered item instead of rebuilding (keeps
         // the v2.53 one-item-one-player rule).
         BOOL isSystemVideo = [self.item[@"phAssetID"] length] > 0;
+        if (isSystemVideo && !self.preloadedItem) {
+            AVAsset *cached = [LASystemVideoAssetCache()
+                objectForKey:self.item[@"phAssetID"]];
+            if (cached) {
+                self.preloadedItem =
+                    [AVPlayerItem playerItemWithAsset:cached];
+                self.preloadedItemConsumed = NO;
+                self.preloadedItemDegraded = NO;
+                self.systemVideoLocal = YES;
+                [LADiagnostics log:@"video open: asset cache hit"];
+            }
+        }
         AVPlayerItem *item = nil;
         if (self.preloadedItem && isSystemVideo &&
             !self.preloadedItemConsumed) {
@@ -1280,16 +1318,20 @@ static NSInteger LADefaultFillModeForItem(NSDictionary *item) {
         // Local files start on first frame as before.
         // v5.22: on-device system video plays like a local
         // file (first frame); only iCloud streams buffer.
-        self.player.automaticallyWaitsToMinimizeStalling =
-            isSystemVideo && !self.systemVideoLocal;
+        // v5.24: never wait to build a buffer before the
+        // first frame. systemVideoLocal was dead code since
+        // v5.23 (only set on the reverted no-network path),
+        // so EVERY system video was treated as an iCloud
+        // stream: waitsToMinimizeStalling + 2s forward
+        // buffer + play() buffering = spinner on local files.
+        self.player.automaticallyWaitsToMinimizeStalling = NO;
         self.playerLayer = [AVPlayerLayer playerLayerWithPlayer:self.player];
         self.playerLayer.videoGravity = AVLayerVideoGravityResizeAspect;
         // Player layer rides inside imageView so pinch zoom /
         // double-tap zoom scale the video with the poster.
         self.playerLayer.frame = self.imageView.bounds;
         [self.imageView.layer addSublayer:self.playerLayer];
-        if (isSystemVideo && !self.systemVideoLocal)
-            item.preferredForwardBufferDuration = 2.0; // v2.86 start early
+        item.preferredForwardBufferDuration = 0; // v5.24 first frame now
         if ([LAAppSettings sharedSettings].autoPlayVideo ||
             self.pendingPlayIntent) {
             self.playButton.hidden = YES;
@@ -1408,6 +1450,23 @@ static NSInteger LADefaultFillModeForItem(NSDictionary *item) {
     NSDictionary *item = self.item;
     if (![item[@"phAssetID"] length] || self.preloadedItem ||
         self.videoRequestInFlight) return; // v2.84 no duplicates
+    AVAsset *cachedAsset = [LASystemVideoAssetCache()
+        objectForKey:item[@"phAssetID"]];
+    if (cachedAsset) {
+        self.preloadedItem = [AVPlayerItem playerItemWithAsset:cachedAsset];
+        self.preloadedItemConsumed = NO;
+        self.preloadedItemDegraded = NO;
+        self.systemVideoLocal = YES;
+        [LADiagnostics log:@"video preload: asset cache hit"];
+        if (self.active && !self.player) {
+            self.active = NO;
+            [self setActive:YES];
+        }
+        return;
+    }
+    self.videoStageStamp = CACurrentMediaTime();
+    self.videoFirstFrameLogged = NO;
+    [LADiagnostics log:@"video preload: PhotoKit request start"];
     self.videoRequestInFlight = YES;
     PHAsset *asset = [PHAsset fetchAssetsWithLocalIdentifiers:
                       @[item[@"phAssetID"]] options:nil].firstObject;
@@ -1441,9 +1500,14 @@ static NSInteger LADefaultFillModeForItem(NSDictionary *item) {
     // with MediumQualityFormat, the documented iCloud
     // streaming mode for AVPlayerItem (720p stream;
     // defaults to high quality when already local).
-    vo.deliveryMode = self.useMediumStream
-        ? PHVideoRequestOptionsDeliveryModeMediumQualityFormat
-        : PHVideoRequestOptionsDeliveryModeAutomatic;
+    // v5.24: MediumQualityFormat always. Automatic could
+    // pick high-quality and hold the callback until the
+    // whole iCloud file landed (spinner for seconds, and
+    // again on every reopen). Medium is PhotoKit's
+    // streaming mode: fast first frame, and already-local
+    // assets still deliver at high quality.
+    vo.deliveryMode = PHVideoRequestOptionsDeliveryModeMediumQualityFormat;
+    vo.version = PHVideoRequestOptionsVersionCurrent;
     vo.progressHandler = ^(double progress, NSError *error,
                            BOOL *stop, NSDictionary *info) {
         (void)progress; (void)error; (void)stop; (void)info;
@@ -1465,8 +1529,15 @@ static NSInteger LADefaultFillModeForItem(NSDictionary *item) {
                 // until final so nothing cancels/duplicates it.
                 weakSelf.videoRequestInFlight = degraded;
                 if (pi && pi.status != AVPlayerItemStatusFailed) {
-                    if (!allowNetwork)
-                        weakSelf.systemVideoLocal = YES; // v5.22
+                    if (LAAssetIsLocalFile(pi.asset)) {
+                        weakSelf.systemVideoLocal = YES;
+                        LACacheSystemVideoAsset(item[@"phAssetID"],
+                                                pi.asset);
+                    }
+                    [LADiagnostics log:[NSString stringWithFormat:
+                        @"video preload: callback degraded=%d local=%d %.2fs",
+                        degraded, weakSelf.systemVideoLocal,
+                        CACurrentMediaTime() - weakSelf.videoStageStamp]];
                     if (weakSelf.player && !degraded &&
                         weakSelf.playerItemDegraded &&
                         weakSelf.active) {
@@ -1481,7 +1552,7 @@ static NSInteger LADefaultFillModeForItem(NSDictionary *item) {
                             [weakSelf.observedItem removeObserver:weakSelf forKeyPath:@"status"];
                             [weakSelf.observedItem removeObserver:weakSelf forKeyPath:@"playbackLikelyToKeepUp"];
                         }
-                        pi.preferredForwardBufferDuration = 2.0;
+                        pi.preferredForwardBufferDuration = 0; // v5.24
                         weakSelf.observedItem = pi;
                         [pi addObserver:weakSelf forKeyPath:@"status"
                                 options:NSKeyValueObservingOptionNew context:NULL];
@@ -1541,6 +1612,11 @@ static NSInteger LADefaultFillModeForItem(NSDictionary *item) {
                                 weakSelf.playButton.hidden = NO;
                                 [weakSelf setPlayIcon:@"play.circle.fill"];
                                 return;
+                            }
+                            if (LAAssetIsLocalFile(av)) {
+                                weakSelf.systemVideoLocal = YES;
+                                LACacheSystemVideoAsset(
+                                    item[@"phAssetID"], av);
                             }
                             weakSelf.preloadedItem =
                                 [AVPlayerItem playerItemWithAsset:av];
@@ -2186,18 +2262,12 @@ static NSInteger LADefaultFillModeForItem(NSDictionary *item) {
     // moment playback starts (root cause of the v2.8 flash was
     // showing pause.circle.fill for 0.8s on every open).
     self.playButton.hidden = YES;
-    if ([self.item[@"phAssetID"] length] && !self.systemVideoLocal) {
-        // v2.85: play (not playImmediately) so AVPlayer buffers
-        // the stream first; spinner shows until keep-up.
-        if (!self.player.currentItem.playbackLikelyToKeepUp)
-            [self showSpinnerIfStillLoading];
-        [self.player play];
-        float rate = [LAAppSettings sharedSettings].playerRate;
-        if (rate != 1.0f) self.player.rate = rate;
-    } else {
-        [self.player playImmediatelyAtRate:
-            [LAAppSettings sharedSettings].playerRate];
-    }
+    // v5.24: first frame immediately for every video;
+    // buffering-first play() was part of the spinner wait.
+    if (!self.player.currentItem.playbackLikelyToKeepUp)
+        [self showSpinnerIfStillLoading];
+    [self.player playImmediatelyAtRate:
+        [LAAppSettings sharedSettings].playerRate];
 }
 - (void)pause {
     self.pendingPlayIntent = NO;
@@ -2223,8 +2293,15 @@ static NSInteger LADefaultFillModeForItem(NSDictionary *item) {
     if (self.player.rate > 0) {
         self.playButton.hidden = YES;
         double cur = CMTimeGetSeconds(self.player.currentTime);
-        if (isfinite(cur) && cur > 0.05)
+        if (isfinite(cur) && cur > 0.05) {
             [self.loadingSpinner stopAnimating]; // v5.23
+            if (!self.videoFirstFrameLogged && self.videoStageStamp > 0) {
+                self.videoFirstFrameLogged = YES;
+                [LADiagnostics log:[NSString stringWithFormat:
+                    @"video playing: %.2fs from request",
+                    CACurrentMediaTime() - self.videoStageStamp]];
+            }
+        }
     } else if (!scrubbing && !self.loadingSpinner.isAnimating) {
         if (self.playButton.hidden) {
             [self setPlayIcon:@"play.circle.fill"];
