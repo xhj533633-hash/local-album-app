@@ -1564,6 +1564,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     UITapGestureRecognizer *dt = [[UITapGestureRecognizer alloc]
         initWithTarget:self action:@selector(zoomDoubleTapped:)];
     dt.numberOfTapsRequired = 2;
+    dt.cancelsTouchesInView = NO;
     [self.zoomScroll addGestureRecognizer:dt];
     self.toolBar = LAGlassView(20, NO);
     [self.view addSubview:self.toolBar];

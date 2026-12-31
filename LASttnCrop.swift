@@ -115,6 +115,7 @@ final class LASttnCropViewController: UIViewController {
         let doubleTap = UITapGestureRecognizer(
             target: self, action: #selector(previewDoubleTapped(_:)))
         doubleTap.numberOfTapsRequired = 2
+        doubleTap.cancelsTouchesInView = false
         scrollView.addGestureRecognizer(doubleTap)
 
         // Playhead row (fixed height, never squeezed out).
@@ -689,7 +690,19 @@ final class LASttnSelectionOverlayView: UIView {
     var selectedIndex: Int = 0
     var onChange: (() -> Void)?
     /// v5.19 manual brush: strokes coexist with boxes.
-    var brushMode = false
+    /// v5.21: brush paints via raw touches, so the box pan/tap
+    /// recognizers must be off in brush mode -- they default to
+    /// cancelsTouchesInView, and the pan recognizer beginning
+    /// mid-drag sent touchesCancelled, wiping the stroke
+    /// (painting appeared completely dead in v5.20).
+    var brushMode = false {
+        didSet {
+            panRecognizer?.isEnabled = !brushMode
+            tapRecognizer?.isEnabled = !brushMode
+        }
+    }
+    private var panRecognizer: UIPanGestureRecognizer?
+    private var tapRecognizer: UITapGestureRecognizer?
     var brushStrokes: [LASttnBrushStroke] = []
     var zoomScale: CGFloat = 1
     private var currentStroke: [CGPoint] = []
@@ -713,10 +726,16 @@ final class LASttnSelectionOverlayView: UIView {
         backgroundColor = .clear
         isOpaque = false
         contentMode = .redraw
-        addGestureRecognizer(UIPanGestureRecognizer(
-            target: self, action: #selector(handlePan(_:))))
-        addGestureRecognizer(UITapGestureRecognizer(
-            target: self, action: #selector(handleTap(_:))))
+        let pan = UIPanGestureRecognizer(
+            target: self, action: #selector(handlePan(_:)))
+        pan.cancelsTouchesInView = false
+        panRecognizer = pan
+        addGestureRecognizer(pan)
+        let tap = UITapGestureRecognizer(
+            target: self, action: #selector(handleTap(_:)))
+        tap.cancelsTouchesInView = false
+        tapRecognizer = tap
+        addGestureRecognizer(tap)
     }
 
     @available(*, unavailable)
