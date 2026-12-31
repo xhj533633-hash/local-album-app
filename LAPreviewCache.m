@@ -7,13 +7,15 @@
 #import <Photos/Photos.h>
 #import <CommonCrypto/CommonDigest.h>
 
-// v5.27: two selectable specs (设置·缩略图·缩略视频格式).
+// v5.27: selectable specs (设置·缩略图·缩略视频格式).
 // 720P is the v4.53 spec and stays the default: long edge
 // 1280, min(30, source) fps, ~0.105 bit/px/frame capped
 // 3.0Mbps. 540P trades a little sharpness for much faster
 // generation and lighter decode: long edge 960, min(24,
-// source) fps, same bit/px capped 1.5Mbps. Never upscaled
-// either way; low-resolution sources keep their size.
+// source) fps, same bit/px capped 1.5Mbps. 360P (v5.33)
+// goes further: long edge 640, min(24, source) fps, capped
+// 0.8Mbps. Never upscaled any way; low-resolution sources
+// keep their size.
 static const double kLAPreviewClipSeconds = 20;
 
 @interface LAPreviewCache ()
@@ -120,7 +122,7 @@ static const double kLAPreviewClipSeconds = 20;
     // storyboard mode, segment counts in front mode) are
     // normalised out so they never invalidate needlessly.
     NSDictionary *sp = [self specForItem:item];
-    BOOL is540 = [sp[@"format"] integerValue] == 1;
+    NSInteger format = MAX(0, MIN(2, [sp[@"format"] integerValue]));
     NSInteger mode = [sp[@"mode"] integerValue];
     NSInteger duration = mode == 1 ? 0 : [sp[@"duration"] integerValue];
     double bitrate = [sp[@"bitrate"] doubleValue];
@@ -128,13 +130,15 @@ static const double kLAPreviewClipSeconds = 20;
     double segSecs = mode == 1 ? [sp[@"segmentSeconds"] doubleValue] : 0;
     NSString *spec;
     if (mode == 0 && duration == 20 && bitrate <= 0) {
-        spec = is540
+        spec = format == 2
+            ? @"v533-360p-640-24fps-800k-20s-sdr-h264hi-nobar"
+            : format == 1
             ? @"v5-540p-960-24fps-1500k-20s-sdr-h264hi-nobar"
             : @"v5-1280-20s-sdr-h264hi-nobar";
     } else {
         spec = [NSString stringWithFormat:
             @"v528-f%ld-d%ld-b%.2f-m%ld-s%ldx%.0f-sdr-h264hi-nobar",
-            (long)(is540 ? 1 : 0), (long)duration, bitrate,
+            (long)format, (long)duration, bitrate,
             (long)mode, (long)segments, segSecs];
     }
     NSString *seed = [NSString stringWithFormat:@"%@|%@|%@|%.0f", spec,
@@ -558,7 +562,7 @@ static const double kLAPreviewClipSeconds = 20;
 // scaled to the selected format's max dimension (1280/960,
 // even dimensions, never upscaled), frames dropped to
 // min(30 or 24, source fps), H.264 High Profile at
-// ~0.105 bit/pixel/frame capped at 3.0/1.5Mbps (720x1280@30 ~2.8Mbps;
+// ~0.105 bit/pixel/frame capped at 3.0/1.5/0.8Mbps (720x1280@30 ~2.8Mbps;
 // v4.53, was 540px Baseline ~750kbps and visibly soft at large
 // grid sizes). H.264 over HEVC: many previews decode at once with
 // no concurrency cap, and H.264 High hardware-decodes on every
@@ -579,9 +583,10 @@ static const double kLAPreviewClipSeconds = 20;
     if (!track || !(duration > 0) || !isfinite(duration)) return nil;
     CGSize natural = track.naturalSize;
     if (natural.width < 2 || natural.height < 2) return nil;
-    BOOL is540 = [spec[@"format"] integerValue] == 1;
-    double maxFPS = is540 ? 24 : 30;
-    CGFloat maxDimension = is540 ? 960 : 1280;
+    NSInteger format = MAX(0, MIN(2, [spec[@"format"] integerValue]));
+    double maxFPS = format == 0 ? 30 : 24;
+    CGFloat maxDimension = format == 2 ? 640
+        : format == 1 ? 960 : 1280;
     double fps = track.nominalFrameRate;
     if (!(fps > 0) || !isfinite(fps)) fps = maxFPS;
     fps = MIN(maxFPS, fps);
@@ -721,7 +726,8 @@ static const double kLAPreviewClipSeconds = 20;
         if (sourceRate > 0) want = MIN(want, sourceRate);
         bitRate = (NSInteger)MAX(50000.0, want);
     } else {
-        bitRate = (NSInteger)MIN(is540 ? 1500000.0 : 3000000.0,
+        bitRate = (NSInteger)MIN(format == 2 ? 800000.0
+            : format == 1 ? 1500000.0 : 3000000.0,
             MAX(500000.0, (double)outW * outH * fps * 0.105));
     }
     NSDictionary *settings = @{
