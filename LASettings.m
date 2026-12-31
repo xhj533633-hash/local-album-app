@@ -914,22 +914,11 @@
             [self switchRow:@"横屏图占两列" key:@"landscapeSpan2"
                      detail:@"网格/瀑布流下宽屏图片与视频跨两列，4 列起生效"],
         ]},
-        @{@"category": @"缩略图", @"title": @"缩略视频", @"rows": @[
-            [self switchRow:@"视频缩略图自动播放" key:@"thumbAutoPlay"
-                     detail:@"可见视频缩略图静音循环播放（预生成预览缓存），关则静态"],
-            [self switchRow:@"Live 图缩略图自动播放" key:@"liveThumbAutoPlay"
-                     detail:@"可见 Live 图缩略图静音循环播放，关则静态"],
-            // v5.40: no global spec rows here (see above);
-            // specs are per-library in the grid … menu.
-            [self infoRow:@"视频预览缓存"
-                   detail:LAFormatBytes([bd[@"previewVideoBytes"] longLongValue])],
-            [self actionRow:@"清除视频预览缓存"
-                     detail:@"清后视频缩略图预览会重新生成" action:@"clearPreviewVideo"],
-            [self infoRow:@"Live 图预览缓存"
-                   detail:LAFormatBytes([bd[@"previewLiveBytes"] longLongValue])],
-            [self actionRow:@"清除 Live 图预览缓存"
-                     detail:@"清后 Live 图缩略图预览会重新生成" action:@"clearPreviewLive"],
-        ], @"footer": @"缩略视频的生成开关和规格（分辨率/时长/码率/内容/分镜）在网格左下角「…」→「缩略视频」里按库设置，本地/系统/外部各一份；单个视频可在长按选中后的菜单里单独设定。这里只管自动播放开关和预览缓存。360P 生成最快，720P 更清晰，原画直通不转码但缓存文件较大、网格解码更重。"},
+        // v5.40: no 缩略视频 section here at all -- generation
+        // switch, spec and autoplay switches all live in the
+        // grid … -> 缩略视频 menu (single entry). Cache size
+        // stays under 数据·占用; clearing is per-library in
+        // that same menu.
         @{@"category": @"缩略图", @"title": @"排序与信息", @"rows": @[
             [self menuRow:@"照片页浏览顺序" key:@"browseOrder" options:@[
                 @[@1, @"最新在顶部"], @[@0, @"最新在底部"]]],
@@ -1341,33 +1330,6 @@
     } else if ([action isEqualToString:@"guide"]) {
         [self.navigationController pushViewController:
             [[LAGuideViewController alloc] init] animated:YES];
-    } else if ([action isEqualToString:@"clearPreviewVideo"] ||
-               [action isEqualToString:@"clearPreviewLive"]) {
-        BOOL live = [action isEqualToString:@"clearPreviewLive"];
-        UIAlertController *alert = [UIAlertController
-            alertControllerWithTitle:live ? @"清除 Live 图预览缓存？"
-                                          : @"清除视频预览缓存？"
-                             message:@"预览文件会被删除，之后浏览时重新生成。"
-                      preferredStyle:UIAlertControllerStyleAlert];
-        __weak typeof(self) weakSelf = self;
-        [alert addAction:[UIAlertAction actionWithTitle:@"取消"
-                                                  style:UIAlertActionStyleCancel
-                                                handler:nil]];
-        [alert addAction:[UIAlertAction actionWithTitle:@"清除"
-                                                  style:UIAlertActionStyleDestructive
-                                                handler:^(UIAlertAction *a) {
-            dispatch_async(dispatch_get_global_queue(
-                QOS_CLASS_UTILITY, 0), ^{
-                [[LAPreviewCache sharedCache] clearCacheForLive:live];
-                dispatch_async(dispatch_get_main_queue(), ^{
-                    LAShowToast(weakSelf.view,
-                        live ? @"Live 图预览缓存已清除"
-                             : @"视频预览缓存已清除");
-                    [weakSelf refreshBreakdownAsync];
-                });
-            });
-        }]];
-        [self presentViewController:alert animated:YES completion:nil];
     } else if ([action isEqualToString:@"backup"]) {
         [self backupTapped];
     } else if ([action isEqualToString:@"restore"]) {
