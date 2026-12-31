@@ -6,7 +6,7 @@ NS_ASSUME_NONNULL_BEGIN
 // Playing the originals capped concurrency at 12 and still
 // stuttered on high-bitrate sources; a cached preview (max
 // dimension 1280 since v4.53 (v5.27: 设置可选 540P 长边960/
-// 24帧/1.5Mbps封顶，v5.33: 360P 长边640/24帧/0.8Mbps封顶，
+// 30帧/1.75Mbps封顶，v5.33: 360P 长边640/30帧/0.8Mbps封顶，
 // v5.41: 三库统一全局规格，迁移一次性全部改 540P), frame rate min(30, source fps) --
 // 60->30, 30->30, 24->24, first 20 seconds looped (whole clip if
 // shorter), SDR (HDR tone-mapped to BT.709), H.264 High Profile
@@ -32,15 +32,15 @@ NS_ASSUME_NONNULL_BEGIN
 // this (not just item id) so a spec change replaces the old
 // preview instead of continuing to play it.
 - (NSString *)previewKeyForItem:(NSDictionary *)item;
-// Generate in the background (deduped; v5.40: one serial
-// transcode at a time across normal + priority) if needed;
+// Generate in the background (deduped; v5.42: 2 transcodes
+// at a time across normal + priority) if needed;
 // completion on the main queue with the preview URL or nil
 // (e.g. iCloud-only system video: network access is never
 // allowed, the poster stays static and a later visit retries).
 - (void)ensurePreviewForItem:(NSDictionary *)item
                   completion:(void (^)(NSURL * _Nullable url))completion;
 // v5.30: priority generation for a per-item customised thumb
-// video. v5.40: shares the one serial queue but jumps ahead
+// video. Shares the 2-wide queue but jumps ahead
 // of every queued normal task (never demoted by later
 // visible requests), bypasses the failure-retry penalty,
 // and is remembered across suspension (viewer / sheet /
@@ -63,10 +63,11 @@ NS_ASSUME_NONNULL_BEGIN
 // v5.40: queued priority tasks park and re-issue on resume;
 // suspension aborts never record a today-failure.
 - (void)setSuspended:(BOOL)suspended;
-// v5.40: cancel queued normal transcodes whose item left
+// v5.42: demote queued normal transcodes whose item left
 // the visible candidate set (scrolled past / album switch)
-// instead of only demoting them. Priority tasks are kept.
-- (void)cancelQueuedPreviewsExceptItems:(NSArray<NSDictionary *> *)items;
+// to Low priority as prefetch instead of cancelling them.
+// Priority tasks are kept.
+- (void)demoteQueuedPreviewsExceptItems:(NSArray<NSDictionary *> *)items;
 - (void)removePreviewForItem:(NSDictionary *)item;
 // v5.28: synchronous variant for the per-item thumb-video
 // settings save -- the old-spec file must be gone before the

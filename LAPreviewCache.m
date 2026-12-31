@@ -12,10 +12,12 @@
 // 720P is the v4.53 spec and stays the default: long edge
 // 1280, min(30, source) fps, ~0.105 bit/px/frame capped
 // 3.0Mbps. 540P trades a little sharpness for much faster
-// generation and lighter decode: long edge 960, min(24,
-// source) fps, same bit/px capped 1.5Mbps. 360P (v5.33)
-// goes further: long edge 640, min(24, source) fps, capped
-// 0.8Mbps. Never upscaled any way; low-resolution sources
+// generation and lighter decode: long edge 960, min(30,
+// source) fps, same bit/px capped 1.75Mbps. 360P (v5.33)
+// goes further: long edge 640, min(30, source) fps, capped
+// 0.8Mbps. (v5.42: 540P/360P were capped at 24fps in
+// v5.27/v5.33; uneven frame dropping from 30/60fps sources
+// made motion judder -- back to min(30, source) like 720P.) Never upscaled any way; low-resolution sources
 // keep their size. 原画直通 (v5.35, format 3) skips the
 // transcode entirely: ranges are keyframe-aligned, spliced
 // into a video-only composition and remuxed with the
@@ -25,14 +27,12 @@
 static const double kLAPreviewClipSeconds = 20;
 
 @interface LAPreviewCache ()
-// v5.40: ONE serial queue for every preview transcode.
-// Normal generation used to run 2-wide plus a separate
-// priority lane (3 transcodes at once) on top of dozens of
-// thumbnail players -- generation + playback together heated
-// the phone. Now total transcode concurrency is 1; priority
-// (customised) ops carry VeryHigh queue priority so they run
-// ahead of every queued normal op (the executing one is not
-// preempted).
+// v5.42: back to the early 2-wide transcode queue (v5.40
+// serialised it to 1, which halved generation throughput
+// and, with the v5.41 cache purge, left a screenful of
+// previews generating one by one). Priority (customised)
+// ops carry VeryHigh queue priority so they run ahead of
+// queued normal ops; total concurrency is 2.
 @property (nonatomic, strong) NSOperationQueue *queue;
 @property (nonatomic, strong) NSMutableSet<NSString *> *priorityKeys;
 // Priority requests made or queued while suspended (viewer /
@@ -123,7 +123,7 @@ static const double kLAPreviewClipSeconds = 20;
             [defaults setBool:YES forKey:@"la_preview_spec_1280_purged"];
         }
         _queue = [[NSOperationQueue alloc] init];
-        _queue.maxConcurrentOperationCount = 1; // v5.40 serial, see above
+        _queue.maxConcurrentOperationCount = 2; // v5.42 early 2-wide, see above
         _queue.qualityOfService = NSQualityOfServiceUserInitiated; // v3.71 visible previews first
         _priorityKeys = [NSMutableSet set];
         _deferredPriority = [NSMutableDictionary dictionary];
@@ -263,13 +263,13 @@ static const double kLAPreviewClipSeconds = 20;
         spec = format == 3
             ? @"v535-original-passthrough-20s-nobar"
             : format == 2
-            ? @"v533-360p-640-24fps-800k-20s-sdr-h264hi-nobar"
+            ? @"v542-360p-640-30fps-800k-20s-sdr-h264hi-nobar"
             : format == 1
-            ? @"v5-540p-960-24fps-1500k-20s-sdr-h264hi-nobar"
+            ? @"v542-540p-960-30fps-1750k-20s-sdr-h264hi-nobar"
             : @"v5-1280-20s-sdr-h264hi-nobar";
     } else {
         spec = [NSString stringWithFormat:
-            @"v528-f%ld-d%ld-b%.2f-m%ld-s%ldx%.0f-sdr-h264hi-nobar",
+            @"v542-f%ld-d%ld-b%.2f-m%ld-s%ldx%.0f-30fps-sdr-h264hi-nobar",
             (long)format, (long)duration, bitrate,
             (long)mode, (long)segments, segSecs];
     }
@@ -487,15 +487,13 @@ static const double kLAPreviewClipSeconds = 20;
 - (BOOL)isSuspended {
     @synchronized (self) { return self.suspended; }
 }
-// v5.40: cancel queued (not executing) normal transcodes
-// whose item is no longer in the visible candidate set --
-// scrolled past / album switched. They used to only drop to
-// Low priority and pile up behind a long scroll. Priority
-// (custom) tasks are never scroll-expired. Callbacks finish
-// with nil and no failure record; the grid re-asks if the
-// item becomes visible again.
-- (void)cancelQueuedPreviewsExceptItems:(NSArray<NSDictionary *> *)items {
-    NSMutableArray<NSString *> *cancelledKeys = [NSMutableArray array];
+// v5.42: queued normal transcodes whose item left the
+// visible set are demoted to Low, not cancelled (v5.40
+// cancelled them, so scrolling back / onward re-asked from
+// zero and generation never prefetched the next screenful --
+// the early behaviour kept them queued). Visible items'
+// queued ops go back to High. Priority tasks are untouched.
+- (void)demoteQueuedPreviewsExceptItems:(NSArray<NSDictionary *> *)items {
     @synchronized (self) {
         BOOL anyQueuedNormal = NO;
         for (NSString *key in self.operations) {
@@ -512,23 +510,16 @@ static const double kLAPreviewClipSeconds = 20;
             if ([item[@"id"] isKindOfClass:[NSString class]] &&
                 [item[@"id"] length])
                 [keep addObject:[self keyForItem:item]];
-        for (NSString *key in self.operations.allKeys.copy) {
+        for (NSString *key in self.operations) {
             NSOperation *op = self.operations[key];
             if (op.isExecuting ||
-                [self.priorityKeys containsObject:key] ||
-                [keep containsObject:key])
+                [self.priorityKeys containsObject:key])
                 continue;
-            [op cancel];
-            [self.operations removeObjectForKey:key];
-            [self.operationItems removeObjectForKey:key];
-            [self.operationContexts removeObjectForKey:key];
-            [cancelledKeys addObject:key];
+            op.queuePriority = [keep containsObject:key]
+                ? NSOperationQueuePriorityHigh
+                : NSOperationQueuePriorityLow;
         }
     }
-    for (NSString *key in cancelledKeys)
-        [self finishKey:key url:nil
-             generation:[self generationForKey:key]
-          recordFailure:NO];
 }
 - (void)enqueueKey:(NSString *)key
               item:(NSDictionary *)item
@@ -541,9 +532,10 @@ static const double kLAPreviewClipSeconds = 20;
         [weakSelf generatePreviewForItem:item key:key epoch:epoch
                              generation:generation spec:spec];
     }];
-    // v5.40: one serial queue; priority jumps every queued
-    // normal op, normal ops run newest-visible first (older
-    // queued ones are demoted by the next normal request).
+    // v5.42: 2-wide queue; priority jumps queued normal ops,
+    // normal ops run newest-visible first (older queued ones
+    // are demoted by the next normal request, not cancelled,
+    // so they still prefetch the next screenful).
     op.queuePriority = priority ? NSOperationQueuePriorityVeryHigh
                                 : NSOperationQueuePriorityHigh;
     @synchronized (self) {
@@ -668,9 +660,8 @@ static const double kLAPreviewClipSeconds = 20;
     [upgradeFrom cancel];
     if (!priority) {
         // Newest visible request first; older queued (likely
-        // scrolled past) normal work drops to Low -- and is
-        // cancelled outright on the next settle pass if its
-        // item left the visible set. Priority ops never demote.
+        // scrolled past) normal work drops to Low but stays
+        // queued as prefetch (v5.42). Priority ops never demote.
         @synchronized (self) {
             for (NSString *k in self.operations) {
                 NSOperation *op = self.operations[k];
@@ -1081,8 +1072,9 @@ static const double kLAPreviewClipSeconds = 20;
 // Reader -> writer transcode: first 20s (whole clip if shorter),
 // scaled to the selected format's max dimension (1280/960,
 // even dimensions, never upscaled), frames dropped to
-// min(30 or 24, source fps), H.264 High Profile at
-// ~0.105 bit/pixel/frame capped at 3.0/1.5/0.8Mbps (720x1280@30 ~2.8Mbps;
+// min(30, source fps), H.264 High Profile at
+// ~0.105 bit/pixel/frame capped at 3.0/1.75/0.8Mbps (720x1280@30 ~2.8Mbps,
+// 540x960@30 ~1.63Mbps;
 // v4.53, was 540px Baseline ~750kbps and visibly soft at large
 // grid sizes). H.264 over HEVC: many previews decode at once with
 // no concurrency cap, and H.264 High hardware-decodes on every
@@ -1104,7 +1096,7 @@ static const double kLAPreviewClipSeconds = 20;
     CGSize natural = track.naturalSize;
     if (natural.width < 2 || natural.height < 2) return nil;
     NSInteger format = MAX(0, MIN(3, [spec[@"format"] integerValue]));
-    double maxFPS = format == 0 ? 30 : 24;
+    double maxFPS = 30; // v5.42 all formats, see header
     CGFloat maxDimension = format == 2 ? 640
         : format == 1 ? 960 : 1280;
     double fps = track.nominalFrameRate;
@@ -1270,7 +1262,7 @@ static const double kLAPreviewClipSeconds = 20;
         bitRate = (NSInteger)MAX(50000.0, want);
     } else {
         bitRate = (NSInteger)MIN(format == 2 ? 800000.0
-            : format == 1 ? 1500000.0 : 3000000.0,
+            : format == 1 ? 1750000.0 : 3000000.0,
             MAX(500000.0, (double)outW * outH * fps * 0.105));
     }
     NSDictionary *settings = @{

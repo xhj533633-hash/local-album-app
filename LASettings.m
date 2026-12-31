@@ -476,7 +476,7 @@
     [self.slider addTarget:self action:@selector(controlsChanged)
           forControlEvents:UIControlEventValueChanged];
     UILabel *hint = [self label:
-        @"自动按分辨率封顶（360P 0.8 Mbps、540P 1.5 Mbps、720P 3.0 Mbps）；手动码率不超过原视频自身的码率。「原画直通」不转码，码率不生效。保存后会清除预览缓存并按新码率重新生成。"];
+        @"自动按分辨率封顶（360P 0.8 Mbps、540P 1.75 Mbps、720P 3.0 Mbps）；手动码率不超过原视频自身的码率。「原画直通」不转码，码率不生效。保存后会清除预览缓存并按新码率重新生成。"];
     hint.font = LAFont(UIFontTextStyleFootnote);
     hint.textColor = [UIColor secondaryLabelColor];
     hint.numberOfLines = 0;

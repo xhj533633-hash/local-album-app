@@ -66,9 +66,12 @@ static void LASidebarSetText(UILabel *label, NSString *text) {
 @property (nonatomic, copy, nullable) NSString *thumbPlayingKey; // v5.31 spec key of playing preview
 @property (nonatomic, copy, nullable) NSString *thumbRequestedID; // v4.31 scroll: dedupe preview requests
 @property (nonatomic, copy, nullable) NSString *thumbRequestedKey; // v5.31 spec key of in-flight request
-@property (nonatomic, strong, nullable) NSDictionary *thumbPosterItem; // v5.41 poster restore
-@property (nonatomic, assign) BOOL thumbPosterRemoved; // v5.41 first frame shown, poster dropped
-@property (nonatomic, assign) CGSize thumbDecodeCap; // v5.41 last preferredMaximumResolution
+// v5.42: a start waiting on the asset's duration load (see
+// startThumbPlayback) -- cleared by stopThumbPlayback so a
+// recycled / stopped cell never builds the player late.
+@property (nonatomic, strong, nullable) AVPlayerItem *thumbPendingItem;
+@property (nonatomic, copy, nullable) NSString *thumbPendingID;
+@property (nonatomic, copy, nullable) NSString *thumbPendingKey;
 @property (nonatomic, copy, nullable) NSString *fitSizeText;
 @property (nonatomic, assign) CGFloat fitSizeW;
 @property (nonatomic, copy, nullable) NSString *fitDurText;
@@ -241,16 +244,6 @@ static void LASidebarSetText(UILabel *label, NSString *text) {
         [CATransaction setDisableActions:YES];
         self.thumbPlayerLayer.frame = self.imageView.bounds;
         [CATransaction commit];
-        // v5.41: decode cap follows cell size in coarse steps
-        // (pinch relayouts every frame; only a big size jump
-        // re-caps, so decoders are not thrashed mid-gesture).
-        CGSize cap = [self thumbDecodeCapSize];
-        if (self.thumbTemplateItem &&
-            (cap.width > self.thumbDecodeCap.width * 1.3 ||
-             cap.width < self.thumbDecodeCap.width * 0.77)) {
-            self.thumbDecodeCap = cap;
-            self.thumbTemplateItem.preferredMaximumResolution = cap;
-        }
     }
     // v4.31 scroll: sizeThatFits per layoutSubviews (every cell,
     // every scroll frame) was main-thread text measurement;
@@ -352,15 +345,14 @@ static void LASidebarSetText(UILabel *label, NSString *text) {
     if (!sameItem && self.thumbToken)
         [store cancelThumbnailLoad:self.thumbToken];
     self.itemID = item[@"id"];
-    self.thumbPosterItem = item; // v5.41
     double w = [item[@"width"] doubleValue];
     double h = [item[@"height"] doubleValue];
     self.aspect = (w > 0 && h > 0) ? (CGFloat)(h / w) : 1;
-    // v5.41: poster dropped after first frame stays dropped
-    // while this item keeps playing (reconfigure churn).
-    BOOL posterDropped = sameItem && self.thumbPosterRemoved &&
-        self.thumbPlayer != nil;
-    if (!posterDropped && (!sameItem || !self.imageView.image))
+    // v5.42: poster stays under the player layer for the
+    // whole session (early behaviour); v5.41 dropped it at
+    // first frame and restored it on stop, which churned
+    // image reloads on every stop/start cycle.
+    if (!sameItem || !self.imageView.image)
         self.imageView.image = [store cachedThumbnailForItem:item];
     // v5.41: a resident smaller-tier poster upgrades when this
     // cell is bigger (pinch to fewer columns); sufficient
@@ -376,7 +368,7 @@ static void LASidebarSetText(UILabel *label, NSString *text) {
         : 0;
     BOOL posterSufficient = haveLong >=
         MIN(posterNeed, 1024) * 0.9;
-    if (!posterSufficient && !sameItem && !posterDropped) {
+    if (!posterSufficient && !sameItem) {
         NSString *itemID = self.itemID;
         __weak typeof(self) weakSelf = self;
         CGRect posterRect = [self imageRect];
@@ -387,9 +379,7 @@ static void LASidebarSetText(UILabel *label, NSString *text) {
                                       targetLongEdge:posterTarget
                                            completion:^(UIImage *image) {
             if (image && [weakSelf.itemID isEqualToString:itemID]) {
-                if (!(weakSelf.thumbPosterRemoved &&
-                      weakSelf.thumbPlayer))
-                    weakSelf.imageView.image = image;
+                weakSelf.imageView.image = image;
                 if ((weakSelf.aspect == 1) && image.size.width > 0) {
                     weakSelf.aspect = image.size.height / image.size.width;
                     [weakSelf setNeedsLayout];
@@ -492,22 +482,19 @@ static void LASidebarSetText(UILabel *label, NSString *text) {
         [LALibraries resolveInfoForItem:item completion:apply];
     }
 }
-// v5.41: decode cap from cell pixels (x1.25 headroom for
-// aspect-fill crop). Many-column cells decode far below the
-// 540P preview size; few-column/large cells stay clear.
-- (CGSize)thumbDecodeCapSize {
-    CGRect r = [self imageRect];
-    CGFloat scale = [UIScreen mainScreen].nativeScale;
-    CGFloat w = r.size.width * scale * 1.25;
-    CGFloat h = r.size.height * scale * 1.25;
-    if (w < 160 || h < 160) { w = MAX(w, 320); h = MAX(h, 320); }
-    return CGSizeMake(round(w), round(h));
-}
-// v3.10: muted looping thumbnail playback. Poster shows until
-// the first frame, then drops (v5.41) instead of compositing
-// under the player layer for the whole session. Player layer
-// fills the same rect (aspect-fill, clipped by imageView's
-// corner radius), badges untouched.
+// v3.10: muted looping thumbnail playback. Poster shows
+// under the player layer (aspect-fill, clipped by
+// imageView's corner radius), badges untouched.
+// v5.42: building the looper must not block the main
+// thread. AVPlayerLooper needs the template item's
+// duration; creating it (and touching playerItem.tracks,
+// as v5.41 did to disable audio) synchronously loads asset
+// metadata -- dozens of cells starting in one pass stalled
+// the grid, which is exactly the reported "open thumbnail
+// playback and the grid dies" (closed = smooth). The
+// preview file has no audio track, so nothing needs
+// disabling. Duration loads async; the player builds on
+// completion if this cell still wants the same preview.
 - (void)startThumbPlayback:(AVPlayerItem *)playerItem itemID:(NSString *)itemID key:(NSString *)key {
     if (!playerItem || ![self.itemID isEqualToString:itemID]) return;
     // v5.31: same item but new spec key must replace the old
@@ -517,24 +504,50 @@ static void LASidebarSetText(UILabel *label, NSString *text) {
         [self.thumbPlayer play];
         return;
     }
+    if ([self.thumbPendingID isEqualToString:itemID] &&
+        [self.thumbPendingKey isEqualToString:key])
+        return; // same start already loading
     [self stopThumbPlayback];
     playerItem.preferredForwardBufferDuration = 0; // v3.71 local preview file, no buffering wait
-    self.thumbDecodeCap = [self thumbDecodeCapSize];
-    playerItem.preferredMaximumResolution = self.thumbDecodeCap;
-    for (AVPlayerItemTrack *t in playerItem.tracks)
-        if ([t.assetTrack.mediaType isEqualToString:AVMediaTypeAudio])
-            t.enabled = NO;
+    AVAsset *asset = playerItem.asset;
+    if ([asset statusOfValueForKey:@"duration" error:nil] ==
+        AVKeyValueStatusLoaded) {
+        [self buildThumbPlayer:playerItem itemID:itemID key:key];
+        return;
+    }
+    self.thumbPendingItem = playerItem;
+    self.thumbPendingID = itemID;
+    self.thumbPendingKey = key;
+    __weak typeof(self) weakSelf = self;
+    [asset loadValuesAsynchronouslyForKeys:@[@"duration"]
+                         completionHandler:^{
+        dispatch_async(dispatch_get_main_queue(), ^{
+            LAGridCell *cell = weakSelf;
+            if (!cell || cell.thumbPendingItem != playerItem ||
+                ![cell.itemID isEqualToString:itemID])
+                return; // stopped / recycled meanwhile
+            cell.thumbPendingItem = nil;
+            cell.thumbPendingID = nil;
+            cell.thumbPendingKey = nil;
+            if ([asset statusOfValueForKey:@"duration"
+                                     error:nil] !=
+                AVKeyValueStatusLoaded)
+                return; // poster stays; next pass retries
+            [cell buildThumbPlayer:playerItem itemID:itemID
+                               key:key];
+        });
+    }];
+}
+- (void)buildThumbPlayer:(AVPlayerItem *)playerItem
+                  itemID:(NSString *)itemID key:(NSString *)key {
     // v5.38: AVPlayerLooper pre-queues the next pass, so the
     // loop point has no end-notification + exact-seek-to-zero
-    // stall (the visible pause between repeats). The old
-    // thumbPlaybackEnded: seek waited for its completion
-    // handler before replaying.
+    // stall (the visible pause between repeats).
     AVQueuePlayer *player =
         [AVQueuePlayer queuePlayerWithItems:@[playerItem]];
     player.muted = YES;
     // v5.38: local preview file; do not wait to accumulate a
-    // buffer before the first frame (new cells sat on the
-    // poster while the player decided it could start).
+    // buffer before the first frame.
     player.automaticallyWaitsToMinimizeStalling = NO;
     self.thumbPlayer = player;
     self.thumbTemplateItem = playerItem;
@@ -553,22 +566,11 @@ static void LASidebarSetText(UILabel *label, NSString *text) {
     // pass can retry / regenerate.
     [playerItem addObserver:self forKeyPath:@"status"
                     options:NSKeyValueObservingOptionNew context:NULL];
-    [layer addObserver:self forKeyPath:@"readyForDisplay"
-               options:NSKeyValueObservingOptionNew context:NULL];
     [[LAGridCell liveThumbRegistry] addObject:self]; // v5.40
     [player playImmediatelyAtRate:1.0]; // v3.71 no rate ramp wait
 }
 - (void)observeValueForKeyPath:(NSString *)keyPath ofObject:(id)object
                         change:(NSDictionary *)change context:(void *)context {
-    if ([keyPath isEqualToString:@"readyForDisplay"] &&
-        object == self.thumbPlayerLayer &&
-        ((AVPlayerLayer *)object).readyForDisplay) {
-        // v5.41: first frame is up -- drop the poster image
-        // (memory + compositing) until playback stops.
-        self.thumbPosterRemoved = YES;
-        self.imageView.image = nil;
-        return;
-    }
     if ([keyPath isEqualToString:@"status"] &&
         object == self.thumbTemplateItem &&
         ((AVPlayerItem *)object).status == AVPlayerItemStatusFailed) {
@@ -583,6 +585,9 @@ static void LASidebarSetText(UILabel *label, NSString *text) {
 }
 - (void)stopThumbPlayback {
     [[LAGridCell liveThumbRegistry] removeObject:self]; // v5.40
+    self.thumbPendingItem = nil; // v5.42 cancel pending start
+    self.thumbPendingID = nil;
+    self.thumbPendingKey = nil;
     if (!self.thumbPlayer) {
         self.thumbPlayingID = nil;
         self.thumbPlayingKey = nil;
@@ -591,10 +596,6 @@ static void LASidebarSetText(UILabel *label, NSString *text) {
     @try {
         [self.thumbTemplateItem removeObserver:self
                                     forKeyPath:@"status"];
-    } @catch (NSException *e) {}
-    @try {
-        [self.thumbPlayerLayer removeObserver:self
-                                   forKeyPath:@"readyForDisplay"];
     } @catch (NSException *e) {}
     [self.thumbLooper disableLooping];
     self.thumbLooper = nil;
@@ -609,32 +610,6 @@ static void LASidebarSetText(UILabel *label, NSString *text) {
     self.thumbPlayer = nil;
     self.thumbPlayingID = nil;
     self.thumbPlayingKey = nil;
-    // v5.41: bring the poster back (it was dropped at first
-    // frame). Memory cache first; async reload only if the
-    // cell still shows this item and is not playing again.
-    if (self.thumbPosterRemoved) {
-        self.thumbPosterRemoved = NO;
-        NSDictionary *item = self.thumbPosterItem;
-        if (item && [self.itemID isEqualToString:item[@"id"]] &&
-            !self.imageView.image) {
-            UIImage *poster = [[LAStore sharedStore]
-                cachedThumbnailForItem:item];
-            if (poster) {
-                self.imageView.image = poster;
-            } else {
-                NSString *itemID = self.itemID;
-                __weak typeof(self) weakSelf = self;
-                [[LAStore sharedStore] loadThumbnailForItem:item
-                    completion:^(UIImage *image) {
-                    if (image &&
-                        [weakSelf.itemID isEqualToString:itemID] &&
-                        !weakSelf.thumbPlayer &&
-                        !weakSelf.imageView.image)
-                        weakSelf.imageView.image = image;
-                }];
-            }
-        }
-    }
 }
 // v4.62: selection ring is a CGColor snapshot of systemRed
 // (light/dark reds differ); re-resolve on trait flips. All
@@ -656,8 +631,6 @@ static void LASidebarSetText(UILabel *label, NSString *text) {
         self.thumbToken = nil;
     }
     self.itemID = nil;
-    self.thumbPosterItem = nil;
-    self.thumbPosterRemoved = NO;
     self.thumbRequestedID = nil;
     self.thumbRequestedKey = nil;
     self.imageView.image = nil;
@@ -2298,10 +2271,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 @property (nonatomic, assign) NSInteger thumbSuspensionDepth;
 // v5.40: generation counter for staggered settle starts and
 // finger-down suspension resume checks.
-@property (nonatomic, assign) NSUInteger thumbStartToken;
-@property (nonatomic, assign) NSUInteger thumbHighlightToken;
-@property (nonatomic, assign) NSTimeInterval lastThumbPlayUpdate; // v3.71 throttle
-@property (nonatomic, assign) NSTimeInterval lastThumbPlaySchedule; // v4.31
+@property (nonatomic, assign) NSTimeInterval lastThumbPlayUpdate; // v3.71/v5.42 80ms scroll throttle
 // v4.31 scroll: eff* snapshot. Each getter built the scope key
 // and re-read the whole overrides dict from defaults; cellForItem
 // called five per cell while scrolling. Refreshed on reloadGrid /
@@ -2432,14 +2402,12 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         [LALibraries refreshSystemSections:nil];
 }
 
-// v5.40: grid is moving (finger drag, inertia, zone
-// auto-scroll, drag-select edge scroll). New thumbnail
-// players do not start while this is true -- v5.38 started
-// every newly appearing cell immediately, so a fast scroll
-// built and tore down dozens of decoders and heated the
-// phone; before v5.38 the settle throttle meant most cells
-// scrolled past without ever starting. Already-playing
-// previews keep playing; the settle pass starts the rest.
+// Grid is moving (finger drag, inertia, zone auto-scroll,
+// drag-select edge scroll). v5.42: only willDisplay uses
+// this (a cell appearing mid-scroll waits for the 80ms
+// throttled scroll pass instead of starting in the same
+// frame it is configured); the throttled pass itself starts
+// players during scrolling, like the early versions.
 - (BOOL)gridScrolling {
     return self.collection.isDragging ||
            self.collection.isDecelerating ||
@@ -2451,7 +2419,6 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 // visible cells (off-screen residue included).
 - (void)stopAllThumbPlayback {
     self.thumbPlayToken++;
-    self.thumbStartToken++; // v5.40 cancel staggered starts
     for (LAGridCell *cell in [LAGridCell liveThumbCells])
         [cell stopThumbPlayback];
 }
@@ -3604,7 +3571,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     self.pinchCurrentLoc = CGPointZero;
     self.pinchVelocity = 0;
     self.pinchActive = NO;
-    [self scheduleThumbPlayback]; // v5.40 pinch settled
+    [self scheduleThumbPlayback]; // pinch settled
     // Non-visual work one runloop turn later, off the
     // animation's final frame entirely.
     NSInteger cols = self.pinchFinalColumns;
@@ -4486,16 +4453,14 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     [cell setNeedsLayout];
     return cell;
 }
-// v5.40: a newly appearing cell starts its cached preview
-// immediately ONLY when the grid is settled (entering the
-// album, returning from the viewer). While dragging /
-// coasting, new cells stay on their poster and the settle
-// pass (scroll end / 0.2s debounce) starts them -- v5.38's
-// start-on-appear built a decoder for every cell a fast
-// scroll swept past and heated the phone. Uncached previews
-// go through updateThumbPlayback's generation request at
-// settle; completion starts playback itself if still
-// visible and settled.
+// A newly appearing cell starts its cached preview
+// immediately when the grid is settled (entering the album,
+// returning from the viewer). While dragging / coasting,
+// the 80ms throttled scroll pass starts it (v5.42, early
+// behaviour -- v5.40's settle-only gate left every new
+// cell static until scrolling stopped). Uncached previews
+// go through updateThumbPlayback's generation request;
+// completion starts playback itself if still visible.
 - (void)collectionView:(UICollectionView *)collectionView
        willDisplayCell:(UICollectionViewCell *)cell
     forItemAtIndexPath:(NSIndexPath *)indexPath {
@@ -4504,7 +4469,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         indexPath.item < 0 ||
         indexPath.item >= (NSInteger)self.items.count ||
         self.presentedViewController || !self.view.window ||
-        [self gridScrolling]) // v5.40 settle pass starts it
+        [self gridScrolling]) // scroll pass starts it
         return;
     LAGridCell *gridCell = (LAGridCell *)cell;
     NSDictionary *item = self.items[indexPath.item];
@@ -4568,41 +4533,11 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         indexPath.item < (NSInteger)self.items.count)
         [[LAStore sharedStore] preloadViewerImagesForItems:
             @[self.items[indexPath.item]]];
-    // v5.40: finger-down also stops every thumbnail player
-    // and suspends preview transcoding NOW, not at tap-up.
-    // Tearing down dozens of players + aborting the in-flight
-    // transcode in the same frame as presenting the viewer
-    // made opening a video wait; doing it at highlight gives
-    // the decoder/encoder back before the viewer activates.
-    // If the touch turns into a scroll / long-press instead
-    // of an open, didUnhighlight resumes below.
-    if (!self.selecting && !self.presentedViewController) {
-        self.thumbHighlightToken++;
-        [self stopAllThumbPlayback];
-        [[LAPreviewCache sharedCache] setSuspended:YES];
-    }
-}
-- (void)collectionView:(UICollectionView *)collectionView
-    didUnhighlightItemAtIndexPath:(NSIndexPath *)indexPath {
-    // v5.40: touch ended without opening (scroll, long-press
-    // selection, cancelled tap): resume after a beat. The
-    // delay lets didSelect present the viewer first -- its
-    // presentedViewController then blocks this resume.
-    NSUInteger token = self.thumbHighlightToken;
-    __weak typeof(self) weakSelf = self;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
-                                 (int64_t)(0.4 * NSEC_PER_SEC)),
-                   dispatch_get_main_queue(), ^{
-        if (!weakSelf || token != weakSelf.thumbHighlightToken)
-            return;
-        if (weakSelf.presentedViewController ||
-            [weakSelf gridScrolling] || !weakSelf.view.window ||
-            [UIApplication sharedApplication].applicationState !=
-                UIApplicationStateActive)
-            return;
-        [[LAPreviewCache sharedCache] setSuspended:NO];
-        [weakSelf updateThumbPlayback];
-    });
+    // v5.42: finger-down does NOT stop thumbnail playback
+    // (v5.40 stopped every player + suspended transcoding
+    // at highlight; any drag / long-press / pinch then tore
+    // down the whole screenful and rebuilt it on resume).
+    // didSelect stops everything as the viewer presents.
 }
 - (void)collectionView:(UICollectionView *)collectionView
     didSelectItemAtIndexPath:(NSIndexPath *)indexPath {
@@ -4919,7 +4854,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         self.moreHiddenByScroll = NO;
         [self applyMoreVisibilityAnimated:YES];
     }
-    [self updateThumbPlayback]; // v5.40 settled: start now
+    [self updateThumbPlayback]; // scroll ended: catch up now
 }
 - (void)scrollViewDidEndDecelerating:(UIScrollView *)scrollView {
     if (scrollView != self.collection) return;
@@ -4927,11 +4862,11 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         self.moreHiddenByScroll = NO;
         [self applyMoreVisibilityAnimated:YES];
     }
-    [self updateThumbPlayback]; // v5.40 settled: start now
+    [self updateThumbPlayback]; // scroll ended: catch up now
 }
 - (void)scrollViewDidEndScrollingAnimation:(UIScrollView *)scrollView {
     if (scrollView != self.collection) return;
-    [self updateThumbPlayback]; // v5.40 programmatic jump landed
+    [self updateThumbPlayback]; // programmatic jump landed
 }
 // v2.57: official iOS 26 UIScrollEdgeEffect on the grid's
 // top edge (soft style, same as system Photos). No custom
@@ -5086,17 +5021,17 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 }
 - (void)scrollViewDidScroll:(UIScrollView *)scrollView {
     if (scrollView != self.collection) return;
-    // v5.40: no new thumbnail players (and no new generation
-    // requests) while the grid is moving; already-playing
-    // previews keep playing, off-screen ones stop in
-    // didEndDisplaying. The settle pass below starts the
-    // visible set the moment scrolling stops.
+    // v5.42: early behaviour -- thumbnail starts and
+    // generation requests run DURING scrolling on an 80ms
+    // throttle (v3.71), so cells are already moving when
+    // they arrive. v5.40 gated everything to scroll-settle,
+    // which read as "nothing plays until I stop". The pass
+    // itself is cheap now (memoised keys + memory index);
+    // player builds load duration async off the main thread.
     NSTimeInterval tNow = [NSDate date].timeIntervalSince1970;
-    // v4.31: dispatch_after on every scroll event (120Hz) churned
-    // timers/blocks; settle pass only needs ~7Hz scheduling.
-    if (tNow - self.lastThumbPlaySchedule > 0.15) {
-        self.lastThumbPlaySchedule = tNow;
-        [self scheduleThumbPlayback];
+    if (tNow - self.lastThumbPlayUpdate > 0.08) {
+        self.lastThumbPlayUpdate = tNow;
+        [self updateThumbPlayback];
     }
     CGFloat y = scrollView.contentOffset.y;
     if (self.scrollArrowDragging) { // v4.32: momentum behind the drag must not swap/hide the arrow
@@ -5134,8 +5069,9 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     }
 }
 // v3.10/v3.11/v3.14: thumbnail autoplay (video + Live). Existing players keep
-// playing during scroll (benchmark recording); new ones only
-// start 0.2s after scrolling settles. v3.11 plays pre-generated
+// playing during scroll (benchmark recording); new ones start
+// on the 80ms throttled scroll pass (v5.42) or this 0.2s
+// debounced pass for non-scroll triggers. v3.11 plays pre-generated
 // preview files (LAPreviewCache) with no concurrency cap --
 // originals stuttered past a handful of simultaneous decodes.
 // Off-screen / reused cells stop in prepareForReuse + the sweep
@@ -5209,7 +5145,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
             if ([c isKindOfClass:[LAGridCell class]]) {
                 // v5.41: key + cache state computed once here
                 // (memoised key, memory index); centre distance
-                // orders the stagger below.
+                // orders starts below.
                 NSString *key = [[LAPreviewCache sharedCache]
                     previewKeyForItem:item];
                 BOOL cached = [[LAPreviewCache sharedCache]
@@ -5227,10 +5163,9 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         }
     }
     // v5.41: cached previews first, then nearest the
-    // viewport centre -- the first stagger chunk is what the
-    // eye is on, and uncached generation requests no longer
-    // eat the start budget ahead of playable cells. Every
-    // visible candidate still starts (no playback cap).
+    // viewport centre -- playable cells start ahead of
+    // uncached generation requests. Every visible candidate
+    // still starts (no playback cap).
     [candidates sortUsingComparator:
         ^NSComparisonResult(NSArray *a, NSArray *b) {
             BOOL ca = [a[3] boolValue], cb = [b[3] boolValue];
@@ -5242,38 +5177,31 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         if ([c isKindOfClass:[LAGridCell class]] &&
             ![candidateCells containsObject:(LAGridCell *)c])
             [(LAGridCell *)c stopThumbPlayback];
-    // v5.40: queued normal transcodes for items that left
-    // the visible set are cancelled outright (they used to
-    // only drop to Low and pile up behind a long scroll).
-    // Generation requests are only issued at settle now, so
-    // the queue never grows past one screenful either.
+    // v5.42: queued normal transcodes for items that left
+    // the visible set drop to Low priority and stay queued
+    // as prefetch (early behaviour); v5.40 cancelled them,
+    // so generation never ran ahead of the scroll.
     {
         NSMutableArray<NSDictionary *> *candidateItems =
             [NSMutableArray arrayWithCapacity:candidates.count];
         for (NSArray *pair in candidates)
             [candidateItems addObject:pair[1]];
         [[LAPreviewCache sharedCache]
-            cancelQueuedPreviewsExceptItems:candidateItems];
+            demoteQueuedPreviewsExceptItems:candidateItems];
     }
-    BOOL scrolling = [self gridScrolling]; // v5.40
-    // v5.40: stagger settle starts across frames. Starting a
-    // whole screenful in one pass -- spec key + file stats +
-    // AVPlayerItem/QueuePlayer/Looper/layer per cell, dozens
-    // at once on the main thread -- was itself the visible
-    // hitch when scrolling stopped / the album opened, even
-    // at 360P. First chunk starts now, the rest follow a
-    // frame apart; a new pass / scroll / presentation
-    // invalidates the remainder (token + gates below).
-    NSUInteger startToken = ++self.thumbStartToken;
+    // v5.42: every candidate processes in this pass, no
+    // settle gate and no stagger (v5.40). Player builds no
+    // longer block the main thread (duration loads async in
+    // the cell), so a screenful of starts is just enqueues.
     __weak typeof(self) weakSelf = self;
-    BOOL (^processPair)(NSArray *) = ^BOOL(NSArray *pair) {
+    void (^processPair)(NSArray *) = ^(NSArray *pair) {
         LAGridCell *cell = pair[0];
         NSString *itemID = cell.itemID;
-        if (!itemID) return NO;
+        if (!itemID) return;
         NSDictionary *item = pair[1];
-        if (![item[@"id"] isEqualToString:itemID]) return NO;
+        if (![item[@"id"] isEqualToString:itemID]) return;
         if (![weakSelf.collection.visibleCells containsObject:cell])
-            return NO;
+            return;
         // v5.31: judge by spec key, not item id alone -- after
         // a custom/global spec change the old preview is still
         // playing under the same id and must be replaced.
@@ -5282,22 +5210,16 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         if ([cell.thumbPlayingID isEqualToString:itemID] &&
             [cell.thumbPlayingKey isEqualToString:key]) {
             [cell.thumbPlayer play];
-            return NO; // already playing: no stagger budget
+            return; // already playing
         }
-        // v5.40: while the grid is moving, do not build new
-        // players and do not issue new generation requests;
-        // the settle pass re-runs this and starts/requests
-        // the visible set at once.
-        if (scrolling) return NO;
         NSURL *preview = [[LAPreviewCache sharedCache]
-            cachedPreviewURLForKey:key]; // v5.40 no key recompute
+            cachedPreviewURLForKey:key]; // no key recompute
         if (preview) {
             [cell startThumbPlayback:[AVPlayerItem playerItemWithURL:preview]
                               itemID:itemID key:key];
-            return YES;
         } else if (![cell.thumbRequestedKey isEqualToString:key]) {
             // v4.31: one in-flight request per cell/item; repeated
-            // settle passes re-asked for every uncached preview.
+            // passes re-asked for every uncached preview.
             // v5.31: keyed by spec, so a new spec re-asks even
             // while an old-spec request is still in flight.
             if ([cell.thumbPlayingID isEqualToString:itemID])
@@ -5313,16 +5235,15 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
                         weakCell.thumbRequestedKey = nil;
                     }
                     // v5.26: never resurrect thumbnail playback
-                    // under the viewer / off-window.
-                    // v5.40: nor on a cell that scrolled off
-                    // screen while generating (it kept decoding
-                    // invisibly), nor mid-scroll, nor when the
-                    // spec changed under it. The settle pass
-                    // starts it from cache if still visible.
+                    // under the viewer / off-window, nor on a
+                    // cell that scrolled off screen while
+                    // generating, nor when the spec changed
+                    // under it. v5.42: mid-scroll is fine --
+                    // generation completing starts playback at
+                    // once, like the early versions.
                     if (url && weakRoot &&
                         !weakRoot.presentedViewController &&
                         weakRoot.view.window &&
-                        ![weakRoot gridScrolling] &&
                         [weakRoot.collection.visibleCells
                             containsObject:weakCell] &&
                         [weakCell.itemID isEqualToString:itemID] &&
@@ -5340,35 +5261,9 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
                             [AVPlayerItem playerItemWithURL:url]
                                               itemID:itemID key:key];
                 }];
-            return YES; // generation request issued
         }
-        return NO;
     };
-    __block void (^processFrom)(NSUInteger);
-    processFrom = ^(NSUInteger idx) {
-        if (!weakSelf || startToken != weakSelf.thumbStartToken ||
-            [weakSelf gridScrolling] ||
-            weakSelf.presentedViewController) {
-            processFrom = nil;
-            return;
-        }
-        NSUInteger budget = idx == 0 ? 6 : 8;
-        NSUInteger done = 0;
-        while (idx < candidates.count && done < budget) {
-            if (processPair(candidates[idx])) done++;
-            idx++;
-        }
-        if (idx >= candidates.count) {
-            processFrom = nil;
-            return;
-        }
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
-                                     (int64_t)(0.016 * NSEC_PER_SEC)),
-                       dispatch_get_main_queue(), ^{
-            if (processFrom) processFrom(idx);
-        });
-    };
-    processFrom(0);
+    for (NSArray *pair in candidates) processPair(pair);
 }
 // v2.90: preload viewer-size stills for the visible window
 // (debounced until scrolling settles) so tap-to-open is sharp
@@ -7416,8 +7311,8 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         // thumbnail autoplay is off, the cell already has a
         // request in flight for the old spec, or the item is
         // off-screen, and otherwise queues them behind every
-        // other visible preview. The priority lane is serial,
-        // so a batch generates one by one in order.
+        // other visible preview. Priority jumps the queue;
+        // a batch generates ahead of normal work.
         __block NSInteger remaining = (NSInteger)items.count;
         __block NSInteger failures = 0;
         for (NSDictionary *item in items) {
@@ -7454,8 +7349,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
                         : [LAAppSettings sharedSettings].thumbAutoPlay;
                     if (autoplay && weakSelf &&
                         !weakSelf.presentedViewController &&
-                        weakSelf.view.window &&
-                        ![weakSelf gridScrolling]) // v5.40 settle starts it
+                        weakSelf.view.window)
                         for (UICollectionViewCell *c in
                                  weakSelf.collection.visibleCells)
                             if ([c isKindOfClass:[LAGridCell class]] &&
