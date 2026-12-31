@@ -180,11 +180,11 @@ NSString * const LAAppSettingsDidChangeNotification = @"LAAppSettingsDidChange";
     [self setInt:(v == 1 ? 1 : 0) forKey:@"la_thumb_video_mode"];
 }
 - (NSInteger)thumbVideoSegments {
-    return MAX(2, MIN(6,
+    return MAX(2, MIN(10,
         [self intForKey:@"la_thumb_video_segments" default:3]));
 }
 - (void)setThumbVideoSegments:(NSInteger)v {
-    [self setInt:MAX(2, MIN(6, v)) forKey:@"la_thumb_video_segments"];
+    [self setInt:MAX(2, MIN(10, v)) forKey:@"la_thumb_video_segments"];
 }
 - (double)thumbVideoSegmentSeconds {
     id v = [self.defaults objectForKey:@"la_thumb_video_segment_seconds"];
@@ -243,7 +243,7 @@ NSString * const LAAppSettingsDidChangeNotification = @"LAAppSettingsDidChange";
                                 : self.thumbVideoContentMode;
     NSInteger segments = o[@"segments"] ? [o[@"segments"] integerValue]
                                         : self.thumbVideoSegments;
-    segments = MAX(2, MIN(6, segments));
+    segments = MAX(2, MIN(10, segments));
     double segSecs = o[@"segmentSeconds"]
         ? [o[@"segmentSeconds"] doubleValue]
         : self.thumbVideoSegmentSeconds;

@@ -610,7 +610,7 @@
         [spec[@"mode"] integerValue] == 1 ? 1 : 0;
     self.segmentsStepper = [[UIStepper alloc] init];
     self.segmentsStepper.minimumValue = 2;
-    self.segmentsStepper.maximumValue = 6;
+    self.segmentsStepper.maximumValue = 10;
     self.segmentsStepper.stepValue = 1;
     self.segmentsStepper.value = [spec[@"segments"] doubleValue];
     self.segmentsStepper.accessibilityLabel = @"分镜段数";
@@ -1021,7 +1021,8 @@
                 @[@0, @"前段"], @[@1, @"整段分镜"]]],
             [self menuRow:@"分镜段数" key:@"thumbVideoSegments" options:@[
                 @[@2, @"2 段"], @[@3, @"3 段"], @[@4, @"4 段"],
-                @[@5, @"5 段"], @[@6, @"6 段"]]],
+                @[@5, @"5 段"], @[@6, @"6 段"], @[@7, @"7 段"],
+                @[@8, @"8 段"], @[@9, @"9 段"], @[@10, @"10 段"]]],
             [self menuRow:@"每段时长" key:@"thumbVideoSegmentSeconds"
                   options:@[
                 @[@1, @"1 秒"], @[@2, @"2 秒"], @[@3, @"3 秒"],
@@ -1429,7 +1430,9 @@
                     [self menuRow:@"分镜段数"
                               key:@"thumbVideoSegments" options:@[
                         @[@2, @"2 段"], @[@3, @"3 段"], @[@4, @"4 段"],
-                        @[@5, @"5 段"], @[@6, @"6 段"]]]
+                        @[@5, @"5 段"], @[@6, @"6 段"], @[@7, @"7 段"],
+                        @[@8, @"8 段"], @[@9, @"9 段"],
+                        @[@10, @"10 段"]]]
                               atIndex:r + 1];
             } else {
                 if (r + 2 >= (NSInteger)newRows.count) return NO;

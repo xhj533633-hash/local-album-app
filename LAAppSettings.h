@@ -26,7 +26,7 @@ extern NSString * const LAAppSettingsDidChangeNotification;
 @property (nonatomic, assign) NSInteger thumbVideoDuration; // 前段时长 5/10/15/20秒, default 20
 @property (nonatomic, assign) double thumbVideoBitrateMbps; // 码率 0.5..3.0 Mbps, 0=自动(旧公式封顶); 不超过原视频码率
 @property (nonatomic, assign) NSInteger thumbVideoContentMode; // 0=前xx秒(default) 1=整段分镜
-@property (nonatomic, assign) NSInteger thumbVideoSegments; // 分镜段数 2..6, default 3
+@property (nonatomic, assign) NSInteger thumbVideoSegments; // 分镜段数 2..10, default 3
 @property (nonatomic, assign) double thumbVideoSegmentSeconds; // 每段秒数 1/2/3/5, default 2
 // Effective spec for one item: per-item override merged over the
 // globals. Keys: format/duration/bitrate/mode/segments/

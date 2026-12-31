@@ -608,7 +608,7 @@ static const double kLAPreviewClipSeconds = 20;
     // time barely grows (only the extra seeks).
     NSMutableArray<NSValue *> *ranges = [NSMutableArray array];
     if ([spec[@"mode"] integerValue] == 1) {
-        NSInteger segCount = MAX(2, MIN(6,
+        NSInteger segCount = MAX(2, MIN(10,
             [spec[@"segments"] integerValue]));
         double segSecs = [spec[@"segmentSeconds"] doubleValue];
         if (segSecs != 1 && segSecs != 2 && segSecs != 3 && segSecs != 5)
