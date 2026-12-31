@@ -74,6 +74,14 @@ static void LASidebarSetText(UILabel *label, NSString *text) {
 @property (nonatomic, assign) BOOL diagCacheHit;
 @property (nonatomic, assign) NSInteger diagColumns;
 @property (nonatomic, assign) BOOL diagReported;
+// v5.48: queued start (waiting for a build->ready slot)
+// and whether this cell currently occupies a slot.
+@property (nonatomic, strong, nullable) AVPlayerItem *thumbQueuedItem;
+@property (nonatomic, copy, nullable) NSString *thumbQueuedID;
+@property (nonatomic, copy, nullable) NSString *thumbQueuedKey;
+@property (nonatomic, assign) BOOL thumbSlotHeld;
+@property (nonatomic, assign) NSTimeInterval diagQueueWait;
+@property (nonatomic, assign) BOOL diagPoolHit;
 @property (nonatomic, copy, nullable) NSString *fitSizeText;
 @property (nonatomic, assign) CGFloat fitSizeW;
 @property (nonatomic, copy, nullable) NSString *fitDurText;
@@ -89,6 +97,7 @@ static void LASidebarSetText(UILabel *label, NSString *text) {
 // players (started by a late generation callback) decoding
 // underneath.
 + (NSArray<LAGridCell *> *)liveThumbCells;
++ (void)clearThumbStartQueue; // v5.48 stopAll: cancel queued starts
 - (void)configureWithItem:(NSDictionary *)item selecting:(BOOL)selecting selected:(BOOL)selected;
 - (CGRect)imageRect;
 @end
@@ -102,9 +111,11 @@ static NSInteger LADiagSrcWill, LADiagSrcPass, LADiagSrcGen;
 static double LADiagSum1, LADiagSum2, LADiagSum3, LADiagSumT;
 static double LADiagMax1, LADiagMax2, LADiagMax3, LADiagMaxT;
 static NSInteger LADiagPlayersLast, LADiagPlayersMax, LADiagCols;
+static double LADiagSumQ, LADiagMaxQ; static NSInteger LADiagPoolHit;
 static void LAThumbDiagRecord(NSString *source, BOOL hit,
                               NSInteger cols, NSInteger players,
-                              double seg1, double seg2, double seg3) {
+                              double seg1, double seg2, double seg3,
+                              double queueWait, BOOL poolHit) {
     LADiagN++;
     if (hit) LADiagHit++; else LADiagMiss++;
     if ([source isEqualToString:@"willDisplay"]) LADiagSrcWill++;
@@ -117,6 +128,9 @@ static void LAThumbDiagRecord(NSString *source, BOOL hit,
     LADiagMax2 = MAX(LADiagMax2, seg2);
     LADiagMax3 = MAX(LADiagMax3, seg3);
     LADiagMaxT = MAX(LADiagMaxT, tot);
+    LADiagSumQ += queueWait;
+    LADiagMaxQ = MAX(LADiagMaxQ, queueWait);
+    if (poolHit) LADiagPoolHit++;
     LADiagPlayersLast = players;
     LADiagPlayersMax = MAX(LADiagPlayersMax, players);
     LADiagCols = cols;
@@ -128,7 +142,8 @@ static void LAThumbDiagRecord(NSString *source, BOOL hit,
         @"trig->build avg/max=%.0f/%.0fms "
         @"build->ready avg/max=%.0f/%.0fms "
         @"ready->frame avg/max=%.0f/%.0fms "
-        @"total avg/max=%.0f/%.0fms",
+        @"total avg/max=%.0f/%.0fms "
+        @"queue avg/max=%.0f/%.0fms poolHit=%ld/%ld",
         (long)LADiagN, (long)LADiagHit, (long)LADiagMiss,
         (long)LADiagDropped, (long)LADiagSrcWill,
         (long)LADiagSrcPass, (long)LADiagSrcGen,
@@ -137,12 +152,15 @@ static void LAThumbDiagRecord(NSString *source, BOOL hit,
         LADiagSum1 / LADiagN * 1000, LADiagMax1 * 1000,
         LADiagSum2 / LADiagN * 1000, LADiagMax2 * 1000,
         LADiagSum3 / LADiagN * 1000, LADiagMax3 * 1000,
-        LADiagSumT / LADiagN * 1000, LADiagMaxT * 1000]];
+        LADiagSumT / LADiagN * 1000, LADiagMaxT * 1000,
+        LADiagSumQ / LADiagN * 1000, LADiagMaxQ * 1000,
+        (long)LADiagPoolHit, (long)LADiagN]];
     LADiagN = LADiagHit = LADiagMiss = LADiagDropped = 0;
     LADiagSrcWill = LADiagSrcPass = LADiagSrcGen = 0;
     LADiagSum1 = LADiagSum2 = LADiagSum3 = LADiagSumT = 0;
     LADiagMax1 = LADiagMax2 = LADiagMax3 = LADiagMaxT = 0;
     LADiagPlayersLast = LADiagPlayersMax = 0;
+    LADiagSumQ = LADiagMaxQ = 0; LADiagPoolHit = 0;
 }
 
 @implementation LAGridCell
@@ -156,6 +174,72 @@ static void LAThumbDiagRecord(NSString *source, BOOL hit,
 }
 + (NSArray<LAGridCell *> *)liveThumbCells {
     return [self liveThumbRegistry].allObjects;
+}
+// v5.48: player reuse pool + start concurrency limit.
+// Diag (v5.46/47): build->ready avg 0.7-2.4s with only
+// 10-25 players -- decoder sessions queue when a whole
+// screenful starts at once. Pool: stopped players return
+// paused with NO item (no decoder session held), cap 32.
+// Queue: at most 4 starts in build->ready at once; the
+// rest wait on their poster. Playing total stays uncapped.
+static NSMutableArray<AVPlayer *> *LAThumbPlayerPool;
+static NSMutableArray<LAGridCell *> *LAThumbStartQueue;
+static NSInteger LAThumbStartsInFlight;
+static const NSInteger LAThumbMaxConcurrentStarts = 4;
+static const NSInteger LAThumbPlayerPoolCap = 32;
++ (NSMutableArray<AVPlayer *> *)thumbPlayerPool {
+    if (!LAThumbPlayerPool)
+        LAThumbPlayerPool = [NSMutableArray array];
+    return LAThumbPlayerPool;
+}
++ (NSMutableArray<LAGridCell *> *)thumbStartQueue {
+    if (!LAThumbStartQueue)
+        LAThumbStartQueue = [NSMutableArray array];
+    return LAThumbStartQueue;
+}
++ (void)clearThumbStartQueue {
+    for (LAGridCell *cell in [[self thumbStartQueue] copy]) {
+        if (cell.diagTrigger > 0 && !cell.diagReported)
+            LADiagDropped++;
+        cell.diagTrigger = 0;
+        cell.thumbQueuedItem = nil;
+        cell.thumbQueuedID = nil;
+        cell.thumbQueuedKey = nil;
+    }
+    [[self thumbStartQueue] removeAllObjects];
+    // Pool kept: pooled players are paused with no item,
+    // so they hold no decoder session under the viewer.
+}
+- (void)releaseThumbStartSlot {
+    if (!self.thumbSlotHeld) return;
+    self.thumbSlotHeld = NO;
+    if (LAThumbStartsInFlight > 0) LAThumbStartsInFlight--;
+    [LAGridCell pumpThumbStartQueue];
+}
++ (void)pumpThumbStartQueue {
+    while (LAThumbStartsInFlight < LAThumbMaxConcurrentStarts &&
+           [self thumbStartQueue].count > 0) {
+        LAGridCell *cell = [self thumbStartQueue].firstObject;
+        [[self thumbStartQueue] removeObjectAtIndex:0];
+        AVPlayerItem *item = cell.thumbQueuedItem;
+        NSString *qid = cell.thumbQueuedID;
+        NSString *qkey = cell.thumbQueuedKey;
+        cell.thumbQueuedItem = nil;
+        cell.thumbQueuedID = nil;
+        cell.thumbQueuedKey = nil;
+        // Recycled / scrolled off while queued: skip.
+        if (!item || ![cell.itemID isEqualToString:qid]) {
+            if (cell.diagTrigger > 0 && !cell.diagReported)
+                LADiagDropped++;
+            cell.diagTrigger = 0;
+            continue;
+        }
+        cell.diagQueueWait =
+            CACurrentMediaTime() - cell.diagTrigger;
+        cell.thumbSlotHeld = YES;
+        LAThumbStartsInFlight++;
+        [cell buildThumbPlayer:item itemID:qid key:qkey];
+    }
 }
 - (UILabel *)badgeLabel {
     UILabel *l = [[UILabel alloc] init];
@@ -567,13 +651,33 @@ static void LAThumbDiagRecord(NSString *source, BOOL hit,
     self.diagCacheHit = diagCacheHit;
     self.diagColumns = diagColumns;
     self.diagReported = NO;
+    self.diagQueueWait = 0;
+    self.diagPoolHit = NO;
     playerItem.preferredForwardBufferDuration = 0; // v3.71 local preview file, no buffering wait
     // v5.47: restore 4.54 player config (diag: build->ready
     // avg 0.9-2.4s). Disable audio tracks like 4.54 did.
     for (AVPlayerItemTrack *t in playerItem.tracks)
         if ([t.assetTrack.mediaType isEqualToString:AVMediaTypeAudio])
             t.enabled = NO;
-    [self buildThumbPlayer:playerItem itemID:itemID key:key];
+    // v5.48: queue for a build->ready slot (max 4).
+    // willDisplay (newly appearing / edge) jumps ahead of
+    // pass-sourced entries, keeping FIFO within each class.
+    self.thumbQueuedItem = playerItem;
+    self.thumbQueuedID = itemID;
+    self.thumbQueuedKey = key;
+    NSMutableArray<LAGridCell *> *queue =
+        [LAGridCell thumbStartQueue];
+    if ([diagSource isEqualToString:@"willDisplay"]) {
+        NSUInteger idx = 0;
+        while (idx < queue.count &&
+               [queue[idx].diagSource
+                   isEqualToString:@"willDisplay"])
+            idx++;
+        [queue insertObject:self atIndex:idx];
+    } else {
+        [queue addObject:self];
+    }
+    [LAGridCell pumpThumbStartQueue];
 }
 - (void)buildThumbPlayer:(AVPlayerItem *)playerItem
                   itemID:(NSString *)itemID key:(NSString *)key {
@@ -583,7 +687,17 @@ static void LAThumbDiagRecord(NSString *source, BOOL hit,
     // thumbItemDidPlayToEnd:). The looper pre-queued
     // several copies per cell -- dozens of cells meant
     // 100+ queued items competing for decoder sessions.
-    AVPlayer *player = [AVPlayer playerWithPlayerItem:playerItem];
+    // v5.48: prefer a pooled (warm) player.
+    NSMutableArray<AVPlayer *> *pool =
+        [LAGridCell thumbPlayerPool];
+    AVPlayer *player = pool.lastObject;
+    if (player) {
+        [pool removeLastObject];
+        self.diagPoolHit = YES;
+        [player replaceCurrentItemWithPlayerItem:playerItem];
+    } else {
+        player = [AVPlayer playerWithPlayerItem:playerItem];
+    }
     player.muted = YES;
     // v5.47: automaticallyWaitsToMinimizeStalling left at
     // system default (YES) like 4.54; setting NO coincided
@@ -616,8 +730,10 @@ static void LAThumbDiagRecord(NSString *source, BOOL hit,
     [[LAGridCell liveThumbRegistry] addObject:self]; // v5.40
     [player playImmediatelyAtRate:1.0]; // v3.71 no rate ramp wait
     self.diagBuildDone = CACurrentMediaTime(); // v5.46 diag
-    if (playerItem.status == AVPlayerItemStatusReadyToPlay)
+    if (playerItem.status == AVPlayerItemStatusReadyToPlay) {
         self.diagReady = self.diagBuildDone;
+        [self releaseThumbStartSlot]; // v5.48 already ready
+    }
     if (layer.readyForDisplay)
         [self diagFirstFrame];
 }
@@ -659,13 +775,15 @@ static void LAThumbDiagRecord(NSString *source, BOOL hit,
                       (NSInteger)[LAGridCell liveThumbCells].count,
                       self.diagBuildDone - self.diagTrigger,
                       ready - self.diagBuildDone,
-                      now - ready);
+                      now - ready,
+                      self.diagQueueWait, self.diagPoolHit);
 }
 - (void)observeValueForKeyPath:(NSString *)keyPath ofObject:(id)object
                         change:(NSDictionary *)change context:(void *)context {
     if ([keyPath isEqualToString:@"readyForDisplay"] &&
         object == self.thumbPlayerLayer &&
         ((AVPlayerLayer *)object).readyForDisplay) {
+        [self releaseThumbStartSlot]; // v5.48 safety
         [self diagFirstFrame]; // v5.46 diag
         return;
     }
@@ -674,6 +792,7 @@ static void LAThumbDiagRecord(NSString *source, BOOL hit,
         ((AVPlayerItem *)object).status == AVPlayerItemStatusReadyToPlay) {
         if (self.diagReady <= 0) // v5.46 diag
             self.diagReady = CACurrentMediaTime();
+        [self releaseThumbStartSlot]; // v5.48
         return;
     }
     if ([keyPath isEqualToString:@"status"] &&
@@ -690,9 +809,15 @@ static void LAThumbDiagRecord(NSString *source, BOOL hit,
 }
 - (void)stopThumbPlayback {
     if (self.diagTrigger > 0 && !self.diagReported &&
-        self.thumbPlayer)
+        (self.thumbPlayer || self.thumbQueuedItem))
         LADiagDropped++; // v5.46 diag: stopped before 1st frame
     self.diagTrigger = 0;
+    // v5.48: cancel queued start, free slot.
+    [[LAGridCell thumbStartQueue] removeObject:self];
+    self.thumbQueuedItem = nil;
+    self.thumbQueuedID = nil;
+    self.thumbQueuedKey = nil;
+    [self releaseThumbStartSlot];
     [[LAGridCell liveThumbRegistry] removeObject:self]; // v5.40
     if (!self.thumbPlayer) {
         self.thumbPlayingID = nil;
@@ -716,6 +841,12 @@ static void LAThumbDiagRecord(NSString *source, BOOL hit,
     [self.thumbPlayer replaceCurrentItemWithPlayerItem:nil];
     [self.thumbPlayerLayer removeFromSuperlayer];
     self.thumbPlayerLayer = nil;
+    // v5.48: return player to pool (paused, no item =
+    // no decoder session held); over cap, destroy.
+    NSMutableArray<AVPlayer *> *pool =
+        [LAGridCell thumbPlayerPool];
+    if ((NSInteger)pool.count < LAThumbPlayerPoolCap)
+        [pool addObject:self.thumbPlayer];
     self.thumbPlayer = nil;
     self.thumbPlayingID = nil;
     self.thumbPlayingKey = nil;
@@ -2517,6 +2648,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 // visible cells (off-screen residue included).
 - (void)stopAllThumbPlayback {
     self.thumbPlayToken++;
+    [LAGridCell clearThumbStartQueue]; // v5.48
     for (LAGridCell *cell in [LAGridCell liveThumbCells])
         [cell stopThumbPlayback];
 }
