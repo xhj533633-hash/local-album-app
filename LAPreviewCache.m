@@ -1285,3 +1285,4 @@ static const double kLAPreviewClipSeconds = 20;
 // v5.39 retrigger 4.
 // v5.39 retrigger 5.
 // v5.39 retrigger 6.
+// v5.39 retrigger 7.
