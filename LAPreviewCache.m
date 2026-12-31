@@ -1,6 +1,8 @@
 #import "LAPreviewCache.h"
 #import "LAStore.h"
 #import "LAAppSettings.h"
+#import "LADiagnostics.h"
+#import <unistd.h>
 #import <AVFoundation/AVFoundation.h>
 #import <Photos/Photos.h>
 #import <CommonCrypto/CommonDigest.h>
@@ -289,16 +291,24 @@ static const double kLAPreviewClipSeconds = 20;
                   completion:(void (^)(NSURL * _Nullable))completion {
     // v5.30: a customised item always generates first, however
     // the request arrives (grid pass or explicit save).
+    // v5.32: but a grid pass must not bypass the failure
+    // penalty -- after a failed custom generation the failure
+    // toast reschedules the grid pass, which re-asked at once,
+    // failed again, rescheduled... an endless retry loop.
+    // Only the explicit save (ensurePriorityPreviewForItem)
+    // retries immediately.
     BOOL custom = [[self specForItem:item][@"overridden"] boolValue];
     [self ensurePreviewForItem:item priority:custom
-                    completion:completion];
+                 bypassFailure:NO completion:completion];
 }
 - (void)ensurePriorityPreviewForItem:(NSDictionary *)item
                           completion:(void (^)(NSURL * _Nullable))completion {
-    [self ensurePreviewForItem:item priority:YES completion:completion];
+    [self ensurePreviewForItem:item priority:YES
+                 bypassFailure:YES completion:completion];
 }
 - (void)ensurePreviewForItem:(NSDictionary *)item
                     priority:(BOOL)priority
+               bypassFailure:(BOOL)bypassFailure
                   completion:(void (^)(NSURL * _Nullable))completion {
     NSURL *cached = [self cachedPreviewURLForItem:item];
     if (cached) {
@@ -325,14 +335,14 @@ static const double kLAPreviewClipSeconds = 20;
         // downloads does retry. v5.30: priority (custom save)
         // retries at once -- waiting out the 120s penalty read
         // as "never generates" after changing the settings.
-        if (!priority && failed &&
+        if (!bypassFailure && failed &&
             [failed timeIntervalSinceNow] > -120) {
             if (completion)
                 dispatch_async(dispatch_get_main_queue(),
                                ^{ completion(nil); });
             return;
         }
-        if (priority) [self.failedAt removeObjectForKey:key];
+        if (bypassFailure) [self.failedAt removeObjectForKey:key];
         NSMutableArray *callbacks = self.pending[key];
         if (callbacks) {
             if (completion) [callbacks addObject:[completion copy]];
@@ -532,6 +542,11 @@ static const double kLAPreviewClipSeconds = 20;
     NSURL *out = asset ? [self transcodeAsset:asset key:key epoch:epoch
                                    generation:generation spec:spec]
                        : nil;
+    if (!out && ![self isSuspended] &&
+        [self isCurrentKey:key generation:generation epoch:epoch])
+        [LADiagnostics log:[NSString stringWithFormat:
+            @"thumb preview failed stage=%@ spec=%@",
+            asset ? @"transcode" : @"asset", spec]];
     if (tempURL)
         [[NSFileManager defaultManager] removeItemAtURL:tempURL
                                                   error:nil];
@@ -621,79 +636,71 @@ static const double kLAPreviewClipSeconds = 20;
         clip += CMTimeGetSeconds(v.CMTimeRangeValue.duration);
     if (!(clip > 0)) return nil;
 
-    // Multi-segment goes through a composition so the reader
-    // sees one continuous timeline; single range keeps the
-    // direct reader path unchanged.
-    AVAsset *readAsset = asset;
+    // v5.32: storyboard ranges are transcoded sequentially,
+    // one reader per range into the same writer (see the
+    // storyboard branch after startSession). The v5.28 route
+    // spliced ranges into an AVMutableComposition and read
+    // that back; a composition track does not inherit the
+    // source track's size/orientation, and generation failed
+    // on device whenever the storyboard spec was not already
+    // cached (global 前段 + per-item 分镜 always missed the
+    // cache; global 分镜 masked it with cache hits).
+    BOOL storyboard = ranges.count > 1;
     AVAssetTrack *readTrack = track;
-    if (ranges.count > 1) {
-        AVMutableComposition *comp = [AVMutableComposition composition];
-        AVMutableCompositionTrack *ct = [comp
-            addMutableTrackWithMediaType:AVMediaTypeVideo
-            preferredTrackID:kCMPersistentTrackID_Invalid];
-        if (!ct) return nil;
-        CMTime cursor = kCMTimeZero;
-        for (NSValue *v in ranges) {
-            CMTimeRange r = v.CMTimeRangeValue;
-            NSError *insErr = nil;
-            if (![ct insertTimeRange:r ofTrack:track atTime:cursor
-                               error:&insErr])
-                return nil;
-            cursor = CMTimeAdd(cursor, r.duration);
-        }
-        readAsset = comp;
-        readTrack = ct;
-    }
     NSError *error = nil;
-    AVAssetReader *reader = [[AVAssetReader alloc]
-        initWithAsset:readAsset error:&error];
-    if (!reader) return nil;
-    if (ranges.count == 1)
-        reader.timeRange = ranges.firstObject.CMTimeRangeValue;
-    AVMutableVideoComposition *composition =
-        [AVMutableVideoComposition videoComposition];
-    composition.renderSize = CGSizeMake(outW, outH);
-    composition.frameDuration = CMTimeMake(1, (int32_t)MAX(1, (NSInteger)llround(fps)));
-    // SDR pin: system color conversion tone-maps HDR -> BT.709.
-    composition.colorPrimaries = AVVideoColorPrimaries_ITU_R_709_2;
-    composition.colorTransferFunction = AVVideoTransferFunction_ITU_R_709_2;
-    composition.colorYCbCrMatrix = AVVideoYCbCrMatrix_ITU_R_709_2;
-    AVMutableVideoCompositionInstruction *instruction =
-        [AVMutableVideoCompositionInstruction videoCompositionInstruction];
-    instruction.timeRange = CMTimeRangeMake(kCMTimeZero,
-        CMTimeMakeWithSeconds(clip, 600));
-    AVMutableVideoCompositionLayerInstruction *layer =
-        [AVMutableVideoCompositionLayerInstruction
-            videoCompositionLayerInstructionWithAssetTrack:readTrack];
-    // v3.15: Live paired-video preferredTransform carries a
-    // translation, so displayRect.origin is not (0,0) (~10% of
-    // the dimension). Without subtracting it the picture was
-    // pushed right (portrait) / down (landscape) leaving a
-    // one-sided black bar. Normalize origin to zero, then scale
-    // to fill renderSize on both axes (even-dimension rounding).
-    CGAffineTransform norm = CGAffineTransformConcat(t,
-        CGAffineTransformMakeTranslation(-displayRect.origin.x,
-                                         -displayRect.origin.y));
-    // Exact per-axis scale: displayRect maps precisely onto
-    // renderSize, so no edge can fall short (rounding <1px).
-    [layer setTransform:CGAffineTransformConcat(norm,
-        CGAffineTransformMakeScale((CGFloat)outW / dispW,
-                                   (CGFloat)outH / dispH))
-              atTime:kCMTimeZero];
-    instruction.layerInstructions = @[layer];
-    composition.instructions = @[instruction];
-    AVAssetReaderVideoCompositionOutput *output =
-        [[AVAssetReaderVideoCompositionOutput alloc]
-            initWithVideoTracks:@[readTrack]
-                videoSettings:@{
-                    (NSString *)kCVPixelBufferPixelFormatTypeKey:
-                        @(kCVPixelFormatType_32BGRA),
-                }];
-    output.videoComposition = composition;
-    output.alwaysCopiesSampleData = NO;
-    if (![reader canAddOutput:output]) return nil;
-    [reader addOutput:output];
+    AVAssetReader *reader = nil;
+    AVAssetReaderVideoCompositionOutput *output = nil;
+    if (!storyboard) {
+        reader = [[AVAssetReader alloc]
+            initWithAsset:asset error:&error];
+        if (!reader) return nil;
+        if (ranges.count == 1)
+            reader.timeRange = ranges.firstObject.CMTimeRangeValue;
+        AVMutableVideoComposition *composition =
+            [AVMutableVideoComposition videoComposition];
+        composition.renderSize = CGSizeMake(outW, outH);
+        composition.frameDuration = CMTimeMake(1, (int32_t)MAX(1, (NSInteger)llround(fps)));
+        // SDR pin: system color conversion tone-maps HDR -> BT.709.
+        composition.colorPrimaries = AVVideoColorPrimaries_ITU_R_709_2;
+        composition.colorTransferFunction = AVVideoTransferFunction_ITU_R_709_2;
+        composition.colorYCbCrMatrix = AVVideoYCbCrMatrix_ITU_R_709_2;
+        AVMutableVideoCompositionInstruction *instruction =
+            [AVMutableVideoCompositionInstruction videoCompositionInstruction];
+        instruction.timeRange = CMTimeRangeMake(kCMTimeZero,
+            CMTimeMakeWithSeconds(clip, 600));
+        AVMutableVideoCompositionLayerInstruction *layer =
+            [AVMutableVideoCompositionLayerInstruction
+                videoCompositionLayerInstructionWithAssetTrack:readTrack];
+        // v3.15: Live paired-video preferredTransform carries a
+        // translation, so displayRect.origin is not (0,0) (~10% of
+        // the dimension). Without subtracting it the picture was
+        // pushed right (portrait) / down (landscape) leaving a
+        // one-sided black bar. Normalize origin to zero, then scale
+        // to fill renderSize on both axes (even-dimension rounding).
+        CGAffineTransform norm = CGAffineTransformConcat(t,
+            CGAffineTransformMakeTranslation(-displayRect.origin.x,
+                                             -displayRect.origin.y));
+        // Exact per-axis scale: displayRect maps precisely onto
+        // renderSize, so no edge can fall short (rounding <1px).
+        [layer setTransform:CGAffineTransformConcat(norm,
+            CGAffineTransformMakeScale((CGFloat)outW / dispW,
+                                       (CGFloat)outH / dispH))
+                  atTime:kCMTimeZero];
+        instruction.layerInstructions = @[layer];
+        composition.instructions = @[instruction];
+        output =
+            [[AVAssetReaderVideoCompositionOutput alloc]
+                initWithVideoTracks:@[readTrack]
+                    videoSettings:@{
+                        (NSString *)kCVPixelBufferPixelFormatTypeKey:
+                            @(kCVPixelFormatType_32BGRA),
+                    }];
+        output.videoComposition = composition;
+        output.alwaysCopiesSampleData = NO;
+        if (![reader canAddOutput:output]) return nil;
+        [reader addOutput:output];
 
+    }
     NSURL *finalURL = [self previewURLForKey:key];
     NSURL *tmpURL = [[self cacheDirectory] URLByAppendingPathComponent:
         [NSString stringWithFormat:@"%@-%@.tmp.mp4", key,
@@ -739,11 +746,147 @@ static const double kLAPreviewClipSeconds = 20;
     // transform (display size is the stored size now).
     if (![writer canAddInput:input]) return nil;
     [writer addInput:input];
-    if (![reader startReading] || ![writer startWriting]) {
+    if ((!storyboard && ![reader startReading]) ||
+        ![writer startWriting]) {
         [reader cancelReading];
+        [LADiagnostics log:[NSString stringWithFormat:
+            @"thumb preview start failed reader=%@ writer=%@",
+            reader.error, writer.error]];
         return nil;
     }
     [writer startSessionAtSourceTime:kCMTimeZero];
+
+    if (storyboard) {
+        // Sequential per-range transcode: each range gets its
+        // own reader + video composition (the proven single-
+        // range setup), samples are retimed onto one output
+        // timeline and appended to the shared writer.
+        CGAffineTransform norm = CGAffineTransformConcat(t,
+            CGAffineTransformMakeTranslation(-displayRect.origin.x,
+                                             -displayRect.origin.y));
+        CGAffineTransform xform = CGAffineTransformConcat(norm,
+            CGAffineTransformMakeScale((CGFloat)outW / dispW,
+                                       (CGFloat)outH / dispH));
+        BOOL failed = NO;
+        double cursor = 0, nextDue = 0;
+        NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:120];
+        for (NSValue *v in ranges) {
+            if (failed) break;
+            CMTimeRange range = v.CMTimeRangeValue;
+            double rangeStart = CMTimeGetSeconds(range.start);
+            NSError *rErr = nil;
+            AVAssetReader *r = [[AVAssetReader alloc]
+                initWithAsset:asset error:&rErr];
+            if (!r) { failed = YES; break; }
+            r.timeRange = range;
+            AVMutableVideoComposition *comp =
+                [AVMutableVideoComposition videoComposition];
+            comp.renderSize = CGSizeMake(outW, outH);
+            comp.frameDuration = CMTimeMake(1,
+                (int32_t)MAX(1, (NSInteger)llround(fps)));
+            comp.colorPrimaries = AVVideoColorPrimaries_ITU_R_709_2;
+            comp.colorTransferFunction =
+                AVVideoTransferFunction_ITU_R_709_2;
+            comp.colorYCbCrMatrix = AVVideoYCbCrMatrix_ITU_R_709_2;
+            AVMutableVideoCompositionInstruction *ins =
+                [AVMutableVideoCompositionInstruction
+                    videoCompositionInstruction];
+            ins.timeRange = range;
+            AVMutableVideoCompositionLayerInstruction *lay =
+                [AVMutableVideoCompositionLayerInstruction
+                    videoCompositionLayerInstructionWithAssetTrack:track];
+            [lay setTransform:xform atTime:range.start];
+            ins.layerInstructions = @[lay];
+            comp.instructions = @[ins];
+            AVAssetReaderVideoCompositionOutput *out =
+                [[AVAssetReaderVideoCompositionOutput alloc]
+                    initWithVideoTracks:@[track]
+                        videoSettings:@{
+                            (NSString *)kCVPixelBufferPixelFormatTypeKey:
+                                @(kCVPixelFormatType_32BGRA),
+                        }];
+            out.videoComposition = comp;
+            out.alwaysCopiesSampleData = NO;
+            if (![r canAddOutput:out]) { failed = YES; break; }
+            [r addOutput:out];
+            if (![r startReading]) {
+                [LADiagnostics log:[NSString stringWithFormat:
+                    @"thumb storyboard reader start failed %@",
+                    r.error]];
+                failed = YES; break;
+            }
+            while (!failed) {
+                if (![self isCurrentKey:key generation:generation
+                                   epoch:epoch] ||
+                    [self isSuspended] ||
+                    [deadline timeIntervalSinceNow] < 0) {
+                    failed = YES; [r cancelReading]; break;
+                }
+                if (!input.readyForMoreMediaData) {
+                    usleep(2000); continue;
+                }
+                CMSampleBufferRef sample = [out copyNextSampleBuffer];
+                if (!sample) {
+                    if (r.status == AVAssetReaderStatusFailed) {
+                        [LADiagnostics log:[NSString stringWithFormat:
+                            @"thumb storyboard reader failed %@",
+                            r.error]];
+                        failed = YES;
+                    }
+                    break;
+                }
+                double pts = CMTimeGetSeconds(
+                    CMSampleBufferGetPresentationTimeStamp(sample));
+                double outPTS = cursor + (pts - rangeStart);
+                if (outPTS + 0.001 >= nextDue) {
+                    nextDue = outPTS + 1.0 / fps;
+                    CMSampleTimingInfo timing = {
+                        .duration = CMSampleBufferGetDuration(sample),
+                        .presentationTimeStamp =
+                            CMTimeMakeWithSeconds(outPTS, 600),
+                        .decodeTimeStamp = kCMTimeInvalid,
+                    };
+                    CMSampleBufferRef retimed = NULL;
+                    if (CMSampleBufferCreateCopyWithNewTiming(
+                            kCFAllocatorDefault, sample, 1,
+                            &timing, &retimed) == noErr && retimed) {
+                        if (![input appendSampleBuffer:retimed])
+                            failed = YES;
+                        CFRelease(retimed);
+                    } else {
+                        failed = YES;
+                    }
+                }
+                CFRelease(sample);
+            }
+            cursor += CMTimeGetSeconds(range.duration);
+        }
+        [input markAsFinished];
+        __block BOOL finished = NO;
+        dispatch_semaphore_t finishSem = dispatch_semaphore_create(0);
+        [writer finishWritingWithCompletionHandler:^{
+            finished = writer.status == AVAssetWriterStatusCompleted;
+            dispatch_semaphore_signal(finishSem);
+        }];
+        dispatch_semaphore_wait(finishSem,
+            dispatch_time(DISPATCH_TIME_NOW, 30 * NSEC_PER_SEC));
+        NSFileManager *fm = [NSFileManager defaultManager];
+        if (failed || !finished || [self isSuspended] ||
+            ![self isCurrentKey:key generation:generation
+                           epoch:epoch]) {
+            if (writer.error)
+                [LADiagnostics log:[NSString stringWithFormat:
+                    @"thumb storyboard writer failed %@", writer.error]];
+            [fm removeItemAtURL:tmpURL error:nil];
+            return nil;
+        }
+        [fm removeItemAtURL:finalURL error:nil];
+        if (![fm moveItemAtURL:tmpURL toURL:finalURL error:nil]) {
+            [fm removeItemAtURL:tmpURL error:nil];
+            return nil;
+        }
+        return finalURL;
+    }
 
     dispatch_semaphore_t done = dispatch_semaphore_create(0);
     dispatch_queue_t feedQueue = dispatch_queue_create(
