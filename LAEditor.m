@@ -788,6 +788,7 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
 
 @interface LAEditorViewController () <UIScrollViewDelegate>
 @property (nonatomic, strong) NSURL *sourceURL;
+@property (nonatomic, assign) BOOL traitRefreshScheduled; // v5.25
 @property (nonatomic, assign) BOOL isVideo;
 @property (nonatomic, strong) UIView *mediaWrap;
 @property (nonatomic, strong) UIView *clipView;
@@ -1561,8 +1562,27 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
     BOOL flipped = self.overrideUserInterfaceStyle != global ||
         previous.userInterfaceStyle !=
             self.traitCollection.userInterfaceStyle;
-    self.overrideUserInterfaceStyle = global;
     if (!flipped || !self.isViewLoaded) return;
+    // v5.25: never write overrideUserInterfaceStyle (or rebuild
+    // effect views) synchronously inside trait propagation --
+    // that re-invalidates trait tokens during the CA commit
+    // and crashed in _UITraitTokenSetIntersectsSet. Defer one
+    // runloop, coalesced, weak self.
+    if (self.traitRefreshScheduled) return;
+    self.traitRefreshScheduled = YES;
+    [LADiagnostics log:@"editor trait flip, refresh deferred"];
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        typeof(self) self = weakSelf;
+        if (!self) return;
+        self.traitRefreshScheduled = NO;
+        UIUserInterfaceStyle g = LAGlobalInterfaceStyle();
+        if (self.overrideUserInterfaceStyle != g)
+            self.overrideUserInterfaceStyle = g;
+        [self refreshAfterTraitFlip];
+    });
+}
+- (void)refreshAfterTraitFlip {
     UIVisualEffectView *wash = [self.view viewWithTag:98];
     wash.effect = [UIBlurEffect
         effectWithStyle:UIBlurEffectStyleSystemThinMaterial];

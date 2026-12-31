@@ -1,5 +1,6 @@
 #import "LAUI.h"
 #import "LAAppSettings.h"
+#import "LADiagnostics.h"
 #import <objc/runtime.h>
 
 // v4.62 dark appearance (la_appearance 0 system / 1 light /
@@ -146,9 +147,14 @@ static void LAApplyMenuAppearance(UIButton *button) {
         if (v.overrideUserInterfaceStyle == UIUserInterfaceStyleDark)
             dark = YES;
     }
-    button.overrideUserInterfaceStyle =
-        (clear && !dark) ? UIUserInterfaceStyleLight
-                         : UIUserInterfaceStyleUnspecified;
+    // v5.25: only write on change -- writing the same override
+    // during trait propagation re-invalidates trait tokens
+    // mid-commit (SIGNAL 11 in _UITraitTokenSetIntersectsSet).
+    UIUserInterfaceStyle want = (clear && !dark)
+        ? UIUserInterfaceStyleLight
+        : UIUserInterfaceStyleUnspecified;
+    if (button.overrideUserInterfaceStyle != want)
+        button.overrideUserInterfaceStyle = want;
 }
 static NSHashTable *LAMenuButtons(void) {
     static NSHashTable *t;
@@ -237,7 +243,19 @@ UIVisualEffectView *LAGlassView(CGFloat radius, BOOL interactive) {
         // clear mode see no trait change of their own, so let
         // any glass view's flip drive the global refresh
         // (gated inside on an actual dark-state change).
-        LARefreshGlassStyle();
+        // v5.25: defer + coalesce -- the refresh writes
+        // overrideUserInterfaceStyle on menu buttons, which
+        // must not happen re-entrantly inside trait
+        // propagation / CA commit (trait-token SIGNAL 11).
+        static BOOL refreshScheduled = NO;
+        if (!refreshScheduled) {
+            refreshScheduled = YES;
+            [LADiagnostics log:@"glass trait flip, refresh deferred"];
+            dispatch_async(dispatch_get_main_queue(), ^{
+                refreshScheduled = NO;
+                LARefreshGlassStyle();
+            });
+        }
     }
 }
 @end

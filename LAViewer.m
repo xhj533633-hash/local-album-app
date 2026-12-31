@@ -1466,7 +1466,7 @@ static NSInteger LADefaultFillModeForItem(NSDictionary *item) {
     }
     self.videoStageStamp = CACurrentMediaTime();
     self.videoFirstFrameLogged = NO;
-    [LADiagnostics log:@"video preload: PhotoKit request start"];
+    [LADiagnostics log:[NSString stringWithFormat:@"video preload: request start mode=%@", self.useMediumStream ? @"medium" : @"automatic"]];
     self.videoRequestInFlight = YES;
     PHAsset *asset = [PHAsset fetchAssetsWithLocalIdentifiers:
                       @[item[@"phAssetID"]] options:nil].firstObject;
@@ -1500,13 +1500,17 @@ static NSInteger LADefaultFillModeForItem(NSDictionary *item) {
     // with MediumQualityFormat, the documented iCloud
     // streaming mode for AVPlayerItem (720p stream;
     // defaults to high quality when already local).
-    // v5.24: MediumQualityFormat always. Automatic could
-    // pick high-quality and hold the callback until the
-    // whole iCloud file landed (spinner for seconds, and
-    // again on every reopen). Medium is PhotoKit's
-    // streaming mode: fast first frame, and already-local
-    // assets still deliver at high quality.
-    vo.deliveryMode = PHVideoRequestOptionsDeliveryModeMediumQualityFormat;
+    // v5.25: back to Automatic primary (v2.88 route).
+    // v5.24 forced MediumQualityFormat for every video;
+    // on device local videos still spun for seconds --
+    // Medium can make PhotoKit transcode/stream a 720p
+    // rendition instead of handing over the on-device
+    // original. Automatic delivers the local file as-is
+    // (benchmark behaviour) and streams iCloud; Medium
+    // stays the stuck-item retry only.
+    vo.deliveryMode = self.useMediumStream
+        ? PHVideoRequestOptionsDeliveryModeMediumQualityFormat
+        : PHVideoRequestOptionsDeliveryModeAutomatic;
     vo.version = PHVideoRequestOptionsVersionCurrent;
     vo.progressHandler = ^(double progress, NSError *error,
                            BOOL *stop, NSDictionary *info) {
@@ -2620,7 +2624,17 @@ static NSInteger LADefaultFillModeForItem(NSDictionary *item) {
 - (void)traitCollectionDidChange:(UITraitCollection *)previous {
     [super traitCollectionDidChange:previous];
     // Follow-system toggle while the sheet is open.
-    self.overrideUserInterfaceStyle = LAGlobalInterfaceStyle();
+    // v5.25: defer + only-on-change (trait-token crash guard,
+    // see LAEditor).
+    UIUserInterfaceStyle g = LAGlobalInterfaceStyle();
+    if (self.overrideUserInterfaceStyle == g) return;
+    [LADiagnostics log:@"info sheet trait flip, repin deferred"];
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        typeof(self) self = weakSelf;
+        if (self && self.overrideUserInterfaceStyle != g)
+            self.overrideUserInterfaceStyle = g;
+    });
 }
 - (void)doneTapped {
     if ([self isLocalItem]) {
@@ -5604,6 +5618,38 @@ static NSInteger LADefaultFillModeForItem(NSDictionary *item) {
     }
     [self attachPlayerObserver];
     [self layoutPlayerBar];
+    // v5.25: preload neighbouring system videos only after
+    // the current page is playing (or is not a system
+    // video), so paging to them is instant without starving
+    // the current request (v2.87 competition). Delivered
+    // local assets land in the shared cache.
+    NSInteger idx = self.index;
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                 (int64_t)(1.5 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        if (!weakSelf || weakSelf.index != idx) return;
+        LAViewerCell *cur = nil;
+        for (UICollectionViewCell *cell in
+             weakSelf.collection.visibleCells) {
+            if (![cell isKindOfClass:[LAViewerCell class]]) continue;
+            NSIndexPath *path =
+                [weakSelf.collection indexPathForCell:cell];
+            if (path && path.item == idx) cur = (LAViewerCell *)cell;
+        }
+        BOOL curSystemVideo = [cur.item[@"phAssetID"] length] &&
+            [cur.item[@"kind"] isEqualToString:@"video"];
+        if (curSystemVideo && !(cur.player.rate > 0)) return;
+        for (UICollectionViewCell *cell in
+             weakSelf.collection.visibleCells) {
+            if (![cell isKindOfClass:[LAViewerCell class]]) continue;
+            LAViewerCell *c = (LAViewerCell *)cell;
+            if (c == cur) continue;
+            if ([c.item[@"phAssetID"] length] &&
+                [c.item[@"kind"] isEqualToString:@"video"])
+                [c requestSystemVideoPreload];
+        }
+    });
 }
 
 #pragma mark Video player bar (v2.6)
