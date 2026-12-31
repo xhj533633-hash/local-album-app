@@ -568,6 +568,11 @@ static void LAThumbDiagRecord(NSString *source, BOOL hit,
     self.diagColumns = diagColumns;
     self.diagReported = NO;
     playerItem.preferredForwardBufferDuration = 0; // v3.71 local preview file, no buffering wait
+    // v5.47: restore 4.54 player config (diag: build->ready
+    // avg 0.9-2.4s). Disable audio tracks like 4.54 did.
+    for (AVPlayerItemTrack *t in playerItem.tracks)
+        if ([t.assetTrack.mediaType isEqualToString:AVMediaTypeAudio])
+            t.enabled = NO;
     [self buildThumbPlayer:playerItem itemID:itemID key:key];
 }
 - (void)buildThumbPlayer:(AVPlayerItem *)playerItem
@@ -580,9 +585,9 @@ static void LAThumbDiagRecord(NSString *source, BOOL hit,
     // 100+ queued items competing for decoder sessions.
     AVPlayer *player = [AVPlayer playerWithPlayerItem:playerItem];
     player.muted = YES;
-    // Local preview file; do not wait to accumulate a
-    // buffer before the first frame.
-    player.automaticallyWaitsToMinimizeStalling = NO;
+    // v5.47: automaticallyWaitsToMinimizeStalling left at
+    // system default (YES) like 4.54; setting NO coincided
+    // with multi-second build->ready queueing in diag.
     // Keep the last frame up at the end instead of pausing
     // on it; the end handler seeks to zero and resumes, so
     // the seam is a brief hold, never a black frame.
@@ -636,7 +641,7 @@ static void LAThumbDiagRecord(NSString *source, BOOL hit,
                 cell.thumbPlayer != player ||
                 cell.thumbTemplateItem != item)
                 return;
-            [player playImmediatelyAtRate:1.0];
+            [player play]; // v5.47: 4.54 seam resume
         });
         CFRunLoopWakeUp(CFRunLoopGetMain());
     }];
