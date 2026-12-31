@@ -1,6 +1,5 @@
 #import "LAUI.h"
 #import "LAAppSettings.h"
-#import "LADiagnostics.h"
 #import <objc/runtime.h>
 
 // v4.62 dark appearance (la_appearance 0 system / 1 light /
@@ -250,7 +249,8 @@ UIVisualEffectView *LAGlassView(CGFloat radius, BOOL interactive) {
         static BOOL refreshScheduled = NO;
         if (!refreshScheduled) {
             refreshScheduled = YES;
-            [LADiagnostics log:@"glass trait flip, refresh deferred"];
+            // (no LADiagnostics here: LAUI is shared with
+            // the share extension, which does not link it)
             dispatch_async(dispatch_get_main_queue(), ^{
                 refreshScheduled = NO;
                 LARefreshGlassStyle();
