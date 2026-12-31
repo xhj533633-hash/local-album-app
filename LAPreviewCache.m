@@ -432,7 +432,6 @@ static const double kLAPreviewMaxFPS = 30;
                 ro.networkAccessAllowed = NO;
                 dispatch_semaphore_t sem = dispatch_semaphore_create(0);
                 __block BOOL ok = NO;
-                PHAssetResourceDataRequestID rid =
                 [[PHAssetResourceManager defaultManager]
                     writeDataForAssetResource:paired toFile:tempURL
                                       options:ro
@@ -440,9 +439,6 @@ static const double kLAPreviewMaxFPS = 30;
                                 ok = !error;
                                 dispatch_semaphore_signal(sem);
                             }];
-                @synchronized (self) {
-                    [self.activeResourceRequestIDs addObject:@(rid)];
-                }
                 dispatch_semaphore_wait(sem,
                     dispatch_time(DISPATCH_TIME_NOW, 30 * NSEC_PER_SEC));
                 if (ok)
