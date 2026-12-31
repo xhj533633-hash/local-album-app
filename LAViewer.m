@@ -161,6 +161,8 @@ static NSInteger LADefaultFillModeForItem(NSDictionary *item) {
 @property (nonatomic, assign) NSInteger streamWatchdogRetries; // v2.86
 @property (nonatomic, assign) BOOL pendingPlayIntent; // v2.87 tap before player ready
 @property (nonatomic, assign) BOOL useMediumStream; // v2.88 occasional-stuck retry only
+@property (nonatomic, assign) BOOL systemVideoLocal; // v5.22 delivered on-device, no network
+@property (nonatomic, assign) BOOL systemVideoLocalTried; // v5.22 local-first attempt done
 @property (nonatomic, strong, nullable) AVPlayerItem *observedItem; // v2.84 KVO
 @property (nonatomic, assign) CGRect chromeAvailRect;
 @property (nonatomic, assign) CGRect mediaRect;
@@ -1218,10 +1220,11 @@ static NSInteger LADefaultFillModeForItem(NSDictionary *item) {
             // if it was cancelled/failed, re-request instead of
             // returning forever (page could never play).
             [self requestSystemVideoPreload]; // v2.87 guard dedupes
-            // v2.85: streaming in -- spin like the benchmark
-            // instead of sitting silently on the poster.
+            // v5.22: local-first attempt is near-instant; only
+            // spin once we know it must stream from iCloud.
             self.playButton.hidden = YES;
-            [self.loadingSpinner startAnimating];
+            if (self.systemVideoLocalTried)
+                [self.loadingSpinner startAnimating];
             return;
         }
         if (!item || item.status == AVPlayerItemStatusFailed) {
@@ -1259,15 +1262,17 @@ static NSInteger LADefaultFillModeForItem(NSDictionary *item) {
         // v2.85: system (iCloud) video streams -- let AVPlayer
         // buffer enough to play smoothly, spinner meanwhile.
         // Local files start on first frame as before.
+        // v5.22: on-device system video plays like a local
+        // file (first frame); only iCloud streams buffer.
         self.player.automaticallyWaitsToMinimizeStalling =
-            [self.item[@"phAssetID"] length] > 0;
+            isSystemVideo && !self.systemVideoLocal;
         self.playerLayer = [AVPlayerLayer playerLayerWithPlayer:self.player];
         self.playerLayer.videoGravity = AVLayerVideoGravityResizeAspect;
         // Player layer rides inside imageView so pinch zoom /
         // double-tap zoom scale the video with the poster.
         self.playerLayer.frame = self.imageView.bounds;
         [self.imageView.layer addSublayer:self.playerLayer];
-        if (isSystemVideo)
+        if (isSystemVideo && !self.systemVideoLocal)
             item.preferredForwardBufferDuration = 2.0; // v2.86 start early
         if ([LAAppSettings sharedSettings].autoPlayVideo ||
             self.pendingPlayIntent) {
@@ -1309,6 +1314,8 @@ static NSInteger LADefaultFillModeForItem(NSDictionary *item) {
         if (weakSelf.streamWatchdogRetries < 1) {
             weakSelf.streamWatchdogRetries++;
             weakSelf.useMediumStream = YES; // v2.88 occasional stuck
+            weakSelf.systemVideoLocal = NO;
+            weakSelf.systemVideoLocalTried = YES;
             weakSelf.systemVideoRetried = NO;
             weakSelf.videoRequestID = PHInvalidImageRequestID;
             [weakSelf requestSystemVideoPreload];
@@ -1366,6 +1373,8 @@ static NSInteger LADefaultFillModeForItem(NSDictionary *item) {
         [self setPlayIcon:@"play.circle.fill"];
         if ([self.item[@"phAssetID"] length]) {
             self.useMediumStream = YES; // v2.88 occasional stuck
+            self.systemVideoLocal = NO;
+            self.systemVideoLocalTried = YES;
             self.systemVideoRetried = NO;
             [self requestSystemVideoPreload];
         }
@@ -1387,14 +1396,20 @@ static NSInteger LADefaultFillModeForItem(NSDictionary *item) {
         self.playButton.hidden = NO;
         return;
     }
-    if (self.active) { // v2.85 spin while streaming in
+    // v5.22 local-first: most system videos are already on
+    // device; a no-network request returns the playable item
+    // immediately instead of wiring an iCloud streaming item
+    // that buffers (spinner on a local 3s clip). Only if that
+    // fails do we retry with network streaming below.
+    BOOL allowNetwork = self.systemVideoLocalTried || self.useMediumStream;
+    if (self.active) {
         self.playButton.hidden = YES;
-        [self.loadingSpinner startAnimating];
+        if (allowNetwork) [self.loadingSpinner startAnimating];
     }
     NSUUID *token = self.loadToken;
     __weak typeof(self) weakSelf = self;
     PHVideoRequestOptions *vo = [[PHVideoRequestOptions alloc] init];
-    vo.networkAccessAllowed = YES;
+    vo.networkAccessAllowed = allowNetwork;
     // v2.85: Automatic = streaming AVPlayerItem (benchmark
     // behaviour). HighQualityFormat (v2.84) forced the whole
     // iCloud video to download before the callback, so it
@@ -1430,6 +1445,8 @@ static NSInteger LADefaultFillModeForItem(NSDictionary *item) {
                 // until final so nothing cancels/duplicates it.
                 weakSelf.videoRequestInFlight = degraded;
                 if (pi && pi.status != AVPlayerItemStatusFailed) {
+                    if (!allowNetwork)
+                        weakSelf.systemVideoLocal = YES; // v5.22
                     if (weakSelf.player && !degraded &&
                         weakSelf.playerItemDegraded &&
                         weakSelf.active) {
@@ -1472,6 +1489,11 @@ static NSInteger LADefaultFillModeForItem(NSDictionary *item) {
                     return;
                 }
                 weakSelf.videoRequestInFlight = NO;
+                if (!allowNetwork) { // v5.22 not on device: stream
+                    weakSelf.systemVideoLocalTried = YES;
+                    [weakSelf requestSystemVideoPreload];
+                    return;
+                }
                 if (weakSelf.systemVideoRetried) {
                     [weakSelf.loadingSpinner stopAnimating];
                     weakSelf.playButton.hidden = NO;
@@ -1534,6 +1556,8 @@ static NSInteger LADefaultFillModeForItem(NSDictionary *item) {
     self.streamWatchdogRetries = 0;
     self.pendingPlayIntent = NO; // v2.87
     self.useMediumStream = NO; // v2.88
+    self.systemVideoLocal = NO; // v5.22
+    self.systemVideoLocalTried = NO;
     [self releasePlayer];
     [self stopGIF];
     self.gifFrames = nil;
@@ -1958,7 +1982,7 @@ static NSInteger LADefaultFillModeForItem(NSDictionary *item) {
     if (isVideo) {
         [self setPlayIcon:@"play.circle.fill"];
     }
-    if ([item[@"phAssetID"] length] && ![self isGIF] && !viewerCached) { // v2.82: video poster too (was 512px thumb = blurry until play); Live sharp still (v2.60)
+    if ([item[@"phAssetID"] length] && ![self isGIF] && !isVideo && !viewerCached) { // v5.22: no native-res poster request for video -- it competed with the player item in PhotoKit queue; grid thumb covers until first frame (was 512px thumb = blurry until play); Live sharp still (v2.60)
         NSUUID *token = self.loadToken;
         PHAsset *asset = [PHAsset fetchAssetsWithLocalIdentifiers:
                           @[item[@"phAssetID"]] options:nil].firstObject;
@@ -2117,7 +2141,7 @@ static NSInteger LADefaultFillModeForItem(NSDictionary *item) {
     // moment playback starts (root cause of the v2.8 flash was
     // showing pause.circle.fill for 0.8s on every open).
     self.playButton.hidden = YES;
-    if ([self.item[@"phAssetID"] length]) {
+    if ([self.item[@"phAssetID"] length] && !self.systemVideoLocal) {
         // v2.85: play (not playImmediately) so AVPlayer buffers
         // the stream first; spinner shows until keep-up.
         if (!self.player.currentItem.playbackLikelyToKeepUp)
@@ -3937,6 +3961,14 @@ static NSInteger LADefaultFillModeForItem(NSDictionary *item) {
     // and the open hitched (frame-measured: fly ~0.30s, hold,
     // then a jump frame as chrome/content landed). Wait until
     // the flyer has landed; the poster covers the gap.
+    // v5.22: activate video on the next runloop, not after
+    // the fly-in -- the fixed 0.48s gate was the "wait a
+    // while before it plays" on local/external/system alike.
+    // Player creation is cheap/async; heavy chrome still waits.
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (!weakSelf.view.window) return;
+        [weakSelf activateCurrentCell];
+    });
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
                                  (int64_t)(0.48 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
