@@ -226,8 +226,8 @@ static void LAWriteDoc(NSString *name, NSString *text) {
     if (!presenter) return;
     NSString *full = LAReadDoc(@"pending-crash.txt");
     if (!full.length) full = LAReadDoc(@"crash-archive.txt");
-    // v5.46: always append the CURRENT diag log tail so
-    // this session's lines (thumb start diag) are visible
+    // Always append the CURRENT diag log tail so this
+    // session's lines are visible
     // even when an old crash snapshot exists.
     if (full.length) {
         NSString *diag = LAReadDoc(@"live-text-diag.log");
