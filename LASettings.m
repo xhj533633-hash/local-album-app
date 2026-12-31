@@ -582,7 +582,8 @@
 @implementation LAThumbVideoItemViewController
 - (void)viewDidLoad {
     [super viewDidLoad];
-    self.title = @"缩略视频设置";
+    self.title = self.items.count > 1 ? @"批量缩略视频设置"
+                                      : @"缩略视频设置";
     self.view.backgroundColor = [UIColor systemGroupedBackgroundColor];
     self.navigationItem.leftBarButtonItem = [[UIBarButtonItem alloc]
         initWithTitle:@"取消" style:UIBarButtonItemStylePlain
@@ -592,7 +593,11 @@
                target:self action:@selector(saveTapped)];
     NSDictionary *spec = [[LAAppSettings sharedSettings]
         thumbVideoSpecForItem:self.item ?: @{}];
-    self.statusLabel = [self label:[spec[@"overridden"] boolValue]
+    self.statusLabel = [self label:self.items.count > 1
+        ? [NSString stringWithFormat:
+              @"将应用到选中的 %lu 条视频（以第一条的当前设定为准）",
+              (unsigned long)self.items.count]
+        : [spec[@"overridden"] boolValue]
         ? @"当前：这个视频单独设定" : @"当前：跟随全局设定"];
     self.statusLabel.font = LAFont(UIFontTextStyleFootnote);
     self.statusLabel.textColor = [UIColor secondaryLabelColor];
@@ -648,8 +653,9 @@
     restore.titleLabel.font = LAFont(UIFontTextStyleBody);
     [restore addTarget:self action:@selector(restoreTapped)
       forControlEvents:UIControlEventTouchUpInside];
-    UILabel *hint = [self label:
-        @"只对这个视频生效，覆盖设置里的全局值。「原画」不转码、原分辨率原码率秒生成（文件较大），码率设定不生效；其余档位码率不超过原视频"
+    UILabel *hint = [self label:self.items.count > 1
+        ? @"对选中的每条视频生效，覆盖设置里的全局值。「原画」不转码、原分辨率原码率秒生成（文件较大），码率设定不生效；其余档位码率不超过原视频自身的码率。保存后这些视频的缩略预览会优先重新生成。"
+        : @"只对这个视频生效，覆盖设置里的全局值。「原画」不转码、原分辨率原码率秒生成（文件较大），码率设定不生效；其余档位码率不超过原视频"
         @"自身的码率。保存后这个视频的缩略预览会重新生成。"];
     hint.font = LAFont(UIFontTextStyleFootnote);
     hint.textColor = [UIColor secondaryLabelColor];
@@ -810,9 +816,12 @@
     // Drop the old-spec file first, then store the new spec
     // and drop any file already sitting at the new key, so
     // the grid regenerates instead of replaying stale content.
-    [[LAPreviewCache sharedCache] invalidatePreviewForItem:self.item];
+    NSArray<NSDictionary *> *targets = self.items.count
+        ? self.items : (self.item ? @[self.item] : @[]);
+    for (NSDictionary *target in targets)
+        [[LAPreviewCache sharedCache] invalidatePreviewForItem:target];
     if (self.pendingClear) {
-        [s setThumbVideoOverride:nil forItem:self.item];
+        [s setThumbVideoOverride:nil forItems:targets];
     } else {
         NSArray *durations = @[@2, @5, @10, @15, @20];
         NSArray *segSecs = @[@1, @2, @3, @5];
@@ -832,9 +841,10 @@
             @"segments": @(llround(self.segmentsStepper.value)),
             @"segmentSeconds": segSecs[MAX(0,
                 self.segSecsControl.selectedSegmentIndex)],
-        } forItem:self.item];
+        } forItems:targets];
     }
-    [[LAPreviewCache sharedCache] invalidatePreviewForItem:self.item];
+    for (NSDictionary *target in targets)
+        [[LAPreviewCache sharedCache] invalidatePreviewForItem:target];
     void (^done)(void) = self.onDone;
     [self dismissViewControllerAnimated:YES completion:^{
         if (done) done();

@@ -36,6 +36,9 @@ extern NSString * const LAAppSettingsDidChangeNotification;
 // nil clears the override (back to following the globals).
 - (void)setThumbVideoOverride:(nullable NSDictionary *)spec
                       forItem:(NSDictionary *)item;
+// v5.35: batch variant -- one defaults write for all items.
+- (void)setThumbVideoOverride:(nullable NSDictionary *)spec
+                     forItems:(NSArray<NSDictionary *> *)items;
 @property (nonatomic, assign) NSInteger thumbInfo;      // 0文件大小 1无 2日期 3文件名
 @property (nonatomic, copy) NSString *sortKey;          // dateAsc(日期)/name/size; legacy dateDesc normalized to dateAsc
 @property (nonatomic, assign) NSInteger browseOrder;    // v4.49 0 最新在底部(default) 1 最新在顶部; controls date direction only

@@ -14,6 +14,10 @@ NS_ASSUME_NONNULL_BEGIN
 // the global spec; 恢复跟随全局 clears it.
 @interface LAThumbVideoItemViewController : UIViewController
 @property (nonatomic, strong) NSDictionary *item;
+// v5.35: batch setting -- when set (2+ playable items), the
+// same spec is stored as every item's override on 保存;
+// `item` stays the first one and seeds the controls.
+@property (nonatomic, strong, nullable) NSArray<NSDictionary *> *items;
 @property (nonatomic, copy, nullable) void (^onDone)(void);
 @end
 

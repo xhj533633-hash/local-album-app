@@ -228,6 +228,19 @@ NSString * const LAAppSettingsDidChangeNotification = @"LAAppSettingsDidChange";
                       forKey:@"la_thumb_video_overrides"];
     [self changed];
 }
+- (void)setThumbVideoOverride:(NSDictionary *)spec
+                     forItems:(NSArray<NSDictionary *> *)items {
+    if (!items.count) return;
+    NSMutableDictionary *all = [[self thumbVideoOverrides] mutableCopy];
+    for (NSDictionary *item in items) {
+        NSString *key = [self thumbVideoItemKey:item];
+        if (spec.count) all[key] = spec;
+        else [all removeObjectForKey:key];
+    }
+    [self.defaults setObject:[all copy]
+                      forKey:@"la_thumb_video_overrides"];
+    [self changed];
+}
 - (NSDictionary *)thumbVideoSpecForItem:(NSDictionary *)item {
     NSDictionary *o = [self thumbVideoOverrideForItem:item];
     NSInteger format = o[@"format"]

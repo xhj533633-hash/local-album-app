@@ -6891,68 +6891,90 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 // v5.28: per-item thumb-video settings sheet. Saving drops
 // the item's cached preview; reload so the cell regenerates
 // and replays with the new spec.
-- (void)thumbVideoSettingsForItem:(NSDictionary *)item {
+- (void)thumbVideoSettingsForItems:(NSArray<NSDictionary *> *)items {
+    if (!items.count) return;
     LAThumbVideoItemViewController *vc =
         [[LAThumbVideoItemViewController alloc] init];
-    vc.item = item;
+    vc.item = items.firstObject;
+    vc.items = items;
     __weak typeof(self) weakSelf = self;
     vc.onDone = ^{
-        // v5.31: stop the old-spec preview on this item's cell
-        // right away; it otherwise keeps playing under the
-        // same item id and the new preview never swaps in.
+        // v5.31: stop the old-spec preview on these items'
+        // cells right away; it otherwise keeps playing under
+        // the same item id and the new preview never swaps in.
+        NSMutableSet<NSString *> *ids = [NSMutableSet set];
+        for (NSDictionary *item in items)
+            if ([item[@"id"] isKindOfClass:[NSString class]])
+                [ids addObject:item[@"id"]];
         for (UICollectionViewCell *c in weakSelf.collection.visibleCells)
             if ([c isKindOfClass:[LAGridCell class]] &&
-                [((LAGridCell *)c).itemID isEqualToString:item[@"id"]]) {
+                [ids containsObject:((LAGridCell *)c).itemID]) {
                 [(LAGridCell *)c stopThumbPlayback];
                 ((LAGridCell *)c).thumbRequestedID = nil;
                 ((LAGridCell *)c).thumbRequestedKey = nil;
             }
         [weakSelf reloadGrid];
         [weakSelf scheduleThumbPlayback];
-        LAShowToast(weakSelf.view, @"缩略视频设置已保存，正在重新生成");
-        // v5.30: generate the customised preview first, right
+        LAShowToast(weakSelf.view, items.count > 1
+            ? [NSString stringWithFormat:
+                  @"%lu 条视频的缩略视频设置已保存，正在优先重新生成",
+                  (unsigned long)items.count]
+            : @"缩略视频设置已保存，正在重新生成");
+        // v5.30: generate the customised previews first, right
         // now -- not via the grid pass, which never asks when
         // thumbnail autoplay is off, the cell already has a
         // request in flight for the old spec, or the item is
-        // off-screen, and otherwise queues it behind every
-        // other visible preview.
-        [[LAPreviewCache sharedCache]
-            ensurePriorityPreviewForItem:item
-            completion:^(NSURL *url) {
-                if (!url) {
-                    // v5.31: generation failure was silent --
-                    // old preview stopped, nothing replaced it,
-                    // user waited with no signal.
-                    if (weakSelf && weakSelf.view.window)
-                        LAShowToast(weakSelf.view,
-                            @"缩略视频生成失败，请重试");
+        // off-screen, and otherwise queues them behind every
+        // other visible preview. The priority lane is serial,
+        // so a batch generates one by one in order.
+        __block NSInteger remaining = (NSInteger)items.count;
+        __block NSInteger failures = 0;
+        for (NSDictionary *item in items) {
+            [[LAPreviewCache sharedCache]
+                ensurePriorityPreviewForItem:item
+                completion:^(NSURL *url) {
+                    remaining--;
+                    if (!url) {
+                        // v5.31: generation failure was silent --
+                        // old preview stopped, nothing replaced
+                        // it, user waited with no signal. One
+                        // summary toast for the whole batch.
+                        failures++;
+                        if (remaining == 0 && failures > 0 &&
+                            weakSelf && weakSelf.view.window)
+                            LAShowToast(weakSelf.view, items.count > 1
+                                ? [NSString stringWithFormat:
+                                      @"%ld 条缩略视频生成失败，请重试",
+                                      (long)failures]
+                                : @"缩略视频生成失败，请重试");
+                        [weakSelf scheduleThumbPlayback];
+                        return;
+                    }
+                    // v5.31: swap the new preview in directly
+                    // (respecting autoplay switches and never
+                    // resurrecting under a presented viewer).
+                    NSString *key = [[LAPreviewCache sharedCache]
+                        previewKeyForItem:item];
+                    BOOL isLive = [LAStore isLiveItem:item] ||
+                        ([item[@"kind"] isEqualToString:@"image"] &&
+                         [item[@"externalPath"] length]);
+                    BOOL autoplay = isLive
+                        ? [LAAppSettings sharedSettings].liveThumbAutoPlay
+                        : [LAAppSettings sharedSettings].thumbAutoPlay;
+                    if (autoplay && weakSelf &&
+                        !weakSelf.presentedViewController &&
+                        weakSelf.view.window)
+                        for (UICollectionViewCell *c in
+                                 weakSelf.collection.visibleCells)
+                            if ([c isKindOfClass:[LAGridCell class]] &&
+                                [((LAGridCell *)c).itemID
+                                    isEqualToString:item[@"id"]])
+                                [(LAGridCell *)c startThumbPlayback:
+                                    [AVPlayerItem playerItemWithURL:url]
+                                    itemID:item[@"id"] key:key];
                     [weakSelf scheduleThumbPlayback];
-                    return;
-                }
-                // v5.31: swap the new preview in directly
-                // (respecting autoplay switches and never
-                // resurrecting under a presented viewer).
-                NSString *key = [[LAPreviewCache sharedCache]
-                    previewKeyForItem:item];
-                BOOL isLive = [LAStore isLiveItem:item] ||
-                    ([item[@"kind"] isEqualToString:@"image"] &&
-                     [item[@"externalPath"] length]);
-                BOOL autoplay = isLive
-                    ? [LAAppSettings sharedSettings].liveThumbAutoPlay
-                    : [LAAppSettings sharedSettings].thumbAutoPlay;
-                if (autoplay && weakSelf &&
-                    !weakSelf.presentedViewController &&
-                    weakSelf.view.window)
-                    for (UICollectionViewCell *c in
-                             weakSelf.collection.visibleCells)
-                        if ([c isKindOfClass:[LAGridCell class]] &&
-                            [((LAGridCell *)c).itemID
-                                isEqualToString:item[@"id"]])
-                            [(LAGridCell *)c startThumbPlayback:
-                                [AVPlayerItem playerItemWithURL:url]
-                                itemID:item[@"id"] key:key];
-                [weakSelf scheduleThumbPlayback];
-            }];
+                }];
+        }
     };
     UINavigationController *nav = [[UINavigationController alloc]
         initWithRootViewController:vc];
@@ -6976,21 +6998,33 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     // menu, 收藏 removed at user request); upward menus
     // display children reversed, encode bottom-first.
     NSMutableArray *children = [NSMutableArray array];
-    // v5.28: single selected video/Live gets its own
-    // thumb-video settings (override of the global spec).
-    // Long-press enters selection, so this menu is the
-    // long-press menu; encoded first = visual bottom row.
-    if (items.count == 1) {
-        NSDictionary *only = items.firstObject;
-        BOOL playable = [only[@"kind"] isEqualToString:@"video"] ||
-            [LAStore isLiveItem:only] ||
-            ([only[@"kind"] isEqualToString:@"image"] &&
-             [only[@"externalPath"] length] &&
-             [only[@"liveSibling"] boolValue]);
-        if (playable)
+    // v5.28: selected video/Live gets its own thumb-video
+    // settings (override of the global spec); v5.35: a
+    // multi-selection batch-sets every playable item at
+    // once (images in the selection are ignored). Long-press
+    // enters selection, so this menu is the long-press menu;
+    // encoded first = visual bottom row.
+    {
+        NSMutableArray<NSDictionary *> *playable =
+            [NSMutableArray array];
+        for (NSDictionary *only in items)
+            if ([only[@"kind"] isEqualToString:@"video"] ||
+                [LAStore isLiveItem:only] ||
+                ([only[@"kind"] isEqualToString:@"image"] &&
+                 [only[@"externalPath"] length] &&
+                 [only[@"liveSibling"] boolValue]))
+                [playable addObject:only];
+        if (playable.count == 1)
             [children addObject:LAMenuAction(@"缩略视频设置",
                 @"film", nil, NO, NO,
-                ^{ [weakSelf thumbVideoSettingsForItem:only]; })];
+                ^{ [weakSelf thumbVideoSettingsForItems:playable]; })];
+        else if (playable.count > 1)
+            [children addObject:LAMenuAction(@"批量缩略视频设置",
+                @"film",
+                [NSString stringWithFormat:@"%lu 条视频",
+                    (unsigned long)playable.count],
+                NO, NO,
+                ^{ [weakSelf thumbVideoSettingsForItems:playable]; })];
     }
     // v4.55: batch rename is local-library only (system file
     // names are not writable, external is read-only) -- the
