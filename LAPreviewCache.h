@@ -67,7 +67,7 @@ NS_ASSUME_NONNULL_BEGIN
 // the visible candidate set (scrolled past / album switch)
 // to Low priority as prefetch instead of cancelling them.
 // Priority tasks are kept.
-- (void)demoteQueuedPreviewsExceptItems:(NSArray<NSDictionary *> *)items;
+- (void)demoteQueuedPreviewsExceptKeys:(NSSet<NSString *> *)keys;
 - (void)removePreviewForItem:(NSDictionary *)item;
 // v5.28: synchronous variant for the per-item thumb-video
 // settings save -- the old-spec file must be gone before the

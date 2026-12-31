@@ -2390,19 +2390,8 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         [LALibraries refreshSystemSections:nil];
 }
 
-// Grid is moving (finger drag, inertia, zone auto-scroll,
-// drag-select edge scroll). v5.42: only willDisplay uses
-// this (a cell appearing mid-scroll waits for the 80ms
-// throttled scroll pass instead of starting in the same
-// frame it is configured); the throttled pass itself starts
-// players during scrolling, like the early versions.
-- (BOOL)gridScrolling {
-    return self.collection.isDragging ||
-           self.collection.isDecelerating ||
-           self.zoneScrollLink != nil ||
-           self.autoScrollLink != nil ||
-           self.pinchActive;
-}
+// v5.45: gridScrolling gate removed -- willDisplay starts
+// cached previews mid-scroll too.
 // v5.40: stop EVERY live thumbnail player, not just the
 // visible cells (off-screen residue included).
 - (void)stopAllThumbPlayback {
@@ -4457,8 +4446,14 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         indexPath.item < 0 ||
         indexPath.item >= (NSInteger)self.items.count ||
         self.presentedViewController || !self.view.window ||
-        [self gridScrolling]) // scroll pass starts it
+        [UIApplication sharedApplication].applicationState !=
+            UIApplicationStateActive)
         return;
+    // v5.45: no scroll gate -- a cached preview starts the
+    // moment its cell appears, even mid-scroll, instead of
+    // waiting for the 80ms scroll pass. Uncached cells fall
+    // through below (preview nil) and the pass requests
+    // generation; willDisplay never starts a transcode.
     LAGridCell *gridCell = (LAGridCell *)cell;
     NSDictionary *item = self.items[indexPath.item];
     if (![gridCell.itemID isEqualToString:item[@"id"]]) return;
@@ -5154,12 +5149,19 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     // viewport centre -- playable cells start ahead of
     // uncached generation requests. Every visible candidate
     // still starts (no playback cap).
+    // v5.45: while scrolling, reverse the distance order --
+    // the newly appearing edge cells are the ones that must
+    // start first; centre cells are already playing. At
+    // rest, centre-first as before.
+    BOOL thumbScrolling = self.collection.isDragging ||
+                          self.collection.isDecelerating;
     [candidates sortUsingComparator:
         ^NSComparisonResult(NSArray *a, NSArray *b) {
             BOOL ca = [a[3] boolValue], cb = [b[3] boolValue];
             if (ca != cb) return ca ? NSOrderedAscending
                                     : NSOrderedDescending;
-            return [a[4] compare:b[4]];
+            return thumbScrolling ? [b[4] compare:a[4]]
+                                  : [a[4] compare:b[4]];
         }];
     for (UICollectionViewCell *c in self.collection.visibleCells)
         if ([c isKindOfClass:[LAGridCell class]] &&
@@ -5170,12 +5172,15 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     // as prefetch (early behaviour); v5.40 cancelled them,
     // so generation never ran ahead of the scroll.
     {
-        NSMutableArray<NSDictionary *> *candidateItems =
-            [NSMutableArray arrayWithCapacity:candidates.count];
+        // v5.45: pass the keys already computed for the
+        // candidates; demote used to recompute keyForItem
+        // per item every pass.
+        NSMutableSet<NSString *> *candidateKeys =
+            [NSMutableSet setWithCapacity:candidates.count];
         for (NSArray *pair in candidates)
-            [candidateItems addObject:pair[1]];
+            [candidateKeys addObject:pair[2]];
         [[LAPreviewCache sharedCache]
-            demoteQueuedPreviewsExceptItems:candidateItems];
+            demoteQueuedPreviewsExceptKeys:candidateKeys];
     }
     // v5.42: every candidate processes in this pass, no
     // settle gate and no stagger (v5.40). Player builds are

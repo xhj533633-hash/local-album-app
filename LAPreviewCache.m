@@ -493,7 +493,7 @@ static const double kLAPreviewClipSeconds = 20;
 // zero and generation never prefetched the next screenful --
 // the early behaviour kept them queued). Visible items'
 // queued ops go back to High. Priority tasks are untouched.
-- (void)demoteQueuedPreviewsExceptItems:(NSArray<NSDictionary *> *)items {
+- (void)demoteQueuedPreviewsExceptKeys:(NSSet<NSString *> *)keys {
     @synchronized (self) {
         BOOL anyQueuedNormal = NO;
         for (NSString *key in self.operations) {
@@ -505,11 +505,9 @@ static const double kLAPreviewClipSeconds = 20;
             }
         }
         if (!anyQueuedNormal) return;
-        NSMutableSet<NSString *> *keep = [NSMutableSet set];
-        for (NSDictionary *item in items)
-            if ([item[@"id"] isKindOfClass:[NSString class]] &&
-                [item[@"id"] length])
-                [keep addObject:[self keyForItem:item]];
+        // v5.45: caller passes candidate keys directly;
+        // no per-item keyForItem recompute each pass.
+        NSSet<NSString *> *keep = keys;
         for (NSString *key in self.operations) {
             NSOperation *op = self.operations[key];
             if (op.isExecuting ||
