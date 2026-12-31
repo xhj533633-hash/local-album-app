@@ -153,16 +153,7 @@ static void LAWriteDoc(NSString *name, NSString *text) {
     });
 }
 
-+ (void)log:(NSString *)message {
-    static NSDateFormatter *fmt;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        fmt = [[NSDateFormatter alloc] init];
-        fmt.dateFormat = @"HH:mm:ss.SSS";
-    });
-    NSString *line = [NSString stringWithFormat:@"%@ %@\n",
-        [fmt stringFromDate:[NSDate date]], message];
-    strlcpy(gBreadcrumb, line.UTF8String, sizeof(gBreadcrumb));
++ (void)appendLine:(NSString *)line sync:(BOOL)sync {
     NSString *path = LADocPath(@"live-text-diag.log");
     NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:path];
     if (!fh) {
@@ -171,16 +162,52 @@ static void LAWriteDoc(NSString *name, NSString *text) {
         fh = [NSFileHandle fileHandleForWritingAtPath:path];
     }
     if (!fh) return;
-    // Keep the log bounded: restart past 128 KB. v4.06: seek
+    // Keep the log bounded: restart past 256 KB. v4.06: seek
     // back to 0 after truncating -- the old code left the offset
-    // past 128 KB, leaving a sparse NUL-filled file.
-    if ([fh seekToEndOfFile] > 128 * 1024) {
+    // past the bound, leaving a sparse NUL-filled file.
+    if ([fh seekToEndOfFile] > 256 * 1024) {
         [fh truncateFileAtOffset:0];
         [fh seekToFileOffset:0];
     }
     [fh writeData:[line dataUsingEncoding:NSUTF8StringEncoding]];
-    [fh synchronizeFile];
+    if (sync) [fh synchronizeFile];
     [fh closeFile];
+}
+
++ (NSString *)timestampedLine:(NSString *)message {
+    static NSDateFormatter *fmt;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        fmt = [[NSDateFormatter alloc] init];
+        fmt.dateFormat = @"HH:mm:ss.SSS";
+    });
+    // NSDateFormatter is not thread-safe for concurrent use.
+    @synchronized (fmt) {
+        return [NSString stringWithFormat:@"%@ %@\n",
+            [fmt stringFromDate:[NSDate date]], message];
+    }
+}
+
++ (void)log:(NSString *)message {
+    NSString *line = [self timestampedLine:message];
+    strlcpy(gBreadcrumb, line.UTF8String, sizeof(gBreadcrumb));
+    [self appendLine:line sync:YES];
+}
+
+// v5.51: summary lines only (one per 20 thumbnail first
+// frames, plus scope markers). Serial background queue, no
+// fsync: the diagnostic must not become part of the lag it
+// measures. Breadcrumb still updated for crash context.
++ (void)logBatched:(NSString *)message {
+    NSString *line = [self timestampedLine:message];
+    strlcpy(gBreadcrumb, line.UTF8String, sizeof(gBreadcrumb));
+    static dispatch_queue_t queue;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        queue = dispatch_queue_create("la.diag.batched",
+                                      DISPATCH_QUEUE_SERIAL);
+    });
+    dispatch_async(queue, ^{ [self appendLine:line sync:NO]; });
 }
 
 + (void)presentText:(NSString *)full
@@ -231,8 +258,8 @@ static void LAWriteDoc(NSString *name, NSString *text) {
     // even when an old crash snapshot exists.
     if (full.length) {
         NSString *diag = LAReadDoc(@"live-text-diag.log");
-        if (diag.length > 12000)
-            diag = [diag substringFromIndex:diag.length - 12000];
+        if (diag.length > 40000)
+            diag = [diag substringFromIndex:diag.length - 40000];
         if (diag.length)
             full = [NSString stringWithFormat:
                 @"%@\n--- diag log (current tail) ---\n%@",

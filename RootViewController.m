@@ -24,7 +24,178 @@
 #import <ImageIO/ImageIO.h>
 #import <objc/runtime.h>
 #import <os/log.h>
+#import <os/proc.h>
 static os_log_t LASwitchLog(void){static os_log_t l;static dispatch_once_t o;dispatch_once(&o,^{l=os_log_create("app.celery2320.parsnip828","switch");});return l;}
+// v5.51 thumbnail-start diagnostics (log only, no behaviour
+// change). One summary line per 20 first frames (plus an
+// 8s-idle / scope-switch flush of a partial window), written
+// via LADiagnostics logBatched (background, no fsync) so the
+// measurement does not add main-thread stalls. Segments:
+// trig (pass/completion decided to start) -> build (player
+// created) -> ready (item status ReadyToPlay) -> frame
+// (layer readyForDisplay). Environment sampled per window:
+// thermal state, generation queue depth/executing + counter
+// deltas, poster in-flight, main-thread pass cost, memory.
+static NSString *gThumbDiagLib;
+static NSInteger gThumbDiagCols, gThumbDiagFmt, gThumbDiagDur;
+static double gThumbDiagBitrate;
+static NSUInteger gTDN, gTDHit, gTDMiss, gTDDropped;
+static double gTDSumTB, gTDSumBR, gTDSumRF, gTDSumTot, gTDSumGenWait;
+static double gTDMaxTB, gTDMaxBR, gTDMaxRF, gTDMaxTot, gTDMaxGenWait;
+static NSUInteger gTDPlayersLast, gTDPlayersMax;
+static NSUInteger gTDGenQLast, gTDGenQMax, gTDPosterLast, gTDPosterMax;
+static NSUInteger gTDPassN;
+static double gTDPassSum, gTDPassMax;
+static NSDictionary *gTDGenBaseline;
+static NSUInteger gTDIdleToken;
+
+static void LAThumbDiagSampleEnv(void) {
+    NSDictionary *g = [[LAPreviewCache sharedCache] diagSnapshot];
+    NSDictionary *po = [LAStore thumbDiagSnapshot];
+    gTDGenQLast = [g[@"genQ"] unsignedIntegerValue];
+    gTDGenQMax = MAX(gTDGenQMax, gTDGenQLast);
+    gTDPosterLast = [po[@"posterInFlight"] unsignedIntegerValue];
+    gTDPosterMax = MAX(gTDPosterMax, gTDPosterLast);
+}
+
+static void LAThumbDiagFlush(void) {
+    gTDIdleToken++; // cancel pending idle flush
+    if (!gTDN && !gTDDropped) return;
+    LAThumbDiagSampleEnv();
+    NSDictionary *g = [[LAPreviewCache sharedCache] diagSnapshot];
+    NSDictionary *po = [LAStore thumbDiagSnapshot];
+    long long dOK = [g[@"genOK"] longLongValue] -
+        [gTDGenBaseline[@"genOK"] longLongValue];
+    long long dFail = [g[@"genFail"] longLongValue] -
+        [gTDGenBaseline[@"genFail"] longLongValue];
+    long long dRetry = [g[@"genRetry"] longLongValue] -
+        [gTDGenBaseline[@"genRetry"] longLongValue];
+    long long dTrim = [g[@"genTrim"] longLongValue] -
+        [gTDGenBaseline[@"genTrim"] longLongValue];
+    gTDGenBaseline = g;
+    NSString *thermal = @[@"nominal", @"fair", @"serious",
+        @"critical"][MIN(3, (NSInteger)
+        [NSProcessInfo processInfo].thermalState)];
+    NSString *fmtName = gThumbDiagFmt == 1 ? @"540P"
+        : gThumbDiagFmt == 2 ? @"360P" : @"720P";
+    NSUInteger n = MAX(gTDN, 1);
+    [LADiagnostics logBatched:[NSString stringWithFormat:
+        @"thumb diag lib=%@ cols=%ld fmt=%ld(%@) dur=%ld br=%.2f "
+         "n=%lu hit=%lu miss=%lu dropped=%lu players=%lu/%lu "
+         "trig->build avg/max=%.0f/%.0fms "
+         "build->ready avg/max=%.0f/%.0fms "
+         "ready->frame avg/max=%.0f/%.0fms "
+         "total avg/max=%.0f/%.0fms "
+         "genWait(miss) avg/max=%.0f/%.0fms "
+         "pass n=%lu avg/max=%.1f/%.1fms "
+         "env thermal=%@ genQ=%lu/%lu genExec=%lu "
+         "genOK=+%lld genFail=+%lld genRetry=+%lld genTrim=+%lld "
+         "poster=%lu/%lu posterQ=%lu posterExec=%lu memAvail=%luMB",
+        gThumbDiagLib ?: @"?", (long)gThumbDiagCols,
+        (long)gThumbDiagFmt, fmtName, (long)gThumbDiagDur,
+        gThumbDiagBitrate,
+        (unsigned long)gTDN, (unsigned long)gTDHit,
+        (unsigned long)gTDMiss, (unsigned long)gTDDropped,
+        (unsigned long)gTDPlayersLast, (unsigned long)gTDPlayersMax,
+        gTDSumTB / n, gTDMaxTB, gTDSumBR / n, gTDMaxBR,
+        gTDSumRF / n, gTDMaxRF, gTDSumTot / n, gTDMaxTot,
+        gTDMiss ? gTDSumGenWait / gTDMiss : 0, gTDMaxGenWait,
+        (unsigned long)gTDPassN,
+        gTDPassN ? gTDPassSum / gTDPassN : 0, gTDPassMax,
+        thermal,
+        (unsigned long)gTDGenQLast, (unsigned long)gTDGenQMax,
+        (unsigned long)[g[@"genExec"] unsignedIntegerValue],
+        dOK, dFail, dRetry, dTrim,
+        (unsigned long)gTDPosterLast, (unsigned long)gTDPosterMax,
+        (unsigned long)[po[@"posterQ"] unsignedIntegerValue],
+        (unsigned long)[po[@"posterExec"] unsignedIntegerValue],
+        (unsigned long)(os_proc_available_memory() / (1024 * 1024))]];
+    gTDN = gTDHit = gTDMiss = gTDDropped = 0;
+    gTDSumTB = gTDSumBR = gTDSumRF = gTDSumTot = gTDSumGenWait = 0;
+    gTDMaxTB = gTDMaxBR = gTDMaxRF = gTDMaxTot = gTDMaxGenWait = 0;
+    gTDPlayersMax = gTDGenQMax = gTDPosterMax = 0;
+    gTDPassN = 0; gTDPassSum = gTDPassMax = 0;
+}
+
+static void LAThumbDiagArmIdleFlush(void) {
+    NSUInteger token = ++gTDIdleToken;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                 (int64_t)(8 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        if (token == gTDIdleToken) LAThumbDiagFlush();
+    });
+}
+
+static void LAThumbDiagSetContext(NSString *lib, NSInteger cols) {
+    LAAppSettings *st = [LAAppSettings sharedSettings];
+    BOOL first = !gThumbDiagLib;
+    gThumbDiagLib = [lib copy];
+    gThumbDiagCols = cols;
+    gThumbDiagFmt = st.thumbVideoFormat;
+    gThumbDiagDur = st.thumbVideoDuration;
+    gThumbDiagBitrate = st.thumbVideoBitrateMbps;
+    if (first) {
+        gTDGenBaseline = [[LAPreviewCache sharedCache] diagSnapshot];
+        [LADiagnostics logBatched:[NSString stringWithFormat:
+            @"thumb diag marker lib=%@ cols=%ld fmt=%ld dur=%ld "
+             "br=%.2f (session start)",
+            lib, (long)cols, (long)gThumbDiagFmt,
+            (long)gThumbDiagDur, gThumbDiagBitrate]];
+    }
+}
+
+// Scope switch: flush the old window, then a marker line so
+// summaries can be segmented by album/library. Type only --
+// no album/folder names in the log.
+static void LAThumbDiagMarker(NSString *lib) {
+    LAThumbDiagFlush();
+    gTDGenBaseline = [[LAPreviewCache sharedCache] diagSnapshot];
+    LAAppSettings *st = [LAAppSettings sharedSettings];
+    [LADiagnostics logBatched:[NSString stringWithFormat:
+        @"thumb diag marker lib=%@ fmt=%ld dur=%ld br=%.2f",
+        lib, (long)st.thumbVideoFormat,
+        (long)st.thumbVideoDuration, st.thumbVideoBitrateMbps]];
+}
+
+static void LAThumbDiagRecordPass(double ms) {
+    gTDPassN++;
+    gTDPassSum += ms;
+    gTDPassMax = MAX(gTDPassMax, ms);
+}
+
+static void LAThumbDiagDropped(void) {
+    gTDDropped++;
+    LAThumbDiagArmIdleFlush();
+}
+
+static void LAThumbDiagRecord(double trig, double build,
+                              double ready, double frame,
+                              BOOL hit, double genWait,
+                              NSUInteger players) {
+    if (trig <= 0 || build < trig || frame < build) return;
+    if (ready < build || ready > frame) ready = build;
+    double tb = (build - trig) * 1000;
+    double br = (ready - build) * 1000;
+    double rf = (frame - ready) * 1000;
+    double tot = (frame - trig) * 1000;
+    gTDN++;
+    if (hit) gTDHit++; else gTDMiss++;
+    gTDSumTB += tb;  gTDMaxTB = MAX(gTDMaxTB, tb);
+    gTDSumBR += br;  gTDMaxBR = MAX(gTDMaxBR, br);
+    gTDSumRF += rf;  gTDMaxRF = MAX(gTDMaxRF, rf);
+    gTDSumTot += tot; gTDMaxTot = MAX(gTDMaxTot, tot);
+    if (!hit && genWait > 0) {
+        double gw = genWait * 1000;
+        gTDSumGenWait += gw;
+        gTDMaxGenWait = MAX(gTDMaxGenWait, gw);
+    }
+    gTDPlayersLast = players;
+    gTDPlayersMax = MAX(gTDPlayersMax, players);
+    LAThumbDiagSampleEnv();
+    if (gTDN >= 20) LAThumbDiagFlush();
+    else LAThumbDiagArmIdleFlush();
+}
+
 
 // v3.44 sidebar dark text over clear glass (user-confirmed
 // preview, left): black semibold text, no stroke/halo.
@@ -66,6 +237,14 @@ static void LASidebarSetText(UILabel *label, NSString *text) {
 @property (nonatomic, copy, nullable) NSString *thumbPlayingKey; // v5.31 spec key of playing preview
 @property (nonatomic, copy, nullable) NSString *thumbRequestedID; // v4.31 scroll: dedupe preview requests
 @property (nonatomic, copy, nullable) NSString *thumbRequestedKey; // v5.31 spec key of in-flight request
+// v5.51 diagnostic timestamps (log only).
+@property (nonatomic, assign) NSTimeInterval diagTrigTime;
+@property (nonatomic, assign) NSTimeInterval diagBuildTime;
+@property (nonatomic, assign) NSTimeInterval diagReadyTime;
+@property (nonatomic, assign) NSTimeInterval diagReqTime;
+@property (nonatomic, assign) double diagGenWait;
+@property (nonatomic, assign) BOOL diagHit;
+@property (nonatomic, assign) BOOL diagPending;
 @property (nonatomic, copy, nullable) NSString *fitSizeText;
 @property (nonatomic, assign) CGFloat fitSizeW;
 @property (nonatomic, copy, nullable) NSString *fitDurText;
@@ -465,7 +644,14 @@ static void LASidebarSetText(UILabel *label, NSString *text) {
         [self.thumbPlayer play];
         return;
     }
+    // v5.51: stop clears diag stamps; keep this start's.
+    NSTimeInterval diagTrig = self.diagTrigTime;
+    BOOL diagHit = self.diagHit;
+    double diagGenWait = self.diagGenWait;
     [self stopThumbPlayback];
+    self.diagTrigTime = diagTrig;
+    self.diagHit = diagHit;
+    self.diagGenWait = diagGenWait;
     playerItem.preferredForwardBufferDuration = 0; // v3.71 local preview file, no buffering wait
     // v5.50: no tracks walk -- previews have no audio track
     // and the player is muted; reading .tracks here forced
@@ -490,6 +676,14 @@ static void LASidebarSetText(UILabel *label, NSString *text) {
     // regenerates instead of retrying a dead file.
     [playerItem addObserver:self forKeyPath:@"status"
                     options:NSKeyValueObservingOptionNew context:NULL];
+    // v5.51 diagnostics only: build/ready/first-frame stamps.
+    self.diagBuildTime = [NSDate timeIntervalSinceReferenceDate];
+    self.diagReadyTime =
+        playerItem.status == AVPlayerItemStatusReadyToPlay
+            ? self.diagBuildTime : 0;
+    self.diagPending = self.diagTrigTime > 0;
+    [layer addObserver:self forKeyPath:@"readyForDisplay"
+               options:NSKeyValueObservingOptionNew context:NULL];
     [[LAGridCell liveThumbRegistry] addObject:self];
     [player playImmediatelyAtRate:1.0]; // v3.71 no rate ramp wait
 }
@@ -506,6 +700,41 @@ static void LASidebarSetText(UILabel *label, NSString *text) {
 }
 - (void)observeValueForKeyPath:(NSString *)keyPath ofObject:(id)object
                         change:(NSDictionary *)change context:(void *)context {
+    // v5.51 diagnostics only.
+    if ([keyPath isEqualToString:@"status"] &&
+        object == self.thumbTemplateItem &&
+        ((AVPlayerItem *)object).status ==
+            AVPlayerItemStatusReadyToPlay) {
+        if (self.diagPending && !self.diagReadyTime)
+            self.diagReadyTime =
+                [NSDate timeIntervalSinceReferenceDate];
+        return;
+    }
+    if ([keyPath isEqualToString:@"readyForDisplay"] &&
+        object == self.thumbPlayerLayer &&
+        ((AVPlayerLayer *)object).readyForDisplay) {
+        if (self.diagPending) {
+            self.diagPending = NO;
+            double trig = self.diagTrigTime;
+            double build = self.diagBuildTime;
+            double ready = self.diagReadyTime;
+            double frame = [NSDate timeIntervalSinceReferenceDate];
+            BOOL hit = self.diagHit;
+            double genWait = self.diagGenWait;
+            NSUInteger players =
+                [LAGridCell liveThumbRegistry].count;
+            if ([NSThread isMainThread]) {
+                LAThumbDiagRecord(trig, build, ready, frame,
+                                  hit, genWait, players);
+            } else {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    LAThumbDiagRecord(trig, build, ready, frame,
+                                      hit, genWait, players);
+                });
+            }
+        }
+        return;
+    }
     if ([keyPath isEqualToString:@"status"] &&
         object == self.thumbTemplateItem &&
         ((AVPlayerItem *)object).status == AVPlayerItemStatusFailed) {
@@ -517,6 +746,14 @@ static void LASidebarSetText(UILabel *label, NSString *text) {
     }
 }
 - (void)stopThumbPlayback {
+    // v5.51 diagnostics: started but stopped before first frame.
+    if (self.diagPending) {
+        self.diagPending = NO;
+        if ([NSThread isMainThread]) LAThumbDiagDropped();
+        else dispatch_async(dispatch_get_main_queue(),
+                            ^{ LAThumbDiagDropped(); });
+    }
+    self.diagTrigTime = 0;
     [[LAGridCell liveThumbRegistry] removeObject:self];
     if (!self.thumbPlayer) {
         self.thumbPlayingID = nil;
@@ -526,6 +763,10 @@ static void LASidebarSetText(UILabel *label, NSString *text) {
     @try {
         [self.thumbTemplateItem removeObserver:self
                                     forKeyPath:@"status"];
+    } @catch (NSException *e) {}
+    @try {
+        [self.thumbPlayerLayer removeObserver:self
+                                   forKeyPath:@"readyForDisplay"];
     } @catch (NSException *e) {}
     [[NSNotificationCenter defaultCenter]
         removeObserver:self
@@ -4611,6 +4852,14 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         [self setSelecting:NO];
 }
 - (void)switchToScope:(NSDictionary *)scope {
+    // v5.51 diagnostics marker (library type only).
+    {
+        NSString *t = scope[@"type"];
+        LAThumbDiagMarker(
+            [t isEqualToString:@"system"] ? @"system"
+            : [t isEqualToString:@"external"] ? @"external"
+            : @"local");
+    }
     [self stopZoneScroll]; // v4.51
     self.pendingRestoreMode = -1;
     self.pendingAnchorID = nil; // v4.42 anchor is scope-local
@@ -4959,6 +5208,13 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     });
 }
 - (void)updateThumbPlayback {
+    double diagPassStart = [NSDate timeIntervalSinceReferenceDate];
+    // v5.51 diagnostics context (library type only, no names).
+    NSString *diagScopeType = self.scope[@"type"];
+    LAThumbDiagSetContext(
+        [diagScopeType isEqualToString:@"system"] ? @"system"
+        : [diagScopeType isEqualToString:@"external"] ? @"external"
+        : @"local", self.columns);
     LAAppSettings *playSettings = [LAAppSettings sharedSettings];
     BOOL on = (playSettings.thumbAutoPlay ||
                playSettings.liveThumbAutoPlay) &&
@@ -5028,6 +5284,10 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         NSURL *preview = [[LAPreviewCache sharedCache]
             cachedPreviewURLForKey:key];
         if (preview) {
+            cell.diagTrigTime =
+                [NSDate timeIntervalSinceReferenceDate];
+            cell.diagHit = YES;
+            cell.diagGenWait = 0;
             [cell startThumbPlayback:[AVPlayerItem playerItemWithURL:preview]
                               itemID:itemID key:key];
         } else if (![cell.thumbRequestedKey isEqualToString:key]) {
@@ -5036,6 +5296,8 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
                 [cell stopThumbPlayback]; // old spec: stop now
             cell.thumbRequestedID = itemID;
             cell.thumbRequestedKey = key;
+            cell.diagReqTime =
+                [NSDate timeIntervalSinceReferenceDate];
             __weak LAGridCell *weakCell = cell;
             __weak typeof(self) weakRoot = self;
             [[LAPreviewCache sharedCache] ensurePreviewForItem:item
@@ -5062,12 +5324,23 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
                           [item[@"externalPath"] length])
                             ? [LAAppSettings sharedSettings].liveThumbAutoPlay
                             : [LAAppSettings sharedSettings].thumbAutoPlay))
+                    {
+                        double now =
+                            [NSDate timeIntervalSinceReferenceDate];
+                        weakCell.diagTrigTime = now;
+                        weakCell.diagHit = NO;
+                        weakCell.diagGenWait =
+                            weakCell.diagReqTime > 0
+                                ? now - weakCell.diagReqTime : 0;
                         [weakCell startThumbPlayback:
                             [AVPlayerItem playerItemWithURL:url]
                                               itemID:itemID key:key];
+                    }
                 }];
         }
     }
+    LAThumbDiagRecordPass(
+        ([NSDate timeIntervalSinceReferenceDate] - diagPassStart) * 1000);
 }
 // v2.90: preload viewer-size stills for the visible window
 // (debounced until scrolling settles) so tap-to-open is sharp

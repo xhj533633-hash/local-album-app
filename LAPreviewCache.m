@@ -36,6 +36,11 @@ static const double kLAPreviewMaxFPS = 30;
 // grid pass does no per-cell file stats / re-hashing.
 @property (nonatomic, strong) NSMutableSet<NSString *> *fileIndex;
 @property (nonatomic, strong) NSMutableDictionary<NSString *, NSString *> *keyMemo;
+// v5.51 diagnostic counters (cumulative; Root logs deltas).
+@property (nonatomic, assign) NSUInteger diagFailCount;
+@property (nonatomic, assign) NSUInteger diagRetryBlockedCount;
+@property (nonatomic, assign) NSUInteger diagOKCount;
+@property (nonatomic, assign) NSUInteger diagTrimmedCount;
 @end
 
 @implementation LAPreviewCache
@@ -329,6 +334,7 @@ static const double kLAPreviewMaxFPS = 30;
         // every scroll pass, but a later visit after the file
         // downloads does retry.
         if (failed && [failed timeIntervalSinceNow] > -120) {
+            self.diagRetryBlockedCount++;
             if (completion)
                 dispatch_async(dispatch_get_main_queue(),
                                ^{ completion(nil); });
@@ -402,6 +408,7 @@ static const double kLAPreviewMaxFPS = 30;
             [victims addObject:victim];
         }
     }
+    @synchronized (self) { self.diagTrimmedCount += victims.count; }
     for (NSString *key in victims)
         [self finishKey:key url:nil
              generation:[self generationForKey:key]];
@@ -422,6 +429,7 @@ static const double kLAPreviewMaxFPS = 30;
         BOOL aborted = [self.suspendedAbortKeys containsObject:key];
         [self.suspendedAbortKeys removeObject:key];
         if (url) {
+            self.diagOKCount++;
             [self.failedAt removeObjectForKey:key];
             [self.fileIndex addObject:
                 url.lastPathComponent.stringByDeletingPathExtension];
@@ -431,13 +439,32 @@ static const double kLAPreviewMaxFPS = 30;
         // suspension abort (v5.26): the grid re-asks at once
         // after the viewer closes.
         else if (!aborted &&
-                 generation == [self generationForKey:key])
+                 generation == [self generationForKey:key]) {
             self.failedAt[key] = [NSDate date];
+            self.diagFailCount++;
+        }
     }
     if (!callbacks.count) return;
     dispatch_async(dispatch_get_main_queue(), ^{
         for (void (^cb)(NSURL *) in callbacks) cb(url);
     });
+}
+
+// v5.51: read-only diagnostic snapshot; called once per
+// 20-first-frame summary, never on the per-cell path.
+- (NSDictionary<NSString *, NSNumber *> *)diagSnapshot {
+    NSUInteger exec = 0;
+    @synchronized (self) {
+        for (NSOperation *op in self.operations.allValues)
+            if (op.isExecuting) exec++;
+        return @{@"genQ": @(self.operations.count),
+                 @"genExec": @(exec),
+                 @"genFail": @(self.diagFailCount),
+                 @"genRetry": @(self.diagRetryBlockedCount),
+                 @"genOK": @(self.diagOKCount),
+                 @"genTrim": @(self.diagTrimmedCount),
+                 @"suspended": @(_suspended)};
+    }
 }
 
 - (void)generatePreviewForItem:(NSDictionary *)item

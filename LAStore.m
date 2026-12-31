@@ -3288,6 +3288,21 @@ static NSDictionary *LAAppGroupDiagnostics(void) {
     dispatch_once(&once, ^{ d = [NSMutableDictionary dictionary]; });
     return d;
 }
+// v5.51: read-only diagnostic snapshot (summary-time only).
++ (NSDictionary<NSString *, NSNumber *> *)thumbDiagSnapshot {
+    NSUInteger inFlight = 0;
+    @synchronized ([LAStore thumbInFlight]) {
+        inFlight = [LAStore thumbInFlight].count;
+    }
+    NSOperationQueue *q = [LAStore thumbDecodeQueue];
+    NSUInteger exec = 0;
+    for (NSOperation *op in q.operations)
+        if (op.isExecuting) exec++;
+    return @{@"posterInFlight": @(inFlight),
+             @"posterQ": @(q.operationCount),
+             @"posterExec": @(exec)};
+}
+
 - (void)cancelThumbnailLoad:(NSUUID *)token {
     if (!token) return;
     NSNumber *reqID = nil;

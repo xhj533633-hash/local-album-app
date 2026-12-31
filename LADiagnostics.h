@@ -14,6 +14,10 @@ NS_ASSUME_NONNULL_BEGIN
 // Timestamped breadcrumb: appended to the diag log on disk
 // (fsynced) and kept in memory for the signal handler.
 + (void)log:(NSString *)message;
+// v5.51: batched diagnostic lines (thumbnail-start summaries).
+// Appended on a serial background queue without fsync, so
+// logging itself never stalls the main thread / scrolling.
++ (void)logBatched:(NSString *)message;
 // v4.21: no auto-popup on launch; the snapshot is archived
 // and viewable on demand via 设置·指南.
 // Present the latest archived log on demand (设置·指南 entry),

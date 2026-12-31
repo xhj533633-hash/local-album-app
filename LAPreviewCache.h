@@ -38,6 +38,9 @@ NS_ASSUME_NONNULL_BEGIN
 // start, queued ones are cancelled and in-flight ones abort,
 // so generation never competes with viewer playback.
 - (void)setSuspended:(BOOL)suspended;
+// v5.51 diagnostic snapshot (cumulative counters + live queue
+// depth): genQ/genExec/genFail/genRetry/genOK/genTrim/suspended.
+- (NSDictionary<NSString *, NSNumber *> *)diagSnapshot;
 // v4.48: drop the preview file(s) for one / many items (media
 // deleted, external folder removed, overwrite-save). An
 // in-flight generation for the same key is invalidated so it
