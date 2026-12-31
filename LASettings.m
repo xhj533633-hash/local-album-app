@@ -8,7 +8,7 @@
 #import <objc/runtime.h>
 
 // Settings centre (handoff doc 4.6). Group structure follows the
-// doc: 缩略图 / 查看器 / 侧边栏 / 一般 / 资料库 / 安全 / 数据 /
+// doc: 缩略图 / 查看器 / 侧边栏 / 一般 / 资料库 / 安全与隐私 / 数据 /
 // 指南， × top-right closes. Only settings the app can truly honour
 // are present — every switch/menu writes LAAppSettings and takes
 // effect immediately (Root observes the change notification).
@@ -37,7 +37,7 @@
         @"相册像文件夹\n"
         @"一张照片同时只属于一个相册，归类就是移动。侧边栏管理所有照片、最近删除、本地相册和私密相册；没归入相册的照片在「所有照片」里，删除普通相册时照片回到未分类，不会被删。\n\n"
         @"私密相册\n"
-        @"私密相册用密码和 Face ID 保护，不会出现在所有照片里。进后台按「安全」里的自动锁定档位锁定，侧边栏红色锁可手动锁定。伪密码只显示伪空间的私密相册。在设置里隐藏私密分区后，三击侧边栏可以把它呼回来。忘记密码将无法打开私密相册。\n\n"
+        @"私密相册用密码和 Face ID 保护，不会出现在所有照片里。进后台按「安全与隐私」里的自动锁定档位锁定，侧边栏红色锁可手动锁定。伪密码只显示伪空间的私密相册。在设置里隐藏私密分区后，三击侧边栏可以把它呼回来。忘记密码将无法打开私密相册。\n\n"
         @"手势速查\n"
         @"• 边缘右滑或点左上角按钮：打开侧边栏，点面板外关闭\n"
         @"• 双指捏合网格：改列数（1~8 列，只对当前相册生效）\n"
@@ -577,8 +577,15 @@
     } else {
         provisionDetail = @"描述文件存在，但未授予 application-groups";
     }
+    // v5.27 归类整理: each category page is several titled
+    // insetGrouped cards (分块卡片+间隔线, native separators)
+    // instead of one long card. "category" picks the page,
+    // "title" is the card header. Rows/keys/actions unchanged
+    // (only exact duplicates across 安全/隐私/侧边栏 merged
+    // into 安全与隐私, plus the new 缩略视频格式 row).
     NSArray *allSections = @[
-        @{@"title": @"缩略图", @"rows": @[
+        // ---- 缩略图 ----
+        @{@"category": @"缩略图", @"title": @"布局", @"rows": @[
             [self switchRow:@"标题栏" key:@"gridTitleBar"
                      detail:@"关则隐藏网格顶部标题与按钮"],
             [self menuRow:@"布局样式" key:@"layoutStyle" options:@[
@@ -587,14 +594,21 @@
                 @[@0, @"适应屏幕"], @[@1, @"完整宽度"], @[@2, @"一半宽度"],
                 @[@3, @"超大"], @[@4, @"大"], @[@5, @"中"], @[@6, @"小"],
                 @[@7, @"超小"], @[@-1, @"自定义"]]],
+            [self menuRow:@"默认列数" key:@"columns" options:@[
+                @[@1, @"1 列"], @[@2, @"2 列"], @[@3, @"3 列"], @[@4, @"4 列"],
+                @[@5, @"5 列"], @[@6, @"6 列"], @[@7, @"7 列"], @[@8, @"8 列"]]],
             [self switchRow:@"正方形视图" key:@"squareView"
                      detail:@"开启后缩略图裁成正方形"],
             [self switchRow:@"横屏图占两列" key:@"landscapeSpan2"
                      detail:@"网格/瀑布流下宽屏图片与视频跨两列，4 列起生效"],
+        ]},
+        @{@"category": @"缩略图", @"title": @"缩略视频", @"rows": @[
             [self switchRow:@"视频缩略图自动播放" key:@"thumbAutoPlay"
                      detail:@"可见视频缩略图静音循环播放（预生成预览缓存），关则静态"],
             [self switchRow:@"Live 图缩略图自动播放" key:@"liveThumbAutoPlay"
                      detail:@"可见 Live 图缩略图静音循环播放，关则静态"],
+            [self menuRow:@"缩略视频格式" key:@"thumbVideoFormat" options:@[
+                @[@1, @"540P（生成快）"], @[@0, @"720P（更清晰）"]]],
             [self infoRow:@"视频预览缓存"
                    detail:LAFormatBytes([bd[@"previewVideoBytes"] longLongValue])],
             [self actionRow:@"清除视频预览缓存"
@@ -603,9 +617,8 @@
                    detail:LAFormatBytes([bd[@"previewLiveBytes"] longLongValue])],
             [self actionRow:@"清除 Live 图预览缓存"
                      detail:@"清后 Live 图缩略图预览会重新生成" action:@"clearPreviewLive"],
-            [self menuRow:@"默认列数" key:@"columns" options:@[
-                @[@1, @"1 列"], @[@2, @"2 列"], @[@3, @"3 列"], @[@4, @"4 列"],
-                @[@5, @"5 列"], @[@6, @"6 列"], @[@7, @"7 列"], @[@8, @"8 列"]]],
+        ], @"footer": @"540P 长边 960、24 帧，生成和播放都更轻；720P 长边 1280、30 帧更清晰。切换格式后旧预览缓存会清除并按新格式重新生成。"},
+        @{@"category": @"缩略图", @"title": @"排序与信息", @"rows": @[
             [self menuRow:@"照片页浏览顺序" key:@"browseOrder" options:@[
                 @[@1, @"最新在顶部"], @[@0, @"最新在底部"]]],
             [self menuRow:@"默认排序" key:@"sortKey" options:@[
@@ -614,6 +627,8 @@
             [self menuRow:@"缩略图信息" key:@"thumbInfo" options:@[
                 @[@0, @"文件大小"], @[@1, @"无"], @[@2, @"日期"], @[@3, @"文件名"]]],
             [self switchRow:@"显示收藏标记" key:@"badgeFavorite" detail:nil],
+        ], @"footer": @"照片页浏览顺序控制日期排序时最新在顶部还是底部，名称/大小排序不受影响。这里调的是全局；网格左下「…」里调布局/正方形/排序/缩略图信息只对当前相册生效。双指捏合改列数只对当前相册生效，没捏过的相册跟随这里的默认列数。"},
+        @{@"category": @"缩略图", @"title": @"网格操作", @"rows": @[
             [self switchRow:@"上滑下滑出现到顶部到底部按钮" key:@"scrollArrows"
                      detail:@"关则滚动时不出现到顶部/到底部按钮"],
             [self switchRow:@"显示相册名药丸" key:@"albumNamePill"
@@ -633,23 +648,19 @@
                      detail:@"切回相册时恢复上次滚动位置"],
             [self switchRow:@"双指点击退出选择模式" key:@"doubleTapExitSelect"
                      detail:nil],
-        ], @"footer": @"照片页浏览顺序控制日期排序时最新在顶部还是底部，名称/大小排序不受影响。这里调的是全局；网格左下「…」里调布局/正方形/排序/缩略图信息只对当前相册生效。双指捏合改列数只对当前相册生效，没捏过的相册跟随这里的默认列数。"},
-        @{@"title": @"查看器", @"rows": @[
+        ]},
+        // ---- 查看器 ----
+        @{@"category": @"查看器", @"title": @"显示", @"rows": @[
             [self menuRow:@"胶片预览条尺寸" key:@"filmstripSize" options:@[
                 @[@0, @"默认"], @[@1, @"大"], @[@2, @"超大"]]],
-            [self switchRow:@"下滑关闭" key:@"swipeDownDismiss" detail:nil],
-            [self switchRow:@"上滑删除需确认" key:@"swipeDeleteNeedsConfirm"
-                     detail:@"开：上滑松手弹确认框；关：上滑直接删"],
-            [self switchRow:@"上滑预删除" key:@"swipePreDelete"
-                     detail:@"开：上滑只标记待删（红色罩层），在缩略图右下角按钮统一删除；关：上滑删除与原来一致"],
-            [self switchRow:@"双击缩放" key:@"doubleTapZoom"
-                     detail:@"关则双击不放大"],
-            [self switchRow:@"双击放大隐藏控件" key:@"doubleTapHideControls"
-                     detail:@"双击铺满时底部控件下滑消失，单击原路回来"],
-            [self menuRow:@"打开视频默认铺满" key:@"videoFillDefault" options:@[
-                @[@0, @"左右铺满"], @[@1, @"上下铺满"]]],
-            [self menuRow:@"短视频摆放位置" key:@"shortVideoPlacement" options:@[
-                @[@0, @"居中"], @[@1, @"居中往上"], @[@2, @"置顶"]]],
+            [self switchRow:@"胶片预览条" key:@"showFilmstrip"
+                     detail:@"大图底部胶片条，关则不显示"],
+            [self menuRow:@"背景颜色" key:@"viewerBackground" options:@[
+                @[@0, @"白色"], @[@1, @"黑色"], @[@2, @"跟随系统"]]],
+            [self switchRow:@"打开媒体显示编辑遮罩" key:@"viewerAmbientMask"
+                     detail:@"图片/视频/Live/GIF 打开时背景用与进入编辑时一样的模糊遮罩，覆盖背景颜色"],
+            [self switchRow:@"长图片适配显示区" key:@"longImageFitDisplayArea"
+                     detail:@"长图片完整显示在灵动岛下方到操作栏上方，上下居中，不裁切"],
             [self switchRow:@"打开默认沉浸" key:@"defaultImmersive"
                      detail:@"进大图直接隐藏控件，单击恢复"],
             [self switchRow:@"相册徽章" key:@"showAlbumBadge"
@@ -660,52 +671,72 @@
                      detail:@"视频顶部显示文件名与大小"],
             [self switchRow:@"沉浸底部信息" key:@"showImmersiveBottomInfo"
                      detail:@"关闭控件后底部显示文件名与大小"],
-            [self menuRow:@"背景颜色" key:@"viewerBackground" options:@[
-                @[@0, @"白色"], @[@1, @"黑色"], @[@2, @"跟随系统"]]],
-            [self switchRow:@"打开媒体显示编辑遮罩" key:@"viewerAmbientMask"
-                     detail:@"图片/视频/Live/GIF 打开时背景用与进入编辑时一样的模糊遮罩，覆盖背景颜色"],
-            [self switchRow:@"长图片适配显示区" key:@"longImageFitDisplayArea"
-                     detail:@"长图片完整显示在灵动岛下方到操作栏上方，上下居中，不裁切"],
-            [self switchRow:@"胶片预览条" key:@"showFilmstrip"
-                     detail:@"大图底部胶片条，关则不显示"],
+        ]},
+        @{@"category": @"查看器", @"title": @"手势", @"rows": @[
+            [self switchRow:@"下滑关闭" key:@"swipeDownDismiss" detail:nil],
+            [self switchRow:@"上滑删除需确认" key:@"swipeDeleteNeedsConfirm"
+                     detail:@"开：上滑松手弹确认框；关：上滑直接删"],
+            [self switchRow:@"上滑预删除" key:@"swipePreDelete"
+                     detail:@"开：上滑只标记待删（红色罩层），在缩略图右下角按钮统一删除；关：上滑删除与原来一致"],
+            [self switchRow:@"双击缩放" key:@"doubleTapZoom"
+                     detail:@"关则双击不放大"],
+            [self switchRow:@"双击放大隐藏控件" key:@"doubleTapHideControls"
+                     detail:@"双击铺满时底部控件下滑消失，单击原路回来"],
             [self switchRow:@"捏合关闭" key:@"pinchClose"
                      detail:@"双指捏合缩小大图关闭"],
+        ]},
+        @{@"category": @"查看器", @"title": @"视频播放", @"rows": @[
+            [self menuRow:@"打开视频默认铺满" key:@"videoFillDefault" options:@[
+                @[@0, @"左右铺满"], @[@1, @"上下铺满"]]],
+            [self menuRow:@"短视频摆放位置" key:@"shortVideoPlacement" options:@[
+                @[@0, @"居中"], @[@1, @"居中往上"], @[@2, @"置顶"]]],
             [self switchRow:@"自动播放视频" key:@"autoPlayVideo" detail:nil],
             [self switchRow:@"播放时隐藏控件" key:@"hideControlsPlaying" detail:nil],
             [self switchRow:@"长按 2 倍速" key:@"longPressDoubleSpeed"
                      detail:@"看视频时长按加速，松手恢复"],
         ]},
-        @{@"title": @"侧边栏", @"rows": @[
+        // ---- 侧边栏 ----
+        @{@"category": @"侧边栏", @"title": @"分区显示", @"rows": @[
             [self switchRow:@"显示本地相册分区" key:@"showLocalSection" detail:nil],
-            [self switchRow:@"显示私密相册分区" key:@"showPrivateSection"
-                     detail:@"隐藏后三击侧边栏可呼回"],
             [self switchRow:@"显示文件夹" key:@"showFolders"
                      detail:@"关则文件夹里的相册直接平铺显示"],
+        ]},
+        @{@"category": @"侧边栏", @"title": @"相册名称", @"rows": @[
             [self menuRow:@"相册名称行数限制" key:@"sidebarNameLines" options:@[
                 @[@1, @"1 行"], @[@2, @"2 行"]]],
         ]},
-        @{@"title": @"一般", @"rows": @[
+        // ---- 一般 ----
+        @{@"category": @"一般", @"title": @"外观", @"rows": @[
             [self menuRow:@"黑暗模式" key:@"appearance" options:@[
                 @[@0, @"跟随系统"], @[@1, @"浅色"], @[@2, @"深色"]]],
             [self menuRow:@"玻璃样式" key:@"glassStyle" options:@[
                 @[@0, @"纯透明玻璃"], @[@1, @"常规液态玻璃"]]],
             [self menuRow:@"磨砂亮度" key:@"frostBrightness" options:@[
                 @[@0, @"亮磨砂"], @[@1, @"暗磨砂"]]],
+            [self switchRow:@"隐藏状态栏" key:@"hideStatusBar"
+                     detail:@"主界面与大图非沉浸时隐藏顶部状态栏"],
+        ], @"footer": @"玻璃样式全 App 生效（侧边栏、按钮、底栏等），切换立即生效；纯透明模式下菜单同为纯透明玻璃，打开侧边栏或菜单时背景预览图会磨砂模糊（亮度由「磨砂亮度」统一控制，侧边栏与菜单一致），常规模式下菜单为系统常规玻璃、背景不模糊。"},
+        @{@"category": @"一般", @"title": @"启动与相册", @"rows": @[
             [self menuRow:@"启动目的地" key:@"launchDestination" options:@[
                 @[@0, @"所有照片"], @[@1, @"上次打开的相册"],
                 @[@2, @"最近项目"]]],
             [self menuRow:@"新建相册位置" key:@"newAlbumPosition" options:@[
                 @[@0, @"列表末尾"], @[@1, @"列表顶部"]]],
+        ]},
+        @{@"category": @"一般", @"title": @"删除", @"rows": @[
             [self switchRow:@"删除前确认" key:@"confirmDelete"
                      detail:@"关则直接移到最近删除；永久删除始终确认"],
-            [self switchRow:@"隐藏状态栏" key:@"hideStatusBar"
-                     detail:@"主界面与大图非沉浸时隐藏顶部状态栏"],
-        ], @"footer": @"玻璃样式全 App 生效（侧边栏、按钮、底栏等），切换立即生效；纯透明模式下菜单同为纯透明玻璃，打开侧边栏或菜单时背景预览图会磨砂模糊（亮度由「磨砂亮度」统一控制，侧边栏与菜单一致），常规模式下菜单为系统常规玻璃、背景不模糊。"},
-        @{@"title": @"资料库", @"rows": @[
+        ]},
+        // ---- 资料库 ----
+        @{@"category": @"资料库", @"title": @"存储", @"rows": @[
             [self switchRow:@"本地媒体存到文件可见目录" key:@"mediaInDocuments"
                      detail:@"开：本地照片/视频存到「文件 → 我的iPhone → 本地相册」，签名失效也能直接挪走；私密相册文件在「文件」里同样可见。关：存 App 共享容器，文件里看不到。切换时已有媒体自动迁移"],
+        ]},
+        @{@"category": @"资料库", @"title": @"显示", @"rows": @[
             [self switchRow:@"显示最近删除" key:@"showTrash"
                      detail:@"关则侧边栏不显示入口，数据仍保留"],
+        ]},
+        @{@"category": @"资料库", @"title": @"占用", @"rows": @[
             [self infoRow:@"照片与视频"
                    detail:[NSString stringWithFormat:@"%lu 项（照片 %lu · 视频 %lu）",
                        (unsigned long)store.items.count,
@@ -714,7 +745,8 @@
             [self infoRow:@"本地库占用"
                    detail:LAFormatBytes([store totalMediaBytes])],
         ]},
-        @{@"title": @"安全", @"rows": @[
+        // ---- 安全与隐私 (v5.27: 安全+隐私合并, 重复行去重) ----
+        @{@"category": @"安全与隐私", @"title": @"密码与锁定", @"rows": @[
             [self switchRow:@"Face ID 解锁" key:@"faceID" detail:nil],
             [self actionRow:store.hasPassword ? @"修改密码" : @"设置密码"
                      detail:nil action:@"password"],
@@ -726,31 +758,37 @@
             [self switchRow:@"离开私密相册自动锁" key:@"lockOnLeavePrivate" detail:nil],
             [self actionRow:@"立即锁定" detail:nil action:@"lock"],
         ], @"footer": @"忘记密码将无法打开私密相册。"},
-        @{@"title": @"隐私", @"rows": @[
+        @{@"category": @"安全与隐私", @"title": @"私密相册", @"rows": @[
             [self switchRow:@"显示私密相册分区" key:@"showPrivateSection"
                      detail:@"隐藏后三击侧边栏可呼回"],
-            [self switchRow:@"离开私密相册自动锁" key:@"lockOnLeavePrivate" detail:nil],
-            [self switchRow:@"Face ID 解锁" key:@"faceID" detail:nil],
         ], @"footer": @"私密相册内容不会出现在所有照片与收藏里。"},
-        @{@"title": @"数据", @"rows": @[
+        // ---- 数据 ----
+        @{@"category": @"数据", @"title": @"占用", @"rows": @[
             [self infoRow:@"原图（照片）" detail:LAFormatBytes([bd[@"photoBytes"] longLongValue])],
             [self infoRow:@"原图（视频）" detail:LAFormatBytes([bd[@"videoBytes"] longLongValue])],
             [self infoRow:@"缩略图缓存" detail:LAFormatBytes([bd[@"thumbBytes"] longLongValue])],
             [self infoRow:@"视频预览缓存" detail:LAFormatBytes([bd[@"previewVideoBytes"] longLongValue])],
             [self infoRow:@"Live 图预览缓存" detail:LAFormatBytes([bd[@"previewLiveBytes"] longLongValue])],
+        ]},
+        @{@"category": @"数据", @"title": @"备份与恢复", @"rows": @[
             [self actionRow:@"备份本地库"
                      detail:@"导出 zip（含元数据与媒体，不含密码）" action:@"backup"],
             [self actionRow:@"从备份恢复"
                      detail:@"合并导入，不覆盖、不删除现有数据" action:@"restore"],
+        ], @"footer": @"所有照片和视频只存在本 App 的本地图库里，不进系统相册。删除 App 会同时删除本地图库的全部数据，无法恢复，请先备份或把重要内容存回系统相册。"},
+        @{@"category": @"数据", @"title": @"存储详情", @"rows": @[
             [self infoRow:@"存储位置" detail:storage],
             [self infoRow:@"实际 App Group"
                    detail:store.resolvedGroupID ?: @"未解析到（共享容器不可用）"],
             [self infoRow:@"ALTAppGroups" detail:altDetail],
             [self infoRow:@"描述文件权限" detail:provisionDetail],
-        ], @"footer": @"所有照片和视频只存在本 App 的本地图库里，不进系统相册。删除 App 会同时删除本地图库的全部数据，无法恢复，请先备份或把重要内容存回系统相册。"},
-        @{@"title": @"指南", @"rows": @[
+        ]},
+        // ---- 指南 ----
+        @{@"category": @"指南", @"title": @"帮助", @"rows": @[
             [self actionRow:@"使用指南" detail:@"分享存入、私密相册、手势速查" action:@"guide"],
             [self actionRow:@"上次崩溃日志" detail:@"查看、复制或分享诊断日志" action:@"crashLog"],
+        ]},
+        @{@"category": @"指南", @"title": @"关于", @"rows": @[
             [self infoRow:@"版本"
                    detail:[NSBundle mainBundle].infoDictionary[@"CFBundleShortVersionString"] ?: @""],
         ]},
@@ -759,7 +797,8 @@
         // Subpage: only this category's card(s), lazily built on push.
         NSMutableArray *filtered = [NSMutableArray array];
         for (NSDictionary *sec in allSections)
-            if ([sec[@"title"] isEqualToString:self.category])
+            if ([(sec[@"category"] ?: sec[@"title"])
+                    isEqualToString:self.category])
                 [filtered addObject:sec];
         self.sections = filtered;
     } else {
@@ -772,8 +811,7 @@
             @[@"侧边栏", @"sidebar.left", [UIColor systemBrownColor]],
             @[@"一般", @"gearshape.fill", [UIColor systemGrayColor]],
             @[@"资料库", @"books.vertical.fill", [UIColor systemIndigoColor]],
-            @[@"安全", @"lock.shield.fill", [UIColor systemRedColor]],
-            @[@"隐私", @"hand.raised.fill", [UIColor systemBlueColor]],
+            @[@"安全与隐私", @"lock.shield.fill", [UIColor systemRedColor]],
             @[@"数据", @"externaldrive.fill", [UIColor systemYellowColor]],
             @[@"指南", @"questionmark.circle.fill", [UIColor systemGreenColor]],
         ];
@@ -782,9 +820,11 @@
             [rows addObject:@{@"title": c[0], @"detail": @"",
                               @"type": @"category", @"icon": c[1],
                               @"color": c[2]}];
+        // v5.27: home cards grouped 界面 / 资料与安全 / 帮助.
         self.sections = @[
-            @{@"title": @"", @"rows": [rows subarrayWithRange:NSMakeRange(0, 3)]},
-            @{@"title": @"", @"rows": [rows subarrayWithRange:NSMakeRange(3, 6)]},
+            @{@"title": @"界面", @"rows": [rows subarrayWithRange:NSMakeRange(0, 4)]},
+            @{@"title": @"资料与安全", @"rows": [rows subarrayWithRange:NSMakeRange(4, 3)]},
+            @{@"title": @"帮助", @"rows": [rows subarrayWithRange:NSMakeRange(7, 1)]},
         ];
     }
 }
@@ -937,7 +977,16 @@
         [sheet addAction:[UIAlertAction actionWithTitle:title
                                                   style:UIAlertActionStyleDefault
                                                 handler:^(UIAlertAction *a) {
+            BOOL formatChanged =
+                [row[@"key"] isEqualToString:@"thumbVideoFormat"] &&
+                ![opt[0] isEqual:current];
             [[LAAppSettings sharedSettings] setValue:opt[0] forKey:row[@"key"]];
+            // v5.27: switching 缩略视频格式 invalidates every
+            // old-spec preview (cache key also carries the
+            // spec); clear both kinds so they regenerate in
+            // the new format and no orphans inflate the size.
+            if (formatChanged)
+                [[LAPreviewCache sharedCache] clearCache];
             // 黑暗模式 flips live: Root also applies on the change
             // notification, but applying to the window right here
             // makes the settings sheet itself switch instantly.

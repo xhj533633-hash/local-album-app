@@ -145,6 +145,12 @@ NSString * const LAAppSettingsDidChangeNotification = @"LAAppSettingsDidChange";
 // v3.16: Live split from video; la_thumb_autoplay stays the video switch.
 - (BOOL)liveThumbAutoPlay { return [self boolForKey:@"la_live_thumb_autoplay" default:YES]; }
 - (void)setLiveThumbAutoPlay:(BOOL)v { [self setBool:v forKey:@"la_live_thumb_autoplay"]; }
+// v5.27 缩略视频格式: 0=720P (default, unchanged for existing
+// users) 1=540P (faster to generate/decode). LAPreviewCache
+// reads this for its transcode spec + cache key; LASettings
+// clears the preview cache when it flips.
+- (NSInteger)thumbVideoFormat { return [self intForKey:@"la_thumb_video_format" default:0] == 1 ? 1 : 0; }
+- (void)setThumbVideoFormat:(NSInteger)v { [self setInt:(v == 1 ? 1 : 0) forKey:@"la_thumb_video_format"]; }
 - (NSInteger)thumbInfo { return [self intForKey:@"la_thumb_info" default:0]; }
 - (void)setThumbInfo:(NSInteger)v { [self setInt:MAX(0, MIN(3, v)) forKey:@"la_thumb_info"]; }
 - (NSString *)sortKey {

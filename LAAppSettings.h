@@ -21,6 +21,7 @@ extern NSString * const LAAppSettingsDidChangeNotification;
 @property (nonatomic, assign) BOOL landscapeSpan2;      // 横屏图占两列, default YES (v3.08)
 @property (nonatomic, assign) BOOL thumbAutoPlay;       // 视频缩略图自动播放, default YES (v3.10, split v3.16)
 @property (nonatomic, assign) BOOL liveThumbAutoPlay;   // Live 图缩略图自动播放, default YES (v3.16)
+@property (nonatomic, assign) NSInteger thumbVideoFormat; // v5.27 缩略视频格式 0=720P(长边1280/30帧, default) 1=540P(长边960/24帧/1.5Mbps)
 @property (nonatomic, assign) NSInteger thumbInfo;      // 0文件大小 1无 2日期 3文件名
 @property (nonatomic, copy) NSString *sortKey;          // dateAsc(日期)/name/size; legacy dateDesc normalized to dateAsc
 @property (nonatomic, assign) NSInteger browseOrder;    // v4.49 0 最新在底部(default) 1 最新在顶部; controls date direction only

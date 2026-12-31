@@ -1,12 +1,18 @@
 #import "LAPreviewCache.h"
 #import "LAStore.h"
+#import "LAAppSettings.h"
 #import <AVFoundation/AVFoundation.h>
 #import <Photos/Photos.h>
 #import <CommonCrypto/CommonDigest.h>
 
-static const CGFloat kLAPreviewMaxDimension = 1280; // v4.53: clear at 1-2 column grid sizes
+// v5.27: two selectable specs (设置·缩略图·缩略视频格式).
+// 720P is the v4.53 spec and stays the default: long edge
+// 1280, min(30, source) fps, ~0.105 bit/px/frame capped
+// 3.0Mbps. 540P trades a little sharpness for much faster
+// generation and lighter decode: long edge 960, min(24,
+// source) fps, same bit/px capped 1.5Mbps. Never upscaled
+// either way; low-resolution sources keep their size.
 static const double kLAPreviewClipSeconds = 20;
-static const double kLAPreviewMaxFPS = 30;
 
 @interface LAPreviewCache ()
 @property (nonatomic, strong) NSOperationQueue *queue;
@@ -80,8 +86,18 @@ static const double kLAPreviewMaxFPS = 30;
 // Identity = item id + size + timestamp, so a replaced external
 // file (same path, new content) regenerates instead of replaying
 // the stale preview.
+- (BOOL)is540P {
+    return [LAAppSettings sharedSettings].thumbVideoFormat == 1;
+}
 - (NSString *)keyForItem:(NSDictionary *)item {
-    NSString *seed = [NSString stringWithFormat:@"v5-1280-20s-sdr-h264hi-nobar|%@|%@|%.0f",
+    // 720P keeps the exact pre-v5.27 seed so existing caches
+    // still hit; 540P gets its own seed, so switching format
+    // misses every old file and regenerates (LASettings also
+    // clears the cache on switch to drop the orphans).
+    NSString *spec = [self is540P]
+        ? @"v5-540p-960-24fps-1500k-20s-sdr-h264hi-nobar"
+        : @"v5-1280-20s-sdr-h264hi-nobar";
+    NSString *seed = [NSString stringWithFormat:@"%@|%@|%@|%.0f", spec,
         item[@"id"] ?: @"", item[@"fileSize"] ?: @0,
         [item[@"createdAt"] doubleValue]];
     const char *utf8 = seed.UTF8String;
@@ -408,9 +424,10 @@ static const double kLAPreviewMaxFPS = 30;
 }
 
 // Reader -> writer transcode: first 20s (whole clip if shorter),
-// scaled to max dimension 1280 (even dimensions, never upscaled),
-// frames dropped to min(30, source fps), H.264 High Profile at
-// ~0.105 bit/pixel/frame capped at 3.0Mbps (720x1280@30 ~2.8Mbps;
+// scaled to the selected format's max dimension (1280/960,
+// even dimensions, never upscaled), frames dropped to
+// min(30 or 24, source fps), H.264 High Profile at
+// ~0.105 bit/pixel/frame capped at 3.0/1.5Mbps (720x1280@30 ~2.8Mbps;
 // v4.53, was 540px Baseline ~750kbps and visibly soft at large
 // grid sizes). H.264 over HEVC: many previews decode at once with
 // no concurrency cap, and H.264 High hardware-decodes on every
@@ -430,16 +447,19 @@ static const double kLAPreviewMaxFPS = 30;
     if (!track || !(duration > 0) || !isfinite(duration)) return nil;
     CGSize natural = track.naturalSize;
     if (natural.width < 2 || natural.height < 2) return nil;
+    BOOL is540 = [self is540P];
+    double maxFPS = is540 ? 24 : 30;
+    CGFloat maxDimension = is540 ? 960 : 1280;
     double fps = track.nominalFrameRate;
-    if (!(fps > 0) || !isfinite(fps)) fps = 30;
-    fps = MIN(kLAPreviewMaxFPS, fps);
+    if (!(fps > 0) || !isfinite(fps)) fps = maxFPS;
+    fps = MIN(maxFPS, fps);
     CGAffineTransform t = track.preferredTransform;
     CGRect displayRect = CGRectApplyAffineTransform(
         CGRectMake(0, 0, natural.width, natural.height), t);
     CGFloat dispW = fabs(displayRect.size.width);
     CGFloat dispH = fabs(displayRect.size.height);
     if (dispW < 2 || dispH < 2) { dispW = natural.width; dispH = natural.height; t = CGAffineTransformIdentity; }
-    CGFloat scale = MIN(1.0, kLAPreviewMaxDimension / MAX(dispW, dispH));
+    CGFloat scale = MIN(1.0, maxDimension / MAX(dispW, dispH));
     NSInteger outW = MAX(2, (NSInteger)(dispW * scale) & ~1);
     NSInteger outH = MAX(2, (NSInteger)(dispH * scale) & ~1);
     double clip = MIN(duration, kLAPreviewClipSeconds);
@@ -503,7 +523,7 @@ static const double kLAPreviewMaxFPS = 30;
     if (!writer) return nil;
     // Bitrate follows pixel area so small sources stay lean and
     // full 720x1280 / 1280x720 previews get ~2.8Mbps at 30fps.
-    NSInteger bitRate = (NSInteger)MIN(3000000.0,
+    NSInteger bitRate = (NSInteger)MIN(is540 ? 1500000.0 : 3000000.0,
         MAX(500000.0, (double)outW * outH * fps * 0.105));
     NSDictionary *settings = @{
         AVVideoCodecKey: AVVideoCodecTypeH264,

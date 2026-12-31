@@ -5,7 +5,8 @@ NS_ASSUME_NONNULL_BEGIN
 // v3.11: pre-generated preview files for thumbnail autoplay.
 // Playing the originals capped concurrency at 12 and still
 // stuttered on high-bitrate sources; a cached preview (max
-// dimension 1280 since v4.53, frame rate min(30, source fps) --
+// dimension 1280 since v4.53 (v5.27: 设置可选 540P 长边960/
+// 24帧/1.5Mbps封顶，默认仍 720P), frame rate min(30, source fps) --
 // 60->30, 30->30, 24->24, first 20 seconds looped (whole clip if
 // shorter), SDR (HDR tone-mapped to BT.709), H.264 High Profile
 // ~2.8Mbps at 720x1280@30, no audio) plays every visible
