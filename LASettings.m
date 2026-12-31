@@ -601,10 +601,11 @@
         [spec[@"format"] integerValue] == 2 ? 0
         : [spec[@"format"] integerValue] == 1 ? 1 : 2;
     self.durationControl =
-        [self segmented:@[@"5 秒", @"10 秒", @"15 秒", @"20 秒"]];
+        [self segmented:@[@"2 秒", @"5 秒", @"10 秒", @"15 秒",
+                          @"20 秒"]];
     self.durationControl.selectedSegmentIndex =
         [self indexOfValue:[spec[@"duration"] integerValue]
-                    inList:@[@5, @10, @15, @20]];
+                    inList:@[@2, @5, @10, @15, @20]];
     self.modeControl = [self segmented:@[@"前段", @"整段分镜"]];
     self.modeControl.selectedSegmentIndex =
         [spec[@"mode"] integerValue] == 1 ? 1 : 0;
@@ -784,7 +785,7 @@
         : s.thumbVideoFormat == 1 ? 1 : 2;
     self.durationControl.selectedSegmentIndex =
         [self indexOfValue:s.thumbVideoDuration
-                    inList:@[@5, @10, @15, @20]];
+                    inList:@[@2, @5, @10, @15, @20]];
     self.modeControl.selectedSegmentIndex =
         s.thumbVideoContentMode == 1 ? 1 : 0;
     self.segmentsStepper.value = s.thumbVideoSegments;
@@ -808,7 +809,7 @@
     if (self.pendingClear) {
         [s setThumbVideoOverride:nil forItem:self.item];
     } else {
-        NSArray *durations = @[@5, @10, @15, @20];
+        NSArray *durations = @[@2, @5, @10, @15, @20];
         NSArray *segSecs = @[@1, @2, @3, @5];
         [s setThumbVideoOverride:@{
             @"format": @(self.formatControl.selectedSegmentIndex == 0
@@ -1007,7 +1008,8 @@
                 @[@2, @"360P（最快）"], @[@1, @"540P（生成快）"],
                 @[@0, @"720P（更清晰）"]]],
             [self menuRow:@"时长" key:@"thumbVideoDuration" options:@[
-                @[@5, @"5 秒"], @[@10, @"10 秒"], @[@15, @"15 秒"],
+                @[@2, @"2 秒"], @[@5, @"5 秒"], @[@10, @"10 秒"],
+                @[@15, @"15 秒"],
                 @[@20, @"20 秒"]]],
             [self actionRow:@"码率"
                      detail:[LAAppSettings sharedSettings]

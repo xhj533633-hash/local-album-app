@@ -23,7 +23,7 @@ extern NSString * const LAAppSettingsDidChangeNotification;
 @property (nonatomic, assign) BOOL liveThumbAutoPlay;   // Live 图缩略图自动播放, default YES (v3.16)
 @property (nonatomic, assign) NSInteger thumbVideoFormat; // v5.27 缩略视频格式 0=720P(长边1280/30帧, default) 1=540P(长边960/24帧/1.5Mbps) 2=360P(长边640/24帧/0.8Mbps, v5.33)
 // v5.28 缩略视频自由设定 (global defaults; per-item override below)
-@property (nonatomic, assign) NSInteger thumbVideoDuration; // 前段时长 5/10/15/20秒, default 20
+@property (nonatomic, assign) NSInteger thumbVideoDuration; // 前段时长 2/5/10/15/20秒, default 20
 @property (nonatomic, assign) double thumbVideoBitrateMbps; // 码率 0.5..3.0 Mbps, 0=自动(旧公式封顶); 不超过原视频码率
 @property (nonatomic, assign) NSInteger thumbVideoContentMode; // 0=前xx秒(default) 1=整段分镜
 @property (nonatomic, assign) NSInteger thumbVideoSegments; // 分镜段数 2..10, default 3

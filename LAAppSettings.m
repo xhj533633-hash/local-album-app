@@ -157,10 +157,10 @@ NSString * const LAAppSettingsDidChangeNotification = @"LAAppSettingsDidChange";
 // existing preview cache file valid.
 - (NSInteger)thumbVideoDuration {
     NSInteger v = [self intForKey:@"la_thumb_video_duration" default:20];
-    return (v == 5 || v == 10 || v == 15 || v == 20) ? v : 20;
+    return (v == 2 || v == 5 || v == 10 || v == 15 || v == 20) ? v : 20;
 }
 - (void)setThumbVideoDuration:(NSInteger)v {
-    if (v != 5 && v != 10 && v != 15 && v != 20) v = 20;
+    if (v != 2 && v != 5 && v != 10 && v != 15 && v != 20) v = 20;
     [self setInt:v forKey:@"la_thumb_video_duration"];
 }
 - (double)thumbVideoBitrateMbps {
@@ -234,7 +234,8 @@ NSString * const LAAppSettingsDidChangeNotification = @"LAAppSettingsDidChange";
         : self.thumbVideoFormat;
     NSInteger duration = o[@"duration"] ? [o[@"duration"] integerValue]
                                         : self.thumbVideoDuration;
-    if (duration != 5 && duration != 10 && duration != 15 && duration != 20)
+    if (duration != 2 && duration != 5 && duration != 10 &&
+        duration != 15 && duration != 20)
         duration = 20;
     double bitrate = o[@"bitrate"] ? [o[@"bitrate"] doubleValue]
                                    : self.thumbVideoBitrateMbps;
