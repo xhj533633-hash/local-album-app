@@ -467,9 +467,9 @@ static void LASidebarSetText(UILabel *label, NSString *text) {
     }
     [self stopThumbPlayback];
     playerItem.preferredForwardBufferDuration = 0; // v3.71 local preview file, no buffering wait
-    for (AVPlayerItemTrack *t in playerItem.tracks)
-        if ([t.assetTrack.mediaType isEqualToString:AVMediaTypeAudio])
-            t.enabled = NO;
+    // v5.50: no tracks walk -- previews have no audio track
+    // and the player is muted; reading .tracks here forced
+    // a synchronous asset load on the main thread per cell.
     AVPlayer *player = [AVPlayer playerWithPlayerItem:playerItem];
     player.muted = YES;
     player.actionAtItemEnd = AVPlayerActionAtItemEndNone;
@@ -4548,18 +4548,20 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 // that scroll away (real PhotoKit cancellation in LAStore).
 - (void)collectionView:(UICollectionView *)collectionView
     prefetchItemsAtIndexPaths:(NSArray<NSIndexPath *> *)indexPaths {
-    if (self.prefetchTokens.count > 24) return;
     for (NSIndexPath *ip in indexPaths) {
+        if (self.prefetchTokens.count >= 24) break;
         if (ip.item < 0 || ip.item >= (NSInteger)self.items.count) continue;
         NSDictionary *item = self.items[ip.item];
         if ([[LAStore sharedStore] cachedThumbnailForItem:item]) continue;
         if (self.prefetchTokens[item[@"id"]]) continue;
         __weak typeof(self) weakSelf = self;
-        CGFloat prefetchTarget = self.collection.bounds.size.width /
-            MAX(1, self.columns) *
-            [UIScreen mainScreen].nativeScale * 1.5;
+        // v5.50: same target as cells (0 = tier by columns) so
+        // prefetch and cell dedupe into one decode instead of
+        // decoding two tiers of the same poster; background
+        // QoS on the capped decode queue.
         NSUUID *token = [[LAStore sharedStore]
-            loadThumbnailForItem:item targetLongEdge:prefetchTarget
+            loadThumbnailForItem:item targetLongEdge:0
+                      background:YES
                       completion:^(UIImage *img) {
                 (void)img;
                 [weakSelf.prefetchTokens removeObjectForKey:item[@"id"]];

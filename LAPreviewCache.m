@@ -24,6 +24,11 @@ static const double kLAPreviewMaxFPS = 30;
 // with no failure penalty, PhotoKit requests are cancelled.
 @property (nonatomic, assign) BOOL suspended;
 @property (nonatomic, strong) NSMutableDictionary<NSString *, NSOperation *> *operations;
+// v5.50: enqueue order + newest key, for queue trimming
+// (cap 12, drop oldest Low) without scanning the whole queue
+// on every enqueue.
+@property (nonatomic, strong) NSMutableArray<NSString *> *operationOrder;
+@property (nonatomic, copy) NSString *lastQueuedKey;
 @property (nonatomic, strong) NSMutableSet<NSString *> *suspendedAbortKeys;
 @property (nonatomic, strong) NSMutableSet<NSNumber *> *activeRequestIDs;
 @property (nonatomic, strong) NSMutableSet<NSNumber *> *activeResourceRequestIDs;
@@ -66,6 +71,7 @@ static const double kLAPreviewMaxFPS = 30;
         _failedAt = [NSMutableDictionary dictionary];
         _keyGenerations = [NSMutableDictionary dictionary];
         _operations = [NSMutableDictionary dictionary];
+        _operationOrder = [NSMutableArray array];
         _suspendedAbortKeys = [NSMutableSet set];
         _activeRequestIDs = [NSMutableSet set];
         _activeResourceRequestIDs = [NSMutableSet set];
@@ -279,6 +285,7 @@ static const double kLAPreviewMaxFPS = 30;
                 }
                 [op cancel];
                 [self.operations removeObjectForKey:key];
+                [self.operationOrder removeObject:key];
                 [cancelledKeys addObject:key];
             }
             requestIDs = self.activeRequestIDs.allObjects;
@@ -340,14 +347,64 @@ static const double kLAPreviewMaxFPS = 30;
     __weak typeof(self) weakSelf = self;
     // v3.71: newest visible request jumps the queue; older
     // queued (likely scrolled past) work drops to low.
-    for (NSOperation *op in self.queue.operations)
-        if (!op.isExecuting) op.queuePriority = NSOperationQueuePriorityLow;
+    // v5.50: only the previous newest can still be VeryHigh
+    // (every older op was demoted by the enqueue after it),
+    // so demote just that one instead of scanning the queue
+    // on the main thread per enqueue.
+    @synchronized (self) {
+        NSOperation *prev = self.lastQueuedKey
+            ? self.operations[self.lastQueuedKey] : nil;
+        if (prev && !prev.isExecuting)
+            prev.queuePriority = NSOperationQueuePriorityLow;
+        self.lastQueuedKey = key;
+    }
     NSBlockOperation *op = [NSBlockOperation blockOperationWithBlock:^{
         [weakSelf generatePreviewForItem:item key:key epoch:epoch generation:generation];
     }];
     op.queuePriority = NSOperationQueuePriorityVeryHigh;
-    @synchronized (self) { self.operations[key] = op; }
+    @synchronized (self) {
+        self.operations[key] = op;
+        [self.operationOrder addObject:key];
+    }
     [self.queue addOperation:op];
+    [self trimQueue];
+}
+// v5.50: cap queued+executing generation at 12. Fast
+// scrolling used to pile up hundreds of stale transcodes
+// (2 lanes drain ~1/s) that kept stealing the hardware
+// decoder from the visible screen for minutes after the
+// scroll stopped. Over the cap, drop the oldest Low op:
+// cancelled before it starts, completed through the
+// no-penalty abort path (suspendedAbortKeys, same as the
+// v5.26 viewer suspension), so its callback fires exactly
+// once with nil and no 120s failedAt penalty -- the cell
+// simply re-asks if it is still (or again) visible.
+// Trade-off: scrolled-past cells no longer pre-generate.
+- (void)trimQueue {
+    NSMutableArray<NSString *> *victims = [NSMutableArray array];
+    @synchronized (self) {
+        while (self.operations.count > 12) {
+            NSString *victim = nil;
+            for (NSString *k in self.operationOrder) {
+                NSOperation *op = self.operations[k];
+                if (op && !op.isExecuting &&
+                    op.queuePriority == NSOperationQueuePriorityLow) {
+                    victim = k;
+                    break;
+                }
+            }
+            if (!victim) break;
+            NSOperation *op = self.operations[victim];
+            [op cancel];
+            [self.operations removeObjectForKey:victim];
+            [self.operationOrder removeObject:victim];
+            [self.suspendedAbortKeys addObject:victim];
+            [victims addObject:victim];
+        }
+    }
+    for (NSString *key in victims)
+        [self finishKey:key url:nil
+             generation:[self generationForKey:key]];
 }
 
 - (void)finishKey:(NSString *)key url:(NSURL *)url {
@@ -361,6 +418,7 @@ static const double kLAPreviewMaxFPS = 30;
         callbacks = self.pending[key];
         [self.pending removeObjectForKey:key];
         [self.operations removeObjectForKey:key];
+        [self.operationOrder removeObject:key];
         BOOL aborted = [self.suspendedAbortKeys containsObject:key];
         [self.suspendedAbortKeys removeObject:key];
         if (url) {

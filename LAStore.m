@@ -3257,11 +3257,27 @@ static NSDictionary *LAAppGroupDiagnostics(void) {
     [self storeThumbnail:img forItem:item tier:1024];
     return img;
 }
-+ (NSMutableSet<NSUUID *> *)cancelledThumbLoads {
-    static NSMutableSet *set;
++ (NSMutableOrderedSet<NSUUID *> *)cancelledThumbLoads {
+    static NSMutableOrderedSet *set;
     static dispatch_once_t once;
-    dispatch_once(&once, ^{ set = [NSMutableSet set]; });
+    dispatch_once(&once, ^{ set = [NSMutableOrderedSet orderedSet]; });
     return set;
+}
+// v5.50: poster decode runs on a capped queue (4 lanes)
+// instead of unbounded global UserInitiated dispatch, so a
+// screenful of new cells + prefetch cannot flood every core
+// and starve thumbnail-player startup. Prefetch ops run at
+// Utility QoS / Low priority on the same queue.
++ (NSOperationQueue *)thumbDecodeQueue {
+    static NSOperationQueue *queue;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        queue = [[NSOperationQueue alloc] init];
+        queue.maxConcurrentOperationCount = 4;
+        queue.qualityOfService = NSQualityOfServiceUserInitiated;
+        queue.name = @"la.thumbDecode";
+    });
+    return queue;
 }
 // v5.41 dedupe: itemID|tier -> {callbacks: [{token, block}],
 // reqID: NSNumber}. Prefetch + cell + cover asking for the
@@ -3276,7 +3292,18 @@ static NSDictionary *LAAppGroupDiagnostics(void) {
     if (!token) return;
     NSNumber *reqID = nil;
     @synchronized ([LAStore thumbInFlight]) {
-        [[LAStore cancelledThumbLoads] addObject:token];
+        // v5.50: the set only covers the finish-snapshot race
+        // (cancel already filters the callback list), and a
+        // token whose callback was filtered never comes back
+        // through finish to be removed -- it leaked forever.
+        // Bound it FIFO; evicting a very old token can at
+        // worst deliver one stale poster, which cells reject
+        // by itemID.
+        NSMutableOrderedSet<NSUUID *> *cancelled =
+            [LAStore cancelledThumbLoads];
+        [cancelled addObject:token];
+        while (cancelled.count > 256)
+            [cancelled removeObjectAtIndex:0];
         NSMutableDictionary *inFlight = [LAStore thumbInFlight];
         for (NSString *key in inFlight.allKeys.copy) {
             NSMutableDictionary *entry = inFlight[key];
@@ -3311,6 +3338,14 @@ static NSDictionary *LAAppGroupDiagnostics(void) {
 - (NSUUID *)loadThumbnailForItem:(NSDictionary *)item
                  targetLongEdge:(CGFloat)targetLongEdge
                       completion:(void (^)(UIImage * _Nullable))completion {
+    return [self loadThumbnailForItem:item
+                     targetLongEdge:targetLongEdge
+                         background:NO completion:completion];
+}
+- (NSUUID *)loadThumbnailForItem:(NSDictionary *)item
+                 targetLongEdge:(CGFloat)targetLongEdge
+                     background:(BOOL)background
+                      completion:(void (^)(UIImage * _Nullable))completion {
     NSUUID *token = [NSUUID UUID];
     NSInteger tier = [LAStore thumbTierForTargetLongEdge:targetLongEdge];
     UIImage *cached = [self cachedThumbnailForItem:item atLeastTier:tier];
@@ -3329,6 +3364,15 @@ static NSDictionary *LAAppGroupDiagnostics(void) {
         if (entry) {
             [entry[@"callbacks"] addObject:
                 @{@"token": token, @"block": [callback copy]}];
+            // v5.50: a visible caller joining a prefetch load
+            // boosts it out of Utility so the cell is not
+            // stuck behind background work.
+            NSOperation *op = entry[@"op"];
+            if (!background && op && !op.isExecuting) {
+                op.qualityOfService =
+                    NSQualityOfServiceUserInitiated;
+                op.queuePriority = NSOperationQueuePriorityHigh;
+            }
             return token; // deduped into the in-flight load
         }
         entry = [@{@"callbacks": [NSMutableArray arrayWithObject:
@@ -3369,6 +3413,30 @@ static NSDictionary *LAAppGroupDiagnostics(void) {
         @synchronized ([LAStore thumbInFlight]) {
             return [entry[@"callbacks"] count] > 0;
         }
+    };
+    // v5.50: local/external poster work goes on the capped
+    // decode queue, and cancellation is checked when the op
+    // actually starts -- previously a cancelled load still
+    // decoded, scaled and wrote cache at UserInitiated.
+    void (^enqueueDecode)(void (^)(void)) = ^(void (^work)(void)) {
+        NSBlockOperation *op =
+            [NSBlockOperation blockOperationWithBlock:^{
+                if (!entryWanted()) {
+                    finish(nil, YES);
+                    return;
+                }
+                work();
+            }];
+        op.qualityOfService = background
+            ? NSQualityOfServiceUtility
+            : NSQualityOfServiceUserInitiated;
+        op.queuePriority = background
+            ? NSOperationQueuePriorityLow
+            : NSOperationQueuePriorityHigh;
+        @synchronized ([LAStore thumbInFlight]) {
+            entry[@"op"] = op;
+        }
+        [[LAStore thumbDecodeQueue] addOperation:op];
     };
     NSURL *thumbURL = [self thumbURLForItem:item];
     NSURL *fileURL = [self fileURLForItem:item];
@@ -3439,11 +3507,12 @@ static NSDictionary *LAAppGroupDiagnostics(void) {
         return token;
     }
     if ([item[@"externalPath"] length] && isVideo) {
-        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        enqueueDecode(^{
             NSURL *cacheURL = LAExtThumbCacheURL(item);
             UIImage *thumb = cacheURL
                 ? LADownsampledImage(cacheURL, tier) : nil;
             if (!thumb) {
+                if (!entryWanted()) { finish(nil, YES); return; }
                 AVURLAsset *asset = [AVURLAsset URLAssetWithURL:fileURL options:nil];
                 AVAssetImageGenerator *gen =
                     [AVAssetImageGenerator assetImageGeneratorWithAsset:asset];
@@ -3465,7 +3534,7 @@ static NSDictionary *LAAppGroupDiagnostics(void) {
     if ([item[@"externalPath"] length]) {
         // External stills via the disk thumb cache (1200px on
         // disk, tier decode in memory).
-        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        enqueueDecode(^{
             NSURL *cacheURL = LAExtThumbCacheURL(item);
             UIImage *thumb = cacheURL
                 ? LADownsampledImage(cacheURL, tier) : nil;
@@ -3480,7 +3549,7 @@ static NSDictionary *LAAppGroupDiagnostics(void) {
         });
         return token;
     }
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+    enqueueDecode(^{
         BOOL thumbExists = thumbURL &&
             [[NSFileManager defaultManager] fileExistsAtPath:thumbURL.path];
         // Old/small thumbs regenerate from the original once,
@@ -3508,6 +3577,7 @@ static NSDictionary *LAAppGroupDiagnostics(void) {
             // v4.95: lightweight scan import skipped poster
             // generation; extract one frame here (background) and
             // persist it so covers and later loads have a poster.
+            if (!entryWanted()) { finish(nil, YES); return; }
             AVURLAsset *asset = [AVURLAsset URLAssetWithURL:fileURL
                                                     options:nil];
             double dur = CMTimeGetSeconds(asset.duration);

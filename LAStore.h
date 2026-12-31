@@ -162,6 +162,13 @@ extern NSString * const LAUncategorizedAlbumID; // legacy v1 pseudo-id, migratio
 - (NSUUID *)loadThumbnailForItem:(NSDictionary *)item
                  targetLongEdge:(CGFloat)targetLongEdge
                       completion:(void (^)(UIImage * _Nullable image))completion;
+// v5.50: background=YES for prefetch -- Utility QoS on the
+// capped decode queue; a visible cell asking for the same
+// poster boosts the in-flight op back to UserInitiated.
+- (NSUUID *)loadThumbnailForItem:(NSDictionary *)item
+                 targetLongEdge:(CGFloat)targetLongEdge
+                     background:(BOOL)background
+                      completion:(void (^)(UIImage * _Nullable image))completion;
 - (void)cancelThumbnailLoad:(NSUUID *)token;
 // v2.90: viewer-size (native panel pixels) image cache. The grid
 // preloads visible stills so opening flies in already sharp,
