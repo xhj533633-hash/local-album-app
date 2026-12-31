@@ -65,12 +65,6 @@ static void LASidebarSetText(UILabel *label, NSString *text) {
 @property (nonatomic, copy, nullable) NSString *thumbPlayingKey; // v5.31 spec key of playing preview
 @property (nonatomic, copy, nullable) NSString *thumbRequestedID; // v4.31 scroll: dedupe preview requests
 @property (nonatomic, copy, nullable) NSString *thumbRequestedKey; // v5.31 spec key of in-flight request
-// v5.42: a start waiting on the asset's duration load (see
-// startThumbPlayback) -- cleared by stopThumbPlayback so a
-// recycled / stopped cell never builds the player late.
-@property (nonatomic, strong, nullable) AVPlayerItem *thumbPendingItem;
-@property (nonatomic, copy, nullable) NSString *thumbPendingID;
-@property (nonatomic, copy, nullable) NSString *thumbPendingKey;
 @property (nonatomic, copy, nullable) NSString *fitSizeText;
 @property (nonatomic, assign) CGFloat fitSizeW;
 @property (nonatomic, copy, nullable) NSString *fitDurText;
@@ -484,15 +478,12 @@ static void LASidebarSetText(UILabel *label, NSString *text) {
 // v3.10: muted looping thumbnail playback. Poster shows
 // under the player layer (aspect-fill, clipped by
 // imageView's corner radius), badges untouched.
-// v5.42: building the player must not block the main
-// thread. Touching playerItem.tracks (as v5.41 did to
-// disable audio) synchronously loads asset metadata --
-// dozens of cells starting in one pass stalled the grid,
-// which is exactly the reported "open thumbnail playback
-// and the grid dies" (closed = smooth). The preview file
-// has no audio track, so nothing needs disabling.
-// Duration loads async; the player builds on completion
-// if this cell still wants the same preview.
+// v5.44: build synchronously. The v5.42 duration preload
+// gate (looper-era need) left newly appearing cells as
+// posters until scrolling stopped -- its completion was
+// dispatched to the main queue and only ran at settle.
+// The single player (v5.43) needs no duration up front,
+// and nothing here touches tracks/metadata synchronously.
 - (void)startThumbPlayback:(AVPlayerItem *)playerItem itemID:(NSString *)itemID key:(NSString *)key {
     if (!playerItem || ![self.itemID isEqualToString:itemID]) return;
     // v5.31: same item but new spec key must replace the old
@@ -502,39 +493,9 @@ static void LASidebarSetText(UILabel *label, NSString *text) {
         [self.thumbPlayer play];
         return;
     }
-    if ([self.thumbPendingID isEqualToString:itemID] &&
-        [self.thumbPendingKey isEqualToString:key])
-        return; // same start already loading
     [self stopThumbPlayback];
     playerItem.preferredForwardBufferDuration = 0; // v3.71 local preview file, no buffering wait
-    AVAsset *asset = playerItem.asset;
-    if ([asset statusOfValueForKey:@"duration" error:nil] ==
-        AVKeyValueStatusLoaded) {
-        [self buildThumbPlayer:playerItem itemID:itemID key:key];
-        return;
-    }
-    self.thumbPendingItem = playerItem;
-    self.thumbPendingID = itemID;
-    self.thumbPendingKey = key;
-    __weak typeof(self) weakSelf = self;
-    [asset loadValuesAsynchronouslyForKeys:@[@"duration"]
-                         completionHandler:^{
-        dispatch_async(dispatch_get_main_queue(), ^{
-            LAGridCell *cell = weakSelf;
-            if (!cell || cell.thumbPendingItem != playerItem ||
-                ![cell.itemID isEqualToString:itemID])
-                return; // stopped / recycled meanwhile
-            cell.thumbPendingItem = nil;
-            cell.thumbPendingID = nil;
-            cell.thumbPendingKey = nil;
-            if ([asset statusOfValueForKey:@"duration"
-                                     error:nil] !=
-                AVKeyValueStatusLoaded)
-                return; // poster stays; next pass retries
-            [cell buildThumbPlayer:playerItem itemID:itemID
-                               key:key];
-        });
-    }];
+    [self buildThumbPlayer:playerItem itemID:itemID key:key];
 }
 - (void)buildThumbPlayer:(AVPlayerItem *)playerItem
                   itemID:(NSString *)itemID key:(NSString *)key {
@@ -587,7 +548,9 @@ static void LASidebarSetText(UILabel *label, NSString *text) {
         toleranceBefore:kCMTimeZero
          toleranceAfter:kCMTimeZero
       completionHandler:^(BOOL finished) {
-        dispatch_async(dispatch_get_main_queue(), ^{
+        // v5.44: common modes so the seam resumes mid-scroll.
+        CFRunLoopPerformBlock(CFRunLoopGetMain(),
+                              kCFRunLoopCommonModes, ^{
             LAGridCell *cell = weakSelf;
             if (!finished || !cell ||
                 cell.thumbPlayer != player ||
@@ -595,6 +558,7 @@ static void LASidebarSetText(UILabel *label, NSString *text) {
                 return;
             [player playImmediatelyAtRate:1.0];
         });
+        CFRunLoopWakeUp(CFRunLoopGetMain());
     }];
 }
 - (void)observeValueForKeyPath:(NSString *)keyPath ofObject:(id)object
@@ -613,9 +577,6 @@ static void LASidebarSetText(UILabel *label, NSString *text) {
 }
 - (void)stopThumbPlayback {
     [[LAGridCell liveThumbRegistry] removeObject:self]; // v5.40
-    self.thumbPendingItem = nil; // v5.42 cancel pending start
-    self.thumbPendingID = nil;
-    self.thumbPendingKey = nil;
     if (!self.thumbPlayer) {
         self.thumbPlayingID = nil;
         self.thumbPlayingKey = nil;
@@ -5054,7 +5015,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     // they arrive. v5.40 gated everything to scroll-settle,
     // which read as "nothing plays until I stop". The pass
     // itself is cheap now (memoised keys + memory index);
-    // player builds load duration async off the main thread.
+    // player builds are synchronous and metadata-free.
     NSTimeInterval tNow = [NSDate date].timeIntervalSince1970;
     if (tNow - self.lastThumbPlayUpdate > 0.08) {
         self.lastThumbPlayUpdate = tNow;
@@ -5217,9 +5178,8 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
             demoteQueuedPreviewsExceptItems:candidateItems];
     }
     // v5.42: every candidate processes in this pass, no
-    // settle gate and no stagger (v5.40). Player builds no
-    // longer block the main thread (duration loads async in
-    // the cell), so a screenful of starts is just enqueues.
+    // settle gate and no stagger (v5.40). Player builds are
+    // synchronous but touch no asset metadata (v5.44).
     __weak typeof(self) weakSelf = self;
     void (^processPair)(NSArray *) = ^(NSArray *pair) {
         LAGridCell *cell = pair[0];

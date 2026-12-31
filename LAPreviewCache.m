@@ -612,8 +612,11 @@ static const double kLAPreviewClipSeconds = 20;
             } else if (completion) {
                 // Plain requests drop while suspended; the grid
                 // re-asks after the viewer closes.
-                dispatch_async(dispatch_get_main_queue(),
-                               ^{ completion(nil); });
+                // v5.44: common modes, runs mid-scroll.
+                CFRunLoopPerformBlock(CFRunLoopGetMain(),
+                                      kCFRunLoopCommonModes,
+                                      ^{ completion(nil); });
+                CFRunLoopWakeUp(CFRunLoopGetMain());
             }
             return;
         }
@@ -627,8 +630,11 @@ static const double kLAPreviewClipSeconds = 20;
         if (!bypassFailure && failed &&
             [[NSCalendar currentCalendar] isDateInToday:failed]) {
             if (completion)
-                dispatch_async(dispatch_get_main_queue(),
-                               ^{ completion(nil); });
+                // v5.44: common modes, runs mid-scroll.
+                CFRunLoopPerformBlock(CFRunLoopGetMain(),
+                                      kCFRunLoopCommonModes,
+                                      ^{ completion(nil); });
+                CFRunLoopWakeUp(CFRunLoopGetMain());
             return;
         }
         if (bypassFailure &&
@@ -716,9 +722,13 @@ static const double kLAPreviewClipSeconds = 20;
         }
     }
     if (!callbacks.count) return;
-    dispatch_async(dispatch_get_main_queue(), ^{
+    // v5.44: common modes so a preview finishing mid-scroll
+    // starts playing at once instead of at settle.
+    CFRunLoopPerformBlock(CFRunLoopGetMain(),
+                          kCFRunLoopCommonModes, ^{
         for (void (^cb)(NSURL *) in callbacks) cb(url);
     });
+    CFRunLoopWakeUp(CFRunLoopGetMain());
 }
 
 - (void)generatePreviewForItem:(NSDictionary *)item
