@@ -2195,6 +2195,10 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 // transcoding; depth-counted, resumed when the last one is
 // gone. See presentViewController: override.
 @property (nonatomic, assign) NSInteger thumbSuspensionDepth;
+// v5.40: generation counter for staggered settle starts and
+// finger-down suspension resume checks.
+@property (nonatomic, assign) NSUInteger thumbStartToken;
+@property (nonatomic, assign) NSUInteger thumbHighlightToken;
 @property (nonatomic, assign) NSTimeInterval lastThumbPlayUpdate; // v3.71 throttle
 @property (nonatomic, assign) NSTimeInterval lastThumbPlaySchedule; // v4.31
 // v4.31 scroll: eff* snapshot. Each getter built the scope key
@@ -2346,6 +2350,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 // visible cells (off-screen residue included).
 - (void)stopAllThumbPlayback {
     self.thumbPlayToken++;
+    self.thumbStartToken++; // v5.40 cancel staggered starts
     for (LAGridCell *cell in [LAGridCell liveThumbCells])
         [cell stopThumbPlayback];
 }
@@ -4455,6 +4460,41 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         indexPath.item < (NSInteger)self.items.count)
         [[LAStore sharedStore] preloadViewerImagesForItems:
             @[self.items[indexPath.item]]];
+    // v5.40: finger-down also stops every thumbnail player
+    // and suspends preview transcoding NOW, not at tap-up.
+    // Tearing down dozens of players + aborting the in-flight
+    // transcode in the same frame as presenting the viewer
+    // made opening a video wait; doing it at highlight gives
+    // the decoder/encoder back before the viewer activates.
+    // If the touch turns into a scroll / long-press instead
+    // of an open, didUnhighlight resumes below.
+    if (!self.selecting && !self.presentedViewController) {
+        self.thumbHighlightToken++;
+        [self stopAllThumbPlayback];
+        [[LAPreviewCache sharedCache] setSuspended:YES];
+    }
+}
+- (void)collectionView:(UICollectionView *)collectionView
+    didUnhighlightItemAtIndexPath:(NSIndexPath *)indexPath {
+    // v5.40: touch ended without opening (scroll, long-press
+    // selection, cancelled tap): resume after a beat. The
+    // delay lets didSelect present the viewer first -- its
+    // presentedViewController then blocks this resume.
+    NSUInteger token = self.thumbHighlightToken;
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                 (int64_t)(0.4 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        if (!weakSelf || token != weakSelf.thumbHighlightToken)
+            return;
+        if (weakSelf.presentedViewController ||
+            [weakSelf gridScrolling] || !weakSelf.view.window ||
+            [UIApplication sharedApplication].applicationState !=
+                UIApplicationStateActive)
+            return;
+        [[LAPreviewCache sharedCache] setSuspended:NO];
+        [weakSelf updateThumbPlayback];
+    });
 }
 - (void)collectionView:(UICollectionView *)collectionView
     didSelectItemAtIndexPath:(NSIndexPath *)indexPath {
@@ -5003,6 +5043,13 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     BOOL on = (playSettings.thumbAutoPlay ||
                playSettings.liveThumbAutoPlay) &&
               !self.presentedViewController && self.view.window;
+    // v5.40: a settle pass with nothing presented owns the
+    // resume (finger-down suspension, sheet close, viewer
+    // close all funnel here); never resume in background.
+    if (!self.presentedViewController && self.view.window &&
+        [UIApplication sharedApplication].applicationState ==
+            UIApplicationStateActive)
+        [[LAPreviewCache sharedCache] setSuspended:NO];
     // v3.11: every visible video thumbnail plays its cached
     // preview file -- no concurrency cap. Not generated yet:
     // static poster while LAPreviewCache transcodes in the
@@ -5075,12 +5122,24 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
             cancelQueuedPreviewsExceptItems:candidateItems];
     }
     BOOL scrolling = [self gridScrolling]; // v5.40
-    for (NSArray *pair in candidates) {
+    // v5.40: stagger settle starts across frames. Starting a
+    // whole screenful in one pass -- spec key + file stats +
+    // AVPlayerItem/QueuePlayer/Looper/layer per cell, dozens
+    // at once on the main thread -- was itself the visible
+    // hitch when scrolling stopped / the album opened, even
+    // at 360P. First chunk starts now, the rest follow a
+    // frame apart; a new pass / scroll / presentation
+    // invalidates the remainder (token + gates below).
+    NSUInteger startToken = ++self.thumbStartToken;
+    __weak typeof(self) weakSelf = self;
+    BOOL (^processPair)(NSArray *) = ^BOOL(NSArray *pair) {
         LAGridCell *cell = pair[0];
         NSString *itemID = cell.itemID;
-        if (!itemID) continue;
+        if (!itemID) return NO;
         NSDictionary *item = pair[1];
-        if (![item[@"id"] isEqualToString:itemID]) continue;
+        if (![item[@"id"] isEqualToString:itemID]) return NO;
+        if (![weakSelf.collection.visibleCells containsObject:cell])
+            return NO;
         // v5.31: judge by spec key, not item id alone -- after
         // a custom/global spec change the old preview is still
         // playing under the same id and must be replaced.
@@ -5089,18 +5148,19 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         if ([cell.thumbPlayingID isEqualToString:itemID] &&
             [cell.thumbPlayingKey isEqualToString:key]) {
             [cell.thumbPlayer play];
-            continue;
+            return NO; // already playing: no stagger budget
         }
         // v5.40: while the grid is moving, do not build new
         // players and do not issue new generation requests;
         // the settle pass re-runs this and starts/requests
         // the visible set at once.
-        if (scrolling) continue;
+        if (scrolling) return NO;
         NSURL *preview = [[LAPreviewCache sharedCache]
-            cachedPreviewURLForItem:item];
+            cachedPreviewURLForKey:key]; // v5.40 no key recompute
         if (preview) {
             [cell startThumbPlayback:[AVPlayerItem playerItemWithURL:preview]
                               itemID:itemID key:key];
+            return YES;
         } else if (![cell.thumbRequestedKey isEqualToString:key]) {
             // v4.31: one in-flight request per cell/item; repeated
             // settle passes re-asked for every uncached preview.
@@ -5149,8 +5209,35 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
                             [AVPlayerItem playerItemWithURL:url]
                                               itemID:itemID key:key];
                 }];
+            return YES; // generation request issued
         }
-    }
+        return NO;
+    };
+    __block void (^processFrom)(NSUInteger);
+    processFrom = ^(NSUInteger idx) {
+        if (!weakSelf || startToken != weakSelf.thumbStartToken ||
+            [weakSelf gridScrolling] ||
+            weakSelf.presentedViewController) {
+            processFrom = nil;
+            return;
+        }
+        NSUInteger budget = idx == 0 ? 6 : 8;
+        NSUInteger done = 0;
+        while (idx < candidates.count && done < budget) {
+            if (processPair(candidates[idx])) done++;
+            idx++;
+        }
+        if (idx >= candidates.count) {
+            processFrom = nil;
+            return;
+        }
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                     (int64_t)(0.016 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            if (processFrom) processFrom(idx);
+        });
+    };
+    processFrom(0);
 }
 // v2.90: preload viewer-size stills for the visible window
 // (debounced until scrolling settles) so tap-to-open is sharp

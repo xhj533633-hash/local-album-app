@@ -19,6 +19,10 @@ NS_ASSUME_NONNULL_BEGIN
 + (instancetype)sharedCache;
 // Existing preview file for the item, nil if not generated yet.
 - (nullable NSURL *)cachedPreviewURLForItem:(NSDictionary *)item;
+// v5.40: same lookup by an already-computed preview key, so
+// the grid settle pass does not compute spec+hash twice per
+// cell in the same frame it builds dozens of players.
+- (nullable NSURL *)cachedPreviewURLForKey:(NSString *)key;
 // v5.31: identity+effective-spec key. Grid playback compares
 // this (not just item id) so a spec change replaces the old
 // preview instead of continuing to play it.

@@ -311,7 +311,10 @@ static const double kLAPreviewClipSeconds = 20;
 
 - (NSURL *)cachedPreviewURLForItem:(NSDictionary *)item {
     if (![item[@"id"] isKindOfClass:[NSString class]] || ![item[@"id"] length]) return nil;
-    NSString *key = [self keyForItem:item];
+    return [self cachedPreviewURLForKey:[self keyForItem:item]];
+}
+- (NSURL *)cachedPreviewURLForKey:(NSString *)key {
+    if (!key.length) return nil;
     // Current tagged name first, then pre-v5.37 / pre-v3.16
     // legacy names, so existing caches keep hitting.
     for (NSString *name in [self namesForKey:key]) {
