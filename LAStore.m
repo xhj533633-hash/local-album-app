@@ -156,6 +156,9 @@ static void LARemovePreviewCacheForItem(NSDictionary *item) {
 @property (nonatomic, assign) BOOL scanScheduled; // v4.93 deferred scan
 @property (nonatomic, assign) BOOL lightweightRegister; // v4.93 scan import: no video thumb gen
 @property (nonatomic, assign) BOOL thumbBackfillRunning; // v4.95
+@property (nonatomic, assign) BOOL dimensionBackfillRunning; // v5.41
+@property (nonatomic, strong) NSMutableSet<NSString *> *thumbBackfillFailed; // v5.41 negative cache
+@property (nonatomic, strong) NSMutableSet<NSString *> *dimensionBackfillFailed; // v5.41
 @property (nonatomic, assign) BOOL groupAvailable;
 @property (nonatomic, copy, nullable) NSString *resolvedGroupID;
 @property (nonatomic, copy) NSArray<NSString *> *altAppGroups;
@@ -2759,6 +2762,9 @@ static NSDictionary *LAAppGroupDiagnostics(void) {
 
 + (void)evictCachesForItemID:(NSString *)itemID {
     if (!itemID.length) return;
+    for (NSNumber *tier in @[@512, @768, @1024])
+        [[LAStore thumbCache] removeObjectForKey:
+            [NSString stringWithFormat:@"%@|%@", itemID, tier]];
     [[LAStore thumbCache] removeObjectForKey:itemID];
     [[LAStore viewerImageCache] removeObjectForKey:itemID];
 }
@@ -3050,12 +3056,17 @@ static NSDictionary *LAAppGroupDiagnostics(void) {
     dispatch_once(&once, ^{ d = [NSMutableDictionary dictionary]; });
     return d;
 }
++ (NSMutableSet<NSString *> *)viewerPreloadPriorityKeys {
+    static NSMutableSet *set; static dispatch_once_t once;
+    dispatch_once(&once, ^{ set = [NSMutableSet set]; });
+    return set;
+}
 + (NSOperationQueue *)viewerPreloadQueue {
     static NSOperationQueue *q; static dispatch_once_t once;
     dispatch_once(&once, ^{
         q = [[NSOperationQueue alloc] init];
-        q.maxConcurrentOperationCount = 3;
-        q.qualityOfService = NSQualityOfServiceUserInitiated;
+        q.maxConcurrentOperationCount = 1; // v5.41 was 3
+        q.qualityOfService = NSQualityOfServiceUtility;
     });
     return q;
 }
@@ -3069,6 +3080,11 @@ static NSDictionary *LAAppGroupDiagnostics(void) {
     for (NSDictionary *item in items) {
         if ([item[@"kind"] isEqualToString:@"video"] ||
             [LAStore isGIFItem:item]) continue;
+        // v5.41: background neighbour preload never reads an
+        // external provider file (may trigger a download);
+        // finger-down single-item load still may.
+        if (items.count > 1 && [item[@"externalPath"] length])
+            continue;
         NSString *key = item[@"id"];
         if (!key || [want containsObject:key]) continue;
         [want addObject:key];
@@ -3079,7 +3095,9 @@ static NSDictionary *LAAppGroupDiagnostics(void) {
         // Single-item call = finger-down priority load; it must
         // not cancel the visible-window preloads.
         for (NSString *key in items.count > 1 ? [ops.allKeys copy] : @[])
-            if (![want containsObject:key]) {
+            if (![want containsObject:key] &&
+                ![[LAStore viewerPreloadPriorityKeys]
+                    containsObject:key]) {
                 [ops[key] cancel]; // stale visible window
                 [ops removeObjectForKey:key];
             }
@@ -3093,7 +3111,16 @@ static NSDictionary *LAAppGroupDiagnostics(void) {
         @synchronized (ops) { if (ops[key]) continue; }
         __weak typeof(self) weakSelf = self;
         __block UIImage *loaded = nil;
+        __weak NSBlockOperation *weakOp = nil;
         NSBlockOperation *op = [NSBlockOperation blockOperationWithBlock:^{
+            if (weakOp.isCancelled) {
+                @synchronized (ops) {
+                    [ops removeObjectForKey:key];
+                    [[LAStore viewerPreloadPriorityKeys]
+                        removeObject:key];
+                }
+                return;
+            }
             if ([item[@"phAssetID"] length]) {
                 PHAsset *asset = [PHAsset
                     fetchAssetsWithLocalIdentifiers:@[item[@"phAssetID"]]
@@ -3101,7 +3128,10 @@ static NSDictionary *LAAppGroupDiagnostics(void) {
                 if (asset) {
                     PHImageRequestOptions *o =
                         [[PHImageRequestOptions alloc] init];
-                    o.networkAccessAllowed = YES;
+                    // v5.41: preload never triggers an iCloud
+                    // download; undownloaded neighbours simply
+                    // stay unpreloaded.
+                    o.networkAccessAllowed = NO;
                     o.deliveryMode =
                         PHImageRequestOptionsDeliveryModeHighQualityFormat;
                     dispatch_semaphore_t sem =
@@ -3117,9 +3147,15 @@ static NSDictionary *LAAppGroupDiagnostics(void) {
                         loaded = r;
                         dispatch_semaphore_signal(sem);
                     }];
-                    dispatch_semaphore_wait(sem,
-                        dispatch_time(DISPATCH_TIME_NOW,
-                                      60 * NSEC_PER_SEC));
+                    NSDate *deadline =
+                        [NSDate dateWithTimeIntervalSinceNow:15];
+                    while (dispatch_semaphore_wait(sem,
+                               dispatch_time(DISPATCH_TIME_NOW,
+                                             500 * NSEC_PER_MSEC)) != 0) {
+                        if (weakOp.isCancelled ||
+                            [deadline timeIntervalSinceNow] < 0)
+                            break;
+                    }
                 }
             } else {
                 loaded = LADownsampledImage([weakSelf fileURLForItem:item],
@@ -3133,15 +3169,68 @@ static NSDictionary *LAAppGroupDiagnostics(void) {
             if (loaded)
                 [[LAStore viewerImageCache] setObject:loaded forKey:key
                     cost:[LAStore thumbCost:loaded]];
-            @synchronized (ops) { [ops removeObjectForKey:key]; }
+            @synchronized (ops) {
+                [ops removeObjectForKey:key];
+                [[LAStore viewerPreloadPriorityKeys]
+                    removeObject:key];
+            }
         }];
+        weakOp = op;
+        if (items.count == 1) {
+            // Finger-down: jump the serial queue.
+            op.queuePriority = NSOperationQueuePriorityVeryHigh;
+            op.qualityOfService = NSQualityOfServiceUserInitiated;
+            @synchronized (ops) {
+                [[LAStore viewerPreloadPriorityKeys] addObject:key];
+            }
+        } else {
+            op.queuePriority = NSOperationQueuePriorityLow;
+        }
         @synchronized (ops) { ops[key] = op; }
         [[LAStore viewerPreloadQueue] addOperation:op];
     }
 }
-- (UIImage *)cachedThumbnailForItem:(NSDictionary *)item {
+// v5.41 poster tiers: long edge 512 (many columns) / 768 /
+// 1024 (few columns, large cells stay clear). The old single
+// 1600px local / 960-1800px system / 1200px external posters
+// cost ~7.7MB each decoded, so a screenful of video posters
+// alone pressured memory and compositing under the players.
+// Cache keys carry the tier; a larger tier already resident
+// always wins, a smaller one upgrades on the next load.
++ (NSInteger)thumbTierForTargetLongEdge:(CGFloat)target {
+    if (target > 0)
+        return target <= 512 ? 512 : target <= 768 ? 768 : 1024;
+    NSInteger cols = MAX(1, [LAAppSettings sharedSettings].columns);
+    return cols >= 6 ? 512 : cols >= 4 ? 768 : 1024;
+}
++ (NSString *)thumbCacheKeyForItemID:(NSString *)itemID
+                                tier:(NSInteger)tier {
+    return [NSString stringWithFormat:@"%@|%ld", itemID, (long)tier];
+}
+- (UIImage *)cachedThumbnailForItem:(NSDictionary *)item
+                       atLeastTier:(NSInteger)tier {
     NSString *key = item[@"id"];
-    return key ? [[LAStore thumbCache] objectForKey:key] : nil;
+    if (!key) return nil;
+    for (NSNumber *t in @[@1024, @768, @512]) {
+        if (t.integerValue < tier) continue;
+        UIImage *img = [[LAStore thumbCache] objectForKey:
+            [LAStore thumbCacheKeyForItemID:key tier:t.integerValue]];
+        if (img) return img;
+    }
+    return nil;
+}
+- (void)storeThumbnail:(UIImage *)image
+               forItem:(NSDictionary *)item tier:(NSInteger)tier {
+    if (!image || !item[@"id"]) return;
+    // v5.41 background pre-decode: first display must not pay
+    // decode/upload on the main thread.
+    UIImage *prepared = [image imageByPreparingForDisplay] ?: image;
+    [[LAStore thumbCache] setObject:prepared
+        forKey:[LAStore thumbCacheKeyForItemID:item[@"id"] tier:tier]
+          cost:[LAStore thumbCost:prepared]];
+}
+- (UIImage *)cachedThumbnailForItem:(NSDictionary *)item {
+    return [self cachedThumbnailForItem:item atLeastTier:512];
 }
 - (UIImage *)thumbnailForItem:(NSDictionary *)item {
     UIImage *cached = [self cachedThumbnailForItem:item];
@@ -3153,23 +3242,19 @@ static NSDictionary *LAAppGroupDiagnostics(void) {
         ![item[@"kind"] isEqualToString:@"video"]) {
         NSURL *cacheURL = LAExtThumbCacheURL(item);
         UIImage *img = cacheURL
-            ? LADownsampledImage(cacheURL, LAExtThumbMaxPixel) : nil;
+            ? LADownsampledImage(cacheURL, 1024) : nil;
         if (!img) {
             img = LADownsampledImage([self fileURLForItem:item],
                                      LAExtThumbMaxPixel);
             LAExtThumbCacheWrite(cacheURL, img);
+            if (img) img = [self scaledImage:img maxSide:1024];
         }
-        if (img && item[@"id"])
-            [[LAStore thumbCache] setObject:img forKey:item[@"id"]
-                                       cost:[LAStore thumbCost:img]];
+        [self storeThumbnail:img forItem:item tier:1024];
         return img;
     }
     NSURL *url = [self thumbURLForItem:item];
-    UIImage *img = url ? [UIImage imageWithContentsOfFile:url.path] : nil;
-    if (img && item[@"id"]) {
-        [[LAStore thumbCache] setObject:img forKey:item[@"id"]
-                                   cost:[LAStore thumbCost:img]];
-    }
+    UIImage *img = url ? LADownsampledImage(url, 1024) : nil;
+    [self storeThumbnail:img forItem:item tier:1024];
     return img;
 }
 + (NSMutableSet<NSUUID *> *)cancelledThumbLoads {
@@ -3178,37 +3263,115 @@ static NSDictionary *LAAppGroupDiagnostics(void) {
     dispatch_once(&once, ^{ set = [NSMutableSet set]; });
     return set;
 }
-+ (NSMutableDictionary<NSUUID *, NSNumber *> *)thumbRequestIDs {
-    static NSMutableDictionary *d; static dispatch_once_t once;
+// v5.41 dedupe: itemID|tier -> {callbacks: [{token, block}],
+// reqID: NSNumber}. Prefetch + cell + cover asking for the
+// same poster share one decode/PhotoKit request.
++ (NSMutableDictionary<NSString *, NSMutableDictionary *> *)thumbInFlight {
+    static NSMutableDictionary *d;
+    static dispatch_once_t once;
     dispatch_once(&once, ^{ d = [NSMutableDictionary dictionary]; });
     return d;
 }
 - (void)cancelThumbnailLoad:(NSUUID *)token {
     if (!token) return;
-    NSNumber *reqID;
-    @synchronized ([LAStore cancelledThumbLoads]) {
+    NSNumber *reqID = nil;
+    @synchronized ([LAStore thumbInFlight]) {
         [[LAStore cancelledThumbLoads] addObject:token];
-        reqID = [LAStore thumbRequestIDs][token];
-        [[LAStore thumbRequestIDs] removeObjectForKey:token];
+        NSMutableDictionary *inFlight = [LAStore thumbInFlight];
+        for (NSString *key in inFlight.allKeys.copy) {
+            NSMutableDictionary *entry = inFlight[key];
+            NSMutableArray *callbacks = entry[@"callbacks"];
+            NSUInteger before = callbacks.count;
+            [callbacks filterUsingPredicate:
+                [NSPredicate predicateWithBlock:
+                    ^BOOL(NSDictionary *cb, NSDictionary *bindings) {
+                        return ![cb[@"token"] isEqual:token];
+                    }]];
+            if (callbacks.count == before) continue;
+            if (!callbacks.count) {
+                reqID = entry[@"reqID"];
+                [inFlight removeObjectForKey:key];
+            }
+            break;
+        }
     }
     // v2.28: actually cancel the PhotoKit request, not just
     // drop the completion -- invisible cells must stop costing
     // decode/network while scrolling or switching libraries.
+    // (Only when no other caller still wants this poster.)
     if (reqID)
         [[PHImageManager defaultManager]
             cancelImageRequest:(PHImageRequestID)reqID.intValue];
 }
 - (NSUUID *)loadThumbnailForItem:(NSDictionary *)item
                       completion:(void (^)(UIImage * _Nullable))completion {
+    return [self loadThumbnailForItem:item targetLongEdge:0
+                           completion:completion];
+}
+- (NSUUID *)loadThumbnailForItem:(NSDictionary *)item
+                 targetLongEdge:(CGFloat)targetLongEdge
+                      completion:(void (^)(UIImage * _Nullable))completion {
     NSUUID *token = [NSUUID UUID];
-    UIImage *cached = [self cachedThumbnailForItem:item];
+    NSInteger tier = [LAStore thumbTierForTargetLongEdge:targetLongEdge];
+    UIImage *cached = [self cachedThumbnailForItem:item atLeastTier:tier];
     if (cached) {
         dispatch_async(dispatch_get_main_queue(), ^{ completion(cached); });
         return token;
     }
+    NSString *flightKey = item[@"id"]
+        ? [LAStore thumbCacheKeyForItemID:item[@"id"] tier:tier]
+        : token.UUIDString;
+    void (^callback)(UIImage *) = completion
+        ?: ^(UIImage *image) {};
+    NSMutableDictionary *entry = nil;
+    @synchronized ([LAStore thumbInFlight]) {
+        entry = [LAStore thumbInFlight][flightKey];
+        if (entry) {
+            [entry[@"callbacks"] addObject:
+                @{@"token": token, @"block": [callback copy]}];
+            return token; // deduped into the in-flight load
+        }
+        entry = [@{@"callbacks": [NSMutableArray arrayWithObject:
+            @{@"token": token, @"block": [callback copy]}]}
+            mutableCopy];
+        [LAStore thumbInFlight][flightKey] = entry;
+    }
+    // Fan-out; final=NO for a degraded system delivery that a
+    // final delivery will follow.
+    void (^finish)(UIImage *, BOOL) = ^(UIImage *image, BOOL final) {
+        NSArray *callbacks;
+        @synchronized ([LAStore thumbInFlight]) {
+            callbacks = [entry[@"callbacks"] copy];
+            if (final &&
+                [LAStore thumbInFlight][flightKey] == entry)
+                [[LAStore thumbInFlight] removeObjectForKey:flightKey];
+        }
+        if (!callbacks.count) return;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            NSMutableArray *deliver = [NSMutableArray array];
+            @synchronized ([LAStore thumbInFlight]) {
+                for (NSDictionary *cb in callbacks) {
+                    if ([[LAStore cancelledThumbLoads]
+                            containsObject:cb[@"token"]]) {
+                        if (final)
+                            [[LAStore cancelledThumbLoads]
+                                removeObject:cb[@"token"]];
+                        continue;
+                    }
+                    [deliver addObject:cb[@"block"]];
+                }
+            }
+            for (void (^block)(UIImage *) in deliver)
+                if (block) block(image);
+        });
+    };
+    BOOL (^entryWanted)(void) = ^BOOL {
+        @synchronized ([LAStore thumbInFlight]) {
+            return [entry[@"callbacks"] count] > 0;
+        }
+    };
     NSURL *thumbURL = [self thumbURLForItem:item];
     NSURL *fileURL = [self fileURLForItem:item];
-    NSString *key = item[@"id"];
     BOOL isVideo = [item[@"kind"] isEqualToString:@"video"];
     if ([item[@"phAssetID"] length]) {
         // System library thumbnail via PhotoKit (async, cached).
@@ -3217,50 +3380,24 @@ static NSDictionary *LAAppGroupDiagnostics(void) {
                                              options:nil];
         PHAsset *asset = found.firstObject;
         if (!asset) {
-            dispatch_async(dispatch_get_main_queue(), ^{ completion(nil); });
+            finish(nil, YES);
             return token;
         }
         PHImageRequestOptions *opts = [[PHImageRequestOptions alloc] init];
-        // Grid cells are ~100pt: 800px high-quality requests for
-        // every visible cell saturated PhotoKit while scrolling.
         opts.deliveryMode = PHImageRequestOptionsDeliveryModeOpportunistic;
         opts.resizeMode = PHImageRequestOptionsResizeModeExact;
         opts.networkAccessAllowed = YES;
-        // v2.83: opportunistic may deliver degraded after the
-        // final (or a cancelled request may still call back);
-        // neither may overwrite the cached/shown thumbnail with
-        // a smaller one. Track the best delivery per request.
-        // v2.91: request ~2x the cell's device pixels (fewer
-        // columns = bigger cells = higher target), clamped.
-        NSInteger cols = MAX(1, [LAAppSettings sharedSettings].columns);
-        CGFloat cellPx = [UIScreen mainScreen].bounds.size.width / cols *
-                         [UIScreen mainScreen].nativeScale;
-        // v4.40 sharpness: v4.31's 1.5x / 640px floor looked
-        // soft -- aspect-fill crops to the short side, span-2
-        // and pinched-to-fewer-columns cells are far wider than
-        // the global-columns cellPx, and the id-keyed cache
-        // keeps the first (small) decode. Request 2.2x cell
-        // pixels with a 960px floor, and enough long side that
-        // the short side still covers 1.6x the cell after the
-        // aspect-fill crop (portrait 9:16 was upscaled ~1.2x).
-        CGFloat thumbPx = MIN(1600, MAX(960, cellPx * 2.2));
-        if (asset.pixelWidth > 0 && asset.pixelHeight > 0) {
-            CGFloat ratio = MAX(asset.pixelWidth, asset.pixelHeight) /
-                            MIN(asset.pixelWidth, asset.pixelHeight);
-            thumbPx = MIN(1800, MAX(thumbPx, cellPx * 1.6 * ratio));
-        }
-        // v2.92: thumbnail aspect must match the original. A
-        // square targetSize + AspectFill delivered a square-
-        // cropped thumb; shown in the natural-aspect cell and
-        // flown to/from the full-aspect viewer image, the crop
-        // geometry jumped (the hitch on open/close). Request
-        // the original pixel aspect, long side = thumbPx.
+        // v5.41: tier long edge (512/768/1024) at the original
+        // aspect (v2.92: square AspectFill crop jumped geometry
+        // on fly-in/out). v2.83: degraded must never overwrite
+        // the final; track the best delivery per request.
+        CGFloat thumbPx = tier;
         CGFloat assetW = asset.pixelWidth, assetH = asset.pixelHeight;
         CGSize thumbTarget = CGSizeMake(thumbPx, thumbPx);
         if (assetW > 0 && assetH > 0) {
-            CGFloat s = thumbPx / MAX(assetW, assetH);
-            thumbTarget = CGSizeMake(MAX(1, round(assetW * s)),
-                                     MAX(1, round(assetH * s)));
+            CGFloat sc = thumbPx / MAX(assetW, assetH);
+            thumbTarget = CGSizeMake(MAX(1, round(assetW * sc)),
+                                     MAX(1, round(assetH * sc)));
         }
         __block CGFloat bestThumbArea = 0;
         __block BOOL thumbFinalDelivered = NO;
@@ -3275,41 +3412,37 @@ static NSDictionary *LAAppGroupDiagnostics(void) {
             CGFloat area = img ? img.size.width * img.scale *
                                  img.size.height * img.scale : 0;
             BOOL accept = NO;
-            BOOL cancelled = NO;
-            @synchronized ([LAStore cancelledThumbLoads]) {
-                cancelled = [[LAStore cancelledThumbLoads]
-                    containsObject:token];
-                if (!cancelled && img &&
+            @synchronized ([LAStore thumbInFlight]) {
+                if ([entry[@"callbacks"] count] && img &&
                     area >= bestThumbArea * 0.99 &&
                     !(degraded && thumbFinalDelivered)) {
                     accept = YES;
                     bestThumbArea = MAX(bestThumbArea, area);
                     if (!degraded) thumbFinalDelivered = YES;
                 }
-                if (!degraded) {
-                    [[LAStore thumbRequestIDs] removeObjectForKey:token];
-                    if (cancelled)
-                        [[LAStore cancelledThumbLoads] removeObject:token];
-                }
             }
-            if (cancelled) return;
-            if (accept && key && !degraded)
-                [[LAStore thumbCache] setObject:img forKey:key
-                                           cost:[LAStore thumbCost:img]];
+            if (!entryWanted()) return;
+            if (accept && img && !degraded)
+                [self storeThumbnail:img forItem:item tier:tier];
             if (accept || !img)
-                dispatch_async(dispatch_get_main_queue(),
-                               ^{ completion(img); });
+                finish(img, !degraded);
+            else if (!degraded)
+                finish(nil, YES);
         }];
-        @synchronized ([LAStore cancelledThumbLoads]) {
-            [LAStore thumbRequestIDs][token] = @(reqID);
+        BOOL cancelNow = NO;
+        @synchronized ([LAStore thumbInFlight]) {
+            entry[@"reqID"] = @(reqID);
+            cancelNow = ![entry[@"callbacks"] count];
         }
+        if (cancelNow)
+            [[PHImageManager defaultManager] cancelImageRequest:reqID];
         return token;
     }
     if ([item[@"externalPath"] length] && isVideo) {
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
             NSURL *cacheURL = LAExtThumbCacheURL(item);
             UIImage *thumb = cacheURL
-                ? LADownsampledImage(cacheURL, LAExtThumbMaxPixel) : nil;
+                ? LADownsampledImage(cacheURL, tier) : nil;
             if (!thumb) {
                 AVURLAsset *asset = [AVURLAsset URLAssetWithURL:fileURL options:nil];
                 AVAssetImageGenerator *gen =
@@ -3319,71 +3452,57 @@ static NSDictionary *LAAppGroupDiagnostics(void) {
                                              LAExtThumbMaxPixel);
                 CGImageRef cg = [gen copyCGImageAtTime:CMTimeMakeWithSeconds(0.1, 600)
                                             actualTime:nil error:nil];
-                if (cg) { thumb = [UIImage imageWithCGImage:cg]; CGImageRelease(cg); }
-                LAExtThumbCacheWrite(cacheURL, thumb);
+                UIImage *full = nil;
+                if (cg) { full = [UIImage imageWithCGImage:cg]; CGImageRelease(cg); }
+                LAExtThumbCacheWrite(cacheURL, full);
+                thumb = full ? [self scaledImage:full maxSide:tier] : nil;
             }
-            if (thumb && key)
-                [[LAStore thumbCache] setObject:thumb forKey:key
-                                           cost:[LAStore thumbCost:thumb]];
-            BOOL cancelled;
-            @synchronized ([LAStore cancelledThumbLoads]) {
-                cancelled = [[LAStore cancelledThumbLoads] containsObject:token];
-                [[LAStore cancelledThumbLoads] removeObject:token];
-            }
-            if (!cancelled)
-                dispatch_async(dispatch_get_main_queue(), ^{ completion(thumb); });
+            [self storeThumbnail:thumb forItem:item tier:tier];
+            finish(thumb, YES);
         });
         return token;
     }
     if ([item[@"externalPath"] length]) {
-        // v4.00: external stills via the disk thumb cache --
-        // 1200px since v4.40, provider original decoded once ever per file.
+        // External stills via the disk thumb cache (1200px on
+        // disk, tier decode in memory).
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
             NSURL *cacheURL = LAExtThumbCacheURL(item);
             UIImage *thumb = cacheURL
-                ? LADownsampledImage(cacheURL, LAExtThumbMaxPixel) : nil;
+                ? LADownsampledImage(cacheURL, tier) : nil;
             if (!thumb) {
-                thumb = LADownsampledImage(fileURL, LAExtThumbMaxPixel);
-                LAExtThumbCacheWrite(cacheURL, thumb);
+                UIImage *full = LADownsampledImage(fileURL,
+                                                   LAExtThumbMaxPixel);
+                LAExtThumbCacheWrite(cacheURL, full);
+                thumb = full ? [self scaledImage:full maxSide:tier] : nil;
             }
-            BOOL cancelled;
-            @synchronized ([LAStore cancelledThumbLoads]) {
-                cancelled = [[LAStore cancelledThumbLoads]
-                    containsObject:token];
-                [[LAStore cancelledThumbLoads] removeObject:token];
-            }
-            if (thumb && key)
-                [[LAStore thumbCache] setObject:thumb forKey:key
-                                           cost:[LAStore thumbCost:thumb]];
-            if (!cancelled)
-                dispatch_async(dispatch_get_main_queue(), ^{
-                    completion(thumb);
-                });
+            [self storeThumbnail:thumb forItem:item tier:tier];
+            finish(thumb, YES);
         });
         return token;
     }
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         BOOL thumbExists = thumbURL &&
             [[NSFileManager defaultManager] fileExistsAtPath:thumbURL.path];
-        // Old thumbs (400px, or 200px healed files) are regenerated
-        // from the original once, in the background, the first time
-        // the item scrolls into view; scrolling never blocks on it.
-        BOOL stale = thumbExists &&
-            LAImageMaxPixel(thumbURL) < LAThumbMaxPixel - 1 &&
-            (isVideo || LAImageMaxPixel(fileURL) > LAImageMaxPixel(thumbURL) + 1);
+        // Old/small thumbs regenerate from the original once,
+        // in the background, when this tier needs more than
+        // the thumb file holds; scrolling never blocks on it.
+        CGFloat thumbMax = thumbExists ? LAImageMaxPixel(thumbURL) : 0;
+        BOOL stale = thumbExists && thumbMax < tier - 1 &&
+            (isVideo || LAImageMaxPixel(fileURL) > thumbMax + 1);
         UIImage *thumb = nil;
         if (thumbExists && !stale) {
-            thumb = LADownsampledImage(thumbURL, LAThumbMaxPixel);
+            thumb = LADownsampledImage(thumbURL, tier);
         }
         if (!thumb && !isVideo) {
-            thumb = LADownsampledImage(fileURL, LAThumbMaxPixel);
-            if (thumb && thumbURL && (!thumbExists || stale)) {
-                NSData *jpeg = UIImageJPEGRepresentation(thumb, 0.9);
+            UIImage *full = LADownsampledImage(fileURL, LAThumbMaxPixel);
+            if (full && thumbURL && (!thumbExists || stale)) {
+                NSData *jpeg = UIImageJPEGRepresentation(full, 0.9);
                 [jpeg writeToURL:thumbURL atomically:YES];
             }
+            thumb = full ? [self scaledImage:full maxSide:tier] : nil;
         }
         if (!thumb && thumbExists) { // video poster fallback
-            thumb = LADownsampledImage(thumbURL, LAThumbMaxPixel);
+            thumb = LADownsampledImage(thumbURL, tier);
         }
         if (!thumb && isVideo) {
             // v4.95: lightweight scan import skipped poster
@@ -3401,24 +3520,17 @@ static NSDictionary *LAAppGroupDiagnostics(void) {
             CGImageRef cg = [gen copyCGImageAtTime:
                 CMTimeMakeWithSeconds(MIN(0.5, dur / 2), 600)
                 actualTime:nil error:nil];
-            if (cg) { thumb = [UIImage imageWithCGImage:cg];
+            UIImage *full = nil;
+            if (cg) { full = [UIImage imageWithCGImage:cg];
                       CGImageRelease(cg); }
-            if (thumb && thumbURL) {
-                NSData *jpeg = UIImageJPEGRepresentation(thumb, 0.9);
+            if (full && thumbURL) {
+                NSData *jpeg = UIImageJPEGRepresentation(full, 0.9);
                 [jpeg writeToURL:thumbURL atomically:YES];
             }
+            thumb = full ? [self scaledImage:full maxSide:tier] : nil;
         }
-        BOOL cancelled;
-        @synchronized ([LAStore cancelledThumbLoads]) {
-            cancelled = [[LAStore cancelledThumbLoads] containsObject:token];
-            [[LAStore cancelledThumbLoads] removeObject:token];
-        }
-        if (thumb && key) {
-            [[LAStore thumbCache] setObject:thumb forKey:key
-                                       cost:[LAStore thumbCost:thumb]];
-        }
-        if (cancelled) return;
-        dispatch_async(dispatch_get_main_queue(), ^{ completion(thumb); });
+        [self storeThumbnail:thumb forItem:item tier:tier];
+        finish(thumb, YES);
     });
     return token;
 }
@@ -3430,12 +3542,19 @@ static NSDictionary *LAAppGroupDiagnostics(void) {
 // then notify so sidebar covers/grid refresh.
 - (void)backfillMissingThumbs {
     if (self.isExtension || self.thumbBackfillRunning) return;
+    if (!self.thumbBackfillFailed)
+        self.thumbBackfillFailed = [NSMutableSet set];
     NSMutableArray<NSDictionary *> *missing = [NSMutableArray array];
     NSFileManager *fm = [NSFileManager defaultManager];
     for (NSDictionary *item in self.mutableItems) {
         if ([item[@"deletedAt"] doubleValue] > 0) continue;
         if ([item[@"phAssetID"] length] ||
             [item[@"externalPath"] length]) continue;
+        // v5.41 negative cache: unreadable items are not
+        // re-probed every pass (see dimensions below).
+        if (item[@"id"] &&
+            [self.thumbBackfillFailed containsObject:item[@"id"]])
+            continue;
         NSURL *t = [self thumbURLForItem:item];
         if (t && ![fm fileExistsAtPath:t.path])
             [missing addObject:[item copy]];
@@ -3445,6 +3564,7 @@ static NSDictionary *LAAppGroupDiagnostics(void) {
     self.thumbBackfillRunning = YES;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
         NSUInteger done = 0;
+        NSMutableSet<NSString *> *doneIDs = [NSMutableSet set];
         for (NSDictionary *item in missing) {
             NSURL *t = [self thumbURLForItem:item];
             NSURL *fileURL = [self fileURLForItem:item];
@@ -3477,23 +3597,29 @@ static NSDictionary *LAAppGroupDiagnostics(void) {
                     0.9);
                 if ([jpeg writeToURL:t atomically:YES]) {
                     done++;
-                    if (item[@"id"])
-                        [[LAStore thumbCache] setObject:thumb
-                            forKey:item[@"id"]
-                              cost:[LAStore thumbCost:thumb]];
+                    if (item[@"id"]) [doneIDs addObject:item[@"id"]];
+                    [self storeThumbnail:
+                        [self scaledImage:thumb maxSide:1024]
+                                 forItem:item tier:1024];
                 }
             }
         }
         dispatch_async(dispatch_get_main_queue(), ^{
             self.thumbBackfillRunning = NO;
+            for (NSDictionary *item in missing)
+                if (item[@"id"] &&
+                    ![doneIDs containsObject:item[@"id"]])
+                    [self.thumbBackfillFailed addObject:item[@"id"]];
             if (done) {
                 self.statsCache = nil;
                 [[NSNotificationCenter defaultCenter]
                     postNotificationName:LAStoreDidChangeNotification
                                   object:self];
             }
-            // More than one chunk missing: keep draining.
-            if (missing.count >= 200) [self backfillMissingThumbs];
+            // v5.41: keep draining only while chunks succeed;
+            // an all-failure chunk used to recurse forever.
+            if (done && missing.count >= 200)
+                [self backfillMissingThumbs];
         });
     });
 }
@@ -3502,8 +3628,18 @@ static NSDictionary *LAAppGroupDiagnostics(void) {
     // v4.98: background. Scan-imported videos carry no
     // duration/dimensions; probing thousands on the main
     // thread (old code, also at launch) froze the UI.
+    // v5.41: re-entry guard + failure negative cache. The old
+    // code recursed whenever a full 500 chunk was queued --
+    // with >=500 unreadable items it probed, rewrote the
+    // index and reloaded the grid forever.
+    if (self.dimensionBackfillRunning) return;
+    if (!self.dimensionBackfillFailed)
+        self.dimensionBackfillFailed = [NSMutableSet set];
     NSMutableArray<NSDictionary *> *jobs = [NSMutableArray array];
     for (NSDictionary *item in self.mutableItems) {
+        if (item[@"id"] &&
+            [self.dimensionBackfillFailed containsObject:item[@"id"]])
+            continue;
         BOOL noDims = [item[@"width"] doubleValue] <= 0 ||
                       [item[@"height"] doubleValue] <= 0;
         BOOL noDur = [item[@"kind"] isEqualToString:@"video"] &&
@@ -3516,6 +3652,7 @@ static NSDictionary *LAAppGroupDiagnostics(void) {
         if (jobs.count >= 500) break;
     }
     if (!jobs.count) return;
+    self.dimensionBackfillRunning = YES;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
         NSMutableDictionary *updates = [NSMutableDictionary dictionary];
         for (NSDictionary *job in jobs) {
@@ -3561,6 +3698,10 @@ static NSDictionary *LAAppGroupDiagnostics(void) {
             }
         }
         dispatch_async(dispatch_get_main_queue(), ^{
+            self.dimensionBackfillRunning = NO;
+            for (NSDictionary *job in jobs)
+                if (!updates[job[@"id"]])
+                    [self.dimensionBackfillFailed addObject:job[@"id"]];
             BOOL changed = NO;
             for (NSString *iid in updates) {
                 NSMutableDictionary *item =
@@ -3573,7 +3714,8 @@ static NSDictionary *LAAppGroupDiagnostics(void) {
                 changed = YES;
             }
             if (changed) [self save];
-            if (jobs.count >= 500)
+            // Recurse only on progress (see above).
+            if (updates.count && jobs.count >= 500)
                 [self backfillMissingDimensions];
         });
     });

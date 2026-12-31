@@ -66,6 +66,9 @@ static void LASidebarSetText(UILabel *label, NSString *text) {
 @property (nonatomic, copy, nullable) NSString *thumbPlayingKey; // v5.31 spec key of playing preview
 @property (nonatomic, copy, nullable) NSString *thumbRequestedID; // v4.31 scroll: dedupe preview requests
 @property (nonatomic, copy, nullable) NSString *thumbRequestedKey; // v5.31 spec key of in-flight request
+@property (nonatomic, strong, nullable) NSDictionary *thumbPosterItem; // v5.41 poster restore
+@property (nonatomic, assign) BOOL thumbPosterRemoved; // v5.41 first frame shown, poster dropped
+@property (nonatomic, assign) CGSize thumbDecodeCap; // v5.41 last preferredMaximumResolution
 @property (nonatomic, copy, nullable) NSString *fitSizeText;
 @property (nonatomic, assign) CGFloat fitSizeW;
 @property (nonatomic, copy, nullable) NSString *fitDurText;
@@ -238,6 +241,16 @@ static void LASidebarSetText(UILabel *label, NSString *text) {
         [CATransaction setDisableActions:YES];
         self.thumbPlayerLayer.frame = self.imageView.bounds;
         [CATransaction commit];
+        // v5.41: decode cap follows cell size in coarse steps
+        // (pinch relayouts every frame; only a big size jump
+        // re-caps, so decoders are not thrashed mid-gesture).
+        CGSize cap = [self thumbDecodeCapSize];
+        if (self.thumbTemplateItem &&
+            (cap.width > self.thumbDecodeCap.width * 1.3 ||
+             cap.width < self.thumbDecodeCap.width * 0.77)) {
+            self.thumbDecodeCap = cap;
+            self.thumbTemplateItem.preferredMaximumResolution = cap;
+        }
     }
     // v4.31 scroll: sizeThatFits per layoutSubviews (every cell,
     // every scroll frame) was main-thread text measurement;
@@ -339,18 +352,44 @@ static void LASidebarSetText(UILabel *label, NSString *text) {
     if (!sameItem && self.thumbToken)
         [store cancelThumbnailLoad:self.thumbToken];
     self.itemID = item[@"id"];
+    self.thumbPosterItem = item; // v5.41
     double w = [item[@"width"] doubleValue];
     double h = [item[@"height"] doubleValue];
     self.aspect = (w > 0 && h > 0) ? (CGFloat)(h / w) : 1;
-    if (!sameItem || !self.imageView.image)
+    // v5.41: poster dropped after first frame stays dropped
+    // while this item keeps playing (reconfigure churn).
+    BOOL posterDropped = sameItem && self.thumbPosterRemoved &&
+        self.thumbPlayer != nil;
+    if (!posterDropped && (!sameItem || !self.imageView.image))
         self.imageView.image = [store cachedThumbnailForItem:item];
-    if (!self.imageView.image && !sameItem) {
+    // v5.41: a resident smaller-tier poster upgrades when this
+    // cell is bigger (pinch to fewer columns); sufficient
+    // tier skips the load entirely.
+    CGRect posterRect0 = [self imageRect];
+    CGFloat posterNeed = MAX(posterRect0.size.width,
+                             posterRect0.size.height) *
+        [UIScreen mainScreen].nativeScale;
+    CGFloat haveLong = self.imageView.image
+        ? MAX(self.imageView.image.size.width,
+              self.imageView.image.size.height) *
+              self.imageView.image.scale
+        : 0;
+    BOOL posterSufficient = haveLong >=
+        MIN(posterNeed, 1024) * 0.9;
+    if (!posterSufficient && !sameItem && !posterDropped) {
         NSString *itemID = self.itemID;
         __weak typeof(self) weakSelf = self;
+        CGRect posterRect = [self imageRect];
+        CGFloat posterTarget = MAX(posterRect.size.width,
+                                   posterRect.size.height) *
+            [UIScreen mainScreen].nativeScale;
         self.thumbToken = [store loadThumbnailForItem:item
+                                      targetLongEdge:posterTarget
                                            completion:^(UIImage *image) {
             if (image && [weakSelf.itemID isEqualToString:itemID]) {
-                weakSelf.imageView.image = image;
+                if (!(weakSelf.thumbPosterRemoved &&
+                      weakSelf.thumbPlayer))
+                    weakSelf.imageView.image = image;
                 if ((weakSelf.aspect == 1) && image.size.width > 0) {
                     weakSelf.aspect = image.size.height / image.size.width;
                     [weakSelf setNeedsLayout];
@@ -453,9 +492,22 @@ static void LASidebarSetText(UILabel *label, NSString *text) {
         [LALibraries resolveInfoForItem:item completion:apply];
     }
 }
-// v3.10: muted looping thumbnail playback. Poster image stays
-// underneath; player layer fills the same rect (aspect-fill,
-// clipped by imageView's corner radius), badges untouched.
+// v5.41: decode cap from cell pixels (x1.25 headroom for
+// aspect-fill crop). Many-column cells decode far below the
+// 540P preview size; few-column/large cells stay clear.
+- (CGSize)thumbDecodeCapSize {
+    CGRect r = [self imageRect];
+    CGFloat scale = [UIScreen mainScreen].nativeScale;
+    CGFloat w = r.size.width * scale * 1.25;
+    CGFloat h = r.size.height * scale * 1.25;
+    if (w < 160 || h < 160) { w = MAX(w, 320); h = MAX(h, 320); }
+    return CGSizeMake(round(w), round(h));
+}
+// v3.10: muted looping thumbnail playback. Poster shows until
+// the first frame, then drops (v5.41) instead of compositing
+// under the player layer for the whole session. Player layer
+// fills the same rect (aspect-fill, clipped by imageView's
+// corner radius), badges untouched.
 - (void)startThumbPlayback:(AVPlayerItem *)playerItem itemID:(NSString *)itemID key:(NSString *)key {
     if (!playerItem || ![self.itemID isEqualToString:itemID]) return;
     // v5.31: same item but new spec key must replace the old
@@ -467,6 +519,8 @@ static void LASidebarSetText(UILabel *label, NSString *text) {
     }
     [self stopThumbPlayback];
     playerItem.preferredForwardBufferDuration = 0; // v3.71 local preview file, no buffering wait
+    self.thumbDecodeCap = [self thumbDecodeCapSize];
+    playerItem.preferredMaximumResolution = self.thumbDecodeCap;
     for (AVPlayerItemTrack *t in playerItem.tracks)
         if ([t.assetTrack.mediaType isEqualToString:AVMediaTypeAudio])
             t.enabled = NO;
@@ -499,14 +553,29 @@ static void LASidebarSetText(UILabel *label, NSString *text) {
     // pass can retry / regenerate.
     [playerItem addObserver:self forKeyPath:@"status"
                     options:NSKeyValueObservingOptionNew context:NULL];
+    [layer addObserver:self forKeyPath:@"readyForDisplay"
+               options:NSKeyValueObservingOptionNew context:NULL];
     [[LAGridCell liveThumbRegistry] addObject:self]; // v5.40
     [player playImmediatelyAtRate:1.0]; // v3.71 no rate ramp wait
 }
 - (void)observeValueForKeyPath:(NSString *)keyPath ofObject:(id)object
                         change:(NSDictionary *)change context:(void *)context {
+    if ([keyPath isEqualToString:@"readyForDisplay"] &&
+        object == self.thumbPlayerLayer &&
+        ((AVPlayerLayer *)object).readyForDisplay) {
+        // v5.41: first frame is up -- drop the poster image
+        // (memory + compositing) until playback stops.
+        self.thumbPosterRemoved = YES;
+        self.imageView.image = nil;
+        return;
+    }
     if ([keyPath isEqualToString:@"status"] &&
         object == self.thumbTemplateItem &&
         ((AVPlayerItem *)object).status == AVPlayerItemStatusFailed) {
+        // v5.41: dead/corrupt cached file leaves the index
+        // so the next pass regenerates instead of retrying.
+        [[LAPreviewCache sharedCache]
+            notePreviewPlaybackFailedForKey:self.thumbPlayingKey];
         [self stopThumbPlayback];
         self.thumbRequestedID = nil;
         self.thumbRequestedKey = nil;
@@ -523,6 +592,10 @@ static void LASidebarSetText(UILabel *label, NSString *text) {
         [self.thumbTemplateItem removeObserver:self
                                     forKeyPath:@"status"];
     } @catch (NSException *e) {}
+    @try {
+        [self.thumbPlayerLayer removeObserver:self
+                                   forKeyPath:@"readyForDisplay"];
+    } @catch (NSException *e) {}
     [self.thumbLooper disableLooping];
     self.thumbLooper = nil;
     self.thumbTemplateItem = nil;
@@ -536,6 +609,32 @@ static void LASidebarSetText(UILabel *label, NSString *text) {
     self.thumbPlayer = nil;
     self.thumbPlayingID = nil;
     self.thumbPlayingKey = nil;
+    // v5.41: bring the poster back (it was dropped at first
+    // frame). Memory cache first; async reload only if the
+    // cell still shows this item and is not playing again.
+    if (self.thumbPosterRemoved) {
+        self.thumbPosterRemoved = NO;
+        NSDictionary *item = self.thumbPosterItem;
+        if (item && [self.itemID isEqualToString:item[@"id"]] &&
+            !self.imageView.image) {
+            UIImage *poster = [[LAStore sharedStore]
+                cachedThumbnailForItem:item];
+            if (poster) {
+                self.imageView.image = poster;
+            } else {
+                NSString *itemID = self.itemID;
+                __weak typeof(self) weakSelf = self;
+                [[LAStore sharedStore] loadThumbnailForItem:item
+                    completion:^(UIImage *image) {
+                    if (image &&
+                        [weakSelf.itemID isEqualToString:itemID] &&
+                        !weakSelf.thumbPlayer &&
+                        !weakSelf.imageView.image)
+                        weakSelf.imageView.image = image;
+                }];
+            }
+        }
+    }
 }
 // v4.62: selection ring is a CGColor snapshot of systemRed
 // (light/dark reds differ); re-resolve on trait flips. All
@@ -557,6 +656,8 @@ static void LASidebarSetText(UILabel *label, NSString *text) {
         self.thumbToken = nil;
     }
     self.itemID = nil;
+    self.thumbPosterItem = nil;
+    self.thumbPosterRemoved = NO;
     self.thumbRequestedID = nil;
     self.thumbRequestedKey = nil;
     self.imageView.image = nil;
@@ -2417,6 +2518,16 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     // after the 0.2s settle debounce.
     [self.collection layoutIfNeeded];
     [self updateThumbPlayback];
+}
+- (void)viewDidAppear:(BOOL)animated {
+    [super viewDidAppear:animated];
+    // v5.41: explicit staggered start on appear -- album
+    // entry must not wait for a scroll event to notice the
+    // visible thumbnails.
+    if (!self.presentedViewController) {
+        [self.collection layoutIfNeeded];
+        [self updateThumbPlayback];
+    }
 }
 - (void)viewWillDisappear:(BOOL)animated {
     [super viewWillDisappear:animated];
@@ -4406,10 +4517,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     BOOL playable = ([item[@"kind"] isEqualToString:@"video"] &&
                      settings.thumbAutoPlay) ||
                     (isLive && settings.liveThumbAutoPlay);
-    if (!playable ||
-        ![[settings thumbVideoSpecForItem:item][@"enabled"]
-            boolValue])
-        return;
+    if (!playable) return; // v5.41 autoplay switch only
     NSString *key = [[LAPreviewCache sharedCache]
         previewKeyForItem:item];
     if ([gridCell.thumbPlayingID isEqualToString:item[@"id"]] &&
@@ -4418,7 +4526,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         return;
     }
     NSURL *preview = [[LAPreviewCache sharedCache]
-        cachedPreviewURLForItem:item];
+        cachedPreviewURLForKey:key]; // v5.41 index, no re-hash
     if (preview)
         [gridCell startThumbPlayback:
             [AVPlayerItem playerItemWithURL:preview]
@@ -4642,8 +4750,12 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         if ([[LAStore sharedStore] cachedThumbnailForItem:item]) continue;
         if (self.prefetchTokens[item[@"id"]]) continue;
         __weak typeof(self) weakSelf = self;
+        CGFloat prefetchTarget = self.collection.bounds.size.width /
+            MAX(1, self.columns) *
+            [UIScreen mainScreen].nativeScale * 1.5;
         NSUUID *token = [[LAStore sharedStore]
-            loadThumbnailForItem:item completion:^(UIImage *img) {
+            loadThumbnailForItem:item targetLongEdge:prefetchTarget
+                      completion:^(UIImage *img) {
                 (void)img;
                 [weakSelf.prefetchTokens removeObjectForKey:item[@"id"]];
             }];
@@ -5042,7 +5154,9 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     LAAppSettings *playSettings = [LAAppSettings sharedSettings];
     BOOL on = (playSettings.thumbAutoPlay ||
                playSettings.liveThumbAutoPlay) &&
-              !self.presentedViewController && self.view.window;
+              !self.presentedViewController && self.view.window &&
+              [UIApplication sharedApplication].applicationState ==
+                  UIApplicationStateActive;
     // v5.40: a settle pass with nothing presented owns the
     // resume (finger-down suspension, sheet close, viewer
     // close all funnel here); never resume in background.
@@ -5089,21 +5203,41 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
                                     [base stringByAppendingPathExtension:@"MOV"]];
                 }
             }
-            // v5.36: per-library thumb-video switch (default
-            // off); per-item override still plays/generates.
-            if (playable &&
-                ![[playSettings thumbVideoSpecForItem:item][@"enabled"]
-                    boolValue])
-                playable = NO;
             if (!playable) continue;
             UICollectionViewCell *c =
                 [self.collection cellForItemAtIndexPath:ip];
             if ([c isKindOfClass:[LAGridCell class]]) {
-                [candidates addObject:@[(LAGridCell *)c, item]];
+                // v5.41: key + cache state computed once here
+                // (memoised key, memory index); centre distance
+                // orders the stagger below.
+                NSString *key = [[LAPreviewCache sharedCache]
+                    previewKeyForItem:item];
+                BOOL cached = [[LAPreviewCache sharedCache]
+                    cachedPreviewURLForKey:key] != nil;
+                CGFloat dx = CGRectGetMidX(c.frame) -
+                    (self.collection.contentOffset.x +
+                     self.collection.bounds.size.width / 2);
+                CGFloat dy = CGRectGetMidY(c.frame) -
+                    (self.collection.contentOffset.y +
+                     self.collection.bounds.size.height / 2);
+                [candidates addObject:@[(LAGridCell *)c, item, key,
+                    @(cached), @(dx * dx + dy * dy)]];
                 [candidateCells addObject:(LAGridCell *)c];
             }
         }
     }
+    // v5.41: cached previews first, then nearest the
+    // viewport centre -- the first stagger chunk is what the
+    // eye is on, and uncached generation requests no longer
+    // eat the start budget ahead of playable cells. Every
+    // visible candidate still starts (no playback cap).
+    [candidates sortUsingComparator:
+        ^NSComparisonResult(NSArray *a, NSArray *b) {
+            BOOL ca = [a[3] boolValue], cb = [b[3] boolValue];
+            if (ca != cb) return ca ? NSOrderedAscending
+                                    : NSOrderedDescending;
+            return [a[4] compare:b[4]];
+        }];
     for (UICollectionViewCell *c in self.collection.visibleCells)
         if ([c isKindOfClass:[LAGridCell class]] &&
             ![candidateCells containsObject:(LAGridCell *)c])
@@ -5143,8 +5277,8 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         // v5.31: judge by spec key, not item id alone -- after
         // a custom/global spec change the old preview is still
         // playing under the same id and must be replaced.
-        NSString *key = [[LAPreviewCache sharedCache]
-            previewKeyForItem:item];
+        // v5.41: key carried from candidate build (memoised).
+        NSString *key = pair[2];
         if ([cell.thumbPlayingID isEqualToString:itemID] &&
             [cell.thumbPlayingKey isEqualToString:key]) {
             [cell.thumbPlayer play];
@@ -5195,9 +5329,6 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
                         [[[LAPreviewCache sharedCache]
                             previewKeyForItem:item]
                             isEqualToString:key] &&
-                        [[[LAAppSettings sharedSettings]
-                            thumbVideoSpecForItem:item][@"enabled"]
-                            boolValue] &&
                         !([weakCell.thumbPlayingID isEqualToString:itemID] &&
                           [weakCell.thumbPlayingKey isEqualToString:key]) &&
                         ([LAStore isLiveItem:item] ||
@@ -5261,16 +5392,32 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
             if (ip.item >= 0 &&
                 ip.item < (NSInteger)weakSelf.items.count)
                 [visible addObject:weakSelf.items[ip.item]];
-        // One row of neighbours beyond the visible window.
+        // v5.41: viewer-size preload is only the centre image
+        // plus its immediate image neighbours (max 3), not the
+        // whole screenful at high priority competing with
+        // thumbnail decode/generation. Finger-down still
+        // priority-loads the exact tapped item.
         if (paths.count) {
-            NSInteger lo = ((NSIndexPath *)paths.firstObject).item - 4;
-            NSInteger hi = ((NSIndexPath *)paths.lastObject).item + 4;
-            for (NSInteger i = lo; i <= hi; i++)
-                if (i >= 0 && i < (NSInteger)weakSelf.items.count &&
-                    ![visible containsObject:weakSelf.items[i]])
-                    [visible addObject:weakSelf.items[i]];
+            NSInteger centre = ((NSIndexPath *)
+                paths[paths.count / 2]).item;
+            NSMutableArray *neighbours = [NSMutableArray array];
+            for (NSInteger i = centre - 4; i <= centre + 4; i++) {
+                if (i < 0 || i >= (NSInteger)weakSelf.items.count)
+                    continue;
+                NSDictionary *item = weakSelf.items[i];
+                if ([item[@"kind"] isEqualToString:@"video"] ||
+                    [LAStore isGIFItem:item]) continue;
+                [neighbours addObject:item];
+                if (neighbours.count >= 3 &&
+                    i >= centre) break;
+            }
+            // Keep the 3 nearest the centre when both sides hit.
+            if (neighbours.count > 3)
+                neighbours = [[neighbours subarrayWithRange:
+                    NSMakeRange(neighbours.count - 3, 3)] mutableCopy];
+            [[LAStore sharedStore]
+                preloadViewerImagesForItems:neighbours];
         }
-        [[LAStore sharedStore] preloadViewerImagesForItems:visible];
         // v4.00: dimensions/durations probe for the visible
         // external window only (scan no longer probes the
         // whole tree). Merge results and relayout in place.
@@ -5306,6 +5453,11 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
                         changed = YES;
                     }
                     if (!changed) return;
+                    // v5.41: dimensions landed -- relayout in
+                    // place and patch visible cells' aspect /
+                    // duration. reloadData here recycled the
+                    // whole screen and tore down every playing
+                    // thumbnail for a metadata backfill.
                     CGPoint offset = weakSelf.collection.contentOffset;
                     weakSelf.items = merged;
                     [weakSelf syncLayoutAspects];
@@ -5313,8 +5465,27 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
                         invalidateLayout];
                     [weakSelf.collection layoutIfNeeded];
                     weakSelf.collection.contentOffset = offset;
-                    [weakSelf.collection reloadData];
-                    weakSelf.collection.contentOffset = offset;
+                    for (NSIndexPath *ip in
+                         [weakSelf.collection
+                             indexPathsForVisibleItems]) {
+                        if (ip.item < 0 ||
+                            ip.item >= (NSInteger)merged.count)
+                            continue;
+                        UICollectionViewCell *c = [weakSelf.collection
+                            cellForItemAtIndexPath:ip];
+                        if (![c isKindOfClass:[LAGridCell class]])
+                            continue;
+                        LAGridCell *cell = (LAGridCell *)c;
+                        NSDictionary *item = merged[ip.item];
+                        double w = [item[@"width"] doubleValue];
+                        double h = [item[@"height"] doubleValue];
+                        if (w > 0 && h > 0) cell.aspect = h / w;
+                        if ([item[@"kind"] isEqualToString:@"video"])
+                            cell.durationText.text = LAFormatDuration(
+                                [item[@"duration"] doubleValue]);
+                        [cell setNeedsLayout];
+                    }
+                    [weakSelf updateThumbPlayback];
                 }];
             }
         }
@@ -5335,12 +5506,19 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     [self.collection setContentOffset:CGPointMake(0, maxY) animated:YES];
 }
 - (void)scrollGridToBottom {
-    [self.collection layoutIfNeeded];
+    // v5.41 single-screen landing: compute frames/content
+    // size without creating cells, set the target offset,
+    // then lay out ONCE at the target. The old order laid
+    // out a screen at the previous album's offset (building
+    // and tearing down its thumbnail players), then jumped
+    // and laid out the real screen.
+    [self.gridLayout prepareLayout];
     CGFloat maxY = MAX(-self.collection.contentInset.top,
-                       self.collection.contentSize.height -
+                       self.gridLayout.contentSize.height -
                        self.collection.bounds.size.height +
                        self.collection.contentInset.bottom);
     [self.collection setContentOffset:CGPointMake(0, maxY) animated:NO];
+    [self.collection layoutIfNeeded];
 }
 // v4.49: date criterion + 最新在顶部 lands at the top; every
 // other case keeps the long-standing bottom landing (name/size
@@ -5352,10 +5530,11 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 }
 - (void)scrollGridToPreferredEdge {
     if ([self browseLatestAtTop]) {
-        [self.collection layoutIfNeeded];
+        [self.gridLayout prepareLayout]; // v5.41 see above
         [self.collection setContentOffset:
             CGPointMake(0, -self.collection.contentInset.top)
                                 animated:NO];
+        [self.collection layoutIfNeeded];
     } else {
         [self scrollGridToBottom];
     }
@@ -5405,14 +5584,15 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 }
 // Restore a captured grid offset, clamped to the new content.
 - (void)restoreGridOffsetY:(CGFloat)y {
-    [self.collection layoutIfNeeded];
+    [self.gridLayout prepareLayout]; // v5.41 single-screen
     CGFloat maxY = MAX(-self.collection.contentInset.top,
-        self.collection.contentSize.height -
+        self.gridLayout.contentSize.height -
         self.collection.bounds.size.height +
         self.collection.contentInset.bottom);
     [self.collection setContentOffset:
         CGPointMake(0, MIN(MAX(y, -self.collection.contentInset.top), maxY))
                                 animated:NO];
+    [self.collection layoutIfNeeded];
 }
 // v4.42: put the anchored survivor back at its captured
 // screen Y. Returns YES when the anchor was found/applied.
@@ -5548,6 +5728,9 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
                     [weakSelf restoreGridOffsetY:y];
                 } else if (weakSelf.pendingScrollPreferredEdge)
                     [weakSelf scrollGridToPreferredEdge];
+                // v5.41: async refresh landed -- start visible
+                // thumbnails explicitly, no scroll-event wait.
+                [weakSelf updateThumbPlayback];
                 return; // unchanged
             }
             CGFloat asyncKeepY = weakSelf.collection.contentOffset.y;
@@ -5572,18 +5755,13 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
             } else if (weakSelf.pendingRestoreOffset) {
                 CGFloat y = weakSelf.pendingRestoreOffset.doubleValue;
                 weakSelf.pendingRestoreOffset = nil;
-                [weakSelf.collection layoutIfNeeded];
-                CGFloat maxY = MAX(-weakSelf.collection.contentInset.top,
-                    weakSelf.collection.contentSize.height -
-                    weakSelf.collection.bounds.size.height +
-                    weakSelf.collection.contentInset.bottom);
-                [weakSelf.collection setContentOffset:
-                    CGPointMake(0, MIN(MAX(y,
-                        -weakSelf.collection.contentInset.top), maxY))
-                                            animated:NO];
+                [weakSelf restoreGridOffsetY:y]; // v5.41
             } else if (weakSelf.pendingScrollPreferredEdge) {
                 [weakSelf scrollGridToPreferredEdge];
             }
+            // v5.41: explicit staggered start after the async
+            // reload's final layout (see above).
+            [weakSelf updateThumbPlayback];
         }];
     } else {
         self.items = [self sortedItems:
@@ -5668,6 +5846,11 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     } else if (keepOffset) {
         [self restoreGridOffsetY:keepY];
     }
+    // v5.41: explicit staggered thumbnail start after every
+    // reload's final layout (album switch included) instead
+    // of relying on scroll/settle side effects. Gates inside
+    // (presented / scrolling / background) keep it safe.
+    [self updateThumbPlayback];
     [self scheduleViewerPreload]; // v2.90
 }
 
@@ -6162,37 +6345,6 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 }
 
 
-// v5.36: current library key for thumb-video menu.
-- (NSString *)thumbVideoLibraryKey {
-    if ([self scopeSystem]) return @"system";
-    if ([self scopeExternal]) return @"external";
-    return @"local";
-}
-- (NSString *)thumbVideoLibraryName {
-    NSString *k = [self thumbVideoLibraryKey];
-    return [k isEqualToString:@"system"] ? @"系统图库"
-        : [k isEqualToString:@"external"] ? @"外部图库" : @"本地图库";
-}
-- (NSDictionary *)thumbVideoLibrarySpec {
-    return [[LAAppSettings sharedSettings]
-        thumbVideoSpecForLibrary:[self thumbVideoLibraryKey]];
-}
-- (NSString *)thumbVideoFormatName:(NSInteger)f {
-    return f == 2 ? @"360P" : f == 1 ? @"540P"
-        : f == 3 ? @"原画直通" : @"720P";
-}
-- (NSString *)thumbVideoSpecSummary {
-    NSDictionary *sp = [self thumbVideoLibrarySpec];
-    if (![sp[@"enabled"] boolValue]) return @"已关闭";
-    NSString *content = [sp[@"mode"] integerValue] == 1
-        ? [NSString stringWithFormat:@"分镜%@段×%@秒",
-              sp[@"segments"], sp[@"segmentSeconds"]]
-        : [NSString stringWithFormat:@"前%@秒", sp[@"duration"]];
-    return [NSString stringWithFormat:@"%@ · %@",
-        [self thumbVideoFormatName:[sp[@"format"] integerValue]],
-        content];
-}
-
 - (NSArray<NSDictionary *> *)menuItemsForLevel:(NSString *)level {
     LAAppSettings *settings = [LAAppSettings sharedSettings];
     NSMutableArray *items = [NSMutableArray array];
@@ -6220,10 +6372,6 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         [items addObject:[self menuItem:@"视频时长角标" icon:@"clock"
             key:@"badgeDuration" subtitle:nil check:[self effBadgeDuration]
             chevron:NO separator:NO]];
-        // v5.36: per-library thumb-video switch + spec.
-        [items addObject:[self menuItem:@"缩略视频" icon:@"film"
-            key:@"thumbVideo" subtitle:[self thumbVideoSpecSummary]
-            check:NO chevron:YES separator:NO]];
         // v3.83: third from top in the upward menu
         // （添加/收藏/间距和圆角/视频时长角标/…).
         [items addObject:[self menuItem:@"间距和圆角" icon:@"square.grid.3x3"
@@ -6289,125 +6437,6 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
                 subtitle:nil check:on
                 chevron:NO separator:NO]];
         }
-    } else if ([level isEqualToString:@"thumbVideo"]) {
-        NSDictionary *sp = [self thumbVideoLibrarySpec];
-        BOOL en = [sp[@"enabled"] boolValue];
-        [items addObject:[self menuItem:
-            [NSString stringWithFormat:@"生成缩略视频（%@）",
-                [self thumbVideoLibraryName]]
-            icon:@"film" key:@"tvEnabled" subtitle:nil check:en
-            chevron:NO separator:NO]];
-        // v5.40: video autoplay switch moved here from
-        // Settings (Live autoplay stays in Settings, user
-        // call). Same la_thumb_autoplay key/default; shown
-        // even when generation is off (per-item overrides
-        // still autoplay).
-        [items addObject:[self menuItem:@"视频自动播放"
-            icon:@"play.circle" key:@"tvAutoPlay" subtitle:nil
-            check:settings.thumbAutoPlay
-            chevron:NO separator:NO]];
-        if (en) {
-            [items addObject:[self menuItem:@"分辨率" icon:nil
-                key:@"tvFormat"
-                subtitle:[self thumbVideoFormatName:
-                    [sp[@"format"] integerValue]]
-                check:NO chevron:YES separator:NO]];
-            [items addObject:[self menuItem:@"内容" icon:nil
-                key:@"tvMode"
-                subtitle:[sp[@"mode"] integerValue] == 1
-                    ? @"整段分镜" : @"前段"
-                check:NO chevron:YES separator:NO]];
-            if ([sp[@"mode"] integerValue] == 1) {
-                [items addObject:[self menuItem:@"分镜段数" icon:nil
-                    key:@"tvSegments"
-                    subtitle:[NSString stringWithFormat:@"%@ 段",
-                        sp[@"segments"]]
-                    check:NO chevron:YES separator:NO]];
-                [items addObject:[self menuItem:@"每段时长" icon:nil
-                    key:@"tvSegSecs"
-                    subtitle:[NSString stringWithFormat:@"%@ 秒",
-                        sp[@"segmentSeconds"]]
-                    check:NO chevron:YES separator:NO]];
-            } else {
-                [items addObject:[self menuItem:@"时长" icon:nil
-                    key:@"tvDuration"
-                    subtitle:[NSString stringWithFormat:@"%@ 秒",
-                        sp[@"duration"]]
-                    check:NO chevron:YES separator:NO]];
-            }
-            double br = [sp[@"bitrate"] doubleValue];
-            [items addObject:[self menuItem:@"码率" icon:nil
-                key:@"tvBitrate"
-                subtitle:br <= 0 ? @"自动"
-                    : [NSString stringWithFormat:@"%.1f Mbps", br]
-                check:NO chevron:YES separator:NO]];
-        }
-        // v5.37: clear this library's thumb-video cache.
-        // Shown even when generation is off -- old cache may
-        // still be on disk.
-        NSMutableDictionary *clear = [[self menuItem:@"清除本库缩略视频"
-            icon:@"trash" key:@"tvClear" subtitle:nil check:NO
-            chevron:NO separator:YES] mutableCopy];
-        clear[@"destructive"] = @YES;
-        [items addObject:clear];
-    } else if ([level isEqualToString:@"tvFormat"]) {
-        NSDictionary *sp = [self thumbVideoLibrarySpec];
-        NSArray *names = @[@"720P", @"540P", @"360P", @"原画直通"];
-        for (NSInteger i = 0; i < 4; i++)
-            [items addObject:[self menuItem:names[i] icon:nil
-                key:[NSString stringWithFormat:@"tvFormat:%ld", (long)i]
-                subtitle:nil
-                check:[sp[@"format"] integerValue] == i
-                chevron:NO separator:NO]];
-    } else if ([level isEqualToString:@"tvMode"]) {
-        NSDictionary *sp = [self thumbVideoLibrarySpec];
-        [items addObject:[self menuItem:@"前段" icon:nil key:@"tvMode:0"
-            subtitle:nil check:[sp[@"mode"] integerValue] == 0
-            chevron:NO separator:NO]];
-        [items addObject:[self menuItem:@"整段分镜" icon:nil key:@"tvMode:1"
-            subtitle:nil check:[sp[@"mode"] integerValue] == 1
-            chevron:NO separator:NO]];
-    } else if ([level isEqualToString:@"tvDuration"]) {
-        NSDictionary *sp = [self thumbVideoLibrarySpec];
-        for (NSNumber *v in @[@2, @5, @10, @15, @20])
-            [items addObject:[self menuItem:
-                [NSString stringWithFormat:@"%@ 秒", v] icon:nil
-                key:[NSString stringWithFormat:@"tvDuration:%@", v]
-                subtitle:nil
-                check:[sp[@"duration"] integerValue] == [v integerValue]
-                chevron:NO separator:NO]];
-    } else if ([level isEqualToString:@"tvSegments"]) {
-        NSDictionary *sp = [self thumbVideoLibrarySpec];
-        for (NSInteger i = 2; i <= 10; i++)
-            [items addObject:[self menuItem:
-                [NSString stringWithFormat:@"%ld 段", (long)i] icon:nil
-                key:[NSString stringWithFormat:@"tvSegments:%ld", (long)i]
-                subtitle:nil
-                check:[sp[@"segments"] integerValue] == i
-                chevron:NO separator:NO]];
-    } else if ([level isEqualToString:@"tvSegSecs"]) {
-        NSDictionary *sp = [self thumbVideoLibrarySpec];
-        for (NSNumber *v in @[@1, @2, @3, @5])
-            [items addObject:[self menuItem:
-                [NSString stringWithFormat:@"%@ 秒", v] icon:nil
-                key:[NSString stringWithFormat:@"tvSegSecs:%@", v]
-                subtitle:nil
-                check:[sp[@"segmentSeconds"] doubleValue] ==
-                    [v doubleValue]
-                chevron:NO separator:NO]];
-    } else if ([level isEqualToString:@"tvBitrate"]) {
-        NSDictionary *sp = [self thumbVideoLibrarySpec];
-        double br = [sp[@"bitrate"] doubleValue];
-        [items addObject:[self menuItem:@"自动" icon:nil key:@"tvBitrate:0"
-            subtitle:nil check:br <= 0 chevron:NO separator:NO]];
-        for (NSNumber *v in @[@0.5, @1.0, @1.5, @2.0, @2.5, @3.0])
-            [items addObject:[self menuItem:
-                [NSString stringWithFormat:@"%.1f Mbps",
-                    [v doubleValue]] icon:nil
-                key:[NSString stringWithFormat:@"tvBitrate:%@", v]
-                subtitle:nil
-                check:fabs(br - [v doubleValue]) < 0.01
-                chevron:NO separator:NO]];
     }
     return items;
 }
@@ -6415,11 +6444,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 - (NSString *)menuTitleForLevel:(NSString *)level {
     NSDictionary *titles = @{@"layoutStyle": @"布局样式",
         @"thumbSize": @"缩略图尺寸", @"thumbInfo": @"缩略图信息",
-        @"sort": @"排序方式", @"add": @"添加",
-        @"thumbVideo": @"缩略视频", @"tvFormat": @"分辨率",
-        @"tvMode": @"内容", @"tvDuration": @"时长",
-        @"tvSegments": @"分镜段数", @"tvSegSecs": @"每段时长",
-        @"tvBitrate": @"码率"};
+        @"sort": @"排序方式", @"add": @"添加"};
     return titles[level];
 }
 - (NSString *)menuSubtitleForLevel:(NSString *)level {
@@ -6427,8 +6452,6 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     if ([level isEqualToString:@"thumbSize"]) return [self thumbSizeName];
     if ([level isEqualToString:@"thumbInfo"]) return [self thumbInfoName];
     if ([level isEqualToString:@"sort"]) return [self sortName];
-    if ([level isEqualToString:@"thumbVideo"])
-        return [self thumbVideoSpecSummary];
     return nil;
 }
 
@@ -6477,9 +6500,6 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         [self effVerticalSpacing], [self effSideMargin],
         [self effThumbCornerValue],
         (long)st.browseOrder];
-    sig = [sig stringByAppendingFormat:@"|%@|%@|%d",
-        [self thumbVideoLibraryKey], [self thumbVideoLibrarySpec],
-        st.thumbAutoPlay];
     if ([sig isEqualToString:self.moreMenuSignature]) return;
     self.moreMenuSignature = sig;
     LAAttachSystemMenu(self.moreButton,
@@ -6500,85 +6520,6 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 
 - (void)applyMenuKey:(NSString *)key {
     LAAppSettings *settings = [LAAppSettings sharedSettings];
-    // v5.37: clear this library's thumb-video cache, confirmed.
-    if ([key isEqualToString:@"tvClear"]) {
-        NSString *library = [self thumbVideoLibraryKey];
-        NSString *name = [self thumbVideoLibraryName];
-        UIAlertController *alert = [UIAlertController
-            alertControllerWithTitle:
-                [NSString stringWithFormat:@"清除%@缩略视频？", name]
-            message:@"将删除该库全部缩略视频缓存，之后按当前规格重新生成。原视频不受影响。"
-            preferredStyle:UIAlertControllerStyleAlert];
-        __weak typeof(self) weakSelf = self;
-        [alert addAction:[UIAlertAction actionWithTitle:@"取消"
-            style:UIAlertActionStyleCancel handler:nil]];
-        [alert addAction:[UIAlertAction actionWithTitle:@"清除"
-            style:UIAlertActionStyleDestructive
-            handler:^(UIAlertAction *a) {
-                [[LAPreviewCache sharedCache]
-                    clearCacheForLibrary:library];
-                // Playing cells hold the deleted file open;
-                // stop them all (v5.40: incl. off-screen) and
-                // drop request state so the grid pass
-                // regenerates instead of continuing.
-                [weakSelf stopAllThumbPlayback];
-                for (UICollectionViewCell *c in
-                     weakSelf.collection.visibleCells)
-                    if ([c isKindOfClass:[LAGridCell class]]) {
-                        ((LAGridCell *)c).thumbRequestedID = nil;
-                        ((LAGridCell *)c).thumbRequestedKey = nil;
-                    }
-                [weakSelf updateThumbPlayback];
-                LAShowToast(weakSelf.view,
-                    [NSString stringWithFormat:
-                        @"已清除%@缩略视频", name]);
-            }]];
-        [self presentViewController:alert animated:YES completion:nil];
-        return;
-    }
-    // v5.40: video autoplay switch (moved from Settings;
-    // Live autoplay switch stays in Settings).
-    if ([key isEqualToString:@"tvAutoPlay"]) {
-        settings.thumbAutoPlay = !settings.thumbAutoPlay;
-        LAHapticSelection();
-        [self refreshMoreMenu];
-        // Immediate effect: updateThumbPlayback stops players
-        // whose kind just turned off and starts the rest.
-        [self updateThumbPlayback];
-        return;
-    }
-    // v5.36: per-library thumb-video switch/spec from … menu.
-    if ([key isEqualToString:@"tvEnabled"] ||
-        [key hasPrefix:@"tvFormat:"] || [key hasPrefix:@"tvMode:"] ||
-        [key hasPrefix:@"tvDuration:"] ||
-        [key hasPrefix:@"tvSegments:"] ||
-        [key hasPrefix:@"tvSegSecs:"] ||
-        [key hasPrefix:@"tvBitrate:"]) {
-        NSMutableDictionary *sp =
-            [[self thumbVideoLibrarySpec] mutableCopy];
-        if ([key isEqualToString:@"tvEnabled"])
-            sp[@"enabled"] = @(![sp[@"enabled"] boolValue]);
-        else {
-            NSArray *parts = [key componentsSeparatedByString:@":"];
-            NSString *field = [parts[0] substringFromIndex:2];
-            field = [[field substringToIndex:1].lowercaseString
-                stringByAppendingString:[field substringFromIndex:1]];
-            if ([field isEqualToString:@"segSecs"])
-                field = @"segmentSeconds";
-            sp[field] = @([parts[1] doubleValue]);
-            if (![field isEqualToString:@"bitrate"] &&
-                ![field isEqualToString:@"segmentSeconds"])
-                sp[field] = @([parts[1] integerValue]);
-        }
-        self.applyingLocalChange = YES;
-        [settings setThumbVideoSpec:[sp copy]
-                         forLibrary:[self thumbVideoLibraryKey]];
-        self.applyingLocalChange = NO;
-        LAHapticSelection();
-        [self refreshMoreMenu];
-        [self updateThumbPlayback];
-        return;
-    }
     BOOL viewChange = NO;
     // v2.61: layout-style and square-view switches keep the
     // same photos at the same screen position. Capture the

@@ -2022,12 +2022,32 @@ static NSData *LAMakeBookmark(NSURL *url) {
                        completion:(void (^)(NSDictionary *updates))completion {
     NSMutableArray<NSDictionary *> *jobs = [NSMutableArray array];
     static NSMutableSet<NSString *> *inFlight;
+    static NSMutableDictionary<NSString *, NSDate *> *failedAt;
+    static BOOL batchRunning;
     static dispatch_once_t once;
-    dispatch_once(&once, ^{ inFlight = [NSMutableSet set]; });
+    dispatch_once(&once, ^{
+        inFlight = [NSMutableSet set];
+        failedAt = [NSMutableDictionary dictionary];
+    });
     @synchronized (inFlight) {
+        // v5.41: ONE probe batch globally. Overlapping batches
+        // (every settle pass) competed with thumbnail decode
+        // and generation; the next settle re-asks.
+        if (batchRunning) {
+            if (completion)
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    completion(@{});
+                });
+            return;
+        }
         for (NSDictionary *item in visible) {
             NSString *path = item[@"externalPath"];
             if (!path.length || [inFlight containsObject:path]) continue;
+            // v5.41 failure negative cache (10 min): unreadable
+            // files are not re-probed on every settle pass.
+            NSDate *failed = failedAt[path];
+            if (failed &&
+                [failed timeIntervalSinceNow] > -600) continue;
             BOOL missingDims = [item[@"width"] doubleValue] <= 0 ||
                                [item[@"height"] doubleValue] <= 0;
             BOOL missingDur = [item[@"kind"] isEqualToString:@"video"] &&
@@ -2045,14 +2065,15 @@ static NSData *LAMakeBookmark(NSURL *url) {
             });
         return;
     }
+    @synchronized (inFlight) { batchRunning = YES; }
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         NSURL *root = [self resolveSourceID:sourceID];
         BOOL scoped = root &&
             [root startAccessingSecurityScopedResource];
         NSMutableDictionary *updates = [NSMutableDictionary dictionary];
         NSOperationQueue *queue = [[NSOperationQueue alloc] init];
-        queue.maxConcurrentOperationCount = 4;
-        queue.qualityOfService = NSQualityOfServiceUserInitiated;
+        queue.maxConcurrentOperationCount = 2; // v5.41 was 4
+        queue.qualityOfService = NSQualityOfServiceUtility;
         NSLock *lock = [[NSLock alloc] init];
         for (NSDictionary *item in jobs) {
             [queue addOperationWithBlock:^{
@@ -2076,8 +2097,16 @@ static NSData *LAMakeBookmark(NSURL *url) {
         [queue waitUntilAllOperationsAreFinished];
         if (scoped) [root stopAccessingSecurityScopedResource];
         @synchronized (inFlight) {
-            for (NSDictionary *item in jobs)
-                [inFlight removeObject:item[@"externalPath"]];
+            batchRunning = NO;
+            for (NSDictionary *item in jobs) {
+                NSString *path = item[@"externalPath"];
+                [inFlight removeObject:path];
+                if (updates[path])
+                    [failedAt removeObjectForKey:path];
+                else
+                    failedAt[path] = [NSDate date];
+            }
+            if (failedAt.count > 4096) [failedAt removeAllObjects];
         }
         if (updates.count) {
             // Fold into cached all-items + index so the next
@@ -2101,12 +2130,27 @@ static NSData *LAMakeBookmark(NSURL *url) {
                     [merged addObject:m];
                 }
                 [self cacheExternalAllItems:merged sourceID:sourceID];
-                NSString *rootPath = root.path ?:
-                    [self externalRootPathForSourceID:sourceID];
-                NSDictionary *index = LAExtLoadIndex(sourceID, rootPath);
-                LAExtSaveIndex(rootPath, merged,
-                    [index[@"dirs"] isKindOfClass:[NSDictionary class]]
-                        ? index[@"dirs"] : @{});
+                // v5.41: do not rewrite the whole disk index
+                // for every probe batch (thousands of items
+                // serialised per settle pass). Memory cache
+                // above serves this session; the index save
+                // is debounced to once per 2 minutes, and a
+                // full scan persists everything anyway.
+                static NSDate *lastProbeIndexSave;
+                @synchronized (inFlight) {
+                    if (!lastProbeIndexSave ||
+                        [lastProbeIndexSave timeIntervalSinceNow] < -120) {
+                        lastProbeIndexSave = [NSDate date];
+                        NSString *rootPath = root.path ?:
+                            [self externalRootPathForSourceID:sourceID];
+                        NSDictionary *index =
+                            LAExtLoadIndex(sourceID, rootPath);
+                        LAExtSaveIndex(rootPath, merged,
+                            [index[@"dirs"] isKindOfClass:
+                                [NSDictionary class]]
+                                ? index[@"dirs"] : @{});
+                    }
+                }
             }
         }
         if (completion)

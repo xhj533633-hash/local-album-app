@@ -1852,7 +1852,8 @@ static NSInteger LADefaultFillModeForItem(NSDictionary *item) {
     if (!self.imageView.image) {
         NSUUID *thumbToken = self.loadToken;
         __weak typeof(self) weakCell = self;
-        [store loadThumbnailForItem:item completion:^(UIImage *img) {
+        [store loadThumbnailForItem:item targetLongEdge:1024
+                         completion:^(UIImage *img) {
             if (img && [weakCell.loadToken isEqual:thumbToken])
                 [weakCell applyDisplayedImage:img final:NO]; // v2.83
         }];
@@ -2391,7 +2392,8 @@ static NSInteger LADefaultFillModeForItem(NSDictionary *item) {
         // must not refill a reused film cell.
         __block NSUUID *token = nil;
         token = [[LAStore sharedStore]
-            loadThumbnailForItem:item completion:^(UIImage *img) {
+            loadThumbnailForItem:item targetLongEdge:512
+                      completion:^(UIImage *img) {
                 LAFilmCell *cell = weakSelf;
                 if (img && cell && cell->_thumbToken == token)
                     cell.imageView.image = img;

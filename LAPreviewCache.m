@@ -6,6 +6,7 @@
 #import <AVFoundation/AVFoundation.h>
 #import <Photos/Photos.h>
 #import <CommonCrypto/CommonDigest.h>
+#import <UIKit/UIKit.h>
 
 // v5.27: selectable specs (设置·缩略图·缩略视频格式).
 // 720P is the v4.53 spec and stays the default: long edge
@@ -71,6 +72,12 @@ static const double kLAPreviewClipSeconds = 20;
 // (system Live), cancelled on suspension like PhotoKit
 // video requests instead of waiting out the 30s semaphore.
 @property (nonatomic, strong) NSMutableSet<NSNumber *> *activeResourceRequestIDs;
+// v5.41: in-memory index of preview file names (no .mp4) +
+// preview-key memo. Entering an album used to recompute
+// spec merge + SHA-256 + up to 4 file stats per cell on the
+// main thread before the first thumbnail could start.
+@property (nonatomic, strong) NSMutableSet<NSString *> *fileIndex;
+@property (nonatomic, strong) NSMutableDictionary<NSString *, NSString *> *keyMemo;
 @end
 
 @implementation LAPreviewCache
@@ -143,8 +150,44 @@ static const double kLAPreviewClipSeconds = 20;
         _suspendedAbortKeys = [NSMutableSet set];
         _activeRequestIDs = [NSMutableSet set];
         _activeResourceRequestIDs = [NSMutableSet set];
+        // v5.41 migration: settings already forced the global
+        // spec to 540P and dropped per-library/per-item specs;
+        // clear every old preview file once here (first use,
+        // before any lookup can play an old-spec file), then
+        // build the in-memory index from what remains.
+        if ([[LAAppSettings sharedSettings]
+                thumbVideoMigrationCacheClearPending]) {
+            NSFileManager *fm = [NSFileManager defaultManager];
+            for (NSURL *url in [fm contentsOfDirectoryAtURL:
+                     [self cacheDirectory]
+                     includingPropertiesForKeys:nil
+                                        options:0 error:nil])
+                [fm removeItemAtURL:url error:nil];
+            [[LAAppSettings sharedSettings]
+                markThumbVideoMigrationCacheCleared];
+        }
+        _fileIndex = [NSMutableSet set];
+        for (NSString *name in [[NSFileManager defaultManager]
+                 contentsOfDirectoryAtPath:[self cacheDirectory].path
+                                     error:nil])
+            if ([name hasSuffix:@".mp4"])
+                [_fileIndex addObject:
+                    [name stringByDeletingPathExtension]];
+        _keyMemo = [NSMutableDictionary dictionary];
+        // Any settings write may change the effective spec;
+        // drop memoised keys (recomputed lazily per cell).
+        [[NSNotificationCenter defaultCenter] addObserver:self
+            selector:@selector(settingsChangedForKeyMemo)
+                name:LAAppSettingsDidChangeNotification object:nil];
+        [[NSNotificationCenter defaultCenter] addObserver:self
+            selector:@selector(settingsChangedForKeyMemo)
+                name:UIApplicationDidReceiveMemoryWarningNotification
+              object:nil];
     }
     return self;
+}
+- (void)settingsChangedForKeyMemo {
+    @synchronized (self) { [self.keyMemo removeAllObjects]; }
 }
 
 - (NSURL *)cacheDirectory {
@@ -177,6 +220,28 @@ static const double kLAPreviewClipSeconds = 20;
         thumbVideoSpecForItem:item ?: @{}];
 }
 - (NSString *)keyForItem:(NSDictionary *)item {
+    // v5.41 memo: identity fields only -- every spec-affecting
+    // change posts LAAppSettingsDidChange and clears the memo.
+    NSString *memoKey = [NSString stringWithFormat:@"%@|%@|%@|%@|%.0f|%d",
+        item[@"id"] ?: @"", item[@"phAssetID"] ?: @"",
+        item[@"externalPath"] ?: @"", item[@"fileSize"] ?: @0,
+        [item[@"createdAt"] doubleValue],
+        [LAStore isLiveItem:item] ||
+            ([item[@"kind"] isEqualToString:@"image"] &&
+             [item[@"externalPath"] length])];
+    @synchronized (self) {
+        NSString *hit = self.keyMemo[memoKey];
+        if (hit) return hit;
+    }
+    NSString *key = [self computeKeyForItem:item];
+    @synchronized (self) {
+        if (self.keyMemo.count > 4096)
+            [self.keyMemo removeAllObjects];
+        self.keyMemo[memoKey] = key;
+    }
+    return key;
+}
+- (NSString *)computeKeyForItem:(NSDictionary *)item {
     // The v5.27 default spec (20s front clip, auto bitrate)
     // keeps its exact old seed per format, so existing caches
     // still hit after upgrading; any other combination gets a
@@ -278,8 +343,12 @@ static const double kLAPreviewClipSeconds = 20;
             [self.failedAt removeObjectForKey:key];
             [self persistFailedAtLocked];
         }
-        for (NSString *name in [self namesForKey:key])
+        for (NSString *name in [self namesForKey:key]) {
             [urls addObject:[self previewURLForKey:name]];
+            @synchronized (self) {
+                [self.fileIndex removeObject:name];
+            }
+        }
     }
     if (!urls.count) return;
     // Unlink off the caller's thread: removing a large external
@@ -305,8 +374,10 @@ static const double kLAPreviewClipSeconds = 20;
         [self persistFailedAtLocked];
     }
     NSFileManager *fm = [NSFileManager defaultManager];
-    for (NSString *name in [self namesForKey:key])
+    for (NSString *name in [self namesForKey:key]) {
         [fm removeItemAtURL:[self previewURLForKey:name] error:nil];
+        @synchronized (self) { [self.fileIndex removeObject:name]; }
+    }
 }
 
 - (NSURL *)cachedPreviewURLForItem:(NSDictionary *)item {
@@ -315,15 +386,32 @@ static const double kLAPreviewClipSeconds = 20;
 }
 - (NSURL *)cachedPreviewURLForKey:(NSString *)key {
     if (!key.length) return nil;
-    // Current tagged name first, then pre-v5.37 / pre-v3.16
-    // legacy names, so existing caches keep hitting.
-    for (NSString *name in [self namesForKey:key]) {
-        NSURL *url = [self previewURLForKey:name];
-        NSDictionary *attrs = [[NSFileManager defaultManager]
-            attributesOfItemAtPath:url.path error:nil];
-        if ([attrs[NSFileSize] longLongValue] > 0) return url;
+    // v5.41: memory index only -- no per-cell file stats on
+    // album entry. Current tagged name first, then pre-v5.37
+    // / pre-v3.16 legacy names, so existing caches keep
+    // hitting. A file the system purged behind our back
+    // fails playback once; notePreviewPlaybackFailedForKey:
+    // then drops it and the grid regenerates.
+    @synchronized (self) {
+        for (NSString *name in [self namesForKey:key])
+            if ([self.fileIndex containsObject:name])
+                return [self previewURLForKey:name];
     }
     return nil;
+}
+- (void)notePreviewPlaybackFailedForKey:(NSString *)key {
+    if (!key.length) return;
+    @synchronized (self) {
+        for (NSString *name in [self namesForKey:key])
+            [self.fileIndex removeObject:name];
+        if ([self.failedAt objectForKey:key]) {
+            [self.failedAt removeObjectForKey:key];
+            [self persistFailedAtLocked];
+        }
+    }
+    NSFileManager *fm = [NSFileManager defaultManager];
+    for (NSString *name in [self namesForKey:key])
+        [fm removeItemAtURL:[self previewURLForKey:name] error:nil];
 }
 
 - (void)setSuspended:(BOOL)suspended {
@@ -610,6 +698,7 @@ static const double kLAPreviewClipSeconds = 20;
     recordFailure:(BOOL)recordFailure {
     NSArray *callbacks;
     @synchronized (self) {
+        if (url) [self.fileIndex addObject:key]; // v5.41 index
         callbacks = self.pending[key];
         [self.pending removeObjectForKey:key];
         [self.operations removeObjectForKey:key];
@@ -1461,64 +1550,20 @@ static const double kLAPreviewClipSeconds = 20;
                          includingPropertiesForKeys:nil
                                             options:0 error:nil]) {
         BOOL isLiveFile = [url.lastPathComponent hasPrefix:@"l-"];
-        if (isLiveFile == live) [fm removeItemAtURL:url error:nil];
+        if (isLiveFile == live) {
+            [fm removeItemAtURL:url error:nil];
+            @synchronized (self) {
+                [self.fileIndex removeObject:
+                    [url.lastPathComponent
+                        stringByDeletingPathExtension]];
+            }
+        }
     }
 }
 - (void)clearCache {
     [self clearCacheForLive:NO];
     [self clearCacheForLive:YES];
 }
-- (NSUInteger)clearCacheForLibrary:(NSString *)library {
-    if (!library.length) library = @"local";
-    NSString *tagV = [NSString stringWithFormat:@"v-%@-", library];
-    NSString *tagL = [NSString stringWithFormat:@"l-%@-", library];
-    @synchronized (self) {
-        // In-flight transcodes discard their output instead of
-        // writing a cleared preview back; queued ones finish
-        // with nil and no retry penalty, grid re-asks.
-        self.epoch++;
-        [self.failedAt removeAllObjects];
-        [self persistFailedAtLocked];
-        for (NSString *key in self.deferredPriority.allKeys.copy)
-            if ([key hasPrefix:tagV] || [key hasPrefix:tagL])
-                [self.deferredPriority removeObjectForKey:key];
-    }
-    // v5.40: finish dropped deferred callbacks (see above).
-    NSMutableArray<NSString *> *droppedDeferred = [NSMutableArray array];
-    @synchronized (self) {
-        for (NSString *key in self.pending.allKeys.copy)
-            if (([key hasPrefix:tagV] || [key hasPrefix:tagL]) &&
-                !self.operations[key] &&
-                ![self.deferredPriority objectForKey:key])
-                [droppedDeferred addObject:key];
-    }
-    for (NSString *key in droppedDeferred)
-        [self finishKey:key url:nil
-             generation:[self generationForKey:key]
-          recordFailure:NO];
-    NSFileManager *fm = [NSFileManager defaultManager];
-    NSURL *dir = [self cacheDirectory];
-    NSUInteger removed = 0;
-    for (NSURL *url in [fm contentsOfDirectoryAtURL:dir
-                         includingPropertiesForKeys:nil
-                                            options:0 error:nil]) {
-        NSString *name = url.lastPathComponent;
-        BOOL tagged = [name hasPrefix:@"v-local-"] ||
-            [name hasPrefix:@"l-local-"] ||
-            [name hasPrefix:@"v-system-"] ||
-            [name hasPrefix:@"l-system-"] ||
-            [name hasPrefix:@"v-external-"] ||
-            [name hasPrefix:@"l-external-"];
-        // Keep other libraries' tagged files. Untagged legacy
-        // files cannot be attributed to a library, so they go
-        // too and regenerate under the tagged name.
-        if (tagged && ![name hasPrefix:tagV] &&
-            ![name hasPrefix:tagL]) continue;
-        if ([fm removeItemAtURL:url error:nil]) removed++;
-    }
-    return removed;
-}
-
 @end
 
 // v5.35 retrigger 2 (cloud queue > 5 min).

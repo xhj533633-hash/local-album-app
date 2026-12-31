@@ -9,7 +9,6 @@ NSString * const LAAppSettingsDidChangeNotification = @"LAAppSettingsDidChange";
 // asks for a spec per visible cell per scroll pass, and
 // each ask used to re-read both dicts from defaults.
 @property (nonatomic, strong, nullable) NSDictionary *cachedThumbOverrides;
-@property (nonatomic, strong, nullable) NSDictionary *cachedThumbLibrarySpecs;
 @end
 
 @implementation LAAppSettings
@@ -53,13 +52,32 @@ NSString * const LAAppSettingsDidChangeNotification = @"LAAppSettingsDidChange";
                     isEqualToString:@"dateDesc"] ? 1 : 0
                            forKey:@"la_browse_order"];
         }
+        // v5.41: thumb video back to ONE global spec (user
+        // call). One-time migration: global format = 540P for
+        // all three libraries, per-library specs dropped,
+        // per-item overrides cleared so nothing stays at
+        // 720P/原画. Preview files clear once on LAPreviewCache
+        // first use (flag below; extension-safe). Runs once --
+        // a later Settings change is never forced back.
+        if (![_defaults boolForKey:
+                @"la_thumb_video_global_v541_migrated"]) {
+            [_defaults setInteger:1
+                           forKey:@"la_thumb_video_format"];
+            [_defaults removeObjectForKey:
+                @"la_thumb_video_library_specs"];
+            [_defaults removeObjectForKey:
+                @"la_thumb_video_overrides"];
+            [_defaults setBool:YES forKey:
+                @"la_thumb_video_global_v541_cache_clear"];
+            [_defaults setBool:YES forKey:
+                @"la_thumb_video_global_v541_migrated"];
+        }
     }
     return self;
 }
 
 - (void)changed {
     self.cachedThumbOverrides = nil;
-    self.cachedThumbLibrarySpecs = nil;
     [[NSNotificationCenter defaultCenter]
         postNotificationName:LAAppSettingsDidChangeNotification object:self];
 }
@@ -152,8 +170,8 @@ NSString * const LAAppSettingsDidChangeNotification = @"LAAppSettingsDidChange";
 // v3.16: Live split from video; la_thumb_autoplay stays the video switch.
 - (BOOL)liveThumbAutoPlay { return [self boolForKey:@"la_live_thumb_autoplay" default:YES]; }
 - (void)setLiveThumbAutoPlay:(BOOL)v { [self setBool:v forKey:@"la_live_thumb_autoplay"]; }
-// v5.27 缩略视频格式: 0=720P (default, unchanged for existing
-// users) 1=540P (faster to generate/decode) 2=360P (v5.33,
+// v5.27 缩略视频格式: 0=720P 1=540P (v5.41 migration sets
+// every existing install to 540P once) (faster to generate/decode) 2=360P (v5.33,
 // fastest) 3=原画直通 (v5.35, passthrough remux,
 // original resolution/bitrate/fps). LAPreviewCache
 // reads this for its transcode spec + cache key; LASettings
@@ -253,70 +271,55 @@ NSString * const LAAppSettingsDidChangeNotification = @"LAAppSettingsDidChange";
     [self changed];
 }
 
-// v5.36: per-library thumb-video switch + spec.
-- (NSString *)thumbVideoLibraryKeyForItem:(NSDictionary *)item {
-    if ([item[@"phAssetID"] length]) return @"system";
-    if ([item[@"externalPath"] length]) return @"external";
-    return @"local";
+// v5.41: one global spec for local/system/external alike;
+// autoplay switches (thumbAutoPlay / liveThumbAutoPlay)
+// control generation + playback again, as before v5.36.
+- (NSDictionary *)thumbVideoGlobalSpec {
+    return @{@"format": @(self.thumbVideoFormat),
+             @"duration": @(self.thumbVideoDuration),
+             @"bitrate": @(self.thumbVideoBitrateMbps),
+             @"mode": @(self.thumbVideoContentMode),
+             @"segments": @(self.thumbVideoSegments),
+             @"segmentSeconds": @(self.thumbVideoSegmentSeconds),
+             @"overridden": @NO};
 }
-- (NSDictionary *)thumbVideoLibrarySpecs {
-    if (!self.cachedThumbLibrarySpecs) {
-        id v = [self.defaults objectForKey:@"la_thumb_video_library_specs"];
-        self.cachedThumbLibrarySpecs =
-            [v isKindOfClass:[NSDictionary class]] ? v : @{};
-    }
-    return self.cachedThumbLibrarySpecs;
+- (BOOL)thumbVideoMigrationCacheClearPending {
+    return [self.defaults boolForKey:
+        @"la_thumb_video_global_v541_cache_clear"];
 }
-- (NSDictionary *)thumbVideoSpecForLibrary:(NSString *)library {
-    NSDictionary *o = [self thumbVideoLibrarySpecs][library ?: @"local"];
-    if (![o isKindOfClass:[NSDictionary class]]) o = @{};
-    return @{@"enabled": @([o[@"enabled"] boolValue]),
-             @"format": o[@"format"] ?: @(self.thumbVideoFormat),
-             @"duration": o[@"duration"] ?: @(self.thumbVideoDuration),
-             @"bitrate": o[@"bitrate"] ?: @(self.thumbVideoBitrateMbps),
-             @"mode": o[@"mode"] ?: @(self.thumbVideoContentMode),
-             @"segments": o[@"segments"] ?: @(self.thumbVideoSegments),
-             @"segmentSeconds": o[@"segmentSeconds"] ?:
-                 @(self.thumbVideoSegmentSeconds)};
-}
-- (void)setThumbVideoSpec:(NSDictionary *)spec forLibrary:(NSString *)library {
-    NSMutableDictionary *all = [[self thumbVideoLibrarySpecs] mutableCopy];
-    all[library ?: @"local"] = spec ?: @{};
-    [self.defaults setObject:[all copy]
-                      forKey:@"la_thumb_video_library_specs"];
-    [self changed];
+- (void)markThumbVideoMigrationCacheCleared {
+    [self.defaults removeObjectForKey:
+        @"la_thumb_video_global_v541_cache_clear"];
 }
 - (NSDictionary *)thumbVideoSpecForItem:(NSDictionary *)item {
     NSDictionary *o = [self thumbVideoOverrideForItem:item];
-    NSDictionary *lib = [self thumbVideoSpecForLibrary:
-        [self thumbVideoLibraryKeyForItem:item]];
+    NSDictionary *g = [self thumbVideoGlobalSpec];
     NSInteger format = o[@"format"]
         ? MAX(0, MIN(3, [o[@"format"] integerValue]))
-        : [lib[@"format"] integerValue];
+        : [g[@"format"] integerValue];
     NSInteger duration = o[@"duration"] ? [o[@"duration"] integerValue]
-                                        : [lib[@"duration"] integerValue];
+                                        : [g[@"duration"] integerValue];
     if (duration != 2 && duration != 5 && duration != 10 &&
         duration != 15 && duration != 20)
         duration = 20;
     double bitrate = o[@"bitrate"] ? [o[@"bitrate"] doubleValue]
-                                   : [lib[@"bitrate"] doubleValue];
+                                   : [g[@"bitrate"] doubleValue];
     bitrate = bitrate <= 0 ? 0 : MAX(0.5, MIN(3.0, bitrate));
     NSInteger mode = o[@"mode"] ? ([o[@"mode"] integerValue] == 1 ? 1 : 0)
-                                : [lib[@"mode"] integerValue];
+                                : [g[@"mode"] integerValue];
     NSInteger segments = o[@"segments"] ? [o[@"segments"] integerValue]
-                                        : [lib[@"segments"] integerValue];
+                                        : [g[@"segments"] integerValue];
     segments = MAX(2, MIN(10, segments));
     double segSecs = o[@"segmentSeconds"]
         ? [o[@"segmentSeconds"] doubleValue]
-        : [lib[@"segmentSeconds"] doubleValue];
+        : [g[@"segmentSeconds"] doubleValue];
     if (segSecs != 1 && segSecs != 2 && segSecs != 3 && segSecs != 5)
         segSecs = 2;
     return @{@"format": @(format), @"duration": @(duration),
              @"bitrate": @(bitrate), @"mode": @(mode),
              @"segments": @(segments),
              @"segmentSeconds": @(segSecs),
-             @"overridden": @(o != nil),
-             @"enabled": @([lib[@"enabled"] boolValue] || o != nil)};
+             @"overridden": @(o != nil)};
 }
 - (NSInteger)thumbInfo { return [self intForKey:@"la_thumb_info" default:0]; }
 - (void)setThumbInfo:(NSInteger)v { [self setInt:MAX(0, MIN(3, v)) forKey:@"la_thumb_info"]; }

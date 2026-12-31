@@ -7,7 +7,7 @@ NS_ASSUME_NONNULL_BEGIN
 // stuttered on high-bitrate sources; a cached preview (max
 // dimension 1280 since v4.53 (v5.27: 设置可选 540P 长边960/
 // 24帧/1.5Mbps封顶，v5.33: 360P 长边640/24帧/0.8Mbps封顶，
-// 默认仍 720P), frame rate min(30, source fps) --
+// v5.41: 三库统一全局规格，迁移一次性全部改 540P), frame rate min(30, source fps) --
 // 60->30, 30->30, 24->24, first 20 seconds looped (whole clip if
 // shorter), SDR (HDR tone-mapped to BT.709), H.264 High Profile
 // ~2.8Mbps at 720x1280@30, no audio) plays every visible
@@ -23,6 +23,11 @@ NS_ASSUME_NONNULL_BEGIN
 // the grid settle pass does not compute spec+hash twice per
 // cell in the same frame it builds dozens of players.
 - (nullable NSURL *)cachedPreviewURLForKey:(NSString *)key;
+// v5.41: a cached file that fails to play (system purged
+// Caches, corrupt file) leaves the memory index and disk,
+// so the next grid pass regenerates instead of retrying a
+// dead URL forever.
+- (void)notePreviewPlaybackFailedForKey:(NSString *)key;
 // v5.31: identity+effective-spec key. Grid playback compares
 // this (not just item id) so a spec change replaces the old
 // preview instead of continuing to play it.
@@ -74,13 +79,6 @@ NS_ASSUME_NONNULL_BEGIN
 // pre-split files (no prefix) count as video.
 - (long long)cacheBytesForLive:(BOOL)live;
 - (void)clearCacheForLive:(BOOL)live;
-// v5.37: clear one library's previews (@"local" / @"system" /
-// @"external"). New files carry the library in their name
-// (v-<library>-<hash>.mp4); pre-v5.37 files are untagged and
-// cannot be attributed, so they are dropped too (they
-// regenerate on demand under the tagged name). Returns the
-// number of files removed.
-- (NSUInteger)clearCacheForLibrary:(NSString *)library;
 @end
 
 NS_ASSUME_NONNULL_END

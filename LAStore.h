@@ -156,6 +156,12 @@ extern NSString * const LAUncategorizedAlbumID; // legacy v1 pseudo-id, migratio
 - (nullable UIImage *)cachedThumbnailForItem:(NSDictionary *)item;
 - (NSUUID *)loadThumbnailForItem:(NSDictionary *)item
                       completion:(void (^)(UIImage * _Nullable image))completion;
+// v5.41: poster long-edge tiers (512/768/1024) by display
+// size; targetLongEdge <= 0 picks by column count. Requests
+// for the same item+tier dedupe into one decode.
+- (NSUUID *)loadThumbnailForItem:(NSDictionary *)item
+                 targetLongEdge:(CGFloat)targetLongEdge
+                      completion:(void (^)(UIImage * _Nullable image))completion;
 - (void)cancelThumbnailLoad:(NSUUID *)token;
 // v2.90: viewer-size (native panel pixels) image cache. The grid
 // preloads visible stills so opening flies in already sharp,
