@@ -1278,3 +1278,5 @@ static const double kLAPreviewClipSeconds = 20;
 @end
 
 // v5.35 retrigger 2 (cloud queue > 5 min).
+
+// v5.39 retrigger (cloud queue > 5 min).
