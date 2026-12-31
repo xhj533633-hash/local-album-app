@@ -6297,18 +6297,14 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
                 [self thumbVideoLibraryName]]
             icon:@"film" key:@"tvEnabled" subtitle:nil check:en
             chevron:NO separator:NO]];
-        // v5.40: autoplay switches moved here from Settings --
-        // the … menu is the only thumb-video entry now. Same
-        // la_thumb_autoplay / la_live_thumb_autoplay keys and
-        // defaults as before; shown even when generation is
-        // off (per-item overrides still autoplay).
+        // v5.40: video autoplay switch moved here from
+        // Settings (Live autoplay stays in Settings, user
+        // call). Same la_thumb_autoplay key/default; shown
+        // even when generation is off (per-item overrides
+        // still autoplay).
         [items addObject:[self menuItem:@"视频自动播放"
             icon:@"play.circle" key:@"tvAutoPlay" subtitle:nil
             check:settings.thumbAutoPlay
-            chevron:NO separator:NO]];
-        [items addObject:[self menuItem:@"Live 自动播放"
-            icon:@"livephoto" key:@"tvLiveAutoPlay" subtitle:nil
-            check:settings.liveThumbAutoPlay
             chevron:NO separator:NO]];
         if (en) {
             [items addObject:[self menuItem:@"分辨率" icon:nil
@@ -6481,9 +6477,9 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         [self effVerticalSpacing], [self effSideMargin],
         [self effThumbCornerValue],
         (long)st.browseOrder];
-    sig = [sig stringByAppendingFormat:@"|%@|%@|%d|%d",
+    sig = [sig stringByAppendingFormat:@"|%@|%@|%d",
         [self thumbVideoLibraryKey], [self thumbVideoLibrarySpec],
-        st.thumbAutoPlay, st.liveThumbAutoPlay];
+        st.thumbAutoPlay];
     if ([sig isEqualToString:self.moreMenuSignature]) return;
     self.moreMenuSignature = sig;
     LAAttachSystemMenu(self.moreButton,
@@ -6540,13 +6536,10 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         [self presentViewController:alert animated:YES completion:nil];
         return;
     }
-    // v5.40: autoplay switches (moved from Settings).
-    if ([key isEqualToString:@"tvAutoPlay"] ||
-        [key isEqualToString:@"tvLiveAutoPlay"]) {
-        if ([key isEqualToString:@"tvAutoPlay"])
-            settings.thumbAutoPlay = !settings.thumbAutoPlay;
-        else
-            settings.liveThumbAutoPlay = !settings.liveThumbAutoPlay;
+    // v5.40: video autoplay switch (moved from Settings;
+    // Live autoplay switch stays in Settings).
+    if ([key isEqualToString:@"tvAutoPlay"]) {
+        settings.thumbAutoPlay = !settings.thumbAutoPlay;
         LAHapticSelection();
         [self refreshMoreMenu];
         // Immediate effect: updateThumbPlayback stops players

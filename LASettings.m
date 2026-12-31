@@ -914,11 +914,15 @@
             [self switchRow:@"横屏图占两列" key:@"landscapeSpan2"
                      detail:@"网格/瀑布流下宽屏图片与视频跨两列，4 列起生效"],
         ]},
-        // v5.40: no 缩略视频 section here at all -- generation
-        // switch, spec and autoplay switches all live in the
-        // grid … -> 缩略视频 menu (single entry). Cache size
+        // v5.40: thumb-video generation/spec/video-autoplay
+        // live in the grid … -> 缩略视频 menu only. The Live
+        // autoplay switch stays here (user call). Cache size
         // stays under 数据·占用; clearing is per-library in
         // that same menu.
+        @{@"category": @"缩略图", @"title": @"Live 图", @"rows": @[
+            [self switchRow:@"Live 图缩略图自动播放" key:@"liveThumbAutoPlay"
+                     detail:@"可见 Live 图缩略图静音循环播放，关则静态"],
+        ]},
         @{@"category": @"缩略图", @"title": @"排序与信息", @"rows": @[
             [self menuRow:@"照片页浏览顺序" key:@"browseOrder" options:@[
                 @[@1, @"最新在顶部"], @[@0, @"最新在底部"]]],
