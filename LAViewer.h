@@ -12,6 +12,10 @@ NS_ASSUME_NONNULL_BEGIN
                    startIndex:(NSInteger)startIndex
                    unlockMode:(LAUnlockMode)unlockMode;
 @property (nonatomic, copy, nullable) void (^onChange)(void);
+// v5.26: fired once when the viewer is being dismissed, so
+// the grid can resume thumbnail playback / preview work it
+// suspended on open (OverFullScreen skips its disappear).
+@property (nonatomic, copy, nullable) void (^onDismiss)(void);
 // v2.24 system/external libraries: read-only browsing. Delete,
 // favorite, move, save-back, album bar and swipe-up delete are
 // hidden/disabled; share and info stay.

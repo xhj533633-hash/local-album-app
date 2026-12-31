@@ -17,6 +17,14 @@ static const double kLAPreviewMaxFPS = 30;
 // transcode for a deleted/overwritten item discards its output
 // instead of resurrecting the cache file.
 @property (nonatomic, strong) NSMutableDictionary<NSString *, NSNumber *> *keyGenerations;
+// v5.26: viewer-open suspension. operations maps key -> queued/
+// running op so suspension can cancel the not-yet-started ones
+// and finish their callbacks (no retry penalty); executing
+// transcodes poll `suspended` and abort. activeRequestIDs are
+// in-flight PhotoKit requests, cancelled on suspension.
+@property (nonatomic, assign) BOOL suspended;
+@property (nonatomic, strong) NSMutableDictionary<NSString *, NSOperation *> *operations;
+@property (nonatomic, strong) NSMutableSet<NSNumber *> *activeRequestIDs;
 @end
 
 @implementation LAPreviewCache
@@ -51,6 +59,8 @@ static const double kLAPreviewMaxFPS = 30;
         _pending = [NSMutableDictionary dictionary];
         _failedAt = [NSMutableDictionary dictionary];
         _keyGenerations = [NSMutableDictionary dictionary];
+        _operations = [NSMutableDictionary dictionary];
+        _activeRequestIDs = [NSMutableSet set];
     }
     return self;
 }
@@ -159,6 +169,39 @@ static const double kLAPreviewMaxFPS = 30;
     return nil;
 }
 
+- (void)setSuspended:(BOOL)suspended {
+    NSMutableArray<NSString *> *cancelledKeys = [NSMutableArray array];
+    NSArray<NSNumber *> *requestIDs = nil;
+    @synchronized (self) {
+        if (_suspended == suspended) return;
+        _suspended = suspended;
+        if (suspended) {
+            for (NSString *key in self.operations.allKeys) {
+                NSOperation *op = self.operations[key];
+                if (!op.isExecuting) {
+                    [op cancel];
+                    [cancelledKeys addObject:key];
+                    [self.operations removeObjectForKey:key];
+                }
+            }
+            requestIDs = self.activeRequestIDs.allObjects;
+            [self.activeRequestIDs removeAllObjects];
+        }
+    }
+    self.queue.suspended = suspended;
+    for (NSNumber *rid in requestIDs)
+        [[PHImageManager defaultManager]
+            cancelImageRequest:(PHImageRequestID)rid.intValue];
+    // Cancelled-queued callbacks finish with nil and no 120s
+    // retry penalty: the grid re-asks after the viewer closes.
+    for (NSString *key in cancelledKeys)
+        [self finishKey:key url:nil
+             generation:[self generationForKey:key]
+          recordFailure:NO];
+}
+- (BOOL)isSuspended {
+    @synchronized (self) { return self.suspended; }
+}
 - (void)ensurePreviewForItem:(NSDictionary *)item
                   completion:(void (^)(NSURL * _Nullable))completion {
     NSURL *cached = [self cachedPreviewURLForItem:item];
@@ -168,6 +211,12 @@ static const double kLAPreviewMaxFPS = 30;
     }
     NSString *key = [self keyForItem:item];
     @synchronized (self) {
+        if (self.suspended) {
+            if (completion)
+                dispatch_async(dispatch_get_main_queue(),
+                               ^{ completion(nil); });
+            return;
+        }
         NSDate *failed = self.failedAt[key];
         // A failure (download failed, unreadable) is not retried on
         // every scroll pass, but a later visit after the file
@@ -197,6 +246,7 @@ static const double kLAPreviewMaxFPS = 30;
         [weakSelf generatePreviewForItem:item key:key epoch:epoch generation:generation];
     }];
     op.queuePriority = NSOperationQueuePriorityVeryHigh;
+    @synchronized (self) { self.operations[key] = op; }
     [self.queue addOperation:op];
 }
 
@@ -206,15 +256,24 @@ static const double kLAPreviewMaxFPS = 30;
 }
 - (void)finishKey:(NSString *)key url:(NSURL *)url
        generation:(NSUInteger)generation {
+    [self finishKey:key url:url generation:generation
+      recordFailure:YES];
+}
+- (void)finishKey:(NSString *)key url:(NSURL *)url
+       generation:(NSUInteger)generation
+    recordFailure:(BOOL)recordFailure {
     NSArray *callbacks;
     @synchronized (self) {
         callbacks = self.pending[key];
         [self.pending removeObjectForKey:key];
+        [self.operations removeObjectForKey:key];
         if (url) [self.failedAt removeObjectForKey:key];
         // v4.48: a removal-invalidated generation is not a
         // failure -- no 120s retry penalty, the next ensure
         // (overwrite / re-added folder) regenerates at once.
-        else if (generation == [self generationForKey:key])
+        // v5.26: suspension aborts likewise carry no penalty.
+        else if (recordFailure &&
+                 generation == [self generationForKey:key])
             self.failedAt[key] = [NSDate date];
     }
     if (!callbacks.count) return;
@@ -241,8 +300,10 @@ static const double kLAPreviewMaxFPS = 30;
                          key:(NSString *)key
                        epoch:(NSUInteger)epoch
                   generation:(NSUInteger)generation {
-    if (![self isCurrentKey:key generation:generation epoch:epoch]) {
-        [self finishKey:key url:nil generation:generation];
+    if (![self isCurrentKey:key generation:generation epoch:epoch] ||
+        [self isSuspended]) {
+        [self finishKey:key url:nil generation:generation
+          recordFailure:NO];
         return;
     }
     AVAsset *asset = nil;
@@ -292,16 +353,24 @@ static const double kLAPreviewMaxFPS = 30;
             vo.deliveryMode = PHVideoRequestOptionsDeliveryModeHighQualityFormat;
             dispatch_semaphore_t sem = dispatch_semaphore_create(0);
             __block AVAsset *result = nil;
-            [[PHImageManager defaultManager]
+            PHImageRequestID rid = [[PHImageManager defaultManager]
                 requestAVAssetForVideo:phAsset options:vo
                          resultHandler:^(AVAsset *a, AVAudioMix *mix,
                                          NSDictionary *info) {
                              result = a;
                              dispatch_semaphore_signal(sem);
                          }];
+            @synchronized (self) {
+                [self.activeRequestIDs addObject:@(rid)];
+            }
+            if ([self isSuspended])
+                [[PHImageManager defaultManager] cancelImageRequest:rid];
             dispatch_semaphore_wait(sem,
                 dispatch_time(DISPATCH_TIME_NOW, 30 * NSEC_PER_SEC));
-            asset = result;
+            @synchronized (self) {
+                [self.activeRequestIDs removeObject:@(rid)];
+            }
+            asset = [self isSuspended] ? nil : result;
         }
     } else if (isLive) {
         // Local Live: paired .mov stored beside the still.
@@ -334,7 +403,8 @@ static const double kLAPreviewMaxFPS = 30;
     if (tempURL)
         [[NSFileManager defaultManager] removeItemAtURL:tempURL
                                                   error:nil];
-    [self finishKey:key url:out generation:generation];
+    [self finishKey:key url:out generation:generation
+      recordFailure:![self isSuspended]];
 }
 
 // Reader -> writer transcode: first 20s (whole clip if shorter),
@@ -471,7 +541,8 @@ static const double kLAPreviewMaxFPS = 30;
     [input requestMediaDataWhenReadyOnQueue:feedQueue usingBlock:^{
         while (input.readyForMoreMediaData) {
             if (![self isCurrentKey:key generation:generation
-                               epoch:epoch]) {
+                               epoch:epoch] ||
+                [self isSuspended]) {
                 failed = YES;
                 [reader cancelReading];
                 [input markAsFinished];
@@ -513,7 +584,7 @@ static const double kLAPreviewMaxFPS = 30;
         dispatch_time(DISPATCH_TIME_NOW, 30 * NSEC_PER_SEC));
 
     NSFileManager *fm = [NSFileManager defaultManager];
-    if (failed || !finished ||
+    if (failed || !finished || [self isSuspended] ||
         ![self isCurrentKey:key generation:generation epoch:epoch]) {
         [fm removeItemAtURL:tmpURL error:nil];
         return nil;

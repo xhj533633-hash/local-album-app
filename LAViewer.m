@@ -33,6 +33,14 @@ static BOOL LAAssetIsLocalFile(AVAsset *a) {
     return [a isKindOfClass:[AVURLAsset class]] &&
         [(AVURLAsset *)a URL].isFileURL;
 }
+// v5.26: neighbour warm-up requests in flight (by phAssetID),
+// so repeated settle passes don't duplicate PhotoKit work.
+static NSMutableSet<NSString *> *LANeighborWarmInFlight(void) {
+    static NSMutableSet<NSString *> *set;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ set = [NSMutableSet set]; });
+    return set;
+}
 static void LACacheSystemVideoAsset(NSString *pid, AVAsset *a) {
     if (pid.length && LAAssetIsLocalFile(a))
         [LASystemVideoAssetCache() setObject:a forKey:pid];
@@ -5145,6 +5153,7 @@ static NSInteger LADefaultFillModeForItem(NSDictionary *item) {
     if (self.isBeingDismissed || self.isMovingFromParentViewController) {
         self.dismissing = YES;
         [self pauseAllCells];
+        if (self.onDismiss) self.onDismiss(); // v5.26
     }
 }
 - (void)closeTapped {
@@ -5618,36 +5627,82 @@ static NSInteger LADefaultFillModeForItem(NSDictionary *item) {
     }
     [self attachPlayerObserver];
     [self layoutPlayerBar];
-    // v5.25: preload neighbouring system videos only after
-    // the current page is playing (or is not a system
-    // video), so paging to them is instant without starving
-    // the current request (v2.87 competition). Delivered
-    // local assets land in the shared cache.
-    NSInteger idx = self.index;
+    // v5.26: true neighbour preload. v5.25 iterated
+    // visibleCells, but at rest only the current page is
+    // visible (full-width paging), so neighbours were never
+    // preloaded and every swipe issued a fresh request.
+    // Now address idx-1/idx+1 by index: use the cell when
+    // it exists, otherwise warm the shared local-asset
+    // cache directly so the neighbour cell hits it on
+    // configure. Still gated on the current page playing
+    // (v2.87 competition), with retries while it buffers.
+    [self preloadNeighborsForIndex:self.index attempt:0];
+}
+- (void)preloadNeighborsForIndex:(NSInteger)idx attempt:(NSInteger)attempt {
     __weak typeof(self) weakSelf = self;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
-                                 (int64_t)(1.5 * NSEC_PER_SEC)),
+                                 (int64_t)(0.4 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
-        if (!weakSelf || weakSelf.index != idx) return;
-        LAViewerCell *cur = nil;
-        for (UICollectionViewCell *cell in
-             weakSelf.collection.visibleCells) {
-            if (![cell isKindOfClass:[LAViewerCell class]]) continue;
-            NSIndexPath *path =
-                [weakSelf.collection indexPathForCell:cell];
-            if (path && path.item == idx) cur = (LAViewerCell *)cell;
-        }
+        if (!weakSelf || weakSelf.index != idx || weakSelf.dismissing)
+            return;
+        UICollectionViewCell *curCell = [weakSelf.collection
+            cellForItemAtIndexPath:
+                [NSIndexPath indexPathForItem:idx inSection:0]];
+        LAViewerCell *cur = [curCell isKindOfClass:[LAViewerCell class]]
+            ? (LAViewerCell *)curCell : nil;
         BOOL curSystemVideo = [cur.item[@"phAssetID"] length] &&
             [cur.item[@"kind"] isEqualToString:@"video"];
-        if (curSystemVideo && !(cur.player.rate > 0)) return;
-        for (UICollectionViewCell *cell in
-             weakSelf.collection.visibleCells) {
-            if (![cell isKindOfClass:[LAViewerCell class]]) continue;
-            LAViewerCell *c = (LAViewerCell *)cell;
-            if (c == cur) continue;
-            if ([c.item[@"phAssetID"] length] &&
-                [c.item[@"kind"] isEqualToString:@"video"])
-                [c requestSystemVideoPreload];
+        if (curSystemVideo && !(cur.player.rate > 0)) {
+            if (attempt < 4)
+                [weakSelf preloadNeighborsForIndex:idx
+                                           attempt:attempt + 1];
+            return;
+        }
+        for (NSInteger n = idx - 1; n <= idx + 1; n += 2) {
+            if (n < 0 || n >= (NSInteger)weakSelf.items.count)
+                continue;
+            NSDictionary *item = weakSelf.items[n];
+            if (![item[@"phAssetID"] length] ||
+                ![item[@"kind"] isEqualToString:@"video"])
+                continue;
+            UICollectionViewCell *cell = [weakSelf.collection
+                cellForItemAtIndexPath:
+                    [NSIndexPath indexPathForItem:n inSection:0]];
+            if ([cell isKindOfClass:[LAViewerCell class]]) {
+                [(LAViewerCell *)cell requestSystemVideoPreload];
+                continue;
+            }
+            // No cell yet: warm the local-asset cache.
+            NSString *pid = item[@"phAssetID"];
+            if ([LASystemVideoAssetCache() objectForKey:pid] ||
+                [LANeighborWarmInFlight() containsObject:pid])
+                continue;
+            PHAsset *asset = [PHAsset
+                fetchAssetsWithLocalIdentifiers:@[pid]
+                                        options:nil].firstObject;
+            if (!asset) continue;
+            [LANeighborWarmInFlight() addObject:pid];
+            PHVideoRequestOptions *vo =
+                [[PHVideoRequestOptions alloc] init];
+            vo.networkAccessAllowed = YES;
+            vo.deliveryMode =
+                PHVideoRequestOptionsDeliveryModeAutomatic;
+            vo.version = PHVideoRequestOptionsVersionCurrent;
+            [[PHImageManager defaultManager]
+                requestPlayerItemForVideo:asset options:vo
+                resultHandler:^(AVPlayerItem *pi,
+                                NSDictionary *info) {
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        BOOL degraded =
+                            [info[PHImageResultIsDegradedKey]
+                                boolValue];
+                        if (pi && LAAssetIsLocalFile(pi.asset))
+                            LACacheSystemVideoAsset(pid, pi.asset);
+                        if (!degraded)
+                            [LANeighborWarmInFlight()
+                                removeObject:pid];
+                    });
+                }];
         }
     });
 }

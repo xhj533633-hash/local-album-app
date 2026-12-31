@@ -29,6 +29,11 @@ NS_ASSUME_NONNULL_BEGIN
 // generation for the same key is invalidated so it cannot
 // write the file back after removal. Regeneration on a later
 // ensure is unaffected.
+// v5.26: while suspended (viewer open) no new transcodes
+// start, queued ones are cancelled and in-flight ones abort
+// at the next checkpoint, so preview generation never
+// competes with viewer playback for decoder/PhotoKit.
+- (void)setSuspended:(BOOL)suspended;
 - (void)removePreviewForItem:(NSDictionary *)item;
 - (void)removePreviewsForItems:(NSArray<NSDictionary *> *)items;
 - (long long)totalCacheBytes;

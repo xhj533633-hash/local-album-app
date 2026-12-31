@@ -2257,6 +2257,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 }
 
 - (void)viewWillAppear:(BOOL)animated {
+    [[LAPreviewCache sharedCache] setSuspended:NO]; // v5.26
     [self refreshEffCache]; // v4.31 settings may have changed
     [super viewWillAppear:animated];
     [[LAStore sharedStore] reload];
@@ -4245,6 +4246,16 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     }
     if (self.presentedViewController) return;
     [self stopZoneScroll]; // v4.51 opening media stops the run
+    // v5.26: viewer is OverFullScreen, so viewWillDisappear
+    // never fires and every visible thumbnail preview kept
+    // decoding under the viewer, starving its playback.
+    // Stop them all and suspend preview transcoding until
+    // the viewer dismisses (onDismiss below).
+    self.thumbPlayToken++;
+    for (UICollectionViewCell *c in self.collection.visibleCells)
+        if ([c isKindOfClass:[LAGridCell class]])
+            [(LAGridCell *)c stopThumbPlayback];
+    [[LAPreviewCache sharedCache] setSuspended:YES];
     LAViewerViewController *viewer =
         [[LAViewerViewController alloc] initWithItems:self.items
                                            startIndex:indexPath.item
@@ -4254,6 +4265,10 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     viewer.systemCollectionID = self.scope[@"collectionID"];
     __weak typeof(self) weakSelf = self;
     viewer.onChange = ^{ [weakSelf reloadAll]; };
+    viewer.onDismiss = ^{
+        [[LAPreviewCache sharedCache] setSuspended:NO];
+        [weakSelf scheduleThumbPlayback];
+    };
     // Shared-element fly-in/fly-out (4.5.1). On dismiss the grid
     // first scrolls to wherever the viewer ended up.
     LAViewerTransition *transition = [[LAViewerTransition alloc] init];
@@ -4844,11 +4859,16 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
             // scroll pass re-asked for every uncached preview.
             cell.thumbRequestedID = itemID;
             __weak LAGridCell *weakCell = cell;
+            __weak typeof(self) weakRoot = self;
             [[LAPreviewCache sharedCache] ensurePreviewForItem:item
                 completion:^(NSURL *url) {
                     if ([weakCell.thumbRequestedID isEqualToString:itemID])
                         weakCell.thumbRequestedID = nil;
-                    if (url &&
+                    // v5.26: never resurrect thumbnail playback
+                    // under the viewer / off-window.
+                    if (url && weakRoot &&
+                        !weakRoot.presentedViewController &&
+                        weakRoot.view.window &&
                         [weakCell.itemID isEqualToString:itemID] &&
                         ![weakCell.thumbPlayingID isEqualToString:itemID] &&
                         ([LAStore isLiveItem:item] ||
