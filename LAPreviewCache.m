@@ -152,6 +152,9 @@ static const double kLAPreviewClipSeconds = 20;
     return [NSString stringWithFormat:@"%@-%@", live ? @"l" : @"v", hex];
 }
 
+- (NSString *)previewKeyForItem:(NSDictionary *)item {
+    return [self keyForItem:item];
+}
 - (NSURL *)previewURLForKey:(NSString *)key {
     return [[self cacheDirectory]
         URLByAppendingPathComponent:[key stringByAppendingPathExtension:@"mp4"]];

@@ -18,6 +18,10 @@ NS_ASSUME_NONNULL_BEGIN
 + (instancetype)sharedCache;
 // Existing preview file for the item, nil if not generated yet.
 - (nullable NSURL *)cachedPreviewURLForItem:(NSDictionary *)item;
+// v5.31: identity+effective-spec key. Grid playback compares
+// this (not just item id) so a spec change replaces the old
+// preview instead of continuing to play it.
+- (NSString *)previewKeyForItem:(NSDictionary *)item;
 // Generate in the background (deduped, max 2 at once) if needed;
 // completion on the main queue with the preview URL or nil
 // (e.g. iCloud-only system video: network access is never

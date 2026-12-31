@@ -61,12 +61,14 @@ static void LASidebarSetText(UILabel *label, NSString *text) {
 @property (nonatomic, strong, nullable) AVPlayer *thumbPlayer;
 @property (nonatomic, strong, nullable) AVPlayerLayer *thumbPlayerLayer;
 @property (nonatomic, copy, nullable) NSString *thumbPlayingID;
+@property (nonatomic, copy, nullable) NSString *thumbPlayingKey; // v5.31 spec key of playing preview
 @property (nonatomic, copy, nullable) NSString *thumbRequestedID; // v4.31 scroll: dedupe preview requests
+@property (nonatomic, copy, nullable) NSString *thumbRequestedKey; // v5.31 spec key of in-flight request
 @property (nonatomic, copy, nullable) NSString *fitSizeText;
 @property (nonatomic, assign) CGFloat fitSizeW;
 @property (nonatomic, copy, nullable) NSString *fitDurText;
 @property (nonatomic, assign) CGFloat fitDurW;
-- (void)startThumbPlayback:(AVPlayerItem *)playerItem itemID:(NSString *)itemID;
+- (void)startThumbPlayback:(AVPlayerItem *)playerItem itemID:(NSString *)itemID key:(NSString *)key;
 - (void)stopThumbPlayback;
 - (void)configureWithItem:(NSDictionary *)item selecting:(BOOL)selecting selected:(BOOL)selected;
 - (CGRect)imageRect;
@@ -426,9 +428,12 @@ static void LASidebarSetText(UILabel *label, NSString *text) {
 // v3.10: muted looping thumbnail playback. Poster image stays
 // underneath; player layer fills the same rect (aspect-fill,
 // clipped by imageView's corner radius), badges untouched.
-- (void)startThumbPlayback:(AVPlayerItem *)playerItem itemID:(NSString *)itemID {
+- (void)startThumbPlayback:(AVPlayerItem *)playerItem itemID:(NSString *)itemID key:(NSString *)key {
     if (!playerItem || ![self.itemID isEqualToString:itemID]) return;
-    if ([self.thumbPlayingID isEqualToString:itemID] && self.thumbPlayer) {
+    // v5.31: same item but new spec key must replace the old
+    // preview; only same id+key is a continue-playing no-op.
+    if ([self.thumbPlayingID isEqualToString:itemID] &&
+        [self.thumbPlayingKey isEqualToString:key] && self.thumbPlayer) {
         [self.thumbPlayer play];
         return;
     }
@@ -442,6 +447,7 @@ static void LASidebarSetText(UILabel *label, NSString *text) {
     player.actionAtItemEnd = AVPlayerActionAtItemEndNone;
     self.thumbPlayer = player;
     self.thumbPlayingID = itemID;
+    self.thumbPlayingKey = key;
     AVPlayerLayer *layer = [AVPlayerLayer playerLayerWithPlayer:player];
     layer.videoGravity = AVLayerVideoGravityResizeAspectFill;
     layer.frame = self.imageView.bounds;
@@ -461,7 +467,11 @@ static void LASidebarSetText(UILabel *label, NSString *text) {
         }];
 }
 - (void)stopThumbPlayback {
-    if (!self.thumbPlayer) { self.thumbPlayingID = nil; return; }
+    if (!self.thumbPlayer) {
+        self.thumbPlayingID = nil;
+        self.thumbPlayingKey = nil;
+        return;
+    }
     [[NSNotificationCenter defaultCenter] removeObserver:self
         name:AVPlayerItemDidPlayToEndTimeNotification
         object:self.thumbPlayer.currentItem];
@@ -471,6 +481,7 @@ static void LASidebarSetText(UILabel *label, NSString *text) {
     self.thumbPlayerLayer = nil;
     self.thumbPlayer = nil;
     self.thumbPlayingID = nil;
+    self.thumbPlayingKey = nil;
 }
 // v4.62: selection ring is a CGColor snapshot of systemRed
 // (light/dark reds differ); re-resolve on trait flips. All
@@ -493,6 +504,7 @@ static void LASidebarSetText(UILabel *label, NSString *text) {
     }
     self.itemID = nil;
     self.thumbRequestedID = nil;
+    self.thumbRequestedKey = nil;
     self.imageView.image = nil;
     self.imageView.alpha = 1.0;
     self.alpha = 1.0;
@@ -4839,38 +4851,48 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         LAGridCell *cell = pair[0];
         NSString *itemID = cell.itemID;
         if (!itemID) continue;
-        if ([cell.thumbPlayingID isEqualToString:itemID]) {
+        NSDictionary *item = pair[1];
+        if (![item[@"id"] isEqualToString:itemID]) continue;
+        // v5.31: judge by spec key, not item id alone -- after
+        // a custom/global spec change the old preview is still
+        // playing under the same id and must be replaced.
+        NSString *key = [[LAPreviewCache sharedCache]
+            previewKeyForItem:item];
+        if ([cell.thumbPlayingID isEqualToString:itemID] &&
+            [cell.thumbPlayingKey isEqualToString:key]) {
             [cell.thumbPlayer play];
             continue;
         }
-        // v4.31 scroll root cause: gridIndexForItemID linear-scanned
-        // the whole library per visible video cell, every 80ms
-        // during scroll (thousands x dozens on main). The item was
-        // already in hand from indexPathsForVisibleItems.
-        NSDictionary *item = pair[1];
-        if (![item[@"id"] isEqualToString:itemID]) continue;
         NSURL *preview = [[LAPreviewCache sharedCache]
             cachedPreviewURLForItem:item];
         if (preview) {
             [cell startThumbPlayback:[AVPlayerItem playerItemWithURL:preview]
-                              itemID:itemID];
-        } else if (![cell.thumbRequestedID isEqualToString:itemID]) {
+                              itemID:itemID key:key];
+        } else if (![cell.thumbRequestedKey isEqualToString:key]) {
             // v4.31: one in-flight request per cell/item; the 80ms
             // scroll pass re-asked for every uncached preview.
+            // v5.31: keyed by spec, so a new spec re-asks even
+            // while an old-spec request is still in flight.
+            if ([cell.thumbPlayingID isEqualToString:itemID])
+                [cell stopThumbPlayback]; // old spec: stop now
             cell.thumbRequestedID = itemID;
+            cell.thumbRequestedKey = key;
             __weak LAGridCell *weakCell = cell;
             __weak typeof(self) weakRoot = self;
             [[LAPreviewCache sharedCache] ensurePreviewForItem:item
                 completion:^(NSURL *url) {
-                    if ([weakCell.thumbRequestedID isEqualToString:itemID])
+                    if ([weakCell.thumbRequestedKey isEqualToString:key]) {
                         weakCell.thumbRequestedID = nil;
+                        weakCell.thumbRequestedKey = nil;
+                    }
                     // v5.26: never resurrect thumbnail playback
                     // under the viewer / off-window.
                     if (url && weakRoot &&
                         !weakRoot.presentedViewController &&
                         weakRoot.view.window &&
                         [weakCell.itemID isEqualToString:itemID] &&
-                        ![weakCell.thumbPlayingID isEqualToString:itemID] &&
+                        !([weakCell.thumbPlayingID isEqualToString:itemID] &&
+                          [weakCell.thumbPlayingKey isEqualToString:key]) &&
                         ([LAStore isLiveItem:item] ||
                          ([item[@"kind"] isEqualToString:@"image"] &&
                           [item[@"externalPath"] length])
@@ -4878,7 +4900,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
                             : [LAAppSettings sharedSettings].thumbAutoPlay))
                         [weakCell startThumbPlayback:
                             [AVPlayerItem playerItemWithURL:url]
-                                              itemID:itemID];
+                                              itemID:itemID key:key];
                 }];
         }
     }
@@ -6847,6 +6869,16 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     vc.item = item;
     __weak typeof(self) weakSelf = self;
     vc.onDone = ^{
+        // v5.31: stop the old-spec preview on this item's cell
+        // right away; it otherwise keeps playing under the
+        // same item id and the new preview never swaps in.
+        for (UICollectionViewCell *c in weakSelf.collection.visibleCells)
+            if ([c isKindOfClass:[LAGridCell class]] &&
+                [((LAGridCell *)c).itemID isEqualToString:item[@"id"]]) {
+                [(LAGridCell *)c stopThumbPlayback];
+                ((LAGridCell *)c).thumbRequestedID = nil;
+                ((LAGridCell *)c).thumbRequestedKey = nil;
+            }
         [weakSelf reloadGrid];
         [weakSelf scheduleThumbPlayback];
         LAShowToast(weakSelf.view, @"缩略视频设置已保存，正在重新生成");
@@ -6859,7 +6891,30 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         [[LAPreviewCache sharedCache]
             ensurePriorityPreviewForItem:item
             completion:^(NSURL *url) {
-                if (url) [weakSelf scheduleThumbPlayback];
+                if (!url) return;
+                // v5.31: swap the new preview in directly
+                // (respecting autoplay switches and never
+                // resurrecting under a presented viewer).
+                NSString *key = [[LAPreviewCache sharedCache]
+                    previewKeyForItem:item];
+                BOOL isLive = [LAStore isLiveItem:item] ||
+                    ([item[@"kind"] isEqualToString:@"image"] &&
+                     [item[@"externalPath"] length]);
+                BOOL autoplay = isLive
+                    ? [LAAppSettings sharedSettings].liveThumbAutoPlay
+                    : [LAAppSettings sharedSettings].thumbAutoPlay;
+                if (autoplay && weakSelf &&
+                    !weakSelf.presentedViewController &&
+                    weakSelf.view.window)
+                    for (UICollectionViewCell *c in
+                             weakSelf.collection.visibleCells)
+                        if ([c isKindOfClass:[LAGridCell class]] &&
+                            [((LAGridCell *)c).itemID
+                                isEqualToString:item[@"id"]])
+                            [(LAGridCell *)c startThumbPlayback:
+                                [AVPlayerItem playerItemWithURL:url]
+                                itemID:item[@"id"] key:key];
+                [weakSelf scheduleThumbPlayback];
             }];
     };
     UINavigationController *nav = [[UINavigationController alloc]
