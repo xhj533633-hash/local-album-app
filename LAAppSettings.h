@@ -32,6 +32,13 @@ extern NSString * const LAAppSettingsDidChangeNotification;
 // globals. Keys: format/duration/bitrate/mode/segments/
 // segmentSeconds (NSNumber), overridden (BOOL).
 - (NSDictionary *)thumbVideoSpecForItem:(NSDictionary *)item;
+// v5.36: per-library thumb-video switch + spec (local/system/
+// external), edited from the grid … menu. Generation is OFF by
+// default per library until the user enables it there; spec
+// fields seed from the globals above.
+- (NSString *)thumbVideoLibraryKeyForItem:(NSDictionary *)item;
+- (NSDictionary *)thumbVideoSpecForLibrary:(NSString *)library;
+- (void)setThumbVideoSpec:(NSDictionary *)spec forLibrary:(NSString *)library;
 - (nullable NSDictionary *)thumbVideoOverrideForItem:(NSDictionary *)item;
 // nil clears the override (back to following the globals).
 - (void)setThumbVideoOverride:(nullable NSDictionary *)spec

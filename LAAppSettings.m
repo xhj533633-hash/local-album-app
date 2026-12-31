@@ -241,34 +241,67 @@ NSString * const LAAppSettingsDidChangeNotification = @"LAAppSettingsDidChange";
                       forKey:@"la_thumb_video_overrides"];
     [self changed];
 }
+
+// v5.36: per-library thumb-video switch + spec.
+- (NSString *)thumbVideoLibraryKeyForItem:(NSDictionary *)item {
+    if ([item[@"phAssetID"] length]) return @"system";
+    if ([item[@"externalPath"] length]) return @"external";
+    return @"local";
+}
+- (NSDictionary *)thumbVideoLibrarySpecs {
+    id v = [self.defaults objectForKey:@"la_thumb_video_library_specs"];
+    return [v isKindOfClass:[NSDictionary class]] ? v : @{};
+}
+- (NSDictionary *)thumbVideoSpecForLibrary:(NSString *)library {
+    NSDictionary *o = [self thumbVideoLibrarySpecs][library ?: @"local"];
+    if (![o isKindOfClass:[NSDictionary class]]) o = @{};
+    return @{@"enabled": @([o[@"enabled"] boolValue]),
+             @"format": o[@"format"] ?: @(self.thumbVideoFormat),
+             @"duration": o[@"duration"] ?: @(self.thumbVideoDuration),
+             @"bitrate": o[@"bitrate"] ?: @(self.thumbVideoBitrateMbps),
+             @"mode": o[@"mode"] ?: @(self.thumbVideoContentMode),
+             @"segments": o[@"segments"] ?: @(self.thumbVideoSegments),
+             @"segmentSeconds": o[@"segmentSeconds"] ?:
+                 @(self.thumbVideoSegmentSeconds)};
+}
+- (void)setThumbVideoSpec:(NSDictionary *)spec forLibrary:(NSString *)library {
+    NSMutableDictionary *all = [[self thumbVideoLibrarySpecs] mutableCopy];
+    all[library ?: @"local"] = spec ?: @{};
+    [self.defaults setObject:[all copy]
+                      forKey:@"la_thumb_video_library_specs"];
+    [self changed];
+}
 - (NSDictionary *)thumbVideoSpecForItem:(NSDictionary *)item {
     NSDictionary *o = [self thumbVideoOverrideForItem:item];
+    NSDictionary *lib = [self thumbVideoSpecForLibrary:
+        [self thumbVideoLibraryKeyForItem:item]];
     NSInteger format = o[@"format"]
         ? MAX(0, MIN(3, [o[@"format"] integerValue]))
-        : self.thumbVideoFormat;
+        : [lib[@"format"] integerValue];
     NSInteger duration = o[@"duration"] ? [o[@"duration"] integerValue]
-                                        : self.thumbVideoDuration;
+                                        : [lib[@"duration"] integerValue];
     if (duration != 2 && duration != 5 && duration != 10 &&
         duration != 15 && duration != 20)
         duration = 20;
     double bitrate = o[@"bitrate"] ? [o[@"bitrate"] doubleValue]
-                                   : self.thumbVideoBitrateMbps;
+                                   : [lib[@"bitrate"] doubleValue];
     bitrate = bitrate <= 0 ? 0 : MAX(0.5, MIN(3.0, bitrate));
     NSInteger mode = o[@"mode"] ? ([o[@"mode"] integerValue] == 1 ? 1 : 0)
-                                : self.thumbVideoContentMode;
+                                : [lib[@"mode"] integerValue];
     NSInteger segments = o[@"segments"] ? [o[@"segments"] integerValue]
-                                        : self.thumbVideoSegments;
+                                        : [lib[@"segments"] integerValue];
     segments = MAX(2, MIN(10, segments));
     double segSecs = o[@"segmentSeconds"]
         ? [o[@"segmentSeconds"] doubleValue]
-        : self.thumbVideoSegmentSeconds;
+        : [lib[@"segmentSeconds"] doubleValue];
     if (segSecs != 1 && segSecs != 2 && segSecs != 3 && segSecs != 5)
         segSecs = 2;
     return @{@"format": @(format), @"duration": @(duration),
              @"bitrate": @(bitrate), @"mode": @(mode),
              @"segments": @(segments),
              @"segmentSeconds": @(segSecs),
-             @"overridden": @(o != nil)};
+             @"overridden": @(o != nil),
+             @"enabled": @([lib[@"enabled"] boolValue] || o != nil)};
 }
 - (NSInteger)thumbInfo { return [self intForKey:@"la_thumb_info" default:0]; }
 - (void)setThumbInfo:(NSInteger)v { [self setInt:MAX(0, MIN(3, v)) forKey:@"la_thumb_info"]; }

@@ -4863,6 +4863,12 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
                                     [base stringByAppendingPathExtension:@"MOV"]];
                 }
             }
+            // v5.36: per-library thumb-video switch (default
+            // off); per-item override still plays/generates.
+            if (playable &&
+                ![[playSettings thumbVideoSpecForItem:item][@"enabled"]
+                    boolValue])
+                playable = NO;
             if (!playable) continue;
             UICollectionViewCell *c =
                 [self.collection cellForItemAtIndexPath:ip];
@@ -5855,6 +5861,38 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     return @"日期";
 }
 
+
+// v5.36: current library key for thumb-video menu.
+- (NSString *)thumbVideoLibraryKey {
+    if ([self scopeSystem]) return @"system";
+    if ([self scopeExternal]) return @"external";
+    return @"local";
+}
+- (NSString *)thumbVideoLibraryName {
+    NSString *k = [self thumbVideoLibraryKey];
+    return [k isEqualToString:@"system"] ? @"系统图库"
+        : [k isEqualToString:@"external"] ? @"外部图库" : @"本地图库";
+}
+- (NSDictionary *)thumbVideoLibrarySpec {
+    return [[LAAppSettings sharedSettings]
+        thumbVideoSpecForLibrary:[self thumbVideoLibraryKey]];
+}
+- (NSString *)thumbVideoFormatName:(NSInteger)f {
+    return f == 2 ? @"360P" : f == 1 ? @"540P"
+        : f == 3 ? @"原画直通" : @"720P";
+}
+- (NSString *)thumbVideoSpecSummary {
+    NSDictionary *sp = [self thumbVideoLibrarySpec];
+    if (![sp[@"enabled"] boolValue]) return @"已关闭";
+    NSString *content = [sp[@"mode"] integerValue] == 1
+        ? [NSString stringWithFormat:@"分镜%@段×%@秒",
+              sp[@"segments"], sp[@"segmentSeconds"]]
+        : [NSString stringWithFormat:@"前%@秒", sp[@"duration"]];
+    return [NSString stringWithFormat:@"%@ · %@",
+        [self thumbVideoFormatName:[sp[@"format"] integerValue]],
+        content];
+}
+
 - (NSArray<NSDictionary *> *)menuItemsForLevel:(NSString *)level {
     LAAppSettings *settings = [LAAppSettings sharedSettings];
     NSMutableArray *items = [NSMutableArray array];
@@ -5882,6 +5920,10 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         [items addObject:[self menuItem:@"视频时长角标" icon:@"clock"
             key:@"badgeDuration" subtitle:nil check:[self effBadgeDuration]
             chevron:NO separator:NO]];
+        // v5.36: per-library thumb-video switch + spec.
+        [items addObject:[self menuItem:@"缩略视频" icon:@"film"
+            key:@"thumbVideo" subtitle:[self thumbVideoSpecSummary]
+            check:NO chevron:YES separator:NO]];
         // v3.83: third from top in the upward menu
         // （添加/收藏/间距和圆角/视频时长角标/…).
         [items addObject:[self menuItem:@"间距和圆角" icon:@"square.grid.3x3"
@@ -5947,6 +5989,108 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
                 subtitle:nil check:on
                 chevron:NO separator:NO]];
         }
+    } else if ([level isEqualToString:@"thumbVideo"]) {
+        NSDictionary *sp = [self thumbVideoLibrarySpec];
+        BOOL en = [sp[@"enabled"] boolValue];
+        [items addObject:[self menuItem:
+            [NSString stringWithFormat:@"生成缩略视频（%@）",
+                [self thumbVideoLibraryName]]
+            icon:@"film" key:@"tvEnabled" subtitle:nil check:en
+            chevron:NO separator:NO]];
+        if (en) {
+            [items addObject:[self menuItem:@"分辨率" icon:nil
+                key:@"tvFormat"
+                subtitle:[self thumbVideoFormatName:
+                    [sp[@"format"] integerValue]]
+                check:NO chevron:YES separator:NO]];
+            [items addObject:[self menuItem:@"内容" icon:nil
+                key:@"tvMode"
+                subtitle:[sp[@"mode"] integerValue] == 1
+                    ? @"整段分镜" : @"前段"
+                check:NO chevron:YES separator:NO]];
+            if ([sp[@"mode"] integerValue] == 1) {
+                [items addObject:[self menuItem:@"分镜段数" icon:nil
+                    key:@"tvSegments"
+                    subtitle:[NSString stringWithFormat:@"%@ 段",
+                        sp[@"segments"]]
+                    check:NO chevron:YES separator:NO]];
+                [items addObject:[self menuItem:@"每段时长" icon:nil
+                    key:@"tvSegSecs"
+                    subtitle:[NSString stringWithFormat:@"%@ 秒",
+                        sp[@"segmentSeconds"]]
+                    check:NO chevron:YES separator:NO]];
+            } else {
+                [items addObject:[self menuItem:@"时长" icon:nil
+                    key:@"tvDuration"
+                    subtitle:[NSString stringWithFormat:@"%@ 秒",
+                        sp[@"duration"]]
+                    check:NO chevron:YES separator:NO]];
+            }
+            double br = [sp[@"bitrate"] doubleValue];
+            [items addObject:[self menuItem:@"码率" icon:nil
+                key:@"tvBitrate"
+                subtitle:br <= 0 ? @"自动"
+                    : [NSString stringWithFormat:@"%.1f Mbps", br]
+                check:NO chevron:YES separator:NO]];
+        }
+    } else if ([level isEqualToString:@"tvFormat"]) {
+        NSDictionary *sp = [self thumbVideoLibrarySpec];
+        NSArray *names = @[@"720P", @"540P", @"360P", @"原画直通"];
+        for (NSInteger i = 0; i < 4; i++)
+            [items addObject:[self menuItem:names[i] icon:nil
+                key:[NSString stringWithFormat:@"tvFormat:%ld", (long)i]
+                subtitle:nil
+                check:[sp[@"format"] integerValue] == i
+                chevron:NO separator:NO]];
+    } else if ([level isEqualToString:@"tvMode"]) {
+        NSDictionary *sp = [self thumbVideoLibrarySpec];
+        [items addObject:[self menuItem:@"前段" icon:nil key:@"tvMode:0"
+            subtitle:nil check:[sp[@"mode"] integerValue] == 0
+            chevron:NO separator:NO]];
+        [items addObject:[self menuItem:@"整段分镜" icon:nil key:@"tvMode:1"
+            subtitle:nil check:[sp[@"mode"] integerValue] == 1
+            chevron:NO separator:NO]];
+    } else if ([level isEqualToString:@"tvDuration"]) {
+        NSDictionary *sp = [self thumbVideoLibrarySpec];
+        for (NSNumber *v in @[@2, @5, @10, @15, @20])
+            [items addObject:[self menuItem:
+                [NSString stringWithFormat:@"%@ 秒", v] icon:nil
+                key:[NSString stringWithFormat:@"tvDuration:%@", v]
+                subtitle:nil
+                check:[sp[@"duration"] integerValue] == [v integerValue]
+                chevron:NO separator:NO]];
+    } else if ([level isEqualToString:@"tvSegments"]) {
+        NSDictionary *sp = [self thumbVideoLibrarySpec];
+        for (NSInteger i = 2; i <= 10; i++)
+            [items addObject:[self menuItem:
+                [NSString stringWithFormat:@"%ld 段", (long)i] icon:nil
+                key:[NSString stringWithFormat:@"tvSegments:%ld", (long)i]
+                subtitle:nil
+                check:[sp[@"segments"] integerValue] == i
+                chevron:NO separator:NO]];
+    } else if ([level isEqualToString:@"tvSegSecs"]) {
+        NSDictionary *sp = [self thumbVideoLibrarySpec];
+        for (NSNumber *v in @[@1, @2, @3, @5])
+            [items addObject:[self menuItem:
+                [NSString stringWithFormat:@"%@ 秒", v] icon:nil
+                key:[NSString stringWithFormat:@"tvSegSecs:%@", v]
+                subtitle:nil
+                check:[sp[@"segmentSeconds"] doubleValue] ==
+                    [v doubleValue]
+                chevron:NO separator:NO]];
+    } else if ([level isEqualToString:@"tvBitrate"]) {
+        NSDictionary *sp = [self thumbVideoLibrarySpec];
+        double br = [sp[@"bitrate"] doubleValue];
+        [items addObject:[self menuItem:@"自动" icon:nil key:@"tvBitrate:0"
+            subtitle:nil check:br <= 0 chevron:NO separator:NO]];
+        for (NSNumber *v in @[@0.5, @1.0, @1.5, @2.0, @2.5, @3.0])
+            [items addObject:[self menuItem:
+                [NSString stringWithFormat:@"%.1f Mbps",
+                    [v doubleValue]] icon:nil
+                key:[NSString stringWithFormat:@"tvBitrate:%@", v]
+                subtitle:nil
+                check:fabs(br - [v doubleValue]) < 0.01
+                chevron:NO separator:NO]];
     }
     return items;
 }
@@ -5954,7 +6098,11 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 - (NSString *)menuTitleForLevel:(NSString *)level {
     NSDictionary *titles = @{@"layoutStyle": @"布局样式",
         @"thumbSize": @"缩略图尺寸", @"thumbInfo": @"缩略图信息",
-        @"sort": @"排序方式", @"add": @"添加"};
+        @"sort": @"排序方式", @"add": @"添加",
+        @"thumbVideo": @"缩略视频", @"tvFormat": @"分辨率",
+        @"tvMode": @"内容", @"tvDuration": @"时长",
+        @"tvSegments": @"分镜段数", @"tvSegSecs": @"每段时长",
+        @"tvBitrate": @"码率"};
     return titles[level];
 }
 - (NSString *)menuSubtitleForLevel:(NSString *)level {
@@ -5962,6 +6110,8 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     if ([level isEqualToString:@"thumbSize"]) return [self thumbSizeName];
     if ([level isEqualToString:@"thumbInfo"]) return [self thumbInfoName];
     if ([level isEqualToString:@"sort"]) return [self sortName];
+    if ([level isEqualToString:@"thumbVideo"])
+        return [self thumbVideoSpecSummary];
     return nil;
 }
 
@@ -6009,6 +6159,8 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         [self effVerticalSpacing], [self effSideMargin],
         [self effThumbCornerValue],
         (long)st.browseOrder];
+    sig = [sig stringByAppendingFormat:@"|%@|%@",
+        [self thumbVideoLibraryKey], [self thumbVideoLibrarySpec]];
     if ([sig isEqualToString:self.moreMenuSignature]) return;
     self.moreMenuSignature = sig;
     LAAttachSystemMenu(self.moreButton,
@@ -6029,6 +6181,38 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 
 - (void)applyMenuKey:(NSString *)key {
     LAAppSettings *settings = [LAAppSettings sharedSettings];
+    // v5.36: per-library thumb-video switch/spec from … menu.
+    if ([key isEqualToString:@"tvEnabled"] ||
+        [key hasPrefix:@"tvFormat:"] || [key hasPrefix:@"tvMode:"] ||
+        [key hasPrefix:@"tvDuration:"] ||
+        [key hasPrefix:@"tvSegments:"] ||
+        [key hasPrefix:@"tvSegSecs:"] ||
+        [key hasPrefix:@"tvBitrate:"]) {
+        NSMutableDictionary *sp =
+            [[self thumbVideoLibrarySpec] mutableCopy];
+        if ([key isEqualToString:@"tvEnabled"])
+            sp[@"enabled"] = @(![sp[@"enabled"] boolValue]);
+        else {
+            NSArray *parts = [key componentsSeparatedByString:@":"];
+            NSString *field = [parts[0] substringFromIndex:2];
+            field = [[field substringToIndex:1].lowercaseString
+                stringByAppendingString:[field substringFromIndex:1]];
+            if ([field isEqualToString:@"segSecs"])
+                field = @"segmentSeconds";
+            sp[field] = @([parts[1] doubleValue]);
+            if (![field isEqualToString:@"bitrate"] &&
+                ![field isEqualToString:@"segmentSeconds"])
+                sp[field] = @([parts[1] integerValue]);
+        }
+        self.applyingLocalChange = YES;
+        [settings setThumbVideoSpec:[sp copy]
+                         forLibrary:[self thumbVideoLibraryKey]];
+        self.applyingLocalChange = NO;
+        LAHapticSelection();
+        [self refreshMoreMenu];
+        [self updateThumbPlayback];
+        return;
+    }
     BOOL viewChange = NO;
     // v2.61: layout-style and square-view switches keep the
     // same photos at the same screen position. Capture the
