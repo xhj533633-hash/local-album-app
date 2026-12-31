@@ -6838,6 +6838,24 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     }
     return out;
 }
+// v5.28: per-item thumb-video settings sheet. Saving drops
+// the item's cached preview; reload so the cell regenerates
+// and replays with the new spec.
+- (void)thumbVideoSettingsForItem:(NSDictionary *)item {
+    LAThumbVideoItemViewController *vc =
+        [[LAThumbVideoItemViewController alloc] init];
+    vc.item = item;
+    __weak typeof(self) weakSelf = self;
+    vc.onDone = ^{
+        [weakSelf reloadGrid];
+        [weakSelf scheduleThumbPlayback];
+        LAShowToast(weakSelf.view, @"缩略视频设置已保存，正在重新生成");
+    };
+    UINavigationController *nav = [[UINavigationController alloc]
+        initWithRootViewController:vc];
+    nav.modalPresentationStyle = UIModalPresentationPageSheet;
+    [self presentViewController:nav animated:YES completion:nil];
+}
 - (void)refreshSelectionMenu:(UIButton *)button {
     NSArray<NSDictionary *> *items = [self selectedItems];
     if (!items.count) return;
@@ -6855,6 +6873,22 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     // menu, 收藏 removed at user request); upward menus
     // display children reversed, encode bottom-first.
     NSMutableArray *children = [NSMutableArray array];
+    // v5.28: single selected video/Live gets its own
+    // thumb-video settings (override of the global spec).
+    // Long-press enters selection, so this menu is the
+    // long-press menu; encoded first = visual bottom row.
+    if (items.count == 1) {
+        NSDictionary *only = items.firstObject;
+        BOOL playable = [only[@"kind"] isEqualToString:@"video"] ||
+            [LAStore isLiveItem:only] ||
+            ([only[@"kind"] isEqualToString:@"image"] &&
+             [only[@"externalPath"] length] &&
+             [only[@"liveSibling"] boolValue]);
+        if (playable)
+            [children addObject:LAMenuAction(@"缩略视频设置",
+                @"film", nil, NO, NO,
+                ^{ [weakSelf thumbVideoSettingsForItem:only]; })];
+    }
     // v4.55: batch rename is local-library only (system file
     // names are not writable, external is read-only) -- the
     // entry simply does not appear in those libraries.

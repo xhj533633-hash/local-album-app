@@ -9,6 +9,14 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, copy, nullable) void (^onDone)(void); // v3.85 clear preview
 @end
 
+// v5.28: per-item thumb-video settings (long-press a video ->
+// selection menu -> 缩略视频设置). Edits one item's override of
+// the global spec; 恢复跟随全局 clears it.
+@interface LAThumbVideoItemViewController : UIViewController
+@property (nonatomic, strong) NSDictionary *item;
+@property (nonatomic, copy, nullable) void (^onDone)(void);
+@end
+
 @interface LASettingsViewController : UIViewController
 @property (nonatomic, copy, nullable) void (^onLockNow)(void);
 @property (nonatomic, copy, nullable) void (^onChangePassword)(void);

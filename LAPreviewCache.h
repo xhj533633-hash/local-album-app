@@ -36,6 +36,10 @@ NS_ASSUME_NONNULL_BEGIN
 // competes with viewer playback for decoder/PhotoKit.
 - (void)setSuspended:(BOOL)suspended;
 - (void)removePreviewForItem:(NSDictionary *)item;
+// v5.28: synchronous variant for the per-item thumb-video
+// settings save -- the old-spec file must be gone before the
+// grid re-asks, or it would keep playing the stale preview.
+- (void)invalidatePreviewForItem:(NSDictionary *)item;
 - (void)removePreviewsForItems:(NSArray<NSDictionary *> *)items;
 - (long long)totalCacheBytes;
 - (void)clearCache;

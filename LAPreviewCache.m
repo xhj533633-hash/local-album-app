@@ -86,17 +86,40 @@ static const double kLAPreviewClipSeconds = 20;
 // Identity = item id + size + timestamp, so a replaced external
 // file (same path, new content) regenerates instead of replaying
 // the stale preview.
-- (BOOL)is540P {
-    return [LAAppSettings sharedSettings].thumbVideoFormat == 1;
+// v5.28: the effective spec (global merged with any per-item
+// override) drives both the cache key and the transcode.
+- (NSDictionary *)specForItem:(NSDictionary *)item {
+    return [[LAAppSettings sharedSettings]
+        thumbVideoSpecForItem:item ?: @{}];
 }
 - (NSString *)keyForItem:(NSDictionary *)item {
-    // 720P keeps the exact pre-v5.27 seed so existing caches
-    // still hit; 540P gets its own seed, so switching format
+    // The v5.27 default spec (20s front clip, auto bitrate)
+    // keeps its exact old seed per format, so existing caches
+    // still hit after upgrading; any other combination gets a
+    // seed carrying every parameter, so switching settings
     // misses every old file and regenerates (LASettings also
-    // clears the cache on switch to drop the orphans).
-    NSString *spec = [self is540P]
-        ? @"v5-540p-960-24fps-1500k-20s-sdr-h264hi-nobar"
-        : @"v5-1280-20s-sdr-h264hi-nobar";
+    // clears the cache on a global switch to drop orphans).
+    // Fields that do not affect the output (duration in
+    // storyboard mode, segment counts in front mode) are
+    // normalised out so they never invalidate needlessly.
+    NSDictionary *sp = [self specForItem:item];
+    BOOL is540 = [sp[@"format"] integerValue] == 1;
+    NSInteger mode = [sp[@"mode"] integerValue];
+    NSInteger duration = mode == 1 ? 0 : [sp[@"duration"] integerValue];
+    double bitrate = [sp[@"bitrate"] doubleValue];
+    NSInteger segments = mode == 1 ? [sp[@"segments"] integerValue] : 0;
+    double segSecs = mode == 1 ? [sp[@"segmentSeconds"] doubleValue] : 0;
+    NSString *spec;
+    if (mode == 0 && duration == 20 && bitrate <= 0) {
+        spec = is540
+            ? @"v5-540p-960-24fps-1500k-20s-sdr-h264hi-nobar"
+            : @"v5-1280-20s-sdr-h264hi-nobar";
+    } else {
+        spec = [NSString stringWithFormat:
+            @"v528-f%ld-d%ld-b%.2f-m%ld-s%ldx%.0f-sdr-h264hi-nobar",
+            (long)(is540 ? 1 : 0), (long)duration, bitrate,
+            (long)mode, (long)segments, segSecs];
+    }
     NSString *seed = [NSString stringWithFormat:@"%@|%@|%@|%.0f", spec,
         item[@"id"] ?: @"", item[@"fileSize"] ?: @0,
         [item[@"createdAt"] doubleValue]];
@@ -165,6 +188,22 @@ static const double kLAPreviewClipSeconds = 20;
 }
 - (void)removePreviewForItem:(NSDictionary *)item {
     if (item) [self removePreviewsForItems:@[item]];
+}
+- (void)invalidatePreviewForItem:(NSDictionary *)item {
+    if (![item[@"id"] isKindOfClass:[NSString class]] ||
+        ![item[@"id"] length]) return;
+    NSString *key = [self keyForItem:item];
+    NSString *hash = key.length > 2 ? [key substringFromIndex:2] : key;
+    @synchronized (self) {
+        self.keyGenerations[key] =
+            @([self generationForKey:key] + 1);
+        [self.failedAt removeObjectForKey:key];
+    }
+    NSFileManager *fm = [NSFileManager defaultManager];
+    for (NSString *name in @[[@"v-" stringByAppendingString:hash],
+                             [@"l-" stringByAppendingString:hash],
+                             hash])
+        [fm removeItemAtURL:[self previewURLForKey:name] error:nil];
 }
 
 - (NSURL *)cachedPreviewURLForItem:(NSDictionary *)item {
@@ -253,13 +292,18 @@ static const double kLAPreviewClipSeconds = 20;
     }
     NSUInteger epoch = self.epoch;
     NSUInteger generation = [self generationForKey:key];
+    // Capture the spec the key was computed from: a settings
+    // change while queued must not transcode new-spec content
+    // into the old-spec cache file.
+    NSDictionary *spec = [self specForItem:item];
     __weak typeof(self) weakSelf = self;
     // v3.71: newest visible request jumps the queue; older
     // queued (likely scrolled past) work drops to low.
     for (NSOperation *op in self.queue.operations)
         if (!op.isExecuting) op.queuePriority = NSOperationQueuePriorityLow;
     NSBlockOperation *op = [NSBlockOperation blockOperationWithBlock:^{
-        [weakSelf generatePreviewForItem:item key:key epoch:epoch generation:generation];
+        [weakSelf generatePreviewForItem:item key:key epoch:epoch
+                             generation:generation spec:spec];
     }];
     op.queuePriority = NSOperationQueuePriorityVeryHigh;
     @synchronized (self) { self.operations[key] = op; }
@@ -301,12 +345,13 @@ static const double kLAPreviewClipSeconds = 20;
 - (void)generatePreviewForItem:(NSDictionary *)item
                            key:(NSString *)key
                          epoch:(NSUInteger)epoch
-                    generation:(NSUInteger)generation {
+                    generation:(NSUInteger)generation
+                          spec:(NSDictionary *)spec {
     // v3.12: preview generation must never take the app down --
     // any AVFoundation exception degrades to a static poster.
     @try {
         [self generatePreviewInner:item key:key epoch:epoch
-                        generation:generation];
+                        generation:generation spec:spec];
     } @catch (NSException *e) {
         [self finishKey:key url:nil generation:generation];
     }
@@ -315,7 +360,8 @@ static const double kLAPreviewClipSeconds = 20;
 - (void)generatePreviewInner:(NSDictionary *)item
                          key:(NSString *)key
                        epoch:(NSUInteger)epoch
-                  generation:(NSUInteger)generation {
+                  generation:(NSUInteger)generation
+                        spec:(NSDictionary *)spec {
     if (![self isCurrentKey:key generation:generation epoch:epoch] ||
         [self isSuspended]) {
         [self finishKey:key url:nil generation:generation
@@ -414,7 +460,7 @@ static const double kLAPreviewClipSeconds = 20;
             asset = [AVURLAsset URLAssetWithURL:url options:nil];
     }
     NSURL *out = asset ? [self transcodeAsset:asset key:key epoch:epoch
-                                   generation:generation]
+                                   generation:generation spec:spec]
                        : nil;
     if (tempURL)
         [[NSFileManager defaultManager] removeItemAtURL:tempURL
@@ -440,14 +486,15 @@ static const double kLAPreviewClipSeconds = 20;
 - (NSURL *)transcodeAsset:(AVAsset *)asset
                       key:(NSString *)key
                     epoch:(NSUInteger)epoch
-               generation:(NSUInteger)generation {
+               generation:(NSUInteger)generation
+                     spec:(NSDictionary *)spec {
     AVAssetTrack *track = [asset tracksWithMediaType:AVMediaTypeVideo]
         .firstObject;
     double duration = CMTimeGetSeconds(asset.duration);
     if (!track || !(duration > 0) || !isfinite(duration)) return nil;
     CGSize natural = track.naturalSize;
     if (natural.width < 2 || natural.height < 2) return nil;
-    BOOL is540 = [self is540P];
+    BOOL is540 = [spec[@"format"] integerValue] == 1;
     double maxFPS = is540 ? 24 : 30;
     CGFloat maxDimension = is540 ? 960 : 1280;
     double fps = track.nominalFrameRate;
@@ -462,14 +509,77 @@ static const double kLAPreviewClipSeconds = 20;
     CGFloat scale = MIN(1.0, maxDimension / MAX(dispW, dispH));
     NSInteger outW = MAX(2, (NSInteger)(dispW * scale) & ~1);
     NSInteger outH = MAX(2, (NSInteger)(dispH * scale) & ~1);
-    double clip = MIN(duration, kLAPreviewClipSeconds);
+    // v5.28 content modes. Front: first N seconds (the v5.27
+    // behaviour at N=20). Storyboard: S segments of T seconds
+    // centred evenly across the whole clip (front/middle/back
+    // for S=3), spliced through a composition; a clip no
+    // longer than the storyboard total just plays whole.
+    // Total transcoded seconds stay comparable, so generation
+    // time barely grows (only the extra seeks).
+    NSMutableArray<NSValue *> *ranges = [NSMutableArray array];
+    if ([spec[@"mode"] integerValue] == 1) {
+        NSInteger segCount = MAX(2, MIN(6,
+            [spec[@"segments"] integerValue]));
+        double segSecs = [spec[@"segmentSeconds"] doubleValue];
+        if (segSecs != 1 && segSecs != 2 && segSecs != 3 && segSecs != 5)
+            segSecs = 2;
+        if (duration <= segCount * segSecs) {
+            [ranges addObject:[NSValue valueWithCMTimeRange:
+                CMTimeRangeMake(kCMTimeZero,
+                    CMTimeMakeWithSeconds(duration, 600))]];
+        } else {
+            for (NSInteger i = 0; i < segCount; i++) {
+                double centre = duration * (i + 0.5) / segCount;
+                double start = MAX(0, MIN(duration - segSecs,
+                                          centre - segSecs / 2));
+                [ranges addObject:[NSValue valueWithCMTimeRange:
+                    CMTimeRangeMake(
+                        CMTimeMakeWithSeconds(start, 600),
+                        CMTimeMakeWithSeconds(segSecs, 600))]];
+            }
+        }
+    } else {
+        double want = [spec[@"duration"] doubleValue];
+        if (want != 5 && want != 10 && want != 15 && want != 20)
+            want = kLAPreviewClipSeconds;
+        [ranges addObject:[NSValue valueWithCMTimeRange:
+            CMTimeRangeMake(kCMTimeZero,
+                CMTimeMakeWithSeconds(MIN(duration, want), 600))]];
+    }
+    double clip = 0;
+    for (NSValue *v in ranges)
+        clip += CMTimeGetSeconds(v.CMTimeRangeValue.duration);
+    if (!(clip > 0)) return nil;
 
+    // Multi-segment goes through a composition so the reader
+    // sees one continuous timeline; single range keeps the
+    // direct reader path unchanged.
+    AVAsset *readAsset = asset;
+    AVAssetTrack *readTrack = track;
+    if (ranges.count > 1) {
+        AVMutableComposition *comp = [AVMutableComposition composition];
+        AVMutableCompositionTrack *ct = [comp
+            addMutableTrackWithMediaType:AVMediaTypeVideo
+            preferredTrackID:kCMPersistentTrackID_Invalid];
+        if (!ct) return nil;
+        CMTime cursor = kCMTimeZero;
+        for (NSValue *v in ranges) {
+            CMTimeRange r = v.CMTimeRangeValue;
+            NSError *insErr = nil;
+            if (![ct insertTimeRange:r ofTrack:track atTime:cursor
+                               error:&insErr])
+                return nil;
+            cursor = CMTimeAdd(cursor, r.duration);
+        }
+        readAsset = comp;
+        readTrack = ct;
+    }
     NSError *error = nil;
-    AVAssetReader *reader = [[AVAssetReader alloc] initWithAsset:asset
-                                                           error:&error];
+    AVAssetReader *reader = [[AVAssetReader alloc]
+        initWithAsset:readAsset error:&error];
     if (!reader) return nil;
-    reader.timeRange = CMTimeRangeMake(kCMTimeZero,
-                                       CMTimeMakeWithSeconds(clip, 600));
+    if (ranges.count == 1)
+        reader.timeRange = ranges.firstObject.CMTimeRangeValue;
     AVMutableVideoComposition *composition =
         [AVMutableVideoComposition videoComposition];
     composition.renderSize = CGSizeMake(outW, outH);
@@ -484,7 +594,7 @@ static const double kLAPreviewClipSeconds = 20;
         CMTimeMakeWithSeconds(clip, 600));
     AVMutableVideoCompositionLayerInstruction *layer =
         [AVMutableVideoCompositionLayerInstruction
-            videoCompositionLayerInstructionWithAssetTrack:track];
+            videoCompositionLayerInstructionWithAssetTrack:readTrack];
     // v3.15: Live paired-video preferredTransform carries a
     // translation, so displayRect.origin is not (0,0) (~10% of
     // the dimension). Without subtracting it the picture was
@@ -504,7 +614,7 @@ static const double kLAPreviewClipSeconds = 20;
     composition.instructions = @[instruction];
     AVAssetReaderVideoCompositionOutput *output =
         [[AVAssetReaderVideoCompositionOutput alloc]
-            initWithVideoTracks:@[track]
+            initWithVideoTracks:@[readTrack]
                 videoSettings:@{
                     (NSString *)kCVPixelBufferPixelFormatTypeKey:
                         @(kCVPixelFormatType_32BGRA),
@@ -521,10 +631,22 @@ static const double kLAPreviewClipSeconds = 20;
     AVAssetWriter *writer = [[AVAssetWriter alloc]
         initWithURL:tmpURL fileType:AVFileTypeMPEG4 error:&error];
     if (!writer) return nil;
-    // Bitrate follows pixel area so small sources stay lean and
-    // full 720x1280 / 1280x720 previews get ~2.8Mbps at 30fps.
-    NSInteger bitRate = (NSInteger)MIN(is540 ? 1500000.0 : 3000000.0,
-        MAX(500000.0, (double)outW * outH * fps * 0.105));
+    // Auto bitrate follows pixel area so small sources stay
+    // lean and full 720x1280 / 1280x720 previews get ~2.8Mbps
+    // at 30fps. v5.28: an explicit slider value (0.5..3.0Mbps)
+    // replaces the formula but never exceeds the source's own
+    // bitrate -- a low-bitrate original stays at its rate.
+    double specMbps = [spec[@"bitrate"] doubleValue];
+    NSInteger bitRate;
+    if (specMbps > 0) {
+        double want = MAX(0.5, MIN(3.0, specMbps)) * 1000000.0;
+        double sourceRate = track.estimatedDataRate;
+        if (sourceRate > 0) want = MIN(want, sourceRate);
+        bitRate = (NSInteger)MAX(50000.0, want);
+    } else {
+        bitRate = (NSInteger)MIN(is540 ? 1500000.0 : 3000000.0,
+            MAX(500000.0, (double)outW * outH * fps * 0.105));
+    }
     NSDictionary *settings = @{
         AVVideoCodecKey: AVVideoCodecTypeH264,
         AVVideoWidthKey: @(outW),
