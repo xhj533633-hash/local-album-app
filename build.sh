@@ -179,3 +179,4 @@ echo "=== Done ==="
 ls -l LocalAlbum-unsigned.ipa
 unzip -l LocalAlbum-unsigned.ipa
 # retrigger v5.18
+# retrigger v5.26
