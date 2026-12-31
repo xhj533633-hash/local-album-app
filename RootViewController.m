@@ -7,6 +7,7 @@
 #import "LAAppSettings.h"
 #import "LALibraries.h"
 #import "LAPreviewCache.h"
+#import "LADiagnostics.h"
 #import "LAFolderPicker.h"
 #import "LAWatermarkEditor.h"
 #import "LASttn.h"
@@ -65,12 +66,23 @@ static void LASidebarSetText(UILabel *label, NSString *text) {
 @property (nonatomic, copy, nullable) NSString *thumbPlayingKey; // v5.31 spec key of playing preview
 @property (nonatomic, copy, nullable) NSString *thumbRequestedID; // v4.31 scroll: dedupe preview requests
 @property (nonatomic, copy, nullable) NSString *thumbRequestedKey; // v5.31 spec key of in-flight request
+// v5.46 diagnostics only: thumb start segment timing.
+@property (nonatomic, assign) NSTimeInterval diagTrigger;
+@property (nonatomic, assign) NSTimeInterval diagBuildDone;
+@property (nonatomic, assign) NSTimeInterval diagReady;
+@property (nonatomic, copy, nullable) NSString *diagSource;
+@property (nonatomic, assign) BOOL diagCacheHit;
+@property (nonatomic, assign) NSInteger diagColumns;
+@property (nonatomic, assign) BOOL diagReported;
 @property (nonatomic, copy, nullable) NSString *fitSizeText;
 @property (nonatomic, assign) CGFloat fitSizeW;
 @property (nonatomic, copy, nullable) NSString *fitDurText;
 @property (nonatomic, assign) CGFloat fitDurW;
-- (void)startThumbPlayback:(AVPlayerItem *)playerItem itemID:(NSString *)itemID key:(NSString *)key;
+- (void)startThumbPlayback:(AVPlayerItem *)playerItem itemID:(NSString *)itemID key:(NSString *)key
+                diagSource:(NSString *)diagSource diagCacheHit:(BOOL)diagCacheHit
+               diagColumns:(NSInteger)diagColumns diagTrigger:(NSTimeInterval)diagTrigger;
 - (void)stopThumbPlayback;
+- (void)diagFirstFrame; // v5.46 diag
 // v5.40: every cell with a live thumbnail player, visible or
 // not. Opening the viewer / a sheet / a fullscreen page must
 // stop them ALL -- stopping only visibleCells left off-screen
@@ -80,6 +92,58 @@ static void LASidebarSetText(UILabel *label, NSString *text) {
 - (void)configureWithItem:(NSDictionary *)item selecting:(BOOL)selecting selected:(BOOL)selected;
 - (CGRect)imageRect;
 @end
+
+// v5.46 diagnostics only: aggregate thumb-start segment
+// timings, one summary line per 20 first frames (no
+// per-cell log spam). Segments: trigger->build done,
+// build->item ready, ready->layer readyForDisplay.
+static NSInteger LADiagN, LADiagHit, LADiagMiss, LADiagDropped;
+static NSInteger LADiagSrcWill, LADiagSrcPass, LADiagSrcGen;
+static double LADiagSum1, LADiagSum2, LADiagSum3, LADiagSumT;
+static double LADiagMax1, LADiagMax2, LADiagMax3, LADiagMaxT;
+static NSInteger LADiagPlayersLast, LADiagPlayersMax, LADiagCols;
+static void LAThumbDiagRecord(NSString *source, BOOL hit,
+                              NSInteger cols, NSInteger players,
+                              double seg1, double seg2, double seg3) {
+    LADiagN++;
+    if (hit) LADiagHit++; else LADiagMiss++;
+    if ([source isEqualToString:@"willDisplay"]) LADiagSrcWill++;
+    else if ([source isEqualToString:@"pass"]) LADiagSrcPass++;
+    else LADiagSrcGen++;
+    LADiagSum1 += seg1; LADiagSum2 += seg2; LADiagSum3 += seg3;
+    double tot = seg1 + seg2 + seg3;
+    LADiagSumT += tot;
+    LADiagMax1 = MAX(LADiagMax1, seg1);
+    LADiagMax2 = MAX(LADiagMax2, seg2);
+    LADiagMax3 = MAX(LADiagMax3, seg3);
+    LADiagMaxT = MAX(LADiagMaxT, tot);
+    LADiagPlayersLast = players;
+    LADiagPlayersMax = MAX(LADiagPlayersMax, players);
+    LADiagCols = cols;
+    if (LADiagN < 20) return;
+    [LADiagnostics log:[NSString stringWithFormat:
+        @"thumb start diag n=%ld hit=%ld miss=%ld dropped=%ld "
+        @"src(willDisplay/pass/gen)=%ld/%ld/%ld cols=%ld "
+        @"players(last/max)=%ld/%ld "
+        @"trig->build avg/max=%.0f/%.0fms "
+        @"build->ready avg/max=%.0f/%.0fms "
+        @"ready->frame avg/max=%.0f/%.0fms "
+        @"total avg/max=%.0f/%.0fms",
+        (long)LADiagN, (long)LADiagHit, (long)LADiagMiss,
+        (long)LADiagDropped, (long)LADiagSrcWill,
+        (long)LADiagSrcPass, (long)LADiagSrcGen,
+        (long)LADiagCols, (long)LADiagPlayersLast,
+        (long)LADiagPlayersMax,
+        LADiagSum1 / LADiagN * 1000, LADiagMax1 * 1000,
+        LADiagSum2 / LADiagN * 1000, LADiagMax2 * 1000,
+        LADiagSum3 / LADiagN * 1000, LADiagMax3 * 1000,
+        LADiagSumT / LADiagN * 1000, LADiagMaxT * 1000]];
+    LADiagN = LADiagHit = LADiagMiss = LADiagDropped = 0;
+    LADiagSrcWill = LADiagSrcPass = LADiagSrcGen = 0;
+    LADiagSum1 = LADiagSum2 = LADiagSum3 = LADiagSumT = 0;
+    LADiagMax1 = LADiagMax2 = LADiagMax3 = LADiagMaxT = 0;
+    LADiagPlayersLast = LADiagPlayersMax = 0;
+}
 
 @implementation LAGridCell
 + (NSHashTable<LAGridCell *> *)liveThumbRegistry {
@@ -484,7 +548,9 @@ static void LASidebarSetText(UILabel *label, NSString *text) {
 // dispatched to the main queue and only ran at settle.
 // The single player (v5.43) needs no duration up front,
 // and nothing here touches tracks/metadata synchronously.
-- (void)startThumbPlayback:(AVPlayerItem *)playerItem itemID:(NSString *)itemID key:(NSString *)key {
+- (void)startThumbPlayback:(AVPlayerItem *)playerItem itemID:(NSString *)itemID key:(NSString *)key
+                diagSource:(NSString *)diagSource diagCacheHit:(BOOL)diagCacheHit
+               diagColumns:(NSInteger)diagColumns diagTrigger:(NSTimeInterval)diagTrigger {
     if (!playerItem || ![self.itemID isEqualToString:itemID]) return;
     // v5.31: same item but new spec key must replace the old
     // preview; only same id+key is a continue-playing no-op.
@@ -494,6 +560,13 @@ static void LASidebarSetText(UILabel *label, NSString *text) {
         return;
     }
     [self stopThumbPlayback];
+    self.diagTrigger = diagTrigger;
+    self.diagBuildDone = 0;
+    self.diagReady = 0;
+    self.diagSource = diagSource;
+    self.diagCacheHit = diagCacheHit;
+    self.diagColumns = diagColumns;
+    self.diagReported = NO;
     playerItem.preferredForwardBufferDuration = 0; // v3.71 local preview file, no buffering wait
     [self buildThumbPlayer:playerItem itemID:itemID key:key];
 }
@@ -533,8 +606,15 @@ static void LASidebarSetText(UILabel *label, NSString *text) {
     // pass can retry / regenerate.
     [playerItem addObserver:self forKeyPath:@"status"
                     options:NSKeyValueObservingOptionNew context:NULL];
+    [layer addObserver:self forKeyPath:@"readyForDisplay"
+               options:NSKeyValueObservingOptionNew context:NULL];
     [[LAGridCell liveThumbRegistry] addObject:self]; // v5.40
     [player playImmediatelyAtRate:1.0]; // v3.71 no rate ramp wait
+    self.diagBuildDone = CACurrentMediaTime(); // v5.46 diag
+    if (playerItem.status == AVPlayerItemStatusReadyToPlay)
+        self.diagReady = self.diagBuildDone;
+    if (layer.readyForDisplay)
+        [self diagFirstFrame];
 }
 // v5.43 loop seam: exact seek to zero, resume on
 // completion. Guarded by item/player identity so a cell
@@ -561,8 +641,36 @@ static void LASidebarSetText(UILabel *label, NSString *text) {
         CFRunLoopWakeUp(CFRunLoopGetMain());
     }];
 }
+// v5.46 diagnostics only.
+- (void)diagFirstFrame {
+    if (self.diagReported || self.diagTrigger <= 0 ||
+        self.diagBuildDone <= 0) return;
+    self.diagReported = YES;
+    NSTimeInterval now = CACurrentMediaTime();
+    NSTimeInterval ready = self.diagReady > 0
+        ? self.diagReady : now;
+    LAThumbDiagRecord(self.diagSource, self.diagCacheHit,
+                      self.diagColumns,
+                      (NSInteger)[LAGridCell liveThumbCells].count,
+                      self.diagBuildDone - self.diagTrigger,
+                      ready - self.diagBuildDone,
+                      now - ready);
+}
 - (void)observeValueForKeyPath:(NSString *)keyPath ofObject:(id)object
                         change:(NSDictionary *)change context:(void *)context {
+    if ([keyPath isEqualToString:@"readyForDisplay"] &&
+        object == self.thumbPlayerLayer &&
+        ((AVPlayerLayer *)object).readyForDisplay) {
+        [self diagFirstFrame]; // v5.46 diag
+        return;
+    }
+    if ([keyPath isEqualToString:@"status"] &&
+        object == self.thumbTemplateItem &&
+        ((AVPlayerItem *)object).status == AVPlayerItemStatusReadyToPlay) {
+        if (self.diagReady <= 0) // v5.46 diag
+            self.diagReady = CACurrentMediaTime();
+        return;
+    }
     if ([keyPath isEqualToString:@"status"] &&
         object == self.thumbTemplateItem &&
         ((AVPlayerItem *)object).status == AVPlayerItemStatusFailed) {
@@ -576,6 +684,10 @@ static void LASidebarSetText(UILabel *label, NSString *text) {
     }
 }
 - (void)stopThumbPlayback {
+    if (self.diagTrigger > 0 && !self.diagReported &&
+        self.thumbPlayer)
+        LADiagDropped++; // v5.46 diag: stopped before 1st frame
+    self.diagTrigger = 0;
     [[LAGridCell liveThumbRegistry] removeObject:self]; // v5.40
     if (!self.thumbPlayer) {
         self.thumbPlayingID = nil;
@@ -585,6 +697,10 @@ static void LASidebarSetText(UILabel *label, NSString *text) {
     @try {
         [self.thumbTemplateItem removeObserver:self
                                     forKeyPath:@"status"];
+    } @catch (NSException *e) {}
+    @try {
+        [self.thumbPlayerLayer removeObserver:self
+                                   forKeyPath:@"readyForDisplay"];
     } @catch (NSException *e) {}
     [[NSNotificationCenter defaultCenter]
         removeObserver:self
@@ -4441,6 +4557,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 - (void)collectionView:(UICollectionView *)collectionView
        willDisplayCell:(UICollectionViewCell *)cell
     forItemAtIndexPath:(NSIndexPath *)indexPath {
+    NSTimeInterval diagT0 = CACurrentMediaTime(); // v5.46 diag
     if (collectionView != self.collection ||
         ![cell isKindOfClass:[LAGridCell class]] ||
         indexPath.item < 0 ||
@@ -4478,7 +4595,9 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     if (preview)
         [gridCell startThumbPlayback:
             [AVPlayerItem playerItemWithURL:preview]
-                              itemID:item[@"id"] key:key];
+                              itemID:item[@"id"] key:key
+                          diagSource:@"willDisplay" diagCacheHit:YES
+                         diagColumns:self.columns diagTrigger:diagT0];
 }
 // v5.38: free the decoder the moment a cell leaves the
 // screen instead of at the next throttled sweep, so newly
@@ -5070,6 +5189,7 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     });
 }
 - (void)updateThumbPlayback {
+    NSTimeInterval diagT0 = CACurrentMediaTime(); // v5.46 diag
     LAAppSettings *playSettings = [LAAppSettings sharedSettings];
     BOOL on = (playSettings.thumbAutoPlay ||
                playSettings.liveThumbAutoPlay) &&
@@ -5208,7 +5328,9 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
             cachedPreviewURLForKey:key]; // no key recompute
         if (preview) {
             [cell startThumbPlayback:[AVPlayerItem playerItemWithURL:preview]
-                              itemID:itemID key:key];
+                              itemID:itemID key:key
+                          diagSource:@"pass" diagCacheHit:YES
+                         diagColumns:weakSelf.columns diagTrigger:diagT0];
         } else if (![cell.thumbRequestedKey isEqualToString:key]) {
             // v4.31: one in-flight request per cell/item; repeated
             // passes re-asked for every uncached preview.
@@ -5251,7 +5373,10 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
                             : [LAAppSettings sharedSettings].thumbAutoPlay))
                         [weakCell startThumbPlayback:
                             [AVPlayerItem playerItemWithURL:url]
-                                              itemID:itemID key:key];
+                                              itemID:itemID key:key
+                                          diagSource:@"gen" diagCacheHit:NO
+                                         diagColumns:weakRoot.columns
+                                         diagTrigger:CACurrentMediaTime()];
                 }];
         }
     };
@@ -7349,7 +7474,10 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
                                     isEqualToString:item[@"id"]])
                                 [(LAGridCell *)c startThumbPlayback:
                                     [AVPlayerItem playerItemWithURL:url]
-                                    itemID:item[@"id"] key:key];
+                                    itemID:item[@"id"] key:key
+                                    diagSource:@"gen" diagCacheHit:NO
+                                    diagColumns:weakSelf.columns
+                                    diagTrigger:CACurrentMediaTime()];
                     [weakSelf scheduleThumbPlayback];
                 }];
         }
