@@ -59,6 +59,8 @@ static void LASidebarSetText(UILabel *label, NSString *text) {
 @property (nonatomic, assign) BOOL effBadgeDuration; // v3.76 per-album
 @property (nonatomic, assign) CGFloat effThumbCorner; // v3.83 per-album
 @property (nonatomic, strong, nullable) AVPlayer *thumbPlayer;
+@property (nonatomic, strong, nullable) AVPlayerLooper *thumbLooper; // v5.38 seamless loop
+@property (nonatomic, strong, nullable) AVPlayerItem *thumbTemplateItem; // v5.38 KVO target
 @property (nonatomic, strong, nullable) AVPlayerLayer *thumbPlayerLayer;
 @property (nonatomic, copy, nullable) NSString *thumbPlayingID;
 @property (nonatomic, copy, nullable) NSString *thumbPlayingKey; // v5.31 spec key of playing preview
@@ -451,10 +453,23 @@ static void LASidebarSetText(UILabel *label, NSString *text) {
     for (AVPlayerItemTrack *t in playerItem.tracks)
         if ([t.assetTrack.mediaType isEqualToString:AVMediaTypeAudio])
             t.enabled = NO;
-    AVPlayer *player = [AVPlayer playerWithPlayerItem:playerItem];
+    // v5.38: AVPlayerLooper pre-queues the next pass, so the
+    // loop point has no end-notification + exact-seek-to-zero
+    // stall (the visible pause between repeats). The old
+    // thumbPlaybackEnded: seek waited for its completion
+    // handler before replaying.
+    AVQueuePlayer *player =
+        [AVQueuePlayer queuePlayerWithItems:@[playerItem]];
     player.muted = YES;
-    player.actionAtItemEnd = AVPlayerActionAtItemEndNone;
+    // v5.38: local preview file; do not wait to accumulate a
+    // buffer before the first frame (new cells sat on the
+    // poster while the player decided it could start).
+    player.automaticallyWaitsToMinimizeStalling = NO;
     self.thumbPlayer = player;
+    self.thumbTemplateItem = playerItem;
+    self.thumbLooper =
+        [AVPlayerLooper playerLooperWithPlayer:player
+                                 templateItem:playerItem];
     self.thumbPlayingID = itemID;
     self.thumbPlayingKey = key;
     AVPlayerLayer *layer = [AVPlayerLayer playerLayerWithPlayer:player];
@@ -462,9 +477,6 @@ static void LASidebarSetText(UILabel *label, NSString *text) {
     layer.frame = self.imageView.bounds;
     [self.imageView.layer addSublayer:layer];
     self.thumbPlayerLayer = layer;
-    [[NSNotificationCenter defaultCenter] addObserver:self
-        selector:@selector(thumbPlaybackEnded:)
-        name:AVPlayerItemDidPlayToEndTimeNotification object:playerItem];
     // v5.31: a preview that fails to load must not wedge the
     // cell as "playing" forever; clear state so the next grid
     // pass can retry / regenerate.
@@ -472,18 +484,10 @@ static void LASidebarSetText(UILabel *label, NSString *text) {
                     options:NSKeyValueObservingOptionNew context:NULL];
     [player playImmediatelyAtRate:1.0]; // v3.71 no rate ramp wait
 }
-- (void)thumbPlaybackEnded:(NSNotification *)note {
-    AVPlayerItem *pi = note.object;
-    __weak typeof(self) weakSelf = self;
-    [pi seekToTime:kCMTimeZero toleranceBefore:kCMTimeZero
-        toleranceAfter:kCMTimeZero completionHandler:^(BOOL done) {
-            if (done) [weakSelf.thumbPlayer play];
-        }];
-}
 - (void)observeValueForKeyPath:(NSString *)keyPath ofObject:(id)object
                         change:(NSDictionary *)change context:(void *)context {
     if ([keyPath isEqualToString:@"status"] &&
-        object == self.thumbPlayer.currentItem &&
+        object == self.thumbTemplateItem &&
         ((AVPlayerItem *)object).status == AVPlayerItemStatusFailed) {
         [self stopThumbPlayback];
         self.thumbRequestedID = nil;
@@ -496,15 +500,18 @@ static void LASidebarSetText(UILabel *label, NSString *text) {
         self.thumbPlayingKey = nil;
         return;
     }
-    [[NSNotificationCenter defaultCenter] removeObserver:self
-        name:AVPlayerItemDidPlayToEndTimeNotification
-        object:self.thumbPlayer.currentItem];
     @try {
-        [self.thumbPlayer.currentItem removeObserver:self
-                                          forKeyPath:@"status"];
+        [self.thumbTemplateItem removeObserver:self
+                                    forKeyPath:@"status"];
     } @catch (NSException *e) {}
+    [self.thumbLooper disableLooping];
+    self.thumbLooper = nil;
+    self.thumbTemplateItem = nil;
     [self.thumbPlayer pause];
-    [self.thumbPlayer replaceCurrentItemWithPlayerItem:nil];
+    if ([self.thumbPlayer isKindOfClass:[AVQueuePlayer class]])
+        [(AVQueuePlayer *)self.thumbPlayer removeAllItems];
+    else
+        [self.thumbPlayer replaceCurrentItemWithPlayerItem:nil];
     [self.thumbPlayerLayer removeFromSuperlayer];
     self.thumbPlayerLayer = nil;
     self.thumbPlayer = nil;
@@ -4249,6 +4256,60 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
     [cell setNeedsLayout];
     return cell;
 }
+// v5.38: a newly appearing cell starts its cached preview
+// immediately. Before, new cells waited for the 80ms
+// scroll throttle plus the 0.2s settle debounce, so fresh
+// videos sat on the poster for a beat after scrolling.
+// Uncached previews still go through updateThumbPlayback's
+// generation request; completion starts playback itself.
+- (void)collectionView:(UICollectionView *)collectionView
+       willDisplayCell:(UICollectionViewCell *)cell
+    forItemAtIndexPath:(NSIndexPath *)indexPath {
+    if (collectionView != self.collection ||
+        ![cell isKindOfClass:[LAGridCell class]] ||
+        indexPath.item < 0 ||
+        indexPath.item >= (NSInteger)self.items.count ||
+        self.presentedViewController || !self.view.window)
+        return;
+    LAGridCell *gridCell = (LAGridCell *)cell;
+    NSDictionary *item = self.items[indexPath.item];
+    if (![gridCell.itemID isEqualToString:item[@"id"]]) return;
+    LAAppSettings *settings = [LAAppSettings sharedSettings];
+    BOOL isLive = [LAStore isLiveItem:item] ||
+        ([item[@"kind"] isEqualToString:@"image"] &&
+         [item[@"externalPath"] length] &&
+         [item[@"liveSibling"] boolValue]);
+    BOOL playable = ([item[@"kind"] isEqualToString:@"video"] &&
+                     settings.thumbAutoPlay) ||
+                    (isLive && settings.liveThumbAutoPlay);
+    if (!playable ||
+        ![[settings thumbVideoSpecForItem:item][@"enabled"]
+            boolValue])
+        return;
+    NSString *key = [[LAPreviewCache sharedCache]
+        previewKeyForItem:item];
+    if ([gridCell.thumbPlayingID isEqualToString:item[@"id"]] &&
+        [gridCell.thumbPlayingKey isEqualToString:key]) {
+        [gridCell.thumbPlayer play];
+        return;
+    }
+    NSURL *preview = [[LAPreviewCache sharedCache]
+        cachedPreviewURLForItem:item];
+    if (preview)
+        [gridCell startThumbPlayback:
+            [AVPlayerItem playerItemWithURL:preview]
+                              itemID:item[@"id"] key:key];
+}
+// v5.38: free the decoder the moment a cell leaves the
+// screen instead of at the next throttled sweep, so newly
+// appearing cells are not queued behind off-screen players.
+- (void)collectionView:(UICollectionView *)collectionView
+    didEndDisplayingCell:(UICollectionViewCell *)cell
+      forItemAtIndexPath:(NSIndexPath *)indexPath {
+    if (collectionView == self.collection &&
+        [cell isKindOfClass:[LAGridCell class]])
+        [(LAGridCell *)cell stopThumbPlayback];
+}
 - (UICollectionReusableView *)collectionView:(UICollectionView *)collectionView
     viewForSupplementaryElementOfKind:(NSString *)kind
                           atIndexPath:(NSIndexPath *)indexPath {
@@ -4872,9 +4933,10 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
             if (!playable) continue;
             UICollectionViewCell *c =
                 [self.collection cellForItemAtIndexPath:ip];
-            if ([c isKindOfClass:[LAGridCell class]])
+            if ([c isKindOfClass:[LAGridCell class]]) {
                 [candidates addObject:@[(LAGridCell *)c, item]];
                 [candidateCells addObject:(LAGridCell *)c];
+            }
         }
     }
     for (UICollectionViewCell *c in self.collection.visibleCells)
