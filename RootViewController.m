@@ -6033,6 +6033,14 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
                     : [NSString stringWithFormat:@"%.1f Mbps", br]
                 check:NO chevron:YES separator:NO]];
         }
+        // v5.37: clear this library's thumb-video cache.
+        // Shown even when generation is off -- old cache may
+        // still be on disk.
+        NSMutableDictionary *clear = [[self menuItem:@"清除本库缩略视频"
+            icon:@"trash" key:@"tvClear" subtitle:nil check:NO
+            chevron:NO separator:YES] mutableCopy];
+        clear[@"destructive"] = @YES;
+        [items addObject:clear];
     } else if ([level isEqualToString:@"tvFormat"]) {
         NSDictionary *sp = [self thumbVideoLibrarySpec];
         NSArray *names = @[@"720P", @"540P", @"360P", @"原画直通"];
@@ -6131,7 +6139,8 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
                                [self systemMenuElementsForLevel:key]);
         } else {
             el = LAMenuAction(item[@"title"], item[@"icon"], nil,
-                              [item[@"check"] boolValue], NO,
+                              [item[@"check"] boolValue],
+                              [item[@"destructive"] boolValue],
                               ^{ [weakSelf applyMenuKey:key]; });
         }
         if ([item[@"separator"] boolValue]) {
@@ -6181,6 +6190,41 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
 
 - (void)applyMenuKey:(NSString *)key {
     LAAppSettings *settings = [LAAppSettings sharedSettings];
+    // v5.37: clear this library's thumb-video cache, confirmed.
+    if ([key isEqualToString:@"tvClear"]) {
+        NSString *library = [self thumbVideoLibraryKey];
+        NSString *name = [self thumbVideoLibraryName];
+        UIAlertController *alert = [UIAlertController
+            alertControllerWithTitle:
+                [NSString stringWithFormat:@"清除%@缩略视频？", name]
+            message:@"将删除该库全部缩略视频缓存，之后按当前规格重新生成。原视频不受影响。"
+            preferredStyle:UIAlertControllerStyleAlert];
+        __weak typeof(self) weakSelf = self;
+        [alert addAction:[UIAlertAction actionWithTitle:@"取消"
+            style:UIAlertActionStyleCancel handler:nil]];
+        [alert addAction:[UIAlertAction actionWithTitle:@"清除"
+            style:UIAlertActionStyleDestructive
+            handler:^(UIAlertAction *a) {
+                [[LAPreviewCache sharedCache]
+                    clearCacheForLibrary:library];
+                // Playing cells hold the deleted file open;
+                // stop them and drop request state so the grid
+                // pass regenerates instead of continuing.
+                for (UICollectionViewCell *c in
+                     weakSelf.collection.visibleCells)
+                    if ([c isKindOfClass:[LAGridCell class]]) {
+                        [(LAGridCell *)c stopThumbPlayback];
+                        ((LAGridCell *)c).thumbRequestedID = nil;
+                        ((LAGridCell *)c).thumbRequestedKey = nil;
+                    }
+                [weakSelf updateThumbPlayback];
+                LAShowToast(weakSelf.view,
+                    [NSString stringWithFormat:
+                        @"已清除%@缩略视频", name]);
+            }]];
+        [self presentViewController:alert animated:YES completion:nil];
+        return;
+    }
     // v5.36: per-library thumb-video switch/spec from … menu.
     if ([key isEqualToString:@"tvEnabled"] ||
         [key hasPrefix:@"tvFormat:"] || [key hasPrefix:@"tvMode:"] ||

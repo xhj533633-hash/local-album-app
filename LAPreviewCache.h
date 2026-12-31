@@ -61,6 +61,13 @@ NS_ASSUME_NONNULL_BEGIN
 // pre-split files (no prefix) count as video.
 - (long long)cacheBytesForLive:(BOOL)live;
 - (void)clearCacheForLive:(BOOL)live;
+// v5.37: clear one library's previews (@"local" / @"system" /
+// @"external"). New files carry the library in their name
+// (v-<library>-<hash>.mp4); pre-v5.37 files are untagged and
+// cannot be attributed, so they are dropped too (they
+// regenerate on demand under the tagged name). Returns the
+// number of files removed.
+- (NSUInteger)clearCacheForLibrary:(NSString *)library;
 @end
 
 NS_ASSUME_NONNULL_END

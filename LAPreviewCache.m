@@ -159,10 +159,27 @@ static const double kLAPreviewClipSeconds = 20;
         [hex appendFormat:@"%02x", digest[i]];
     // v3.16: tag the file by kind so Settings can size/clear
     // video and Live previews separately.
+    // v5.37: also tag by library so the … menu can clear one
+    // library's previews without touching the others.
     BOOL live = [LAStore isLiveItem:item] ||
         ([item[@"kind"] isEqualToString:@"image"] &&
          [item[@"externalPath"] length]);
-    return [NSString stringWithFormat:@"%@-%@", live ? @"l" : @"v", hex];
+    NSString *library = [item[@"phAssetID"] length] ? @"system"
+        : [item[@"externalPath"] length] ? @"external" : @"local";
+    return [NSString stringWithFormat:@"%@-%@-%@",
+        live ? @"l" : @"v", library, hex];
+}
+- (NSString *)hashFromKey:(NSString *)key {
+    return [key componentsSeparatedByString:@"-"].lastObject ?: key;
+}
+// Every on-disk name this key may have: current tagged name,
+// pre-v5.37 kind-only name, pre-v3.16 bare hash. Both kind
+// prefixes: kind can flip (Live overwritten as a still) while
+// the hash stays the same.
+- (NSArray<NSString *> *)namesForKey:(NSString *)key {
+    NSString *hash = [self hashFromKey:key];
+    return @[key, [@"v-" stringByAppendingString:hash],
+             [@"l-" stringByAppendingString:hash], hash];
 }
 
 - (NSString *)previewKeyForItem:(NSDictionary *)item {
@@ -192,7 +209,7 @@ static const double kLAPreviewClipSeconds = 20;
         if (![item[@"id"] isKindOfClass:[NSString class]] ||
             ![item[@"id"] length]) continue;
         NSString *key = [self keyForItem:item];
-        NSString *hash = key.length > 2 ? [key substringFromIndex:2] : key;
+        NSString *hash = [self hashFromKey:key];
         if ([seen containsObject:hash]) continue;
         [seen addObject:hash];
         @synchronized (self) {
@@ -200,11 +217,7 @@ static const double kLAPreviewClipSeconds = 20;
                 @([self generationForKey:key] + 1);
             [self.failedAt removeObjectForKey:key];
         }
-        // Both prefixes: kind can flip (Live overwritten as a
-        // still) while the hash stays the same.
-        for (NSString *name in @[[@"v-" stringByAppendingString:hash],
-                                 [@"l-" stringByAppendingString:hash],
-                                 hash])
+        for (NSString *name in [self namesForKey:key])
             [urls addObject:[self previewURLForKey:name]];
     }
     if (!urls.count) return;
@@ -224,33 +237,26 @@ static const double kLAPreviewClipSeconds = 20;
     if (![item[@"id"] isKindOfClass:[NSString class]] ||
         ![item[@"id"] length]) return;
     NSString *key = [self keyForItem:item];
-    NSString *hash = key.length > 2 ? [key substringFromIndex:2] : key;
     @synchronized (self) {
         self.keyGenerations[key] =
             @([self generationForKey:key] + 1);
         [self.failedAt removeObjectForKey:key];
     }
     NSFileManager *fm = [NSFileManager defaultManager];
-    for (NSString *name in @[[@"v-" stringByAppendingString:hash],
-                             [@"l-" stringByAppendingString:hash],
-                             hash])
+    for (NSString *name in [self namesForKey:key])
         [fm removeItemAtURL:[self previewURLForKey:name] error:nil];
 }
 
 - (NSURL *)cachedPreviewURLForItem:(NSDictionary *)item {
     if (![item[@"id"] isKindOfClass:[NSString class]] || ![item[@"id"] length]) return nil;
     NSString *key = [self keyForItem:item];
-    NSURL *url = [self previewURLForKey:key];
-    NSDictionary *attrs = [[NSFileManager defaultManager]
-        attributesOfItemAtPath:url.path error:nil];
-    if ([attrs[NSFileSize] longLongValue] > 0) return url;
-    // Pre-v3.16 files have no kind prefix; keep using them
-    // (they are counted/cleared as video class).
-    if (key.length > 2) {
-        NSURL *legacy = [self previewURLForKey:[key substringFromIndex:2]];
-        NSDictionary *la = [[NSFileManager defaultManager]
-            attributesOfItemAtPath:legacy.path error:nil];
-        if ([la[NSFileSize] longLongValue] > 0) return legacy;
+    // Current tagged name first, then pre-v5.37 / pre-v3.16
+    // legacy names, so existing caches keep hitting.
+    for (NSString *name in [self namesForKey:key]) {
+        NSURL *url = [self previewURLForKey:name];
+        NSDictionary *attrs = [[NSFileManager defaultManager]
+            attributesOfItemAtPath:url.path error:nil];
+        if ([attrs[NSFileSize] longLongValue] > 0) return url;
     }
     return nil;
 }
@@ -1179,6 +1185,42 @@ static const double kLAPreviewClipSeconds = 20;
 - (void)clearCache {
     [self clearCacheForLive:NO];
     [self clearCacheForLive:YES];
+}
+- (NSUInteger)clearCacheForLibrary:(NSString *)library {
+    if (!library.length) library = @"local";
+    NSString *tagV = [NSString stringWithFormat:@"v-%@-", library];
+    NSString *tagL = [NSString stringWithFormat:@"l-%@-", library];
+    @synchronized (self) {
+        // In-flight transcodes discard their output instead of
+        // writing a cleared preview back; queued ones finish
+        // with nil and no retry penalty, grid re-asks.
+        self.epoch++;
+        [self.failedAt removeAllObjects];
+        for (NSString *key in self.deferredPriority.allKeys.copy)
+            if ([key hasPrefix:tagV] || [key hasPrefix:tagL])
+                [self.deferredPriority removeObjectForKey:key];
+    }
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSURL *dir = [self cacheDirectory];
+    NSUInteger removed = 0;
+    for (NSURL *url in [fm contentsOfDirectoryAtURL:dir
+                         includingPropertiesForKeys:nil
+                                            options:0 error:nil]) {
+        NSString *name = url.lastPathComponent;
+        BOOL tagged = [name hasPrefix:@"v-local-"] ||
+            [name hasPrefix:@"l-local-"] ||
+            [name hasPrefix:@"v-system-"] ||
+            [name hasPrefix:@"l-system-"] ||
+            [name hasPrefix:@"v-external-"] ||
+            [name hasPrefix:@"l-external-"];
+        // Keep other libraries' tagged files. Untagged legacy
+        // files cannot be attributed to a library, so they go
+        // too and regenerate under the tagged name.
+        if (tagged && ![name hasPrefix:tagV] &&
+            ![name hasPrefix:tagL]) continue;
+        if ([fm removeItemAtURL:url error:nil]) removed++;
+    }
+    return removed;
 }
 
 @end
