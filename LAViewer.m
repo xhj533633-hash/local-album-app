@@ -1220,11 +1220,8 @@ static NSInteger LADefaultFillModeForItem(NSDictionary *item) {
             // if it was cancelled/failed, re-request instead of
             // returning forever (page could never play).
             [self requestSystemVideoPreload]; // v2.87 guard dedupes
-            // v5.22: local-first attempt is near-instant; only
-            // spin once we know it must stream from iCloud.
             self.playButton.hidden = YES;
-            if (self.systemVideoLocalTried)
-                [self.loadingSpinner startAnimating];
+            [self.loadingSpinner startAnimating];
             return;
         }
         if (!item || item.status == AVPlayerItemStatusFailed) {
@@ -1299,7 +1296,11 @@ static NSInteger LADefaultFillModeForItem(NSDictionary *item) {
         if (![weakSelf.loadToken isEqual:token] || !weakSelf.active ||
             weakSelf.player.currentItem != item) return;
         double cur = CMTimeGetSeconds(item.currentTime);
-        if (weakSelf.player.rate > 0 || (isfinite(cur) && cur > 0.1)) {
+        // v5.23: rate > 0 only means play was requested
+        // (playImmediatelyAtRate sets it before any frame
+        // lands); judge by time actually advancing, else a
+        // stalled item spins forever and never retries.
+        if (isfinite(cur) && cur > 0.1) {
             [weakSelf.loadingSpinner stopAnimating];
             return;
         }
@@ -1396,12 +1397,12 @@ static NSInteger LADefaultFillModeForItem(NSDictionary *item) {
         self.playButton.hidden = NO;
         return;
     }
-    // v5.22 local-first: most system videos are already on
-    // device; a no-network request returns the playable item
-    // immediately instead of wiring an iCloud streaming item
-    // that buffers (spinner on a local 3s clip). Only if that
-    // fails do we retry with network streaming below.
-    BOOL allowNetwork = self.systemVideoLocalTried || self.useMediumStream;
+    // v5.23 REVERT v5.22 local-first: a no-network request
+    // handed back items that never became ready on device
+    // (every system video spun at 0:00, and the watchdog's
+    // rate check hid the stall). Always allow network like
+    // v5.21; on-device files still return immediately.
+    BOOL allowNetwork = YES;
     if (self.active) {
         self.playButton.hidden = YES;
         if (allowNetwork) [self.loadingSpinner startAnimating];
@@ -1534,6 +1535,31 @@ static NSInteger LADefaultFillModeForItem(NSDictionary *item) {
                     }];
             });
         }];
+    // v5.23: preload watchdog -- if PhotoKit never calls
+    // back (or only degraded with no player), don't spin
+    // forever: cancel and retry once on the medium stream.
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(8 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        if (![weakSelf.loadToken isEqual:token] || !weakSelf.active ||
+            weakSelf.player || weakSelf.preloadedItem ||
+            !weakSelf.videoRequestInFlight) return;
+        if (weakSelf.videoRequestID != PHInvalidImageRequestID) {
+            [[PHImageManager defaultManager]
+                cancelImageRequest:weakSelf.videoRequestID];
+            weakSelf.videoRequestID = PHInvalidImageRequestID;
+        }
+        weakSelf.videoRequestInFlight = NO;
+        if (weakSelf.streamWatchdogRetries < 1) {
+            weakSelf.streamWatchdogRetries++;
+            weakSelf.useMediumStream = YES;
+            weakSelf.systemVideoRetried = NO;
+            [weakSelf requestSystemVideoPreload];
+        } else {
+            [weakSelf.loadingSpinner stopAnimating];
+            weakSelf.playButton.hidden = NO;
+            [weakSelf setPlayIcon:@"play.circle.fill"];
+        }
+    });
 }
 - (void)configureWithItem:(NSDictionary *)item {
     // v2.83: reconfiguring the SAME item must not drop back to
