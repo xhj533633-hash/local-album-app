@@ -61,6 +61,22 @@ static const double kLAPreviewClipSeconds = 20;
     return cache;
 }
 
+// Caller holds @synchronized(self). Persists today's failure
+// timestamps so the no-retry window survives relaunch.
+- (void)persistFailedAtLocked {
+    NSMutableDictionary *out = [NSMutableDictionary dictionary];
+    NSCalendar *cal = [NSCalendar currentCalendar];
+    for (NSString *k in self.failedAt.allKeys) {
+        NSDate *d = self.failedAt[k];
+        if ([cal isDateInToday:d])
+            out[k] = @([d timeIntervalSince1970]);
+        else
+            [self.failedAt removeObjectForKey:k];
+    }
+    [[NSUserDefaults standardUserDefaults]
+        setObject:out forKey:@"la_preview_failed_at"];
+}
+
 - (instancetype)init {
     self = [super init];
     if (self) {
@@ -87,7 +103,21 @@ static const double kLAPreviewClipSeconds = 20;
         _priorityKeys = [NSMutableSet set];
         _deferredPriority = [NSMutableDictionary dictionary];
         _pending = [NSMutableDictionary dictionary];
+        // v5.39: failures persist for the calendar day --
+        // a failed transcode (unreadable / undownloaded /
+        // interrupted) used to retry every 120s on every
+        // grid pass, keeping 2 transcode slots + decoders
+        // busy and the phone hot. Reload today's failures;
+        // yesterday's are pruned so a later visit retries.
         _failedAt = [NSMutableDictionary dictionary];
+        NSDictionary *savedFailures = [defaults
+            dictionaryForKey:@"la_preview_failed_at"];
+        NSCalendar *cal = [NSCalendar currentCalendar];
+        for (NSString *k in savedFailures) {
+            NSDate *d = [NSDate dateWithTimeIntervalSince1970:
+                [savedFailures[k] doubleValue]];
+            if ([cal isDateInToday:d]) _failedAt[k] = d;
+        }
         _keyGenerations = [NSMutableDictionary dictionary];
         _operations = [NSMutableDictionary dictionary];
         _activeRequestIDs = [NSMutableSet set];
@@ -224,6 +254,7 @@ static const double kLAPreviewClipSeconds = 20;
             self.keyGenerations[key] =
                 @([self generationForKey:key] + 1);
             [self.failedAt removeObjectForKey:key];
+            [self persistFailedAtLocked];
         }
         for (NSString *name in [self namesForKey:key])
             [urls addObject:[self previewURLForKey:name]];
@@ -249,6 +280,7 @@ static const double kLAPreviewClipSeconds = 20;
         self.keyGenerations[key] =
             @([self generationForKey:key] + 1);
         [self.failedAt removeObjectForKey:key];
+        [self persistFailedAtLocked];
     }
     NSFileManager *fm = [NSFileManager defaultManager];
     for (NSString *name in [self namesForKey:key])
@@ -355,19 +387,24 @@ static const double kLAPreviewClipSeconds = 20;
             return;
         }
         NSDate *failed = self.failedAt[key];
-        // A failure (download failed, unreadable) is not retried on
-        // every scroll pass, but a later visit after the file
-        // downloads does retry. v5.30: priority (custom save)
-        // retries at once -- waiting out the 120s penalty read
-        // as "never generates" after changing the settings.
+        // v5.39: a failure is not auto-retried again today
+        // (was: every 120s, which kept failed external/system
+        // items transcoding in a loop and heated the phone).
+        // Tomorrow's visit retries; an explicit custom save
+        // (bypassFailure) still retries at once, as does any
+        // manual clear (which empties failedAt).
         if (!bypassFailure && failed &&
-            [failed timeIntervalSinceNow] > -120) {
+            [[NSCalendar currentCalendar] isDateInToday:failed]) {
             if (completion)
                 dispatch_async(dispatch_get_main_queue(),
                                ^{ completion(nil); });
             return;
         }
-        if (bypassFailure) [self.failedAt removeObjectForKey:key];
+        if (bypassFailure &&
+            [self.failedAt objectForKey:key]) {
+            [self.failedAt removeObjectForKey:key];
+            [self persistFailedAtLocked];
+        }
         NSMutableArray *callbacks = self.pending[key];
         if (callbacks) {
             if (completion) [callbacks addObject:[completion copy]];
@@ -432,14 +469,19 @@ static const double kLAPreviewClipSeconds = 20;
         [self.pending removeObjectForKey:key];
         [self.operations removeObjectForKey:key];
         [self.priorityKeys removeObject:key];
-        if (url) [self.failedAt removeObjectForKey:key];
+        if (url && [self.failedAt objectForKey:key]) {
+            [self.failedAt removeObjectForKey:key];
+            [self persistFailedAtLocked];
+        }
         // v4.48: a removal-invalidated generation is not a
         // failure -- no 120s retry penalty, the next ensure
         // (overwrite / re-added folder) regenerates at once.
         // v5.26: suspension aborts likewise carry no penalty.
         else if (recordFailure &&
-                 generation == [self generationForKey:key])
+                 generation == [self generationForKey:key]) {
             self.failedAt[key] = [NSDate date];
+            [self persistFailedAtLocked];
+        }
     }
     if (!callbacks.count) return;
     dispatch_async(dispatch_get_main_queue(), ^{
@@ -1180,6 +1222,7 @@ static const double kLAPreviewClipSeconds = 20;
     @synchronized (self) {
         self.epoch++;
         [self.failedAt removeAllObjects];
+        [self persistFailedAtLocked];
     }
     NSFileManager *fm = [NSFileManager defaultManager];
     NSURL *dir = [self cacheDirectory];
@@ -1204,6 +1247,7 @@ static const double kLAPreviewClipSeconds = 20;
         // with nil and no retry penalty, grid re-asks.
         self.epoch++;
         [self.failedAt removeAllObjects];
+        [self persistFailedAtLocked];
         for (NSString *key in self.deferredPriority.allKeys.copy)
             if ([key hasPrefix:tagV] || [key hasPrefix:tagL])
                 [self.deferredPriority removeObjectForKey:key];

@@ -945,8 +945,14 @@
 - (void)traitCollectionDidChange:(UITraitCollection *)previous {
     [super traitCollectionDidChange:previous];
     if (previous.userInterfaceStyle !=
-        self.traitCollection.userInterfaceStyle)
-        [self.table reloadData];
+        self.traitCollection.userInterfaceStyle) {
+        // v5.39: reloadData rebuilds cells; never inside
+        // trait propagation / CA commit (trait-token crash).
+        __weak typeof(self) weakSelf = self;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [weakSelf.table reloadData];
+        });
+    }
 }
 
 // Row helpers. switch/menu rows bind to LAAppSettings by KVC key.

@@ -2459,7 +2459,8 @@ static NSInteger LADefaultFillModeForItem(NSDictionary *item) {
     // the viewer's backdrop pin (explicit white/black viewer
     // must not force the sheet light/dark). Table, cells and
     // the note field are semantic colours throughout.
-    self.overrideUserInterfaceStyle = LAGlobalInterfaceStyle();
+    if (self.overrideUserInterfaceStyle != LAGlobalInterfaceStyle())
+        self.overrideUserInterfaceStyle = LAGlobalInterfaceStyle();
     self.view.backgroundColor = [UIColor systemGroupedBackgroundColor];
     self.title = @"信息";
     self.navigationItem.rightBarButtonItem =
@@ -2826,22 +2827,19 @@ static NSInteger LADefaultFillModeForItem(NSDictionary *item) {
 // so dark mode still got a light mask + dark chrome).
 // Unspecified inherits the window override = global style.
 - (void)applyViewerAppearance {
-    if ([LAAppSettings sharedSettings].viewerAmbientMask) {
-        self.overrideUserInterfaceStyle =
-            UIUserInterfaceStyleUnspecified;
-        return;
+    // v5.39: only write on change -- a same-value override
+    // write still re-invalidates trait tokens, and this runs
+    // on paging/open paths that can land inside a CA commit.
+    UIUserInterfaceStyle want;
+    if ([LAAppSettings sharedSettings].viewerAmbientMask)
+        want = UIUserInterfaceStyleUnspecified;
+    else switch ([self effectiveViewerBackground]) {
+        case 1: want = UIUserInterfaceStyleDark; break;
+        case 2: want = UIUserInterfaceStyleUnspecified; break;
+        default: want = UIUserInterfaceStyleLight; break;
     }
-    switch ([self effectiveViewerBackground]) {
-        case 1:
-            self.overrideUserInterfaceStyle =
-                UIUserInterfaceStyleDark; break;
-        case 2:
-            self.overrideUserInterfaceStyle =
-                UIUserInterfaceStyleUnspecified; break;
-        default:
-            self.overrideUserInterfaceStyle =
-                UIUserInterfaceStyleLight; break;
-    }
+    if (self.overrideUserInterfaceStyle != want)
+        self.overrideUserInterfaceStyle = want;
 }
 // v4.35: refresh the editor-style mask for the current item.
 // Source is the cell poster (image / video poster / Live still /
@@ -4042,18 +4040,27 @@ static NSInteger LADefaultFillModeForItem(NSDictionary *item) {
     [super traitCollectionDidChange:previous];
     if (previous.userInterfaceStyle ==
         self.traitCollection.userInterfaceStyle) return;
-    // CGColor snapshots and the blur material do not follow
-    // trait changes by themselves; semantic UIColors do.
-    if (!self.dismissing && self.viewIfLoaded.window)
-        self.view.backgroundColor = [self backdropColor];
-    self.ambientWash.effect = [UIBlurEffect
-        effectWithStyle:UIBlurEffectStyleSystemThinMaterial];
-    self.deleteRingLayer.strokeColor =
-        (self.deleteRingLayer.strokeEnd >= 1.0
-            ? [UIColor systemBlueColor]
-            : [UIColor systemPinkColor]).CGColor;
-    if (self.albumBarVisible) [self rebuildAlbumBar];
-    [self setNeedsStatusBarAppearanceUpdate];
+    // v5.39: defer all of it -- swapping the ambient effect
+    // and rebuilding the album bar inside trait propagation
+    // mutates the hierarchy mid-CA-commit (trait-token
+    // SIGNAL 11). CGColor snapshots and the blur material do
+    // not follow trait changes by themselves; semantic
+    // UIColors do.
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        typeof(self) self = weakSelf;
+        if (!self || !self.isViewLoaded) return;
+        if (!self.dismissing && self.viewIfLoaded.window)
+            self.view.backgroundColor = [self backdropColor];
+        self.ambientWash.effect = [UIBlurEffect
+            effectWithStyle:UIBlurEffectStyleSystemThinMaterial];
+        self.deleteRingLayer.strokeColor =
+            (self.deleteRingLayer.strokeEnd >= 1.0
+                ? [UIColor systemBlueColor]
+                : [UIColor systemPinkColor]).CGColor;
+        if (self.albumBarVisible) [self rebuildAlbumBar];
+        [self setNeedsStatusBarAppearanceUpdate];
+    });
 }
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];

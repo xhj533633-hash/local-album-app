@@ -1029,7 +1029,9 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
     // the popup's explicit 清除并关闭.
     [LADiagnostics log:@"editor entered"];
     // v4.62: global appearance, not the viewer's backdrop pin.
-    self.overrideUserInterfaceStyle = LAGlobalInterfaceStyle();
+    // v5.39: only write on change (trait-token crash guard).
+    if (self.overrideUserInterfaceStyle != LAGlobalInterfaceStyle())
+        self.overrideUserInterfaceStyle = LAGlobalInterfaceStyle();
     self.view.backgroundColor = [UIColor systemBackgroundColor];
     self.ambientView = [[UIImageView alloc] init];
     self.ambientView.contentMode = UIViewContentModeScaleAspectFill;
@@ -1598,7 +1600,8 @@ static void LATimelineSaveDisk(NSString *key, NSArray *thumbs) {
 - (void)viewDidAppear:(BOOL)animated {
     [super viewDidAppear:animated];
     // Appearance may have changed under a presented sheet.
-    self.overrideUserInterfaceStyle = LAGlobalInterfaceStyle();
+    if (self.overrideUserInterfaceStyle != LAGlobalInterfaceStyle())
+        self.overrideUserInterfaceStyle = LAGlobalInterfaceStyle();
     if (self.isVideo) {
         [self resumePlaybackIfWanted];
         [self startStripLink];

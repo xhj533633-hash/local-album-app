@@ -237,7 +237,14 @@ UIVisualEffectView *LAGlassView(CGFloat radius, BOOL interactive) {
     [super traitCollectionDidChange:previous];
     if (previous.userInterfaceStyle !=
         self.traitCollection.userInterfaceStyle) {
-        LARebuildGlassView(self);
+        // v5.39: defer the effect rebuild too -- swapping a
+        // visual effect inside trait propagation mutates the
+        // effect subview tree mid-CA-commit (trait-token
+        // SIGNAL 11, editor entered).
+        __weak typeof(self) weakSelf = self;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (weakSelf) LARebuildGlassView(weakSelf);
+        });
         // Follow-system flip: menu anchors pinned to light in
         // clear mode see no trait change of their own, so let
         // any glass view's flip drive the global refresh
@@ -425,10 +432,16 @@ static void LAObserveBackdropLifecycle(void) {
     if (![objc_getAssociatedObject(self, kLABackdropFrostedKey)
             boolValue])
         return; // plain dim (black 0.10) reads the same both ways
-    if (UIAccessibilityIsReduceTransparencyEnabled())
-        self.backgroundColor = LAFrostReduceColorForView(self);
-    else
-        LAApplyBackdropBlur(self);
+    // v5.39: defer out of trait propagation (see glass view).
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        typeof(self) self = weakSelf;
+        if (!self) return;
+        if (UIAccessibilityIsReduceTransparencyEnabled())
+            self.backgroundColor = LAFrostReduceColorForView(self);
+        else
+            LAApplyBackdropBlur(self);
+    });
 }
 @end
 UIVisualEffectView *LABackdropBlurView(void) {
@@ -523,16 +536,26 @@ UIView *LAFillView(CGFloat radius) {
     [super traitCollectionDidChange:previous];
     if (previous.userInterfaceStyle ==
         self.traitCollection.userInterfaceStyle) return;
-    LARefreshDynamicBorder(self);
-    if ([LAMenuButtons() containsObject:self])
-        LAUpdateMenuMode(self);
-    if (self.nativeGlass) {
-        NSString *symbol = objc_getAssociatedObject(
-            self, kLAGlassSymbolKey);
-        CGFloat ps = [objc_getAssociatedObject(
-            self, kLAGlassPointSizeKey) doubleValue];
-        if (symbol.length) LAApplyNativeGlassButton(self, symbol, ps);
-    }
+    // v5.39: defer -- LAUpdateMenuMode writes
+    // overrideUserInterfaceStyle and the native-glass path
+    // rewrites button configuration; neither may run inside
+    // trait propagation / CA commit (trait-token crash).
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        typeof(self) self = weakSelf;
+        if (!self) return;
+        LARefreshDynamicBorder(self);
+        if ([LAMenuButtons() containsObject:self])
+            LAUpdateMenuMode(self);
+        if (self.nativeGlass) {
+            NSString *symbol = objc_getAssociatedObject(
+                self, kLAGlassSymbolKey);
+            CGFloat ps = [objc_getAssociatedObject(
+                self, kLAGlassPointSizeKey) doubleValue];
+            if (symbol.length)
+                LAApplyNativeGlassButton(self, symbol, ps);
+        }
+    });
 }
 - (BOOL)pointInside:(CGPoint)point withEvent:(UIEvent *)event {
     if (self.hitSlop > 0)

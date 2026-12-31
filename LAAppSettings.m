@@ -806,11 +806,16 @@ NSString * const LAAppSettingsDidChangeNotification = @"LAAppSettingsDidChange";
 }
 - (void)applyAppearanceToWindow:(UIWindow *)window {
     if (!window) return;
-    window.overrideUserInterfaceStyle = self.preferredInterfaceStyle;
+    if (window.overrideUserInterfaceStyle !=
+        self.preferredInterfaceStyle)
+        window.overrideUserInterfaceStyle =
+            self.preferredInterfaceStyle;
 }
 - (void)applyAppearanceToViewController:(UIViewController *)vc {
     if (!vc) return;
-    vc.overrideUserInterfaceStyle = self.preferredInterfaceStyle;
+    if (vc.overrideUserInterfaceStyle !=
+        self.preferredInterfaceStyle)
+        vc.overrideUserInterfaceStyle = self.preferredInterfaceStyle;
 }
 
 @end
