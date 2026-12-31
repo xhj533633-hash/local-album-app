@@ -308,6 +308,15 @@ static void LASidebarSetText(UILabel *label, NSString *text) {
     // white blink. Only a different item starts a new load.
     BOOL sameItem = [self.itemID isEqualToString:item[@"id"]];
     if (!sameItem) [self stopThumbPlayback];
+    // v5.31: same item, new thumb spec (custom/global change):
+    // the old preview must not survive reconfiguration.
+    if (sameItem && self.thumbPlayer &&
+        ![self.thumbPlayingKey isEqualToString:
+            [[LAPreviewCache sharedCache] previewKeyForItem:item]]) {
+        [self stopThumbPlayback];
+        self.thumbRequestedID = nil;
+        self.thumbRequestedKey = nil;
+    }
     if (!sameItem && self.thumbToken)
         [store cancelThumbnailLoad:self.thumbToken];
     self.itemID = item[@"id"];
@@ -456,6 +465,11 @@ static void LASidebarSetText(UILabel *label, NSString *text) {
     [[NSNotificationCenter defaultCenter] addObserver:self
         selector:@selector(thumbPlaybackEnded:)
         name:AVPlayerItemDidPlayToEndTimeNotification object:playerItem];
+    // v5.31: a preview that fails to load must not wedge the
+    // cell as "playing" forever; clear state so the next grid
+    // pass can retry / regenerate.
+    [playerItem addObserver:self forKeyPath:@"status"
+                    options:NSKeyValueObservingOptionNew context:NULL];
     [player playImmediatelyAtRate:1.0]; // v3.71 no rate ramp wait
 }
 - (void)thumbPlaybackEnded:(NSNotification *)note {
@@ -466,6 +480,16 @@ static void LASidebarSetText(UILabel *label, NSString *text) {
             if (done) [weakSelf.thumbPlayer play];
         }];
 }
+- (void)observeValueForKeyPath:(NSString *)keyPath ofObject:(id)object
+                        change:(NSDictionary *)change context:(void *)context {
+    if ([keyPath isEqualToString:@"status"] &&
+        object == self.thumbPlayer.currentItem &&
+        ((AVPlayerItem *)object).status == AVPlayerItemStatusFailed) {
+        [self stopThumbPlayback];
+        self.thumbRequestedID = nil;
+        self.thumbRequestedKey = nil;
+    }
+}
 - (void)stopThumbPlayback {
     if (!self.thumbPlayer) {
         self.thumbPlayingID = nil;
@@ -475,6 +499,10 @@ static void LASidebarSetText(UILabel *label, NSString *text) {
     [[NSNotificationCenter defaultCenter] removeObserver:self
         name:AVPlayerItemDidPlayToEndTimeNotification
         object:self.thumbPlayer.currentItem];
+    @try {
+        [self.thumbPlayer.currentItem removeObserver:self
+                                          forKeyPath:@"status"];
+    } @catch (NSException *e) {}
     [self.thumbPlayer pause];
     [self.thumbPlayer replaceCurrentItemWithPlayerItem:nil];
     [self.thumbPlayerLayer removeFromSuperlayer];
@@ -6891,7 +6919,16 @@ static UIImage *LADownsampleFile(NSURL *url, CGFloat maxPixel) {
         [[LAPreviewCache sharedCache]
             ensurePriorityPreviewForItem:item
             completion:^(NSURL *url) {
-                if (!url) return;
+                if (!url) {
+                    // v5.31: generation failure was silent --
+                    // old preview stopped, nothing replaced it,
+                    // user waited with no signal.
+                    if (weakSelf && weakSelf.view.window)
+                        LAShowToast(weakSelf.view,
+                            @"缩略视频生成失败，请重试");
+                    [weakSelf scheduleThumbPlayback];
+                    return;
+                }
                 // v5.31: swap the new preview in directly
                 // (respecting autoplay switches and never
                 // resurrecting under a presented viewer).
