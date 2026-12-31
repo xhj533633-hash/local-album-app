@@ -438,132 +438,20 @@
 }
 @end
 
-// v5.28: global thumb-video bitrate slider page. 0.5..3.0Mbps
-// in 0.1 steps, or 自动 (the pre-v5.28 pixel-area formula).
-// The effective rate never exceeds the source video's own
-// bitrate (enforced in LAPreviewCache). Saves are debounced
-// so dragging does not clear the preview cache per tick.
-@interface LAThumbBitrateViewController : UIViewController
-@property (nonatomic, strong) UISlider *slider;
-@property (nonatomic, strong) UISwitch *autoSwitch;
-@property (nonatomic, strong) UILabel *valueLabel;
-@end
-@implementation LAThumbBitrateViewController
-- (void)viewDidLoad {
-    [super viewDidLoad];
-    self.title = @"码率";
-    self.view.backgroundColor = [UIColor systemGroupedBackgroundColor];
-    LAAppSettings *s = [LAAppSettings sharedSettings];
-    BOOL autoRate = s.thumbVideoBitrateMbps <= 0;
-    UILabel *autoLabel = [self label:@"自动"];
-    self.autoSwitch = [[UISwitch alloc] init];
-    self.autoSwitch.on = autoRate;
-    self.autoSwitch.accessibilityLabel = @"自动码率";
-    [self.autoSwitch addTarget:self action:@selector(changed)
-              forControlEvents:UIControlEventValueChanged];
-    self.valueLabel = [self label:@""];
-    self.valueLabel.textAlignment = NSTextAlignmentCenter;
-    self.valueLabel.font = [UIFont monospacedDigitSystemFontOfSize:22
-        weight:UIFontWeightSemibold];
-    self.slider = [[UISlider alloc] init];
-    self.slider.minimumValue = 0.5;
-    self.slider.maximumValue = 3.0;
-    self.slider.value = autoRate
-        ? (s.thumbVideoFormat == 2 ? 0.8
-           : s.thumbVideoFormat == 1 ? 1.5 : 3.0)
-        : (float)s.thumbVideoBitrateMbps;
-    self.slider.continuous = YES;
-    self.slider.enabled = !autoRate;
-    self.slider.accessibilityLabel = @"缩略视频码率";
-    [self.slider addTarget:self action:@selector(changed)
-          forControlEvents:UIControlEventValueChanged];
-    UILabel *lo = [self boundLabel:@"0.5"];
-    UILabel *hi = [self boundLabel:@"3.0"];
-    UILabel *hint = [self label:
-        @"单位 Mbps。自动时按分辨率算（720P 约 2.8、540P 最高 1.5、360P 最高 0.8）；"
-        @"手动设定不超过原视频自身的码率，原视频码率低时按原码率生成。分辨率选「原画直通」时不转码，码率设定不生效。"
-        @"改动后旧预览缓存会清除并重新生成。"];
-    hint.font = LAFont(UIFontTextStyleFootnote);
-    hint.textColor = [UIColor secondaryLabelColor];
-    hint.numberOfLines = 0;
-    for (UIView *v in @[autoLabel, self.autoSwitch, self.valueLabel,
-                        self.slider, lo, hi, hint]) {
-        v.translatesAutoresizingMaskIntoConstraints = NO;
-        [self.view addSubview:v];
-    }
-    UILayoutGuide *g = self.view.safeAreaLayoutGuide;
-    [NSLayoutConstraint activateConstraints:@[
-        [autoLabel.topAnchor constraintEqualToAnchor:g.topAnchor constant:24],
-        [autoLabel.leadingAnchor constraintEqualToAnchor:g.leadingAnchor constant:20],
-        [self.autoSwitch.centerYAnchor constraintEqualToAnchor:autoLabel.centerYAnchor],
-        [self.autoSwitch.trailingAnchor constraintEqualToAnchor:g.trailingAnchor constant:-20],
-        [self.valueLabel.topAnchor constraintEqualToAnchor:autoLabel.bottomAnchor constant:28],
-        [self.valueLabel.centerXAnchor constraintEqualToAnchor:g.centerXAnchor],
-        [self.slider.topAnchor constraintEqualToAnchor:self.valueLabel.bottomAnchor constant:16],
-        [self.slider.leadingAnchor constraintEqualToAnchor:g.leadingAnchor constant:52],
-        [self.slider.trailingAnchor constraintEqualToAnchor:g.trailingAnchor constant:-52],
-        [lo.centerYAnchor constraintEqualToAnchor:self.slider.centerYAnchor],
-        [lo.trailingAnchor constraintEqualToAnchor:self.slider.leadingAnchor constant:-8],
-        [hi.centerYAnchor constraintEqualToAnchor:self.slider.centerYAnchor],
-        [hi.leadingAnchor constraintEqualToAnchor:self.slider.trailingAnchor constant:8],
-        [hint.topAnchor constraintEqualToAnchor:self.slider.bottomAnchor constant:20],
-        [hint.leadingAnchor constraintEqualToAnchor:g.leadingAnchor constant:20],
-        [hint.trailingAnchor constraintEqualToAnchor:g.trailingAnchor constant:-20],
-    ]];
-    [self updateValueLabel];
-}
-- (UILabel *)label:(NSString *)text {
-    UILabel *l = [[UILabel alloc] init];
-    l.text = text;
-    l.font = LAFont(UIFontTextStyleBody);
-    l.adjustsFontForContentSizeCategory = YES;
-    l.textColor = [UIColor labelColor];
-    return l;
-}
-- (UILabel *)boundLabel:(NSString *)text {
-    UILabel *l = [self label:text];
-    l.font = [UIFont monospacedDigitSystemFontOfSize:13
-        weight:UIFontWeightRegular];
-    l.textColor = [UIColor secondaryLabelColor];
-    return l;
-}
-- (double)roundedValue {
-    return llround(self.slider.value * 10) / 10.0;
-}
-- (void)updateValueLabel {
-    self.valueLabel.text = self.autoSwitch.on
-        ? @"自动"
-        : [NSString stringWithFormat:@"%.1f Mbps", [self roundedValue]];
-}
-- (void)changed {
-    self.slider.enabled = !self.autoSwitch.on;
-    [self updateValueLabel];
-    [NSObject cancelPreviousPerformRequestsWithTarget:self
-        selector:@selector(save) object:nil];
-    [self performSelector:@selector(save) withObject:nil afterDelay:0.8];
-}
-- (void)save {
-    double v = self.autoSwitch.on ? 0 : [self roundedValue];
-    if (v == [LAAppSettings sharedSettings].thumbVideoBitrateMbps)
-        return;
-    [LAAppSettings sharedSettings].thumbVideoBitrateMbps = v;
-    [[LAPreviewCache sharedCache] clearCache];
-}
-- (void)viewWillDisappear:(BOOL)animated {
-    [super viewWillDisappear:animated];
-    // Flush a pending debounced save when leaving the page.
-    [NSObject cancelPreviousPerformRequestsWithTarget:self
-        selector:@selector(save) object:nil];
-    [self save];
-}
-@end
+// v5.40: the global thumb-video spec rows (and this bitrate
+// page) are gone. Specs live in exactly one place: the grid
+// … menu per library, plus per-item overrides. The old
+// settings rows wrote global keys and clearCache'd every
+// preview on any change, while libraries already touched in
+// the … menu ignored the global value -- two entries fighting,
+// full regeneration and heat for no effect.
 
 // v5.28: per-item thumb-video settings. Starts from the
 // item's effective spec; 保存 stores it as this item's
 // override (covering 分辨率/时长/码率/内容/分镜段数/每段时长）
 // and drops its cached preview so the grid regenerates it.
-// 恢复跟随全局 resets the controls to the global values and
-// clears the override on 保存.
+// 恢复跟随本库 resets the controls to the library spec and
+// clears the override on 保存 (v5.40: no global spec UI).
 @interface LAThumbVideoItemViewController ()
 @property (nonatomic, strong) UISegmentedControl *formatControl;
 @property (nonatomic, strong) UISegmentedControl *durationControl;
@@ -598,7 +486,7 @@
               @"将应用到选中的 %lu 条视频（以第一条的当前设定为准）",
               (unsigned long)self.items.count]
         : [spec[@"overridden"] boolValue]
-        ? @"当前：这个视频单独设定" : @"当前：跟随全局设定"];
+        ? @"当前：这个视频单独设定" : @"当前：跟随本库设定"];
     self.statusLabel.font = LAFont(UIFontTextStyleFootnote);
     self.statusLabel.textColor = [UIColor secondaryLabelColor];
     self.formatControl = [self segmented:@[@"360P", @"540P", @"720P", @"原画"]];
@@ -649,13 +537,13 @@
         forControlEvents:UIControlEventValueChanged];
     self.bitrateValue = [self label:@""];
     UIButton *restore = [UIButton buttonWithType:UIButtonTypeSystem];
-    [restore setTitle:@"恢复跟随全局" forState:UIControlStateNormal];
+    [restore setTitle:@"恢复跟随本库" forState:UIControlStateNormal];
     restore.titleLabel.font = LAFont(UIFontTextStyleBody);
     [restore addTarget:self action:@selector(restoreTapped)
       forControlEvents:UIControlEventTouchUpInside];
     UILabel *hint = [self label:self.items.count > 1
-        ? @"对选中的每条视频生效，覆盖设置里的全局值。「原画」不转码、原分辨率原码率秒生成（文件较大），码率设定不生效；其余档位码率不超过原视频自身的码率。保存后这些视频的缩略预览会优先重新生成。"
-        : @"只对这个视频生效，覆盖设置里的全局值。「原画」不转码、原分辨率原码率秒生成（文件较大），码率设定不生效；其余档位码率不超过原视频"
+        ? @"对选中的每条视频生效，覆盖本库的缩略视频设定。「原画」不转码、原分辨率原码率秒生成（文件较大），码率设定不生效；其余档位码率不超过原视频自身的码率。保存后这些视频的缩略预览会优先重新生成。"
+        : @"只对这个视频生效，覆盖本库的缩略视频设定。「原画」不转码、原分辨率原码率秒生成（文件较大），码率设定不生效；其余档位码率不超过原视频"
         @"自身的码率。保存后这个视频的缩略预览会重新生成。"];
     hint.font = LAFont(UIFontTextStyleFootnote);
     hint.textColor = [UIColor secondaryLabelColor];
@@ -789,23 +677,27 @@
 - (void)restoreTapped {
     LAAppSettings *s = [LAAppSettings sharedSettings];
     self.pendingClear = YES;
-    self.statusLabel.text = @"保存后恢复跟随全局设定";
+    self.statusLabel.text = @"保存后恢复跟随本库设定";
+    // v5.40: seed from this item's library spec (the single
+    // source of truth), not the retired global keys.
+    NSDictionary *lib = [s thumbVideoSpecForLibrary:
+        [s thumbVideoLibraryKeyForItem:self.item ?: @{}]];
+    NSInteger format = [lib[@"format"] integerValue];
     self.formatControl.selectedSegmentIndex =
-        s.thumbVideoFormat == 2 ? 0
-        : s.thumbVideoFormat == 1 ? 1
-        : s.thumbVideoFormat == 3 ? 3 : 2;
+        format == 2 ? 0 : format == 1 ? 1 : format == 3 ? 3 : 2;
     self.durationControl.selectedSegmentIndex =
-        [self indexOfValue:s.thumbVideoDuration
+        [self indexOfValue:[lib[@"duration"] integerValue]
                     inList:@[@2, @5, @10, @15, @20]];
     self.modeControl.selectedSegmentIndex =
-        s.thumbVideoContentMode == 1 ? 1 : 0;
-    self.segmentsStepper.value = s.thumbVideoSegments;
+        [lib[@"mode"] integerValue] == 1 ? 1 : 0;
+    self.segmentsStepper.value = [lib[@"segments"] doubleValue];
     self.segSecsControl.selectedSegmentIndex =
-        [self indexOfValue:(NSInteger)s.thumbVideoSegmentSeconds
+        [self indexOfValue:(NSInteger)[lib[@"segmentSeconds"] doubleValue]
                     inList:@[@1, @2, @3, @5]];
-    self.bitrateAutoSwitch.on = s.thumbVideoBitrateMbps <= 0;
-    if (s.thumbVideoBitrateMbps > 0)
-        self.bitrateSlider.value = (float)s.thumbVideoBitrateMbps;
+    double bitrate = [lib[@"bitrate"] doubleValue];
+    self.bitrateAutoSwitch.on = bitrate <= 0;
+    if (bitrate > 0)
+        self.bitrateSlider.value = (float)bitrate;
     [self controlsChanged];
 }
 - (void)cancelTapped {
@@ -1027,32 +919,8 @@
                      detail:@"可见视频缩略图静音循环播放（预生成预览缓存），关则静态"],
             [self switchRow:@"Live 图缩略图自动播放" key:@"liveThumbAutoPlay"
                      detail:@"可见 Live 图缩略图静音循环播放，关则静态"],
-            [self menuRow:@"分辨率" key:@"thumbVideoFormat" options:@[
-                @[@2, @"360P（最快）"], @[@1, @"540P（生成快）"],
-                @[@0, @"720P（更清晰）"],
-                @[@3, @"原画直通（秒生成）"]]],
-            [self menuRow:@"时长" key:@"thumbVideoDuration" options:@[
-                @[@2, @"2 秒"], @[@5, @"5 秒"], @[@10, @"10 秒"],
-                @[@15, @"15 秒"],
-                @[@20, @"20 秒"]]],
-            [self actionRow:@"码率"
-                     detail:[LAAppSettings sharedSettings]
-                         .thumbVideoBitrateMbps > 0
-                         ? [NSString stringWithFormat:@"%.1f Mbps",
-                               [LAAppSettings sharedSettings]
-                                   .thumbVideoBitrateMbps]
-                         : @"自动"
-                     action:@"thumbBitrate"],
-            [self menuRow:@"内容" key:@"thumbVideoContentMode" options:@[
-                @[@0, @"前段"], @[@1, @"整段分镜"]]],
-            [self menuRow:@"分镜段数" key:@"thumbVideoSegments" options:@[
-                @[@2, @"2 段"], @[@3, @"3 段"], @[@4, @"4 段"],
-                @[@5, @"5 段"], @[@6, @"6 段"], @[@7, @"7 段"],
-                @[@8, @"8 段"], @[@9, @"9 段"], @[@10, @"10 段"]]],
-            [self menuRow:@"每段时长" key:@"thumbVideoSegmentSeconds"
-                  options:@[
-                @[@1, @"1 秒"], @[@2, @"2 秒"], @[@3, @"3 秒"],
-                @[@5, @"5 秒"]]],
+            // v5.40: no global spec rows here (see above);
+            // specs are per-library in the grid … menu.
             [self infoRow:@"视频预览缓存"
                    detail:LAFormatBytes([bd[@"previewVideoBytes"] longLongValue])],
             [self actionRow:@"清除视频预览缓存"
@@ -1061,7 +929,7 @@
                    detail:LAFormatBytes([bd[@"previewLiveBytes"] longLongValue])],
             [self actionRow:@"清除 Live 图预览缓存"
                      detail:@"清后 Live 图缩略图预览会重新生成" action:@"clearPreviewLive"],
-        ], @"footer": @"360P 长边 640、24 帧，生成最快；540P 长边 960、24 帧，生成和播放都更轻；720P 长边 1280、30 帧更清晰；原画直通不转码，按关键帧切段拼接，原分辨率原码率秒生成，但缓存文件较大、网格解码更重，码率设定不生效。码率自动时按分辨率算（720P 约 2.8 Mbps），手动设定 0.5~3.0 Mbps 且不超过原视频码率。内容选「整段分镜」时按段数从整段视频均匀取段拼接，时长只对「前段」生效。改动后旧预览缓存会清除并重新生成。单个视频可在长按后的菜单里单独设定，覆盖这里的全局值。"},
+        ], @"footer": @"缩略视频的生成开关和规格（分辨率/时长/码率/内容/分镜）在网格左下角「…」→「缩略视频」里按库设置，本地/系统/外部各一份；单个视频可在长按选中后的菜单里单独设定。这里只管自动播放开关和预览缓存。360P 生成最快，720P 更清晰，原画直通不转码但缓存文件较大、网格解码更重。"},
         @{@"category": @"缩略图", @"title": @"排序与信息", @"rows": @[
             [self menuRow:@"照片页浏览顺序" key:@"browseOrder" options:@[
                 @[@1, @"最新在顶部"], @[@0, @"最新在底部"]]],
@@ -1237,23 +1105,6 @@
                    detail:[NSBundle mainBundle].infoDictionary[@"CFBundleShortVersionString"] ?: @""],
         ]},
     ];
-    // v5.29: 分镜段数/每段时长 only apply to 整段分镜; in
-    // 前段 mode both rows are hidden (switching modes in
-    // showMenuForRow inserts/deletes them animated).
-    if ([LAAppSettings sharedSettings].thumbVideoContentMode != 1) {
-        NSMutableArray *stripped = [NSMutableArray array];
-        for (NSDictionary *sec in allSections) {
-            NSMutableArray *rows = [NSMutableArray array];
-            for (NSDictionary *r in sec[@"rows"])
-                if (![r[@"key"] isEqualToString:@"thumbVideoSegments"] &&
-                    ![r[@"key"] isEqualToString:@"thumbVideoSegmentSeconds"])
-                    [rows addObject:r];
-            NSMutableDictionary *copy = [sec mutableCopy];
-            copy[@"rows"] = rows;
-            [stripped addObject:copy];
-        }
-        allSections = stripped;
-    }
     if (self.category) {
         // Subpage: only this category's card(s), lazily built on push.
         NSMutableArray *filtered = [NSMutableArray array];
@@ -1426,65 +1277,6 @@
     }
 }
 
-// v5.29: insert/delete the two storyboard rows right below
-// the 内容 row, animated. Returns NO when the row isn't on
-// this page (caller falls back to reloadData). The settings
-// value must already hold the new mode so the 内容 row's
-// value label reloads correctly inside the same batch.
-- (BOOL)animateStoryboardRows:(BOOL)show {
-    for (NSInteger s = 0; s < (NSInteger)self.sections.count; s++) {
-        NSArray *rows = self.sections[s][@"rows"];
-        for (NSInteger r = 0; r < (NSInteger)rows.count; r++) {
-            if (![rows[r][@"key"]
-                    isEqualToString:@"thumbVideoContentMode"])
-                continue;
-            NSMutableArray *newRows = [rows mutableCopy];
-            NSIndexPath *contentPath =
-                [NSIndexPath indexPathForRow:r inSection:s];
-            NSArray *paths = @[
-                [NSIndexPath indexPathForRow:r + 1 inSection:s],
-                [NSIndexPath indexPathForRow:r + 2 inSection:s],
-            ];
-            if (show) {
-                [newRows insertObject:
-                    [self menuRow:@"每段时长"
-                              key:@"thumbVideoSegmentSeconds" options:@[
-                        @[@1, @"1 秒"], @[@2, @"2 秒"],
-                        @[@3, @"3 秒"], @[@5, @"5 秒"]]]
-                              atIndex:r + 1];
-                [newRows insertObject:
-                    [self menuRow:@"分镜段数"
-                              key:@"thumbVideoSegments" options:@[
-                        @[@2, @"2 段"], @[@3, @"3 段"], @[@4, @"4 段"],
-                        @[@5, @"5 段"], @[@6, @"6 段"], @[@7, @"7 段"],
-                        @[@8, @"8 段"], @[@9, @"9 段"],
-                        @[@10, @"10 段"]]]
-                              atIndex:r + 1];
-            } else {
-                if (r + 2 >= (NSInteger)newRows.count) return NO;
-                [newRows removeObjectsInRange:NSMakeRange(r + 1, 2)];
-            }
-            NSMutableArray *sections = [self.sections mutableCopy];
-            NSMutableDictionary *sec = [sections[s] mutableCopy];
-            sec[@"rows"] = newRows;
-            sections[s] = sec;
-            self.sections = sections;
-            [self.table beginUpdates];
-            if (show)
-                [self.table insertRowsAtIndexPaths:paths
-                    withRowAnimation:UITableViewRowAnimationAutomatic];
-            else
-                [self.table deleteRowsAtIndexPaths:paths
-                    withRowAnimation:UITableViewRowAnimationAutomatic];
-            [self.table reloadRowsAtIndexPaths:@[contentPath]
-                withRowAnimation:UITableViewRowAnimationNone];
-            [self.table endUpdates];
-            return YES;
-        }
-    }
-    return NO;
-}
-
 - (void)showMenuForRow:(NSDictionary *)row {
     UIAlertController *sheet = [UIAlertController
         alertControllerWithTitle:row[@"title"] message:nil
@@ -1497,31 +1289,15 @@
         [sheet addAction:[UIAlertAction actionWithTitle:title
                                                   style:UIAlertActionStyleDefault
                                                 handler:^(UIAlertAction *a) {
-            // v5.27/v5.28: any thumb-video spec change
-            // invalidates every old-spec preview (cache key
-            // also carries the spec); clear both kinds so they
-            // regenerate and no orphans inflate the size.
-            // Per-item overrides keep their own spec but their
-            // files go too -- they regenerate on next view.
-            BOOL specChanged =
-                [row[@"key"] hasPrefix:@"thumbVideo"] &&
-                ![opt[0] isEqual:current];
+            // v5.40: no thumb-video spec rows remain here, so
+            // no menu change clears the preview cache anymore.
             [[LAAppSettings sharedSettings] setValue:opt[0] forKey:row[@"key"]];
-            if (specChanged)
-                [[LAPreviewCache sharedCache] clearCache];
             // 黑暗模式 flips live: Root also applies on the change
             // notification, but applying to the window right here
             // makes the settings sheet itself switch instantly.
             if ([row[@"key"] isEqualToString:@"appearance"])
                 [[LAAppSettings sharedSettings]
                     applyAppearanceToWindow:weakSelf.view.window];
-            // v5.29: 内容 前段<->整段分镜 pops the 分镜段数/
-            // 每段时长 rows in/out with a table animation
-            // instead of a plain reload.
-            if ([row[@"key"] isEqualToString:@"thumbVideoContentMode"] &&
-                ![opt[0] isEqual:current] &&
-                [weakSelf animateStoryboardRows:[opt[0] integerValue] == 1])
-                return;
             [weakSelf.table reloadData];
         }]];
     }
@@ -1559,9 +1335,6 @@
         if (self.onSetDecoyPassword) self.onSetDecoyPassword();
     } else if ([action isEqualToString:@"crashLog"]) {
         [LADiagnostics presentLatestLogFrom:self];
-    } else if ([action isEqualToString:@"thumbBitrate"]) {
-        [self.navigationController pushViewController:
-            [[LAThumbBitrateViewController alloc] init] animated:YES];
     } else if ([action isEqualToString:@"zoneSpeed"]) {
         [self.navigationController pushViewController:
             [[LAZoneSpeedViewController alloc] init] animated:YES];

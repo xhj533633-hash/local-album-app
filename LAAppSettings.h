@@ -21,15 +21,18 @@ extern NSString * const LAAppSettingsDidChangeNotification;
 @property (nonatomic, assign) BOOL landscapeSpan2;      // 横屏图占两列, default YES (v3.08)
 @property (nonatomic, assign) BOOL thumbAutoPlay;       // 视频缩略图自动播放, default YES (v3.10, split v3.16)
 @property (nonatomic, assign) BOOL liveThumbAutoPlay;   // Live 图缩略图自动播放, default YES (v3.16)
-@property (nonatomic, assign) NSInteger thumbVideoFormat; // v5.27 缩略视频格式 0=720P(长边1280/30帧, default) 1=540P(长边960/24帧/1.5Mbps) 2=360P(长边640/24帧/0.8Mbps, v5.33) 3=原画直通(不转码, v5.35)
-// v5.28 缩略视频自由设定 (global defaults; per-item override below)
+// v5.40: the six thumbVideo* globals below are seed defaults
+// ONLY, for libraries never touched in the grid … menu. No UI
+// writes them anymore (settings rows removed); specs live in
+// per-library dicts + per-item overrides.
+@property (nonatomic, assign) NSInteger thumbVideoFormat; // 0=720P 1=540P 2=360P 3=原画直通 (seed)
 @property (nonatomic, assign) NSInteger thumbVideoDuration; // 前段时长 2/5/10/15/20秒, default 20
 @property (nonatomic, assign) double thumbVideoBitrateMbps; // 码率 0.5..3.0 Mbps, 0=自动(旧公式封顶); 不超过原视频码率
 @property (nonatomic, assign) NSInteger thumbVideoContentMode; // 0=前xx秒(default) 1=整段分镜
 @property (nonatomic, assign) NSInteger thumbVideoSegments; // 分镜段数 2..10, default 3
 @property (nonatomic, assign) double thumbVideoSegmentSeconds; // 每段秒数 1/2/3/5, default 2
-// Effective spec for one item: per-item override merged over the
-// globals. Keys: format/duration/bitrate/mode/segments/
+// Effective spec for one item: per-item override merged over
+// the library spec. Keys: format/duration/bitrate/mode/segments/
 // segmentSeconds (NSNumber), overridden (BOOL).
 - (NSDictionary *)thumbVideoSpecForItem:(NSDictionary *)item;
 // v5.36: per-library thumb-video switch + spec (local/system/
@@ -40,7 +43,7 @@ extern NSString * const LAAppSettingsDidChangeNotification;
 - (NSDictionary *)thumbVideoSpecForLibrary:(NSString *)library;
 - (void)setThumbVideoSpec:(NSDictionary *)spec forLibrary:(NSString *)library;
 - (nullable NSDictionary *)thumbVideoOverrideForItem:(NSDictionary *)item;
-// nil clears the override (back to following the globals).
+// nil clears the override (back to following the library).
 - (void)setThumbVideoOverride:(nullable NSDictionary *)spec
                       forItem:(NSDictionary *)item;
 // v5.35: batch variant -- one defaults write for all items.
