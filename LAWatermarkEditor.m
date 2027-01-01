@@ -864,9 +864,27 @@
         [self.player pause];
     } else {
         NSTimeInterval t = CMTimeGetSeconds(self.player.currentTime);
-        if (self.duration > 0 && t >= self.duration - 0.05)
-            [self.player seekToTime:kCMTimeZero];
-        [self.player play];
+        if (self.duration > 0 && t >= self.duration - 0.05) {
+            // v5.56 replay: zero-tolerance seek to zero and
+            // play only after it lands (same as viewer v5.55);
+            // tolerant seek + immediate play restarted short
+            // videos mid-way. Callback re-checks player/item.
+            AVPlayer *pl = self.player;
+            AVPlayerItem *item = pl.currentItem;
+            __weak typeof(self) weakSelf = self;
+            [pl seekToTime:kCMTimeZero toleranceBefore:kCMTimeZero
+                toleranceAfter:kCMTimeZero
+                completionHandler:^(BOOL done) {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    if (!done || weakSelf.player != pl ||
+                        pl.currentItem != item)
+                        return;
+                    [pl playImmediatelyAtRate:1.0];
+                });
+            }];
+        } else {
+            [self.player play];
+        }
     }
 }
 

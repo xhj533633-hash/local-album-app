@@ -85,6 +85,12 @@ final class LASttnProcessor {
     /// below), which reads as a boundary line.
     private var smoothedOffsets: [Int: [[Float]]] = [:]
     var repairedFrames = 0
+    /// Semi-transparent plans (v5.56, QuZimu v1.20 F pipeline);
+    /// non-empty only while the alpha engine runs: pass 1
+    /// frames are unblended + glyph-solidified before STTN,
+    /// pass 2 composites glyph-weighted over the unblended
+    /// original.
+    var alphaPlans: [AlphaPlan] = []
     /// Set when the post-encode audio mux failed: the silent
     /// video is still delivered, UI alerts with this reason.
     var audioMuxWarning: String?
@@ -339,7 +345,7 @@ final class LASttnProcessor {
         return outputURL
     }
 
-    private func loadModel() throws -> MLModel {
+    func loadModel() throws -> MLModel {
         // Models are downloaded + assembled on first use
         // (ModelStore), never bundled: LocalAlbum is a
         // public repo/package.
@@ -465,7 +471,7 @@ final class LASttnProcessor {
 
     /// Returns patch bytes written per frame.
     /// Flattened repair units: one per (region, strip).
-    private struct StripUnit {
+    struct StripUnit {
         var geoIndex: Int
         var stripTop: Int
         var patchRect: CGRect
@@ -485,7 +491,7 @@ final class LASttnProcessor {
         return units
     }
 
-    private func repairPass(model: MLModel, geos: [Geometry],
+    func repairPass(model: MLModel, geos: [Geometry],
                             patchURL: URL) throws -> Int {
         let geo = geos[0]
         let units = stripUnits(geos: geos)
@@ -536,6 +542,12 @@ final class LASttnProcessor {
                 guard let pixelBuffer = CMSampleBufferGetImageBuffer(sample)
                 else { continue }
                 autoreleasepool {
+                    if !alphaPlans.isEmpty {
+                        Self.applyAlpha(
+                            pixelBuffer: pixelBuffer,
+                            plans: alphaPlans, solidify: true,
+                            frameSeed: frameIndex + segment.count)
+                    }
                     var perStrip: [[Float16]] = []
                     for unit in units {
                         perStrip.append(extractStrip(
@@ -938,7 +950,7 @@ final class LASttnProcessor {
 
     // MARK: Pass 2 - composite + encode
 
-    private func encodePass(geos: [Geometry], patchURL: URL,
+    func encodePass(geos: [Geometry], patchURL: URL,
                             patchBytesPerFrame: Int) async throws -> URL {
         let info = request.info
         let geo = geos[0]
@@ -1102,12 +1114,21 @@ final class LASttnProcessor {
                 let outBuffer = copyToWriterPool(
                     pixelBuffer, adaptor: adaptor) ?? pixelBuffer
                 autoreleasepool {
-                    composite(pixelBuffer: outBuffer, geos: geos,
-                              units: units,
-                              patchHandle: patchHandle,
-                              patchBytesPerFrame: patchBytesPerFrame,
-                              frameIndex: min(frameIndex,
-                                              max(0, patchFrames - 1)))
+                    if alphaPlans.isEmpty {
+                        composite(pixelBuffer: outBuffer, geos: geos,
+                                  units: units,
+                                  patchHandle: patchHandle,
+                                  patchBytesPerFrame: patchBytesPerFrame,
+                                  frameIndex: min(frameIndex,
+                                                  max(0, patchFrames - 1)))
+                    } else {
+                        alphaComposite(
+                            pixelBuffer: outBuffer, units: units,
+                            patchHandle: patchHandle,
+                            patchBytesPerFrame: patchBytesPerFrame,
+                            frameIndex: min(frameIndex,
+                                            max(0, patchFrames - 1)))
+                    }
                 }
                 if frameIndex == 0 {
                     LASttnLog.breadcrumb("第二遍首帧合成后")

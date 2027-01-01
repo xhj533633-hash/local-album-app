@@ -274,21 +274,22 @@ final class LASttnProcessingViewController: UIViewController {
             return
         }
         // First use: download the chosen engine's model
-        // (STTN ~66 MB / LaMa ~206 MB reusing the image
+        // (STTN ~66 MB, also the alpha engine's repair model
+        // since v5.56 / LaMa ~206 MB reusing the image
         // inpaint cache, sha256 verified), then offline
         // forever. Failure pops an alert, never silent.
         UIApplication.shared.isIdleTimerDisabled = true
         let engine = request.engine
-        statusLabel.text = engine == .sttn
-            ? "首次使用下载模型约 66MB…"
-            : "首次使用下载模型约 206MB…"
+        statusLabel.text = engine == .lama
+            ? "首次使用下载模型约 206MB…"
+            : "首次使用下载模型约 66MB…"
         let token = LASttnCancellationToken()
         self.token = token
         cancelButton.isEnabled = true
         cancelGlass.isHidden = false
         Task.detached(priority: .userInitiated) { [weak self] in
             do {
-                if engine != .sttn {
+                if engine == .lama {
                     try await Self.ensureLamaModel(token: token) {
                         fraction, detail in
                         DispatchQueue.main.async {
