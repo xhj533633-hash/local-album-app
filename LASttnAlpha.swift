@@ -35,13 +35,16 @@ import UIKit
 ///      proxied by the nearest outside-mask pixel) plus a
 ///      per-pixel EM refinement give (alpha, W) per pixel.
 ///   2. Pass 1 frames are unblended, then the glyph mask
-///      (dilated) is solidified with a harmonic diffusion fill
-///      plus matched grain, so STTN sees a solid subtitle-like
-///      shape instead of a faint watermark it would keep as
-///      texture. (v1.19 used nearest-outside colours: the flat
-///      Voronoi patches were copied back by STTN and showed as
-///      glyph-shaped colour patches on skin; offline R/F arms
-///      with the real STTN reproduced and fixed this.)
+///      (dilate2) is solidified pure white (fill and outline
+///      both 255), turning the watermark into solid white
+///      text — STTN's training distribution — so it actively
+///      erases and rebuilds texture instead of copying a
+///      background-coloured fill back as a smooth blur band.
+///      (v5.56 used harmonic diffusion fill + grain: clean
+///      but visibly Gaussian-blur-like in the mask band.
+///      Offline H arm with real STTN weights, 2027-01-01:
+///      blur ratio mid 0.38->0.50 / bot 0.39->0.67 vs F,
+///      residual correlation 0.052/0.089, no white leak.)
 ///   3. Pass 2 composites the STTN patch back with glyph-mask
 ///      weights over the unblended original: inside the strokes
 ///      the model result wins, outside them the original pixels
@@ -71,11 +74,11 @@ struct AlphaPlan {
     var weight: [Float]
     /// Per map pixel: solidify in pass 1 input.
     var solidify: [Bool]
-    /// Per map pixel: nearest outside-mask map index, used as
-    /// the diffusion fill initialisation source.
+    /// Per map pixel: nearest outside-mask map index (kept
+    /// from the diffusion-fill era; estimation still uses it).
     var nearest: [Int32]
-    /// Grain sigma added to the diffusion fill so the solidified
-    /// area matches the video's noise instead of looking flat.
+    /// Legacy grain sigma (diffusion-fill era; white solidify
+    /// does not use it, kept to avoid plan-construction churn).
     var grainSigma: Float
 }
 
@@ -238,8 +241,8 @@ extension LASttnProcessor {
     }
 
     /// Solidify-only plan for a brush-only area: mask is the
-    /// painted strokes, no unblend (alpha 0), diffusion fill +
-    /// STTN repair + glyph-weighted composite as usual.
+    /// painted strokes, no unblend (alpha 0), pure-white
+    /// solidify + STTN repair + glyph-weighted composite.
     private func brushOnlyPlan(
         rect: CGRect, frameW: Int, frameH: Int
     ) -> AlphaPlan {
@@ -1293,111 +1296,40 @@ extension LASttnProcessor {
                 }
             }
             if !solidify { continue }
-            Self.diffusionSolidify(
+            Self.whiteSolidify(
                 dst: dst, rowBytes: rowBytes,
-                frameW: frameW, frameH: frameH,
-                plan: plan, x0: x0, y0: y0, x1: x1, y1: y1,
-                frameSeed: frameSeed)
+                plan: plan, x0: x0, y0: y0, x1: x1, y1: y1)
         }
     }
 
-    /// Solidify the glyph mask with a harmonic diffusion fill
-    /// (Laplace/Jacobi from the unblended boundary colours) plus
-    /// matched luminance grain. Replaces v1.19's nearest-colour
-    /// fill, whose flat Voronoi patches STTN copied back as
-    /// glyph-shaped colour patches on skin.
-    static func diffusionSolidify(
+    /// Solidify the glyph mask pure white (v5.57, the user's
+    /// solid-white-text route): fill and outline both 255, so
+    /// the semi-transparent watermark becomes solid white text
+    /// and STTN erases/rebuilds it as a subtitle instead of
+    /// copying a background-coloured diffusion fill back as a
+    /// blur band. Solidify area is dilate2 of the completed
+    /// glyph mask (offline H_d2: best blur/luma balance;
+    /// dilate1/dilate3 and white+black-outline also tested).
+    static func whiteSolidify(
         dst: UnsafeMutablePointer<UInt8>, rowBytes: Int,
-        frameW: Int, frameH: Int, plan: AlphaPlan,
-        x0: Int, y0: Int, x1: Int, y1: Int, frameSeed: Int
+        plan: AlphaPlan,
+        x0: Int, y0: Int, x1: Int, y1: Int
     ) {
-        let w = x1 - x0
-        let h = y1 - y0
-        guard w > 2, h > 2 else { return }
-        var mask = [Bool](repeating: false, count: w * h)
-        var buf = [Float](repeating: 0, count: w * h * 3)
-        for y in 0..<h {
-            let fy = y0 + y
+        for fy in y0..<y1 {
             let my = min(plan.mapH - 1,
                          max(0, (fy - plan.cropY) / plan.stride))
-            for x in 0..<w {
-                let fx = x0 + x
+            let rowBase = fy * rowBytes
+            for fx in x0..<x1 {
                 let mx = min(plan.mapW - 1,
-                             max(0, (fx - plan.cropX) / plan.stride))
-                let p = my * plan.mapW + mx
-                mask[y * w + x] = plan.solidify[p]
-                let di = fy * rowBytes + fx * 4
-                let bi = (y * w + x) * 3
-                if plan.solidify[p] {
-                    // Initialise from nearest outside colour so
-                    // Jacobi converges in fewer iterations.
-                    let near = Int(plan.nearest[p])
-                    let nx = min(frameW - 1, max(0,
-                        plan.cropX + (near % plan.mapW)
-                            * plan.stride + plan.stride / 2))
-                    let ny = min(frameH - 1, max(0,
-                        plan.cropY + (near / plan.mapW)
-                            * plan.stride + plan.stride / 2))
-                    let si = ny * rowBytes + nx * 4
-                    buf[bi] = Float(dst[si])
-                    buf[bi + 1] = Float(dst[si + 1])
-                    buf[bi + 2] = Float(dst[si + 2])
-                } else {
-                    buf[bi] = Float(dst[di])
-                    buf[bi + 1] = Float(dst[di + 1])
-                    buf[bi + 2] = Float(dst[di + 2])
+                             max(0, (fx - plan.cropX)
+                                 / plan.stride))
+                if !plan.solidify[my * plan.mapW + mx] {
+                    continue
                 }
-            }
-        }
-        // Jacobi iterations: glyph strokes are ~10px wide at
-        // phone resolutions; 160 iterations diffuses boundary
-        // colour across them (offline exact Laplace solve).
-        var prev = buf
-        for _ in 0..<160 {
-            prev = buf
-            for y in 0..<h {
-                let yu = max(0, y - 1) * w
-                let yd = min(h - 1, y + 1) * w
-                let yc = y * w
-                for x in 0..<w where mask[yc + x] {
-                    let xl = max(0, x - 1)
-                    let xr = min(w - 1, x + 1)
-                    let bi = (yc + x) * 3
-                    for c in 0..<3 {
-                        buf[bi + c] = 0.25 * (
-                            prev[(yu + x) * 3 + c]
-                            + prev[(yd + x) * 3 + c]
-                            + prev[(yc + xl) * 3 + c]
-                            + prev[(yc + xr) * 3 + c])
-                    }
-                }
-            }
-        }
-        // Write back with per-frame luminance grain.
-        for y in 0..<h {
-            let fy = y0 + y
-            for x in 0..<w where mask[y * w + x] {
-                let fx = x0 + x
-                var hash = UInt32(truncatingIfNeeded: fx)
-                    &* 374_761_393
-                    &+ UInt32(truncatingIfNeeded: fy)
-                    &* 668_265_263
-                    &+ UInt32(truncatingIfNeeded: frameSeed)
-                    &* 2_246_822_519
-                var uniformSum: Float = 0
-                for _ in 0..<3 {
-                    hash ^= hash << 13
-                    hash ^= hash >> 17
-                    hash ^= hash << 5
-                    uniformSum += Float(hash >> 8) / 16_777_216.0
-                }
-                let grain = (uniformSum - 1.5) * 2 * plan.grainSigma
-                let di = fy * rowBytes + fx * 4
-                let bi = (y * w + x) * 3
-                for c in 0..<3 {
-                    dst[di + c] = UInt8(min(255, max(0,
-                        (buf[bi + c] + grain).rounded())))
-                }
+                let di = rowBase + fx * 4
+                dst[di] = 255
+                dst[di + 1] = 255
+                dst[di + 2] = 255
             }
         }
     }
