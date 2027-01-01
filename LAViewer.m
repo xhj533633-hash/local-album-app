@@ -193,6 +193,8 @@ static NSInteger LADefaultFillModeForItem(NSDictionary *item) {
 @property (nonatomic, assign) BOOL playerItemDegraded; // v2.86
 @property (nonatomic, assign) NSInteger streamWatchdogRetries; // v2.86
 @property (nonatomic, assign) BOOL pendingPlayIntent; // v2.87 tap before player ready
+@property (nonatomic, assign) BOOL startFromZeroPending; // v5.54 activation must start at 0
+@property (nonatomic, assign) BOOL playIntentActive; // v5.54 guards async rewind completion
 @property (nonatomic, assign) BOOL useMediumStream; // v2.88 occasional-stuck retry only
 @property (nonatomic, assign) BOOL systemVideoLocal; // v5.22 delivered on-device, no network
 @property (nonatomic, assign) BOOL systemVideoLocalTried; // v5.22 local-first attempt done
@@ -1180,6 +1182,8 @@ static NSInteger LADefaultFillModeForItem(NSDictionary *item) {
         self.observedItem = nil;
     }
     [self.loadingSpinner stopAnimating]; // v2.85
+    self.startFromZeroPending = NO; // v5.54
+    self.playIntentActive = NO;
     [self.player pause];
     [self.player replaceCurrentItemWithPlayerItem:nil];
     [self.playerLayer removeFromSuperlayer];
@@ -1303,13 +1307,13 @@ static NSInteger LADefaultFillModeForItem(NSDictionary *item) {
             item = [AVPlayerItem playerItemWithURL:
                     [store fileURLForItem:self.item]];
         }
-        // Reused preloaded item may sit at its end from a prior
-        // activation; rewind so autoplay starts from the top.
-        double itemDur = CMTimeGetSeconds(item.duration);
-        double itemCur = CMTimeGetSeconds(item.currentTime);
-        if (isfinite(itemDur) && itemDur > 0 && itemCur >= itemDur - 0.05)
-            [item seekToTime:kCMTimeZero toleranceBefore:kCMTimeZero
-                toleranceAfter:kCMTimeZero completionHandler:nil];
+        // v5.54: a delivered/preloaded item can arrive with a
+        // non-zero currentTime (degraded stream already rolling,
+        // prior activation residue); the old rewind only fired
+        // within 0.05s of the end, so short videos opened near
+        // the tail and looped. Every activation starts at 0:
+        // play() seeks to zero first, then plays.
+        self.startFromZeroPending = YES;
         self.player = [AVPlayer playerWithPlayerItem:item];
         // v2.84: occasional items fail AFTER creation (iCloud
         // stream drop, unplayable track). Nothing observed
@@ -2266,6 +2270,30 @@ static NSInteger LADefaultFillModeForItem(NSDictionary *item) {
 - (void)play {
     if (!self.player) { self.pendingPlayIntent = YES; return; }
     self.pendingPlayIntent = NO;
+    self.playIntentActive = YES; // v5.54
+    if (self.startFromZeroPending) {
+        // v5.54: rewind before first play of this activation,
+        // whatever currentTime the item arrived with. Resume
+        // after a user pause never sets this flag, so scrub /
+        // pause positions are preserved.
+        self.startFromZeroPending = NO;
+        AVPlayer *pl = self.player;
+        __weak typeof(self) weakSelf = self;
+        [pl seekToTime:kCMTimeZero toleranceBefore:kCMTimeZero
+            toleranceAfter:kCMTimeZero completionHandler:^(BOOL done) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (!done || weakSelf.player != pl ||
+                    !weakSelf.active || !weakSelf.playIntentActive)
+                    return;
+                [pl playImmediatelyAtRate:
+                    [LAAppSettings sharedSettings].playerRate];
+            });
+        }];
+        self.playButton.hidden = YES;
+        if (!self.player.currentItem.playbackLikelyToKeepUp)
+            [self showSpinnerIfStillLoading];
+        return;
+    }
     double dur = CMTimeGetSeconds(self.player.currentItem.duration);
     double cur = CMTimeGetSeconds(self.player.currentTime);
     if (isfinite(dur) && dur > 0 && cur >= dur - 0.05)
@@ -2284,6 +2312,7 @@ static NSInteger LADefaultFillModeForItem(NSDictionary *item) {
 }
 - (void)pause {
     self.pendingPlayIntent = NO;
+    self.playIntentActive = NO; // v5.54
     [self.loadingSpinner stopAnimating]; // v2.85
     [self.liveView stopPlayback];
     [self stopGIF];
