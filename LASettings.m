@@ -5,6 +5,7 @@
 #import "LAPreviewCache.h"
 #import "LADiagnostics.h"
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
+#import <Photos/Photos.h>
 #import <objc/runtime.h>
 
 // Settings centre (handoff doc 4.6). Group structure follows the
@@ -551,6 +552,11 @@
 @property (nonatomic, strong) UIView *segmentsRow;
 @property (nonatomic, strong) UIView *segSecsRow;
 @property (nonatomic, assign) BOOL pendingClear;
+// v5.53: 保存缩略视频 (single + batch) state.
+@property (nonatomic, strong) UIButton *saveThumbButton;
+@property (nonatomic, strong) UILabel *saveProgressLabel;
+@property (nonatomic, assign) BOOL savingThumbs;
+@property (nonatomic, assign) BOOL saveThumbsCancelled;
 @end
 @implementation LAThumbVideoItemViewController
 - (void)viewDidLoad {
@@ -626,6 +632,20 @@
     restore.titleLabel.font = LAFont(UIFontTextStyleBody);
     [restore addTarget:self action:@selector(restoreTapped)
       forControlEvents:UIControlEventTouchUpInside];
+    // v5.53: save the current effective-spec preview file(s)
+    // to the system photo library. Single and batch pages
+    // both get it; batch saves each item at its own spec.
+    self.saveThumbButton = [UIButton buttonWithType:UIButtonTypeSystem];
+    [self.saveThumbButton setTitle:@"保存缩略视频"
+                          forState:UIControlStateNormal];
+    self.saveThumbButton.titleLabel.font = LAFont(UIFontTextStyleBody);
+    [self.saveThumbButton addTarget:self
+        action:@selector(saveThumbTapped)
+        forControlEvents:UIControlEventTouchUpInside];
+    self.saveProgressLabel = [self label:@""];
+    self.saveProgressLabel.font = LAFont(UIFontTextStyleFootnote);
+    self.saveProgressLabel.textColor = [UIColor secondaryLabelColor];
+    self.saveProgressLabel.hidden = YES;
     UILabel *hint = [self label:self.items.count > 1
         ? @"对选中的每条视频生效，覆盖全局的缩略视频设定。「原画」不转码、原分辨率原码率秒生成（文件较大），码率设定不生效；其余档位码率不超过原视频自身的码率。保存后这些视频的缩略预览会优先重新生成。"
         : @"只对这个视频生效，覆盖全局的缩略视频设定。「原画」不转码、原分辨率原码率秒生成（文件较大），码率设定不生效；其余档位码率不超过原视频"
@@ -680,6 +700,8 @@
     ]];
     [stack addArrangedSubview:rateRow];
     [stack addArrangedSubview:restore];
+    [stack addArrangedSubview:self.saveThumbButton];
+    [stack addArrangedSubview:self.saveProgressLabel];
     [stack addArrangedSubview:hint];
     UILayoutGuide *g = self.view.safeAreaLayoutGuide;
     [NSLayoutConstraint activateConstraints:@[
@@ -687,6 +709,8 @@
         [stack.leadingAnchor constraintEqualToAnchor:g.leadingAnchor constant:20],
         [stack.trailingAnchor constraintEqualToAnchor:g.trailingAnchor constant:-20],
         [restore.heightAnchor constraintGreaterThanOrEqualToConstant:44],
+        [self.saveThumbButton.heightAnchor
+            constraintGreaterThanOrEqualToConstant:44],
     ]];
     [self controlsChanged];
 }
@@ -782,6 +806,150 @@
     if (bitrate > 0)
         self.bitrateSlider.value = (float)bitrate;
     [self controlsChanged];
+}
+
+// v5.53: 保存缩略视频 -- save the preview file at each
+// item's current effective spec to the system photo
+// library. Cached previews save directly; missing ones
+// generate first (priority) with x/总数 progress. Batch
+// runs sequentially, failures are counted and skipped,
+// never aborting the rest; tapping again cancels between
+// items. The settings sheet suspends preview generation
+// (v5.40 presentation suspension), so explicitly unsuspend
+// for this user action and re-suspend afterwards if the
+// sheet is still up.
+- (void)saveThumbTapped {
+    if (self.savingThumbs) {
+        self.saveThumbsCancelled = YES;
+        self.saveProgressLabel.text = @"正在取消…";
+        return;
+    }
+    NSArray<NSDictionary *> *targets = self.items.count
+        ? self.items : (self.item ? @[self.item] : @[]);
+    if (!targets.count) return;
+    self.savingThumbs = YES;
+    self.saveThumbsCancelled = NO;
+    [self.saveThumbButton setTitle:@"取消保存"
+                          forState:UIControlStateNormal];
+    self.saveProgressLabel.hidden = NO;
+    self.saveProgressLabel.text = [NSString stringWithFormat:
+        @"正在保存 0/%lu…", (unsigned long)targets.count];
+    __weak typeof(self) weakSelf = self;
+    [PHPhotoLibrary
+        requestAuthorizationForAccessLevel:PHAccessLevelAddOnly
+        handler:^(PHAuthorizationStatus status) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (status != PHAuthorizationStatusAuthorized &&
+                status != PHAuthorizationStatusLimited) {
+                [weakSelf finishSaveThumbsSaved:0
+                    total:targets.count failures:0 cancelled:NO];
+                [weakSelf showSaveThumbAlert:@"没有相册保存权限"
+                    message:@"请在系统设置里允许本地相册保存到照片后重试。"
+                    offerSettings:YES];
+                return;
+            }
+            [[LAPreviewCache sharedCache] setSuspended:NO];
+            [weakSelf saveThumbAtIndex:0 targets:targets
+                                 saved:0 failures:0];
+        });
+    }];
+}
+- (void)saveThumbAtIndex:(NSInteger)index
+                 targets:(NSArray<NSDictionary *> *)targets
+                   saved:(NSInteger)saved
+                failures:(NSInteger)failures {
+    if (self.saveThumbsCancelled || index >= (NSInteger)targets.count) {
+        [self finishSaveThumbsSaved:saved total:targets.count
+            failures:failures
+            cancelled:self.saveThumbsCancelled];
+        return;
+    }
+    self.saveProgressLabel.text = [NSString stringWithFormat:
+        @"正在保存 %ld/%lu…", (long)index,
+        (unsigned long)targets.count];
+    NSDictionary *item = targets[index];
+    __weak typeof(self) weakSelf = self;
+    void (^saveURL)(NSURL *) = ^(NSURL *url) {
+        if (!url || weakSelf.saveThumbsCancelled) {
+            [weakSelf saveThumbAtIndex:index + 1 targets:targets
+                saved:saved
+                failures:failures + (url ? 0 : 1)];
+            return;
+        }
+        [[PHPhotoLibrary sharedPhotoLibrary] performChanges:^{
+            [PHAssetChangeRequest
+                creationRequestForAssetFromVideoAtFileURL:url];
+        } completionHandler:^(BOOL ok, NSError *error) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [weakSelf saveThumbAtIndex:index + 1
+                    targets:targets
+                    saved:saved + (ok ? 1 : 0)
+                    failures:failures + (ok ? 0 : 1)];
+            });
+        }];
+    };
+    NSURL *cached = [[LAPreviewCache sharedCache]
+        cachedPreviewURLForItem:item];
+    if (cached) {
+        saveURL(cached);
+    } else {
+        [[LAPreviewCache sharedCache]
+            ensurePriorityPreviewForItem:item
+            completion:^(NSURL *url) { saveURL(url); }];
+    }
+}
+- (void)finishSaveThumbsSaved:(NSInteger)saved
+                        total:(NSUInteger)total
+                     failures:(NSInteger)failures
+                    cancelled:(BOOL)cancelled {
+    self.savingThumbs = NO;
+    [self.saveThumbButton setTitle:@"保存缩略视频"
+                          forState:UIControlStateNormal];
+    self.saveProgressLabel.hidden = YES;
+    // Restore the presentation suspension if the sheet is
+    // still up; if it was dismissed mid-save the grid's
+    // poller already resumed generation -- do not re-suspend.
+    if (self.view.window)
+        [[LAPreviewCache sharedCache] setSuspended:YES];
+    if (cancelled) {
+        LAShowToast(self.view, [NSString stringWithFormat:
+            @"已取消，已保存 %ld/%lu",
+            (long)saved, (unsigned long)total]);
+        return;
+    }
+    if (failures > 0) {
+        [self showSaveThumbAlert:@"保存缩略视频"
+            message:[NSString stringWithFormat:
+                @"已保存 %ld/%lu，%ld 条失败（生成或保存失败，可重试）。",
+                (long)saved, (unsigned long)total, (long)failures]
+            offerSettings:NO];
+        return;
+    }
+    if (saved > 0)
+        LAShowToast(self.view, total > 1
+            ? [NSString stringWithFormat:
+                  @"已保存 %ld 条到系统相册", (long)saved]
+            : @"已保存到系统相册");
+}
+- (void)showSaveThumbAlert:(NSString *)title
+                   message:(NSString *)message
+             offerSettings:(BOOL)offerSettings {
+    if (!self.view.window) return;
+    UIAlertController *alert = [UIAlertController
+        alertControllerWithTitle:title message:message
+        preferredStyle:UIAlertControllerStyleAlert];
+    if (offerSettings)
+        [alert addAction:[UIAlertAction actionWithTitle:@"去设置"
+            style:UIAlertActionStyleDefault handler:^(
+                UIAlertAction *action) {
+            [[UIApplication sharedApplication]
+                openURL:[NSURL URLWithString:
+                    UIApplicationOpenSettingsURLString]
+                options:@{} completionHandler:nil];
+        }]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"好"
+        style:UIAlertActionStyleCancel handler:nil]];
+    [self presentViewController:alert animated:YES completion:nil];
 }
 - (void)cancelTapped {
     [self dismissViewControllerAnimated:YES completion:nil];
