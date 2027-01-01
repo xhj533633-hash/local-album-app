@@ -2296,9 +2296,24 @@ static NSInteger LADefaultFillModeForItem(NSDictionary *item) {
     }
     double dur = CMTimeGetSeconds(self.player.currentItem.duration);
     double cur = CMTimeGetSeconds(self.player.currentTime);
-    if (isfinite(dur) && dur > 0 && cur >= dur - 0.05)
-        [self.player seekToTime:kCMTimeZero
-            toleranceBefore:kCMTimeZero toleranceAfter:kCMTimeZero];
+    if (isfinite(dur) && dur > 0 && cur >= dur - 0.05) {
+        // v5.55: same exact-rewind-then-play as loop restart;
+        // playing before the seek lands restarts mid-video.
+        AVPlayer *pl = self.player;
+        __weak typeof(self) weakSelf = self;
+        [pl seekToTime:kCMTimeZero toleranceBefore:kCMTimeZero
+            toleranceAfter:kCMTimeZero completionHandler:^(BOOL done) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (!done || weakSelf.player != pl ||
+                    !weakSelf.active || !weakSelf.playIntentActive)
+                    return;
+                [pl playImmediatelyAtRate:
+                    [LAAppSettings sharedSettings].playerRate];
+            });
+        }];
+        self.playButton.hidden = YES;
+        return;
+    }
     // No centre pause-icon flash: the button simply hides the
     // moment playback starts (root cause of the v2.8 flash was
     // showing pause.circle.fill for 0.8s on every open).
@@ -6077,8 +6092,25 @@ static NSInteger LADefaultFillModeForItem(NSDictionary *item) {
     if (!player) return;
     if (note.object && note.object != player.currentItem) return;
     if ([LAAppSettings sharedSettings].playerLoop) {
-        [player seekToTime:kCMTimeZero];
-        [player setRate:[LAAppSettings sharedSettings].playerRate];
+        // v5.55: plain seekToTime: is tolerance-based and lands
+        // on a nearby keyframe (mid-video on short clips), and
+        // setRate before it completes plays from there. Exact
+        // zero-tolerance seek, resume only on completion.
+        AVPlayerItem *endedItem = player.currentItem;
+        __weak typeof(self) weakSelf = self;
+        [player seekToTime:kCMTimeZero toleranceBefore:kCMTimeZero
+            toleranceAfter:kCMTimeZero completionHandler:^(BOOL done) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                __strong typeof(weakSelf) strongSelf = weakSelf;
+                if (!done || !strongSelf) return;
+                if ([strongSelf currentCell].player != player ||
+                    player.currentItem != endedItem) return;
+                if (![LAAppSettings sharedSettings].playerLoop) return;
+                [player playImmediatelyAtRate:
+                    [LAAppSettings sharedSettings].playerRate];
+                [strongSelf updatePlayerTimeUI];
+            });
+        }];
     } else {
         [[self currentCell] pause];
     }
