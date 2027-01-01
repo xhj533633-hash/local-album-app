@@ -1,12 +1,15 @@
 #import "LAPreviewCache.h"
 #import "LAStore.h"
 #import "LAAppSettings.h"
+#import "LADiagnostics.h"
+#import <unistd.h>
 #import <UIKit/UIKit.h>
 #import <AVFoundation/AVFoundation.h>
 #import <Photos/Photos.h>
 #import <CommonCrypto/CommonDigest.h>
 
 static const double kLAPreviewMaxFPS = 30;
+static const double kLAPreviewClipSeconds = 20;
 
 @interface LAPreviewCache ()
 @property (nonatomic, strong) NSOperationQueue *queue;
@@ -24,6 +27,14 @@ static const double kLAPreviewMaxFPS = 30;
 // with no failure penalty, PhotoKit requests are cancelled.
 @property (nonatomic, assign) BOOL suspended;
 @property (nonatomic, strong) NSMutableDictionary<NSString *, NSOperation *> *operations;
+// v5.52 restored custom priority: priority ops jump queued
+// normal work in the same 2-wide queue (no extra lane),
+// are never demoted/trimmed, and park across suspension
+// with callbacks retained, re-issued on resume.
+@property (nonatomic, strong) NSMutableSet<NSString *> *priorityKeys;
+@property (nonatomic, strong) NSMutableDictionary<NSString *, NSDictionary *> *deferredPriority;
+@property (nonatomic, strong) NSMutableDictionary<NSString *, NSDictionary *> *operationItems;
+@property (nonatomic, strong) NSMutableDictionary<NSString *, NSDictionary *> *operationContexts;
 // v5.50: enqueue order + newest key, for queue trimming
 // (cap 12, drop oldest Low) without scanning the whole queue
 // on every enqueue.
@@ -76,6 +87,10 @@ static const double kLAPreviewMaxFPS = 30;
         _failedAt = [NSMutableDictionary dictionary];
         _keyGenerations = [NSMutableDictionary dictionary];
         _operations = [NSMutableDictionary dictionary];
+        _priorityKeys = [NSMutableSet set];
+        _deferredPriority = [NSMutableDictionary dictionary];
+        _operationItems = [NSMutableDictionary dictionary];
+        _operationContexts = [NSMutableDictionary dictionary];
         _operationOrder = [NSMutableArray array];
         _suspendedAbortKeys = [NSMutableSet set];
         _activeRequestIDs = [NSMutableSet set];
@@ -117,21 +132,13 @@ static const double kLAPreviewMaxFPS = 30;
     });
     return dir;
 }
-// Unified Settings spec (v5.49 keeps it; only the core
-// mechanisms rolled back). Front clip only.
-- (NSDictionary *)currentSpec {
-    LAAppSettings *st = [LAAppSettings sharedSettings];
-    NSInteger format = st.thumbVideoFormat;
-    if (format < 0 || format > 2) format = 0; // legacy value
-    return @{@"format": @(format),
-             @"duration": @(st.thumbVideoDuration),
-             @"bitrate": @(st.thumbVideoBitrateMbps)};
+- (NSDictionary *)specForItem:(NSDictionary *)item {
+    return [[LAAppSettings sharedSettings]
+        thumbVideoSpecForItem:item ?: @{}];
 }
-
-// Identity = item id + size + timestamp, so a replaced
-// external file regenerates instead of replaying stale.
-// Spec seeds unchanged from v5.42, so existing caches hit.
 - (NSString *)keyForItem:(NSDictionary *)item {
+    // v5.41 memo: identity fields only -- every spec-affecting
+    // change posts LAAppSettingsDidChange and clears the memo.
     NSString *memoKey = [NSString stringWithFormat:@"%@|%@|%@|%@|%.0f|%d",
         item[@"id"] ?: @"", item[@"phAssetID"] ?: @"",
         item[@"externalPath"] ?: @"", item[@"fileSize"] ?: @0,
@@ -152,21 +159,46 @@ static const double kLAPreviewMaxFPS = 30;
     return key;
 }
 - (NSString *)computeKeyForItem:(NSDictionary *)item {
-    NSDictionary *sp = [self currentSpec];
-    NSInteger format = [sp[@"format"] integerValue];
-    NSInteger duration = [sp[@"duration"] integerValue];
-    double bitrate = [sp[@"bitrate"] doubleValue];
+    // The v5.27 default spec (20s front clip, auto bitrate)
+    // keeps its exact old seed per format, so existing caches
+    // still hit after upgrading; any other combination gets a
+    // seed carrying every parameter, so switching settings
+    // misses every old file and regenerates (LASettings also
+    // clears the cache on a global switch to drop orphans).
+    // Fields that do not affect the output (duration in
+    // storyboard mode, segment counts in front mode) are
+    // normalised out so they never invalidate needlessly.
+    NSDictionary *sp = [self specForItem:item];
+    NSInteger format = MAX(0, MIN(3, [sp[@"format"] integerValue]));
+    NSInteger mode = [sp[@"mode"] integerValue];
+    NSInteger duration = mode == 1 ? 0 : [sp[@"duration"] integerValue];
+    double bitrate = format == 3 ? 0 : [sp[@"bitrate"] doubleValue];
+    NSInteger segments = mode == 1 ? [sp[@"segments"] integerValue] : 0;
+    double segSecs = mode == 1 ? [sp[@"segmentSeconds"] doubleValue] : 0;
     NSString *spec;
-    if (duration == 20 && bitrate <= 0) {
+    // v5.52 seed compatibility: plain global front-clip specs
+    // keep the v5.42 30fps seeds (existing caches hit);
+    // passthrough / storyboard / per-item custom specs keep
+    // their pre-rollback v5.35/v5.28 seeds, so old custom,
+    // storyboard and original caches hit too.
+    BOOL overridden = [sp[@"overridden"] boolValue];
+    if (mode == 0 && duration == 20 && bitrate <= 0 && format != 3) {
         spec = format == 2
             ? @"v542-360p-640-30fps-800k-20s-sdr-h264hi-nobar"
             : format == 1
             ? @"v542-540p-960-30fps-1750k-20s-sdr-h264hi-nobar"
             : @"v5-1280-20s-sdr-h264hi-nobar";
-    } else {
+    } else if (mode == 0 && duration == 20 && bitrate <= 0) {
+        spec = @"v535-original-passthrough-20s-nobar";
+    } else if (!overridden && mode == 0) {
         spec = [NSString stringWithFormat:
             @"v542-f%ld-d%ld-b%.2f-m0-s0x0-30fps-sdr-h264hi-nobar",
             (long)format, (long)duration, bitrate];
+    } else {
+        spec = [NSString stringWithFormat:
+            @"v528-f%ld-d%ld-b%.2f-m%ld-s%ldx%.0f-sdr-h264hi-nobar",
+            (long)format, (long)duration, bitrate,
+            (long)mode, (long)segments, segSecs];
     }
     NSString *seed = [NSString stringWithFormat:@"%@|%@|%@|%.0f", spec,
         item[@"id"] ?: @"", item[@"fileSize"] ?: @0,
@@ -177,6 +209,10 @@ static const double kLAPreviewMaxFPS = 30;
     NSMutableString *hex = [NSMutableString stringWithCapacity:64];
     for (int i = 0; i < CC_SHA256_DIGEST_LENGTH; i++)
         [hex appendFormat:@"%02x", digest[i]];
+    // v3.16: tag the file by kind so Settings can size/clear
+    // video and Live previews separately.
+    // v5.37: also tag by library so the … menu can clear one
+    // library's previews without touching the others.
     BOOL live = [LAStore isLiveItem:item] ||
         ([item[@"kind"] isEqualToString:@"image"] &&
          [item[@"externalPath"] length]);
@@ -250,6 +286,22 @@ static const double kLAPreviewMaxFPS = 30;
     if (item) [self removePreviewsForItems:@[item]];
 }
 
+- (void)invalidatePreviewForItem:(NSDictionary *)item {
+    if (![item[@"id"] isKindOfClass:[NSString class]] ||
+        ![item[@"id"] length]) return;
+    NSString *key = [self keyForItem:item];
+    @synchronized (self) {
+        self.keyGenerations[key] =
+            @([self generationForKey:key] + 1);
+        [self.failedAt removeObjectForKey:key];
+    }
+    NSFileManager *fm = [NSFileManager defaultManager];
+    for (NSString *name in [self namesForKey:key]) {
+        [fm removeItemAtURL:[self previewURLForKey:name] error:nil];
+        @synchronized (self) { [self.fileIndex removeObject:name]; }
+    }
+}
+
 - (NSURL *)cachedPreviewURLForItem:(NSDictionary *)item {
     if (![item[@"id"] isKindOfClass:[NSString class]] || ![item[@"id"] length]) return nil;
     return [self cachedPreviewURLForKey:[self keyForItem:item]];
@@ -278,6 +330,7 @@ static const double kLAPreviewMaxFPS = 30;
     NSMutableArray<NSString *> *cancelledKeys = [NSMutableArray array];
     NSArray<NSNumber *> *requestIDs = nil;
     NSArray<NSNumber *> *resourceIDs = nil;
+    NSDictionary<NSString *, NSDictionary *> *deferred = nil;
     @synchronized (self) {
         if (_suspended == suspended) return;
         _suspended = suspended;
@@ -285,18 +338,40 @@ static const double kLAPreviewMaxFPS = 30;
             for (NSString *key in self.operations.allKeys.copy) {
                 NSOperation *op = self.operations[key];
                 if (op.isExecuting) {
+                    // v5.40: mark the abort so its finish never
+                    // records a today-failure, whenever the
+                    // tail lands (before or after resume).
                     [self.suspendedAbortKeys addObject:key];
                     continue;
                 }
                 [op cancel];
                 [self.operations removeObjectForKey:key];
                 [self.operationOrder removeObject:key];
-                [cancelledKeys addObject:key];
+                if ([self.priorityKeys containsObject:key]) {
+                    // v5.40: a queued priority (custom) task is
+                    // not dropped by suspension -- park it with
+                    // its callbacks still in `pending` and
+                    // re-issue it verbatim on resume.
+                    NSDictionary *ctx = self.operationContexts[key];
+                    self.deferredPriority[key] = @{
+                        @"item": self.operationItems[key] ?: @{},
+                        @"spec": ctx[@"spec"] ?: @{},
+                        @"epoch": ctx[@"epoch"] ?: @(self.epoch),
+                        @"generation": ctx[@"generation"] ?: @0,
+                    };
+                } else {
+                    [cancelledKeys addObject:key];
+                }
+                [self.operationItems removeObjectForKey:key];
+                [self.operationContexts removeObjectForKey:key];
             }
             requestIDs = self.activeRequestIDs.allObjects;
             [self.activeRequestIDs removeAllObjects];
             resourceIDs = self.activeResourceRequestIDs.allObjects;
             [self.activeResourceRequestIDs removeAllObjects];
+        } else {
+            deferred = self.deferredPriority.copy;
+            [self.deferredPriority removeAllObjects];
         }
     }
     self.queue.suspended = suspended;
@@ -306,15 +381,80 @@ static const double kLAPreviewMaxFPS = 30;
     for (NSNumber *rid in resourceIDs)
         [[PHAssetResourceManager defaultManager]
             cancelDataRequest:(PHAssetResourceDataRequestID)rid.intValue];
-    for (NSString *key in cancelledKeys)
+    // Cancelled-queued normal callbacks finish with nil and no
+    // failure record: the grid re-asks after the viewer closes.
+    for (NSString *key in cancelledKeys) {
+        @synchronized (self) {
+            [self.suspendedAbortKeys addObject:key];
+        }
         [self finishKey:key url:nil
              generation:[self generationForKey:key]];
+    }
+    // v5.40: re-issue parked priority tasks; their original
+    // callbacks are still in `pending` and fire on real finish.
+    for (NSString *key in deferred) {
+        NSDictionary *d = deferred[key];
+        [self enqueueKey:key item:d[@"item"] spec:d[@"spec"]
+                   epoch:[d[@"epoch"] unsignedIntegerValue]
+              generation:[d[@"generation"] unsignedIntegerValue]
+                priority:YES];
+    }
 }
 - (BOOL)isSuspended {
     @synchronized (self) { return self.suspended; }
 }
 
+- (void)enqueueKey:(NSString *)key
+              item:(NSDictionary *)item
+              spec:(NSDictionary *)spec
+             epoch:(NSUInteger)epoch
+        generation:(NSUInteger)generation
+          priority:(BOOL)priority {
+    __weak typeof(self) weakSelf = self;
+    NSBlockOperation *op = [NSBlockOperation blockOperationWithBlock:^{
+        [weakSelf generatePreviewForItem:item key:key epoch:epoch
+                             generation:generation spec:spec];
+    }];
+    // Same 2-wide queue: priority jumps every queued normal
+    // op; normal ops run newest-visible first.
+    op.queuePriority = priority ? NSOperationQueuePriorityVeryHigh
+                                : NSOperationQueuePriorityHigh;
+    @synchronized (self) {
+        self.operations[key] = op;
+        self.operationItems[key] = item ?: @{};
+        self.operationContexts[key] = @{
+            @"spec": spec ?: @{},
+            @"epoch": @(epoch),
+            @"generation": @(generation),
+        };
+        [self.operationOrder addObject:key];
+        if (!priority) self.lastQueuedKey = key;
+    }
+    [self.queue addOperation:op];
+    [self trimQueue];
+}
 - (void)ensurePreviewForItem:(NSDictionary *)item
+                  completion:(void (^)(NSURL * _Nullable))completion {
+    // v5.30: a customised item always generates first, however
+    // the request arrives (grid pass or explicit save).
+    // v5.32: but a grid pass must not bypass the failure
+    // penalty -- after a failed custom generation the failure
+    // toast reschedules the grid pass, which re-asked at once,
+    // failed again, rescheduled... an endless retry loop.
+    // Only the explicit save (ensurePriorityPreviewForItem)
+    // retries immediately.
+    BOOL custom = [[self specForItem:item][@"overridden"] boolValue];
+    [self ensurePreviewForItem:item priority:custom
+                 bypassFailure:NO completion:completion];
+}
+- (void)ensurePriorityPreviewForItem:(NSDictionary *)item
+                          completion:(void (^)(NSURL * _Nullable))completion {
+    [self ensurePreviewForItem:item priority:YES
+                 bypassFailure:YES completion:completion];
+}
+- (void)ensurePreviewForItem:(NSDictionary *)item
+                    priority:(BOOL)priority
+               bypassFailure:(BOOL)bypassFailure
                   completion:(void (^)(NSURL * _Nullable))completion {
     NSURL *cached = [self cachedPreviewURLForItem:item];
     if (cached) {
@@ -322,59 +462,96 @@ static const double kLAPreviewMaxFPS = 30;
         return;
     }
     NSString *key = [self keyForItem:item];
-    if ([self isSuspended]) {
-        if (completion)
-            dispatch_async(dispatch_get_main_queue(),
-                           ^{ completion(nil); });
-        return;
-    }
+    // Capture the spec the key was computed from: a settings
+    // change while queued must not transcode new-spec content
+    // into the old-spec cache file.
+    NSDictionary *spec = [self specForItem:item];
+    NSOperation *upgradeFrom = nil;
     @synchronized (self) {
+        if (self.suspended) {
+            if (priority) {
+                // v5.40: park it with its callback retained --
+                // the old code completed with nil here, which
+                // the custom-save path counted as a generation
+                // failure toast while the task later ran with
+                // nobody listening.
+                [self.failedAt removeObjectForKey:key];
+                NSMutableArray *callbacks = self.pending[key];
+                if (!callbacks) {
+                    callbacks = [NSMutableArray array];
+                    self.pending[key] = callbacks;
+                }
+                if (completion) [callbacks addObject:[completion copy]];
+                if (!self.deferredPriority[key])
+                    self.deferredPriority[key] = @{
+                        @"item": item ?: @{},
+                        @"spec": spec ?: @{},
+                        @"epoch": @(self.epoch),
+                        @"generation": @([self generationForKey:key]),
+                    };
+                [self.priorityKeys addObject:key];
+            } else if (completion) {
+                // Plain requests drop while suspended; the grid
+                // re-asks after the viewer closes.
+                dispatch_async(dispatch_get_main_queue(),
+                               ^{ completion(nil); });
+            }
+            return;
+        }
         NSDate *failed = self.failedAt[key];
-        // A failure (download failed, unreadable) is not retried on
-        // every scroll pass, but a later visit after the file
-        // downloads does retry.
-        if (failed && [failed timeIntervalSinceNow] > -120) {
+        // Failure back-off stays ~120s (the same-day no-retry
+        // is NOT restored); an explicit custom save
+        // (bypassFailure) retries at once.
+        if (!bypassFailure && failed &&
+            [failed timeIntervalSinceNow] > -120) {
             self.diagRetryBlockedCount++;
             if (completion)
                 dispatch_async(dispatch_get_main_queue(),
                                ^{ completion(nil); });
             return;
         }
+        if (bypassFailure)
+            [self.failedAt removeObjectForKey:key];
         NSMutableArray *callbacks = self.pending[key];
         if (callbacks) {
             if (completion) [callbacks addObject:[completion copy]];
-            return;
+            // Already queued normally: upgrade it into the
+            // priority position instead of leaving the custom
+            // item behind the backlog it was meant to jump.
+            NSOperation *existing = self.operations[key];
+            if (priority && existing && !existing.isExecuting &&
+                ![self.priorityKeys containsObject:key]) {
+                upgradeFrom = existing;
+                [self.operations removeObjectForKey:key];
+                [self.operationOrder removeObject:key];
+                [self.operationItems removeObjectForKey:key];
+                [self.operationContexts removeObjectForKey:key];
+            } else {
+                return;
+            }
+        } else {
+            self.pending[key] = [NSMutableArray array];
+            if (completion)
+                [self.pending[key] addObject:[completion copy]];
         }
-        self.pending[key] = [NSMutableArray array];
-        if (completion) [self.pending[key] addObject:[completion copy]];
+        if (priority) [self.priorityKeys addObject:key];
     }
-    NSUInteger epoch = self.epoch;
-    NSUInteger generation = [self generationForKey:key];
-    __weak typeof(self) weakSelf = self;
-    // v3.71: newest visible request jumps the queue; older
-    // queued (likely scrolled past) work drops to low.
-    // v5.50: only the previous newest can still be VeryHigh
-    // (every older op was demoted by the enqueue after it),
-    // so demote just that one instead of scanning the queue
-    // on the main thread per enqueue.
-    @synchronized (self) {
-        NSOperation *prev = self.lastQueuedKey
-            ? self.operations[self.lastQueuedKey] : nil;
-        if (prev && !prev.isExecuting)
-            prev.queuePriority = NSOperationQueuePriorityLow;
-        self.lastQueuedKey = key;
+    [upgradeFrom cancel];
+    if (!priority) {
+        // v5.50 demote: only the previous newest normal op can
+        // still be High; priority ops never demote.
+        @synchronized (self) {
+            NSOperation *prev = self.lastQueuedKey
+                ? self.operations[self.lastQueuedKey] : nil;
+            if (prev && !prev.isExecuting &&
+                ![self.priorityKeys containsObject:self.lastQueuedKey])
+                prev.queuePriority = NSOperationQueuePriorityLow;
+        }
     }
-    NSBlockOperation *op = [NSBlockOperation blockOperationWithBlock:^{
-        [weakSelf generatePreviewForItem:item key:key epoch:epoch generation:generation];
-    }];
-    op.queuePriority = NSOperationQueuePriorityVeryHigh;
-    @synchronized (self) {
-        self.operations[key] = op;
-        [self.operationOrder addObject:key];
-    }
-    [self.queue addOperation:op];
-    [self trimQueue];
+    [self enqueueKey:key item:item spec:spec epoch:self.epoch
+          generation:[self generationForKey:key] priority:priority];
 }
+
 // v5.50: cap queued+executing generation at 12. Fast
 // scrolling used to pile up hundreds of stale transcodes
 // (2 lanes drain ~1/s) that kept stealing the hardware
@@ -394,6 +571,7 @@ static const double kLAPreviewMaxFPS = 30;
             for (NSString *k in self.operationOrder) {
                 NSOperation *op = self.operations[k];
                 if (op && !op.isExecuting &&
+                    ![self.priorityKeys containsObject:k] &&
                     op.queuePriority == NSOperationQueuePriorityLow) {
                     victim = k;
                     break;
@@ -426,6 +604,10 @@ static const double kLAPreviewMaxFPS = 30;
         [self.pending removeObjectForKey:key];
         [self.operations removeObjectForKey:key];
         [self.operationOrder removeObject:key];
+        [self.operationItems removeObjectForKey:key];
+        [self.operationContexts removeObjectForKey:key];
+        [self.priorityKeys removeObject:key];
+        [self.deferredPriority removeObjectForKey:key];
         BOOL aborted = [self.suspendedAbortKeys containsObject:key];
         [self.suspendedAbortKeys removeObject:key];
         if (url) {
@@ -470,12 +652,13 @@ static const double kLAPreviewMaxFPS = 30;
 - (void)generatePreviewForItem:(NSDictionary *)item
                            key:(NSString *)key
                          epoch:(NSUInteger)epoch
-                    generation:(NSUInteger)generation {
+                    generation:(NSUInteger)generation
+                          spec:(NSDictionary *)spec {
     // v3.12: preview generation must never take the app down --
     // any AVFoundation exception degrades to a static poster.
     @try {
         [self generatePreviewInner:item key:key epoch:epoch
-                        generation:generation];
+                        generation:generation spec:spec];
     } @catch (NSException *e) {
         [self finishKey:key url:nil generation:generation];
     }
@@ -484,7 +667,8 @@ static const double kLAPreviewMaxFPS = 30;
 - (void)generatePreviewInner:(NSDictionary *)item
                          key:(NSString *)key
                        epoch:(NSUInteger)epoch
-                  generation:(NSUInteger)generation {
+                  generation:(NSUInteger)generation
+                        spec:(NSDictionary *)spec {
     if (![self isCurrentKey:key generation:generation epoch:epoch]) {
         [self finishKey:key url:nil generation:generation];
         return;
@@ -578,18 +762,176 @@ static const double kLAPreviewMaxFPS = 30;
     }
     if ([self isSuspended]) asset = nil; // v5.26 abort, no penalty
     NSURL *out = asset ? [self transcodeAsset:asset key:key epoch:epoch
-                                   generation:generation]
+                                   generation:generation spec:spec]
                        : nil;
+    if (!out && ![self isSuspended] &&
+        [self isCurrentKey:key generation:generation epoch:epoch])
+        [LADiagnostics log:[NSString stringWithFormat:
+            @"thumb preview failed stage=%@ spec=%@",
+            asset ? @"transcode" : @"asset", spec]];
     if (tempURL)
         [[NSFileManager defaultManager] removeItemAtURL:tempURL
                                                   error:nil];
     [self finishKey:key url:out generation:generation];
 }
 
+// v5.35 原画直通: align each range start back to the
+// previous full-sync (key) sample so every spliced segment
+// starts decodable without re-encoding; the range end is
+// kept, so a segment may gain up to one GOP of head. Ranges
+// that overlap after alignment merge into one continuous
+// range. Without sample cursors (iOS < 16 / unsupported
+// track) ranges pass through unchanged and the passthrough
+// export aligns internally.
+- (NSArray<NSValue *> *)keyframeAlignedRanges:(NSArray<NSValue *> *)ranges
+                                        track:(AVAssetTrack *)track {
+    NSMutableArray<NSValue *> *aligned = [NSMutableArray array];
+    for (NSValue *v in ranges) {
+        CMTimeRange range = v.CMTimeRangeValue;
+        double start = CMTimeGetSeconds(range.start);
+        double end = start + CMTimeGetSeconds(range.duration);
+        if (start > 0.001) {
+            if (@available(iOS 16.0, *)) {
+                if (track.canProvideSampleCursors) {
+                    AVSampleCursor *cursor = [track
+                        makeSampleCursorWithPresentationTimeStamp:range.start];
+                    NSInteger steps = 0;
+                    while (cursor &&
+                           !cursor.currentSampleSyncInfo.sampleIsFullSync &&
+                           steps < 900 &&
+                           CMTimeGetSeconds(cursor.presentationTimeStamp) > 0) {
+                        if ([cursor stepInDecodeOrderByCount:-1] == 0)
+                            break;
+                        steps++;
+                    }
+                    if (cursor &&
+                        cursor.currentSampleSyncInfo.sampleIsFullSync) {
+                        double sync = CMTimeGetSeconds(
+                            cursor.presentationTimeStamp);
+                        if (sync >= 0 && sync < start &&
+                            start - sync <= 15)
+                            start = sync;
+                    }
+                }
+            }
+        }
+        if (aligned.count) {
+            CMTimeRange last = aligned.lastObject.CMTimeRangeValue;
+            double lastStart = CMTimeGetSeconds(last.start);
+            double lastEnd = lastStart +
+                CMTimeGetSeconds(last.duration);
+            if (start <= lastEnd + 0.001) {
+                double mergedEnd = MAX(lastEnd, end);
+                aligned[aligned.count - 1] =
+                    [NSValue valueWithCMTimeRange:CMTimeRangeMake(
+                        CMTimeMakeWithSeconds(lastStart, 600),
+                        CMTimeMakeWithSeconds(mergedEnd - lastStart,
+                                              600))];
+                continue;
+            }
+        }
+        [aligned addObject:[NSValue valueWithCMTimeRange:
+            CMTimeRangeMake(CMTimeMakeWithSeconds(start, 600),
+                CMTimeMakeWithSeconds(MAX(0.1, end - start), 600))]];
+    }
+    return aligned;
+}
+
+// v5.35: remux the (keyframe-aligned) ranges sample-exact:
+// video-only composition + passthrough preset, no decode or
+// encode, original resolution/bitrate/fps/HDR and track
+// orientation preserved, still silent like every preview.
+// Returns nil when the codec/container refuses MP4 remux;
+// the caller then falls back to the 720P transcode.
+- (NSURL *)passthroughAsset:(AVAsset *)asset
+                      track:(AVAssetTrack *)track
+                     ranges:(NSArray<NSValue *> *)ranges
+                        key:(NSString *)key
+                      epoch:(NSUInteger)epoch
+                 generation:(NSUInteger)generation {
+    NSArray<NSValue *> *aligned =
+        [self keyframeAlignedRanges:ranges track:track];
+    AVMutableComposition *comp = [AVMutableComposition composition];
+    AVMutableCompositionTrack *vt = [comp
+        addMutableTrackWithMediaType:AVMediaTypeVideo
+        preferredTrackID:kCMPersistentTrackID_Invalid];
+    if (!vt) return nil;
+    CMTime cursor = kCMTimeZero;
+    for (NSValue *v in aligned) {
+        CMTimeRange range = CMTimeRangeGetIntersection(
+            v.CMTimeRangeValue, track.timeRange);
+        if (CMTimeCompare(range.duration, kCMTimeZero) <= 0)
+            continue;
+        NSError *err = nil;
+        if (![vt insertTimeRange:range ofTrack:track
+                          atTime:cursor error:&err]) {
+            [LADiagnostics log:[NSString stringWithFormat:
+                @"thumb passthrough insert failed %@", err]];
+            return nil;
+        }
+        cursor = CMTimeAdd(cursor, range.duration);
+    }
+    if (CMTimeCompare(cursor, kCMTimeZero) <= 0) return nil;
+    vt.preferredTransform = track.preferredTransform;
+    comp.naturalSize = track.naturalSize;
+    AVAssetExportSession *ex = [[AVAssetExportSession alloc]
+        initWithAsset:comp presetName:AVAssetExportPresetPassthrough];
+    if (!ex ||
+        ![ex.supportedFileTypes containsObject:AVFileTypeMPEG4])
+        return nil;
+    NSURL *finalURL = [self previewURLForKey:key];
+    NSURL *tmpURL = [[self cacheDirectory] URLByAppendingPathComponent:
+        [NSString stringWithFormat:@"%@-%@.tmp.mp4", key,
+         NSUUID.UUID.UUIDString]];
+    ex.outputURL = tmpURL;
+    ex.outputFileType = AVFileTypeMPEG4;
+    // Network optimisation rewrites the whole file again;
+    // pointless for a local cache and doubles the wait.
+    ex.shouldOptimizeForNetworkUse = NO;
+    dispatch_semaphore_t done = dispatch_semaphore_create(0);
+    [ex exportAsynchronouslyWithCompletionHandler:^{
+        dispatch_semaphore_signal(done);
+    }];
+    NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:120];
+    BOOL aborted = NO;
+    while (dispatch_semaphore_wait(done,
+               dispatch_time(DISPATCH_TIME_NOW, 50 * NSEC_PER_MSEC)) != 0) {
+        if ([self isSuspended] ||
+            ![self isCurrentKey:key generation:generation
+                           epoch:epoch] ||
+            [deadline timeIntervalSinceNow] < 0) {
+            aborted = YES;
+            [ex cancelExport];
+            dispatch_semaphore_wait(done,
+                dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC));
+            break;
+        }
+    }
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSDictionary *attrs = [fm attributesOfItemAtPath:tmpURL.path
+                                               error:nil];
+    if (aborted ||
+        ex.status != AVAssetExportSessionStatusCompleted ||
+        [attrs[NSFileSize] longLongValue] <= 0) {
+        if (!aborted && ex.error)
+            [LADiagnostics log:[NSString stringWithFormat:
+                @"thumb passthrough export failed %@", ex.error]];
+        [fm removeItemAtURL:tmpURL error:nil];
+        return nil;
+    }
+    [fm removeItemAtURL:finalURL error:nil];
+    if (![fm moveItemAtURL:tmpURL toURL:finalURL error:nil]) {
+        [fm removeItemAtURL:tmpURL error:nil];
+        return nil;
+    }
+    return finalURL;
+}
+
 // Reader -> writer transcode: first 20s (whole clip if shorter),
-// scaled to max dimension 1280 (even dimensions, never upscaled),
-// frames dropped to min(30, source fps), H.264 High Profile at
-// ~0.105 bit/pixel/frame capped at 3.0Mbps (720x1280@30 ~2.8Mbps;
+// scaled to the selected format's max dimension (1280/960,
+// even dimensions, never upscaled), frames dropped to
+// min(30 or 24, source fps), H.264 High Profile at
+// ~0.105 bit/pixel/frame capped at 3.0/1.5/0.8Mbps (720x1280@30 ~2.8Mbps;
 // v4.53, was 540px Baseline ~750kbps and visibly soft at large
 // grid sizes). H.264 over HEVC: many previews decode at once with
 // no concurrency cap, and H.264 High hardware-decodes on every
@@ -602,84 +944,160 @@ static const double kLAPreviewMaxFPS = 30;
 - (NSURL *)transcodeAsset:(AVAsset *)asset
                       key:(NSString *)key
                     epoch:(NSUInteger)epoch
-               generation:(NSUInteger)generation {
+               generation:(NSUInteger)generation
+                     spec:(NSDictionary *)spec {
     AVAssetTrack *track = [asset tracksWithMediaType:AVMediaTypeVideo]
         .firstObject;
     double duration = CMTimeGetSeconds(asset.duration);
     if (!track || !(duration > 0) || !isfinite(duration)) return nil;
     CGSize natural = track.naturalSize;
     if (natural.width < 2 || natural.height < 2) return nil;
+    NSInteger format = MAX(0, MIN(3, [spec[@"format"] integerValue]));
+    double maxFPS = kLAPreviewMaxFPS; // 30fps all formats (v5.42)
+    CGFloat maxDimension = format == 2 ? 640
+        : format == 1 ? 960 : 1280;
     double fps = track.nominalFrameRate;
-    if (!(fps > 0) || !isfinite(fps)) fps = 30;
-    fps = MIN(kLAPreviewMaxFPS, fps);
+    if (!(fps > 0) || !isfinite(fps)) fps = maxFPS;
+    fps = MIN(maxFPS, fps);
     CGAffineTransform t = track.preferredTransform;
     CGRect displayRect = CGRectApplyAffineTransform(
         CGRectMake(0, 0, natural.width, natural.height), t);
     CGFloat dispW = fabs(displayRect.size.width);
     CGFloat dispH = fabs(displayRect.size.height);
     if (dispW < 2 || dispH < 2) { dispW = natural.width; dispH = natural.height; t = CGAffineTransformIdentity; }
-    NSDictionary *spec = [self currentSpec];
-    NSInteger format = [spec[@"format"] integerValue];
-    CGFloat maxDimension = format == 2 ? 640
-        : format == 1 ? 960 : 1280;
     CGFloat scale = MIN(1.0, maxDimension / MAX(dispW, dispH));
     NSInteger outW = MAX(2, (NSInteger)(dispW * scale) & ~1);
     NSInteger outH = MAX(2, (NSInteger)(dispH * scale) & ~1);
-    double want = [spec[@"duration"] doubleValue];
-    if (want != 2 && want != 5 && want != 10 && want != 15 && want != 20)
-        want = 20;
-    double clip = MIN(duration, want);
+    // v5.28 content modes. Front: first N seconds (the v5.27
+    // behaviour at N=20). Storyboard: S segments of T seconds
+    // centred evenly across the whole clip (front/middle/back
+    // for S=3), spliced through a composition; a clip no
+    // longer than the storyboard total just plays whole.
+    // Total transcoded seconds stay comparable, so generation
+    // time barely grows (only the extra seeks).
+    NSMutableArray<NSValue *> *ranges = [NSMutableArray array];
+    if ([spec[@"mode"] integerValue] == 1) {
+        NSInteger segCount = MAX(2, MIN(10,
+            [spec[@"segments"] integerValue]));
+        double segSecs = [spec[@"segmentSeconds"] doubleValue];
+        if (segSecs != 1 && segSecs != 2 && segSecs != 3 && segSecs != 5)
+            segSecs = 2;
+        if (duration <= segCount * segSecs) {
+            [ranges addObject:[NSValue valueWithCMTimeRange:
+                CMTimeRangeMake(kCMTimeZero,
+                    CMTimeMakeWithSeconds(duration, 600))]];
+        } else {
+            for (NSInteger i = 0; i < segCount; i++) {
+                double centre = duration * (i + 0.5) / segCount;
+                double start = MAX(0, MIN(duration - segSecs,
+                                          centre - segSecs / 2));
+                [ranges addObject:[NSValue valueWithCMTimeRange:
+                    CMTimeRangeMake(
+                        CMTimeMakeWithSeconds(start, 600),
+                        CMTimeMakeWithSeconds(segSecs, 600))]];
+            }
+        }
+    } else {
+        double want = [spec[@"duration"] doubleValue];
+        if (want != 2 && want != 5 && want != 10 && want != 15 && want != 20)
+            want = kLAPreviewClipSeconds;
+        [ranges addObject:[NSValue valueWithCMTimeRange:
+            CMTimeRangeMake(kCMTimeZero,
+                CMTimeMakeWithSeconds(MIN(duration, want), 600))]];
+    }
+    double clip = 0;
+    for (NSValue *v in ranges)
+        clip += CMTimeGetSeconds(v.CMTimeRangeValue.duration);
+    if (!(clip > 0)) return nil;
+    if (format == 3) {
+        NSURL *out = [self passthroughAsset:asset track:track
+                                     ranges:ranges key:key
+                                      epoch:epoch
+                                 generation:generation];
+        if (out) return out;
+        if ([self isSuspended] ||
+            ![self isCurrentKey:key generation:generation
+                           epoch:epoch])
+            return nil;
+        // Codec/container refused remux: fall back to the
+        // 720P transcode below instead of failing outright.
+        [LADiagnostics log:@"thumb passthrough unavailable, "
+                           @"falling back to 720P transcode"];
+        format = 0;
+        maxFPS = 30;
+        fps = track.nominalFrameRate;
+        if (!(fps > 0) || !isfinite(fps)) fps = maxFPS;
+        fps = MIN(maxFPS, fps);
+        CGFloat fbScale = MIN(1.0, 1280 / MAX(dispW, dispH));
+        outW = MAX(2, (NSInteger)(dispW * fbScale) & ~1);
+        outH = MAX(2, (NSInteger)(dispH * fbScale) & ~1);
+    }
 
+    // v5.32: storyboard ranges are transcoded sequentially,
+    // one reader per range into the same writer (see the
+    // storyboard branch after startSession). The v5.28 route
+    // spliced ranges into an AVMutableComposition and read
+    // that back; a composition track does not inherit the
+    // source track's size/orientation, and generation failed
+    // on device whenever the storyboard spec was not already
+    // cached (global 前段 + per-item 分镜 always missed the
+    // cache; global 分镜 masked it with cache hits).
+    BOOL storyboard = ranges.count > 1;
+    AVAssetTrack *readTrack = track;
     NSError *error = nil;
-    AVAssetReader *reader = [[AVAssetReader alloc] initWithAsset:asset
-                                                           error:&error];
-    if (!reader) return nil;
-    reader.timeRange = CMTimeRangeMake(kCMTimeZero,
-                                       CMTimeMakeWithSeconds(clip, 600));
-    AVMutableVideoComposition *composition =
-        [AVMutableVideoComposition videoComposition];
-    composition.renderSize = CGSizeMake(outW, outH);
-    composition.frameDuration = CMTimeMake(1, (int32_t)MAX(1, (NSInteger)llround(fps)));
-    // SDR pin: system color conversion tone-maps HDR -> BT.709.
-    composition.colorPrimaries = AVVideoColorPrimaries_ITU_R_709_2;
-    composition.colorTransferFunction = AVVideoTransferFunction_ITU_R_709_2;
-    composition.colorYCbCrMatrix = AVVideoYCbCrMatrix_ITU_R_709_2;
-    AVMutableVideoCompositionInstruction *instruction =
-        [AVMutableVideoCompositionInstruction videoCompositionInstruction];
-    instruction.timeRange = CMTimeRangeMake(kCMTimeZero,
-        CMTimeMakeWithSeconds(clip, 600));
-    AVMutableVideoCompositionLayerInstruction *layer =
-        [AVMutableVideoCompositionLayerInstruction
-            videoCompositionLayerInstructionWithAssetTrack:track];
-    // v3.15: Live paired-video preferredTransform carries a
-    // translation, so displayRect.origin is not (0,0) (~10% of
-    // the dimension). Without subtracting it the picture was
-    // pushed right (portrait) / down (landscape) leaving a
-    // one-sided black bar. Normalize origin to zero, then scale
-    // to fill renderSize on both axes (even-dimension rounding).
-    CGAffineTransform norm = CGAffineTransformConcat(t,
-        CGAffineTransformMakeTranslation(-displayRect.origin.x,
-                                         -displayRect.origin.y));
-    // Exact per-axis scale: displayRect maps precisely onto
-    // renderSize, so no edge can fall short (rounding <1px).
-    [layer setTransform:CGAffineTransformConcat(norm,
-        CGAffineTransformMakeScale((CGFloat)outW / dispW,
-                                   (CGFloat)outH / dispH))
-              atTime:kCMTimeZero];
-    instruction.layerInstructions = @[layer];
-    composition.instructions = @[instruction];
-    AVAssetReaderVideoCompositionOutput *output =
-        [[AVAssetReaderVideoCompositionOutput alloc]
-            initWithVideoTracks:@[track]
-                videoSettings:@{
-                    (NSString *)kCVPixelBufferPixelFormatTypeKey:
-                        @(kCVPixelFormatType_32BGRA),
-                }];
-    output.videoComposition = composition;
-    output.alwaysCopiesSampleData = NO;
-    if (![reader canAddOutput:output]) return nil;
-    [reader addOutput:output];
+    AVAssetReader *reader = nil;
+    AVAssetReaderVideoCompositionOutput *output = nil;
+    if (!storyboard) {
+        reader = [[AVAssetReader alloc]
+            initWithAsset:asset error:&error];
+        if (!reader) return nil;
+        if (ranges.count == 1)
+            reader.timeRange = ranges.firstObject.CMTimeRangeValue;
+        AVMutableVideoComposition *composition =
+            [AVMutableVideoComposition videoComposition];
+        composition.renderSize = CGSizeMake(outW, outH);
+        composition.frameDuration = CMTimeMake(1, (int32_t)MAX(1, (NSInteger)llround(fps)));
+        // SDR pin: system color conversion tone-maps HDR -> BT.709.
+        composition.colorPrimaries = AVVideoColorPrimaries_ITU_R_709_2;
+        composition.colorTransferFunction = AVVideoTransferFunction_ITU_R_709_2;
+        composition.colorYCbCrMatrix = AVVideoYCbCrMatrix_ITU_R_709_2;
+        AVMutableVideoCompositionInstruction *instruction =
+            [AVMutableVideoCompositionInstruction videoCompositionInstruction];
+        instruction.timeRange = CMTimeRangeMake(kCMTimeZero,
+            CMTimeMakeWithSeconds(clip, 600));
+        AVMutableVideoCompositionLayerInstruction *layer =
+            [AVMutableVideoCompositionLayerInstruction
+                videoCompositionLayerInstructionWithAssetTrack:readTrack];
+        // v3.15: Live paired-video preferredTransform carries a
+        // translation, so displayRect.origin is not (0,0) (~10% of
+        // the dimension). Without subtracting it the picture was
+        // pushed right (portrait) / down (landscape) leaving a
+        // one-sided black bar. Normalize origin to zero, then scale
+        // to fill renderSize on both axes (even-dimension rounding).
+        CGAffineTransform norm = CGAffineTransformConcat(t,
+            CGAffineTransformMakeTranslation(-displayRect.origin.x,
+                                             -displayRect.origin.y));
+        // Exact per-axis scale: displayRect maps precisely onto
+        // renderSize, so no edge can fall short (rounding <1px).
+        [layer setTransform:CGAffineTransformConcat(norm,
+            CGAffineTransformMakeScale((CGFloat)outW / dispW,
+                                       (CGFloat)outH / dispH))
+                  atTime:kCMTimeZero];
+        instruction.layerInstructions = @[layer];
+        composition.instructions = @[instruction];
+        output =
+            [[AVAssetReaderVideoCompositionOutput alloc]
+                initWithVideoTracks:@[readTrack]
+                    videoSettings:@{
+                        (NSString *)kCVPixelBufferPixelFormatTypeKey:
+                            @(kCVPixelFormatType_32BGRA),
+                    }];
+        output.videoComposition = composition;
+        output.alwaysCopiesSampleData = NO;
+        if (![reader canAddOutput:output]) return nil;
+        [reader addOutput:output];
 
+    }
     NSURL *finalURL = [self previewURLForKey:key];
     NSURL *tmpURL = [[self cacheDirectory] URLByAppendingPathComponent:
         [NSString stringWithFormat:@"%@-%@.tmp.mp4", key,
@@ -687,15 +1105,18 @@ static const double kLAPreviewMaxFPS = 30;
     AVAssetWriter *writer = [[AVAssetWriter alloc]
         initWithURL:tmpURL fileType:AVFileTypeMPEG4 error:&error];
     if (!writer) return nil;
-    // Bitrate follows pixel area so small sources stay lean and
-    // full 720x1280 / 1280x720 previews get ~2.8Mbps at 30fps.
+    // Auto bitrate follows pixel area so small sources stay
+    // lean and full 720x1280 / 1280x720 previews get ~2.8Mbps
+    // at 30fps. v5.28: an explicit slider value (0.5..3.0Mbps)
+    // replaces the formula but never exceeds the source's own
+    // bitrate -- a low-bitrate original stays at its rate.
     double specMbps = [spec[@"bitrate"] doubleValue];
     NSInteger bitRate;
     if (specMbps > 0) {
-        double wantRate = MAX(0.5, MIN(3.0, specMbps)) * 1000000.0;
+        double want = MAX(0.5, MIN(3.0, specMbps)) * 1000000.0;
         double sourceRate = track.estimatedDataRate;
-        if (sourceRate > 0) wantRate = MIN(wantRate, sourceRate);
-        bitRate = (NSInteger)MAX(50000.0, wantRate);
+        if (sourceRate > 0) want = MIN(want, sourceRate);
+        bitRate = (NSInteger)MAX(50000.0, want);
     } else {
         bitRate = (NSInteger)MIN(format == 2 ? 800000.0
             : format == 1 ? 1750000.0 : 3000000.0,
@@ -723,11 +1144,147 @@ static const double kLAPreviewMaxFPS = 30;
     // transform (display size is the stored size now).
     if (![writer canAddInput:input]) return nil;
     [writer addInput:input];
-    if (![reader startReading] || ![writer startWriting]) {
+    if ((!storyboard && ![reader startReading]) ||
+        ![writer startWriting]) {
         [reader cancelReading];
+        [LADiagnostics log:[NSString stringWithFormat:
+            @"thumb preview start failed reader=%@ writer=%@",
+            reader.error, writer.error]];
         return nil;
     }
     [writer startSessionAtSourceTime:kCMTimeZero];
+
+    if (storyboard) {
+        // Sequential per-range transcode: each range gets its
+        // own reader + video composition (the proven single-
+        // range setup), samples are retimed onto one output
+        // timeline and appended to the shared writer.
+        CGAffineTransform norm = CGAffineTransformConcat(t,
+            CGAffineTransformMakeTranslation(-displayRect.origin.x,
+                                             -displayRect.origin.y));
+        CGAffineTransform xform = CGAffineTransformConcat(norm,
+            CGAffineTransformMakeScale((CGFloat)outW / dispW,
+                                       (CGFloat)outH / dispH));
+        BOOL failed = NO;
+        double cursor = 0, nextDue = 0;
+        NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:120];
+        for (NSValue *v in ranges) {
+            if (failed) break;
+            CMTimeRange range = v.CMTimeRangeValue;
+            double rangeStart = CMTimeGetSeconds(range.start);
+            NSError *rErr = nil;
+            AVAssetReader *r = [[AVAssetReader alloc]
+                initWithAsset:asset error:&rErr];
+            if (!r) { failed = YES; break; }
+            r.timeRange = range;
+            AVMutableVideoComposition *comp =
+                [AVMutableVideoComposition videoComposition];
+            comp.renderSize = CGSizeMake(outW, outH);
+            comp.frameDuration = CMTimeMake(1,
+                (int32_t)MAX(1, (NSInteger)llround(fps)));
+            comp.colorPrimaries = AVVideoColorPrimaries_ITU_R_709_2;
+            comp.colorTransferFunction =
+                AVVideoTransferFunction_ITU_R_709_2;
+            comp.colorYCbCrMatrix = AVVideoYCbCrMatrix_ITU_R_709_2;
+            AVMutableVideoCompositionInstruction *ins =
+                [AVMutableVideoCompositionInstruction
+                    videoCompositionInstruction];
+            ins.timeRange = range;
+            AVMutableVideoCompositionLayerInstruction *lay =
+                [AVMutableVideoCompositionLayerInstruction
+                    videoCompositionLayerInstructionWithAssetTrack:track];
+            [lay setTransform:xform atTime:range.start];
+            ins.layerInstructions = @[lay];
+            comp.instructions = @[ins];
+            AVAssetReaderVideoCompositionOutput *out =
+                [[AVAssetReaderVideoCompositionOutput alloc]
+                    initWithVideoTracks:@[track]
+                        videoSettings:@{
+                            (NSString *)kCVPixelBufferPixelFormatTypeKey:
+                                @(kCVPixelFormatType_32BGRA),
+                        }];
+            out.videoComposition = comp;
+            out.alwaysCopiesSampleData = NO;
+            if (![r canAddOutput:out]) { failed = YES; break; }
+            [r addOutput:out];
+            if (![r startReading]) {
+                [LADiagnostics log:[NSString stringWithFormat:
+                    @"thumb storyboard reader start failed %@",
+                    r.error]];
+                failed = YES; break;
+            }
+            while (!failed) {
+                if (![self isCurrentKey:key generation:generation
+                                   epoch:epoch] ||
+                    [self isSuspended] ||
+                    [deadline timeIntervalSinceNow] < 0) {
+                    failed = YES; [r cancelReading]; break;
+                }
+                if (!input.readyForMoreMediaData) {
+                    usleep(2000); continue;
+                }
+                CMSampleBufferRef sample = [out copyNextSampleBuffer];
+                if (!sample) {
+                    if (r.status == AVAssetReaderStatusFailed) {
+                        [LADiagnostics log:[NSString stringWithFormat:
+                            @"thumb storyboard reader failed %@",
+                            r.error]];
+                        failed = YES;
+                    }
+                    break;
+                }
+                double pts = CMTimeGetSeconds(
+                    CMSampleBufferGetPresentationTimeStamp(sample));
+                double outPTS = cursor + (pts - rangeStart);
+                if (outPTS + 0.001 >= nextDue) {
+                    nextDue = outPTS + 1.0 / fps;
+                    CMSampleTimingInfo timing = {
+                        .duration = CMSampleBufferGetDuration(sample),
+                        .presentationTimeStamp =
+                            CMTimeMakeWithSeconds(outPTS, 600),
+                        .decodeTimeStamp = kCMTimeInvalid,
+                    };
+                    CMSampleBufferRef retimed = NULL;
+                    if (CMSampleBufferCreateCopyWithNewTiming(
+                            kCFAllocatorDefault, sample, 1,
+                            &timing, &retimed) == noErr && retimed) {
+                        if (![input appendSampleBuffer:retimed])
+                            failed = YES;
+                        CFRelease(retimed);
+                    } else {
+                        failed = YES;
+                    }
+                }
+                CFRelease(sample);
+            }
+            cursor += CMTimeGetSeconds(range.duration);
+        }
+        [input markAsFinished];
+        __block BOOL finished = NO;
+        dispatch_semaphore_t finishSem = dispatch_semaphore_create(0);
+        [writer finishWritingWithCompletionHandler:^{
+            finished = writer.status == AVAssetWriterStatusCompleted;
+            dispatch_semaphore_signal(finishSem);
+        }];
+        dispatch_semaphore_wait(finishSem,
+            dispatch_time(DISPATCH_TIME_NOW, 30 * NSEC_PER_SEC));
+        NSFileManager *fm = [NSFileManager defaultManager];
+        if (failed || !finished || [self isSuspended] ||
+            ![self isCurrentKey:key generation:generation
+                           epoch:epoch]) {
+            if (writer.error)
+                [LADiagnostics log:[NSString stringWithFormat:
+                    @"thumb storyboard writer failed %@", writer.error]];
+            [fm removeItemAtURL:tmpURL error:nil];
+            return nil;
+        }
+        [fm removeItemAtURL:finalURL error:nil];
+        if (![fm moveItemAtURL:tmpURL toURL:finalURL error:nil]) {
+            [fm removeItemAtURL:tmpURL error:nil];
+            return nil;
+        }
+        return finalURL;
+    }
 
     dispatch_semaphore_t done = dispatch_semaphore_create(0);
     dispatch_queue_t feedQueue = dispatch_queue_create(
@@ -736,9 +1293,9 @@ static const double kLAPreviewMaxFPS = 30;
     __block BOOL failed = NO;
     [input requestMediaDataWhenReadyOnQueue:feedQueue usingBlock:^{
         while (input.readyForMoreMediaData) {
-            if ([self isSuspended] ||
-                ![self isCurrentKey:key generation:generation
-                               epoch:epoch]) {
+            if (![self isCurrentKey:key generation:generation
+                               epoch:epoch] ||
+                [self isSuspended]) {
                 failed = YES;
                 [reader cancelReading];
                 [input markAsFinished];
@@ -780,7 +1337,7 @@ static const double kLAPreviewMaxFPS = 30;
         dispatch_time(DISPATCH_TIME_NOW, 30 * NSEC_PER_SEC));
 
     NSFileManager *fm = [NSFileManager defaultManager];
-    if (failed || !finished ||
+    if (failed || !finished || [self isSuspended] ||
         ![self isCurrentKey:key generation:generation epoch:epoch]) {
         [fm removeItemAtURL:tmpURL error:nil];
         return nil;

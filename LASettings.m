@@ -476,7 +476,7 @@
     [self.slider addTarget:self action:@selector(controlsChanged)
           forControlEvents:UIControlEventValueChanged];
     UILabel *hint = [self label:
-        @"自动按分辨率封顶（360P 0.8 Mbps、540P 1.75 Mbps、720P 3.0 Mbps）；手动码率不超过原视频自身的码率。保存后会清除预览缓存并按新码率重新生成。"];
+        @"自动按分辨率封顶（360P 0.8 Mbps、540P 1.75 Mbps、720P 3.0 Mbps）；手动码率不超过原视频自身的码率。「原画直通」不转码，码率不生效。保存后会清除预览缓存并按新码率重新生成。"];
     hint.font = LAFont(UIFontTextStyleFootnote);
     hint.textColor = [UIColor secondaryLabelColor];
     hint.numberOfLines = 0;
@@ -530,6 +530,302 @@
 }
 @end
 
+
+// v5.28: per-item thumb-video settings. Starts from the
+// item's effective spec; 保存 stores it as this item's
+// override (covering 分辨率/时长/码率/内容/分镜段数/每段时长）
+// and drops its cached preview so the grid regenerates it.
+// 恢复跟随全局 resets the controls to the global spec and
+// clears the override on 保存.
+@interface LAThumbVideoItemViewController ()
+@property (nonatomic, strong) UISegmentedControl *formatControl;
+@property (nonatomic, strong) UISegmentedControl *durationControl;
+@property (nonatomic, strong) UISegmentedControl *modeControl;
+@property (nonatomic, strong) UISegmentedControl *segSecsControl;
+@property (nonatomic, strong) UIStepper *segmentsStepper;
+@property (nonatomic, strong) UILabel *segmentsValue;
+@property (nonatomic, strong) UISlider *bitrateSlider;
+@property (nonatomic, strong) UISwitch *bitrateAutoSwitch;
+@property (nonatomic, strong) UILabel *bitrateValue;
+@property (nonatomic, strong) UILabel *statusLabel;
+@property (nonatomic, strong) UIView *segmentsRow;
+@property (nonatomic, strong) UIView *segSecsRow;
+@property (nonatomic, assign) BOOL pendingClear;
+@end
+@implementation LAThumbVideoItemViewController
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.title = self.items.count > 1 ? @"批量缩略视频设置"
+                                      : @"缩略视频设置";
+    self.view.backgroundColor = [UIColor systemGroupedBackgroundColor];
+    self.navigationItem.leftBarButtonItem = [[UIBarButtonItem alloc]
+        initWithTitle:@"取消" style:UIBarButtonItemStylePlain
+               target:self action:@selector(cancelTapped)];
+    self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc]
+        initWithTitle:@"保存" style:UIBarButtonItemStyleDone
+               target:self action:@selector(saveTapped)];
+    NSDictionary *spec = [[LAAppSettings sharedSettings]
+        thumbVideoSpecForItem:self.item ?: @{}];
+    self.statusLabel = [self label:self.items.count > 1
+        ? [NSString stringWithFormat:
+              @"将应用到选中的 %lu 条视频（以第一条的当前设定为准）",
+              (unsigned long)self.items.count]
+        : [spec[@"overridden"] boolValue]
+        ? @"当前：这个视频单独设定" : @"当前：跟随全局设定"];
+    self.statusLabel.font = LAFont(UIFontTextStyleFootnote);
+    self.statusLabel.textColor = [UIColor secondaryLabelColor];
+    self.formatControl = [self segmented:@[@"360P", @"540P", @"720P", @"原画"]];
+    self.formatControl.selectedSegmentIndex =
+        [spec[@"format"] integerValue] == 2 ? 0
+        : [spec[@"format"] integerValue] == 1 ? 1
+        : [spec[@"format"] integerValue] == 3 ? 3 : 2;
+    self.durationControl =
+        [self segmented:@[@"2 秒", @"5 秒", @"10 秒", @"15 秒",
+                          @"20 秒"]];
+    self.durationControl.selectedSegmentIndex =
+        [self indexOfValue:[spec[@"duration"] integerValue]
+                    inList:@[@2, @5, @10, @15, @20]];
+    self.modeControl = [self segmented:@[@"前段", @"整段分镜"]];
+    self.modeControl.selectedSegmentIndex =
+        [spec[@"mode"] integerValue] == 1 ? 1 : 0;
+    self.segmentsStepper = [[UIStepper alloc] init];
+    self.segmentsStepper.minimumValue = 2;
+    self.segmentsStepper.maximumValue = 10;
+    self.segmentsStepper.stepValue = 1;
+    self.segmentsStepper.value = [spec[@"segments"] doubleValue];
+    self.segmentsStepper.accessibilityLabel = @"分镜段数";
+    [self.segmentsStepper addTarget:self
+        action:@selector(controlsChanged)
+        forControlEvents:UIControlEventValueChanged];
+    self.segmentsValue = [self label:@""];
+    self.segSecsControl =
+        [self segmented:@[@"1 秒", @"2 秒", @"3 秒", @"5 秒"]];
+    self.segSecsControl.selectedSegmentIndex =
+        [self indexOfValue:(NSInteger)[spec[@"segmentSeconds"] doubleValue]
+                    inList:@[@1, @2, @3, @5]];
+    double bitrate = [spec[@"bitrate"] doubleValue];
+    self.bitrateAutoSwitch = [[UISwitch alloc] init];
+    self.bitrateAutoSwitch.on = bitrate <= 0;
+    self.bitrateAutoSwitch.accessibilityLabel = @"自动码率";
+    [self.bitrateAutoSwitch addTarget:self
+        action:@selector(controlsChanged)
+        forControlEvents:UIControlEventValueChanged];
+    self.bitrateSlider = [[UISlider alloc] init];
+    self.bitrateSlider.minimumValue = 0.5;
+    self.bitrateSlider.maximumValue = 3.0;
+    self.bitrateSlider.value = bitrate > 0 ? (float)bitrate
+        : ([spec[@"format"] integerValue] == 2 ? 0.8f
+           : [spec[@"format"] integerValue] == 1 ? 1.75f : 3.0f);
+    self.bitrateSlider.continuous = YES;
+    self.bitrateSlider.accessibilityLabel = @"缩略视频码率";
+    [self.bitrateSlider addTarget:self action:@selector(controlsChanged)
+        forControlEvents:UIControlEventValueChanged];
+    self.bitrateValue = [self label:@""];
+    UIButton *restore = [UIButton buttonWithType:UIButtonTypeSystem];
+    [restore setTitle:@"恢复跟随全局" forState:UIControlStateNormal];
+    restore.titleLabel.font = LAFont(UIFontTextStyleBody);
+    [restore addTarget:self action:@selector(restoreTapped)
+      forControlEvents:UIControlEventTouchUpInside];
+    UILabel *hint = [self label:self.items.count > 1
+        ? @"对选中的每条视频生效，覆盖全局的缩略视频设定。「原画」不转码、原分辨率原码率秒生成（文件较大），码率设定不生效；其余档位码率不超过原视频自身的码率。保存后这些视频的缩略预览会优先重新生成。"
+        : @"只对这个视频生效，覆盖全局的缩略视频设定。「原画」不转码、原分辨率原码率秒生成（文件较大），码率设定不生效；其余档位码率不超过原视频"
+        @"自身的码率。保存后这个视频的缩略预览会重新生成。"];
+    hint.font = LAFont(UIFontTextStyleFootnote);
+    hint.textColor = [UIColor secondaryLabelColor];
+    hint.numberOfLines = 0;
+
+    UIStackView *stack = [[UIStackView alloc] init];
+    stack.axis = UILayoutConstraintAxisVertical;
+    stack.spacing = 18;
+    stack.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.view addSubview:stack];
+    [stack addArrangedSubview:self.statusLabel];
+    [stack addArrangedSubview:[self rowWithTitle:@"分辨率"
+                                         control:self.formatControl]];
+    [stack addArrangedSubview:[self rowWithTitle:@"时长（前段）"
+                                         control:self.durationControl]];
+    [stack addArrangedSubview:[self rowWithTitle:@"内容"
+                                         control:self.modeControl]];
+    UIView *segRow = [self rowWithTitle:@"分镜段数"
+                                control:self.segmentsStepper];
+    [segRow addSubview:self.segmentsValue];
+    self.segmentsValue.translatesAutoresizingMaskIntoConstraints = NO;
+    [NSLayoutConstraint activateConstraints:@[
+        [self.segmentsValue.centerYAnchor
+            constraintEqualToAnchor:self.segmentsStepper.centerYAnchor],
+        [self.segmentsValue.trailingAnchor
+            constraintEqualToAnchor:self.segmentsStepper.leadingAnchor
+                           constant:-12],
+    ]];
+    self.segmentsRow = segRow;
+    [stack addArrangedSubview:segRow];
+    self.segSecsRow = [self rowWithTitle:@"每段时长"
+                                 control:self.segSecsControl];
+    [stack addArrangedSubview:self.segSecsRow];
+    UIView *autoRow = [self rowWithTitle:@"码率自动"
+                                 control:self.bitrateAutoSwitch];
+    [stack addArrangedSubview:autoRow];
+    UIView *rateRow = [self rowWithTitle:@"码率"
+                                 control:self.bitrateSlider];
+    [rateRow addSubview:self.bitrateValue];
+    self.bitrateValue.translatesAutoresizingMaskIntoConstraints = NO;
+    [NSLayoutConstraint activateConstraints:@[
+        [self.bitrateValue.centerYAnchor
+            constraintEqualToAnchor:self.bitrateSlider.centerYAnchor],
+        [self.bitrateValue.trailingAnchor
+            constraintEqualToAnchor:self.bitrateSlider.leadingAnchor
+                           constant:-12],
+        [self.bitrateSlider.widthAnchor
+            constraintEqualToConstant:170],
+    ]];
+    [stack addArrangedSubview:rateRow];
+    [stack addArrangedSubview:restore];
+    [stack addArrangedSubview:hint];
+    UILayoutGuide *g = self.view.safeAreaLayoutGuide;
+    [NSLayoutConstraint activateConstraints:@[
+        [stack.topAnchor constraintEqualToAnchor:g.topAnchor constant:20],
+        [stack.leadingAnchor constraintEqualToAnchor:g.leadingAnchor constant:20],
+        [stack.trailingAnchor constraintEqualToAnchor:g.trailingAnchor constant:-20],
+        [restore.heightAnchor constraintGreaterThanOrEqualToConstant:44],
+    ]];
+    [self controlsChanged];
+}
+- (UILabel *)label:(NSString *)text {
+    UILabel *l = [[UILabel alloc] init];
+    l.text = text;
+    l.font = LAFont(UIFontTextStyleBody);
+    l.adjustsFontForContentSizeCategory = YES;
+    l.textColor = [UIColor labelColor];
+    return l;
+}
+- (UISegmentedControl *)segmented:(NSArray<NSString *> *)titles {
+    UISegmentedControl *c = [[UISegmentedControl alloc]
+        initWithItems:titles];
+    [c addTarget:self action:@selector(controlsChanged)
+        forControlEvents:UIControlEventValueChanged];
+    return c;
+}
+- (UIView *)rowWithTitle:(NSString *)title control:(UIView *)control {
+    UIView *row = [[UIView alloc] init];
+    UILabel *l = [self label:title];
+    l.translatesAutoresizingMaskIntoConstraints = NO;
+    control.translatesAutoresizingMaskIntoConstraints = NO;
+    [row addSubview:l];
+    [row addSubview:control];
+    [NSLayoutConstraint activateConstraints:@[
+        [l.leadingAnchor constraintEqualToAnchor:row.leadingAnchor],
+        [l.centerYAnchor constraintEqualToAnchor:row.centerYAnchor],
+        [control.trailingAnchor constraintEqualToAnchor:row.trailingAnchor],
+        [control.centerYAnchor constraintEqualToAnchor:row.centerYAnchor],
+        [control.leadingAnchor
+            constraintGreaterThanOrEqualToAnchor:l.trailingAnchor
+                                        constant:12],
+        [row.heightAnchor constraintGreaterThanOrEqualToConstant:36],
+    ]];
+    return row;
+}
+- (NSInteger)indexOfValue:(NSInteger)value inList:(NSArray *)list {
+    for (NSInteger i = 0; i < (NSInteger)list.count; i++)
+        if ([list[i] integerValue] == value) return i;
+    return (NSInteger)list.count - 1;
+}
+- (void)controlsChanged {
+    self.segmentsValue.text = [NSString stringWithFormat:@"%ld 段",
+        (long)llround(self.segmentsStepper.value)];
+    BOOL original = self.formatControl.selectedSegmentIndex == 3;
+    self.bitrateAutoSwitch.enabled = !original;
+    self.bitrateSlider.enabled = !original && !self.bitrateAutoSwitch.on;
+    self.bitrateValue.text = original ? @"原画"
+        : self.bitrateAutoSwitch.on ? @"自动"
+        : [NSString stringWithFormat:@"%.1f Mbps",
+              llround(self.bitrateSlider.value * 10) / 10.0];
+    BOOL storyboard = self.modeControl.selectedSegmentIndex == 1;
+    self.durationControl.enabled = !storyboard;
+    self.segmentsStepper.enabled = storyboard;
+    self.segSecsControl.enabled = storyboard;
+    // v5.29: 分镜段数/每段时长 only apply to 整段分镜; hide
+    // both rows in 前段 mode, animated pop-in on switching
+    // to 整段分镜 (stack view animates hidden toggles).
+    if (self.segmentsRow && self.segmentsRow.hidden == storyboard) {
+        if (self.view.window) {
+            [UIView animateWithDuration:0.3 animations:^{
+                self.segmentsRow.hidden = !storyboard;
+                self.segSecsRow.hidden = !storyboard;
+                [self.view layoutIfNeeded];
+            }];
+        } else {
+            self.segmentsRow.hidden = !storyboard;
+            self.segSecsRow.hidden = !storyboard;
+        }
+    }
+}
+- (void)restoreTapped {
+    LAAppSettings *s = [LAAppSettings sharedSettings];
+    self.pendingClear = YES;
+    self.statusLabel.text = @"保存后恢复跟随全局设定";
+    // v5.41: seed from the one global spec.
+    NSDictionary *lib = [s thumbVideoGlobalSpec];
+    NSInteger format = [lib[@"format"] integerValue];
+    self.formatControl.selectedSegmentIndex =
+        format == 2 ? 0 : format == 1 ? 1 : format == 3 ? 3 : 2;
+    self.durationControl.selectedSegmentIndex =
+        [self indexOfValue:[lib[@"duration"] integerValue]
+                    inList:@[@2, @5, @10, @15, @20]];
+    self.modeControl.selectedSegmentIndex =
+        [lib[@"mode"] integerValue] == 1 ? 1 : 0;
+    self.segmentsStepper.value = [lib[@"segments"] doubleValue];
+    self.segSecsControl.selectedSegmentIndex =
+        [self indexOfValue:(NSInteger)[lib[@"segmentSeconds"] doubleValue]
+                    inList:@[@1, @2, @3, @5]];
+    double bitrate = [lib[@"bitrate"] doubleValue];
+    self.bitrateAutoSwitch.on = bitrate <= 0;
+    if (bitrate > 0)
+        self.bitrateSlider.value = (float)bitrate;
+    [self controlsChanged];
+}
+- (void)cancelTapped {
+    [self dismissViewControllerAnimated:YES completion:nil];
+}
+- (void)saveTapped {
+    LAAppSettings *s = [LAAppSettings sharedSettings];
+    // Drop the old-spec file first, then store the new spec
+    // and drop any file already sitting at the new key, so
+    // the grid regenerates instead of replaying stale content.
+    NSArray<NSDictionary *> *targets = self.items.count
+        ? self.items : (self.item ? @[self.item] : @[]);
+    for (NSDictionary *target in targets)
+        [[LAPreviewCache sharedCache] invalidatePreviewForItem:target];
+    if (self.pendingClear) {
+        [s setThumbVideoOverride:nil forItems:targets];
+    } else {
+        NSArray *durations = @[@2, @5, @10, @15, @20];
+        NSArray *segSecs = @[@1, @2, @3, @5];
+        [s setThumbVideoOverride:@{
+            @"format": @(self.formatControl.selectedSegmentIndex == 0
+                             ? 2
+                             : self.formatControl.selectedSegmentIndex == 1
+                             ? 1
+                             : self.formatControl.selectedSegmentIndex == 3
+                             ? 3 : 0),
+            @"duration": durations[MAX(0,
+                self.durationControl.selectedSegmentIndex)],
+            @"bitrate": @(self.bitrateAutoSwitch.on ? 0
+                : llround(self.bitrateSlider.value * 10) / 10.0),
+            @"mode": @(self.modeControl.selectedSegmentIndex == 1
+                           ? 1 : 0),
+            @"segments": @(llround(self.segmentsStepper.value)),
+            @"segmentSeconds": segSecs[MAX(0,
+                self.segSecsControl.selectedSegmentIndex)],
+        } forItems:targets];
+    }
+    for (NSDictionary *target in targets)
+        [[LAPreviewCache sharedCache] invalidatePreviewForItem:target];
+    void (^done)(void) = self.onDone;
+    [self dismissViewControllerAnimated:YES completion:^{
+        if (done) done();
+    }];
+}
+@end
 
 @interface LASettingsViewController () <UITableViewDataSource, UITableViewDelegate,
                                         UIDocumentPickerDelegate>
@@ -691,12 +987,26 @@
                  detail:@"可见 Live 图缩略图静音循环播放，关则静态"],
         [self menuRow:@"分辨率" key:@"thumbVideoFormat" options:@[
             @[@2, @"360P（最快）"], @[@1, @"540P（生成快）"],
-            @[@0, @"720P（更清晰）"]]],
+            @[@0, @"720P（更清晰）"], @[@3, @"原画直通（秒生成）"]]],
+        [self menuRow:@"内容" key:@"thumbVideoContentMode" options:@[
+            @[@0, @"前段"], @[@1, @"整段分镜"]]],
     ]];
-    [thumbVideoRows addObject:
-        [self menuRow:@"时长" key:@"thumbVideoDuration" options:@[
-            @[@2, @"2 秒"], @[@5, @"5 秒"], @[@10, @"10 秒"],
-            @[@15, @"15 秒"], @[@20, @"20 秒"]]]];
+    if (thumbSettings.thumbVideoContentMode == 1) {
+        [thumbVideoRows addObject:
+            [self menuRow:@"分镜段数" key:@"thumbVideoSegments" options:@[
+                @[@2, @"2 段"], @[@3, @"3 段"], @[@4, @"4 段"],
+                @[@5, @"5 段"], @[@6, @"6 段"], @[@7, @"7 段"],
+                @[@8, @"8 段"], @[@9, @"9 段"], @[@10, @"10 段"]]]];
+        [thumbVideoRows addObject:
+            [self menuRow:@"每段时长" key:@"thumbVideoSegmentSeconds"
+                  options:@[@[@1, @"1 秒"], @[@2, @"2 秒"],
+                            @[@3, @"3 秒"], @[@5, @"5 秒"]]]];
+    } else {
+        [thumbVideoRows addObject:
+            [self menuRow:@"时长" key:@"thumbVideoDuration" options:@[
+                @[@2, @"2 秒"], @[@5, @"5 秒"], @[@10, @"10 秒"],
+                @[@15, @"15 秒"], @[@20, @"20 秒"]]]];
+    }
     [thumbVideoRows addObjectsFromArray:@[
         [self actionRow:@"码率"
                  detail:thumbSettings.thumbVideoBitrateMbps <= 0
@@ -732,7 +1042,7 @@
         ]},
         @{@"category": @"缩略图", @"title": @"缩略视频",
           @"rows": thumbVideoRows,
-          @"footer": @"本地、系统、外部三库统一这一套规格，不再分库设定。改分辨率、时长或码率会清除预览缓存并按新规格重新生成。点预览缓存行可清除对应缓存。"},
+          @"footer": @"本地、系统、外部三库统一这一套规格，不再分库设定。改分辨率、时长、码率、内容或分镜会清除预览缓存并按新规格重新生成；单个视频仍可在多选菜单里单独设定。点预览缓存行可清除对应缓存。"},
         @{@"category": @"缩略图", @"title": @"排序与信息", @"rows": @[
             [self menuRow:@"照片页浏览顺序" key:@"browseOrder" options:@[
                 @[@1, @"最新在顶部"], @[@0, @"最新在底部"]]],
@@ -1096,7 +1406,8 @@
             // clears every preview once; the grid regenerates
             // at the new spec (old behaviour).
             BOOL thumbSpec = [@[@"thumbVideoFormat",
-                @"thumbVideoDuration"]
+                @"thumbVideoDuration", @"thumbVideoContentMode",
+                @"thumbVideoSegments", @"thumbVideoSegmentSeconds"]
                 containsObject:row[@"key"]];
             BOOL changed = ![opt[0] isEqual:current];
             [[LAAppSettings sharedSettings] setValue:opt[0] forKey:row[@"key"]];

@@ -9,6 +9,13 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, copy, nullable) void (^onDone)(void); // v3.85 clear preview
 @end
 
+// v5.52 restored: per-item / batch thumb-video settings.
+@interface LAThumbVideoItemViewController : UIViewController
+@property (nonatomic, strong) NSDictionary *item;
+@property (nonatomic, strong, nullable) NSArray<NSDictionary *> *items;
+@property (nonatomic, copy, nullable) void (^onDone)(void);
+@end
+
 @interface LASettingsViewController : UIViewController
 @property (nonatomic, copy, nullable) void (^onLockNow)(void);
 @property (nonatomic, copy, nullable) void (^onChangePassword)(void);

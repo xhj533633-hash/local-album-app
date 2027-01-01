@@ -21,11 +21,27 @@ extern NSString * const LAAppSettingsDidChangeNotification;
 @property (nonatomic, assign) BOOL landscapeSpan2;      // 横屏图占两列, default YES (v3.08)
 @property (nonatomic, assign) BOOL thumbAutoPlay;       // 视频缩略图自动播放, default YES (v3.10, split v3.16)
 @property (nonatomic, assign) BOOL liveThumbAutoPlay;   // Live 图缩略图自动播放, default YES (v3.16)
-// One global thumb-video spec for all three libraries,
-// edited in Settings (v5.49: per-item overrides removed).
-@property (nonatomic, assign) NSInteger thumbVideoFormat; // 0=720P 1=540P 2=360P
+// v5.52 restored: one global thumb-video spec for all three
+// libraries, edited in Settings. Per-item overrides win.
+@property (nonatomic, assign) NSInteger thumbVideoFormat; // 0=720P 1=540P 2=360P 3=原画直通
 @property (nonatomic, assign) NSInteger thumbVideoDuration; // 前段时长 2/5/10/15/20秒, default 20
 @property (nonatomic, assign) double thumbVideoBitrateMbps; // 码率 0.5..3.0 Mbps, 0=自动(旧公式封顶); 不超过原视频码率
+@property (nonatomic, assign) NSInteger thumbVideoContentMode; // 0=前xx秒(default) 1=整段分镜
+@property (nonatomic, assign) NSInteger thumbVideoSegments; // 分镜段数 2..10, default 3
+@property (nonatomic, assign) double thumbVideoSegmentSeconds; // 每段秒数 1/2/3/5, default 2
+// Global spec (Settings), same keys as the effective spec.
+- (NSDictionary *)thumbVideoGlobalSpec;
+// Effective spec for one item: per-item override merged over
+// the global spec. Keys: format/duration/bitrate/mode/segments/
+// segmentSeconds (NSNumber), overridden (BOOL).
+- (NSDictionary *)thumbVideoSpecForItem:(NSDictionary *)item;
+- (nullable NSDictionary *)thumbVideoOverrideForItem:(NSDictionary *)item;
+// nil clears the override (back to following the global spec).
+- (void)setThumbVideoOverride:(nullable NSDictionary *)spec
+                      forItem:(NSDictionary *)item;
+// v5.35: batch variant -- one defaults write for all items.
+- (void)setThumbVideoOverride:(nullable NSDictionary *)spec
+                     forItems:(NSArray<NSDictionary *> *)items;
 @property (nonatomic, assign) NSInteger thumbInfo;      // 0文件大小 1无 2日期 3文件名
 @property (nonatomic, copy) NSString *sortKey;          // dateAsc(日期)/name/size; legacy dateDesc normalized to dateAsc
 @property (nonatomic, assign) NSInteger browseOrder;    // v4.49 0 最新在底部(default) 1 最新在顶部; controls date direction only

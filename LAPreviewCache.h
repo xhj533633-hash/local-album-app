@@ -8,8 +8,9 @@ NS_ASSUME_NONNULL_BEGIN
 // every visible thumbnail with no cap. v5.49: generation and
 // playback cores rolled back to v4.54 (2-wide queue, visible
 // first, failure retry after ~120s, single player per cell);
-// the unified Settings spec stays (resolution 720P/540P/360P,
-// front-clip duration, bitrate; frame rate min(30, source),
+// the unified Settings spec stays (720P/540P/360P/原画直通,
+// front clip or storyboard, per-item custom overrides;
+// frame rate min(30, source),
 // SDR BT.709, H.264 High, no audio, never upscaled). Cache
 // keys keep the v5.42 seeds, so existing previews still hit.
 // Cache lives in Library/Caches/ThumbPreviews (not backed up,
@@ -34,6 +35,16 @@ NS_ASSUME_NONNULL_BEGIN
 // retries).
 - (void)ensurePreviewForItem:(NSDictionary *)item
                   completion:(void (^)(NSURL * _Nullable url))completion;
+// v5.52 restored: priority generation for a per-item custom
+// thumb video -- jumps queued normal work in the same
+// 2-wide queue, bypasses the 120s failure back-off, parks
+// across suspension. Customised items also get priority
+// automatically from ensurePreviewForItem:.
+- (void)ensurePriorityPreviewForItem:(NSDictionary *)item
+                          completion:(void (^)(NSURL * _Nullable url))completion;
+// Synchronous invalidation for the custom-spec save: the
+// old-spec file is gone before the grid re-asks.
+- (void)invalidatePreviewForItem:(NSDictionary *)item;
 // v5.26: while suspended (viewer open) no new transcodes
 // start, queued ones are cancelled and in-flight ones abort,
 // so generation never competes with viewer playback.
